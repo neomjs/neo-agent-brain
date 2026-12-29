@@ -19,10 +19,10 @@ At the end of this tutorial, a fresh operator has:
 7. identified the backup/redeploy handoff that must be verified before the
    deployment is treated as durable.
 
-The commands below use local demo endpoints. Replace the URLs, tenant id, repo
-slug, and tokens with deployment values once the same path is run behind Caddy
-or another production ingress. When a connection behind that ingress does not
-work, the [Connection Troubleshooting](./Troubleshooting.md) guide maps each
+Milestones 0–5 use a disposable local fixture with a test provider.
+For a deployed service behind Caddy or another ingress, use your deployment’s
+[authenticated client](./ClientAuthentication.md). If the connection fails, the
+[Connection Troubleshooting](./Troubleshooting.md) guide maps each
 connect-error (Invalid Host, missing `Accept` header, the auth layers, the
 `initialize` handshake) to its fix.
 
@@ -103,7 +103,7 @@ Failure signatures:
 
 ## Milestone 0 - Runnable Remote-MCP Healthcheck Demo
 
-Start the day-0 fixture stack. It uses the same Dockerized topology as the
+Start the Day 0 fixture stack. It uses the same Dockerized topology as the
 integration harness: Chroma, a deterministic OpenAI-compatible provider mock
 that serves embeddings plus chat completions, KB, and MC.
 
@@ -113,36 +113,44 @@ export NEO_DAY0_PROJECT="neo-day0"
 docker compose \
   -p "$NEO_DAY0_PROJECT" \
   -f deploy/cloud/docker-compose.test.yml \
-  up --build -d chroma embedding-server kb-server mc-server
+  up --build -d --wait chroma embedding-server kb-server mc-server
 ```
 
-Create a tiny local MCP caller that sends the trusted proxy identity header used
-by the fixture:
+Define this Bash function once in the same shell you’ll use for the tutorial.
+Run it from the Brain checkout root so Node can load the installed client.
+It sends the demo identity only to the fixture. Each call opens a fresh
+connection, so the query in Milestone 1 checks what a second client can read.
 
 ```bash
-cat > /tmp/day0-call-tool.mjs <<'NODE'
-import fs from 'node:fs';
-import {Client} from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+day0_call() {
+  node --input-type=module - "$@" <<'NODE'
+import {readFileSync} from 'node:fs';
+import Neo from 'neo.mjs/src/Neo.mjs';
+import 'neo.mjs/src/core/_export.mjs';
+import Client from './ai/mcp/client/Client.mjs';
 
-const [,, baseUrl, identity, toolName, argsFile] = process.argv;
-const args = argsFile ? JSON.parse(fs.readFileSync(argsFile, 'utf8')) : {};
-const transport = new StreamableHTTPClientTransport(new URL('/mcp', baseUrl), {
-  requestInit: {headers: {'X-PREFERRED-USERNAME': identity}}
+const [port, identity, tool, file] = process.argv.slice(2);
+if (!['13000', '13001'].includes(port)) throw new Error('Use a Day 0 fixture port');
+const client = Neo.create(Client, {
+  serverName: 'day0',
+  connectionConfig: {
+    transportType: 'streamable-http',
+    url: `http://127.0.0.1:${port}/mcp`,
+    transportOptions: {requestInit: {headers: {'X-PREFERRED-USERNAME': identity}}}
+  }
 });
-const client = new Client({name: 'day0-tutorial', version: '1.0.0'}, {capabilities: {}});
-
 try {
-  await client.connect(transport);
-  const result = await client.callTool({name: toolName, arguments: args});
+  await client.ready();
+  const result = await client.callTool(tool, file ? JSON.parse(readFileSync(file, 'utf8')) : {});
   const text = result.content?.find(item => item.type === 'text')?.text;
-  const payload = result.structuredContent || (text ? JSON.parse(text) : result);
-  console.log(JSON.stringify(payload, null, 2));
-  process.exitCode = result.isError ? 1 : 0;
+  const payload = result.structuredContent ?? text ?? result.content;
+  console.log(typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2));
+  if (result.isError) process.exitCode = 1;
 } finally {
-  await client.close().catch(() => {});
+  await client.close();
 }
 NODE
+}
 ```
 
 The fixture publishes these local endpoints:
@@ -156,8 +164,8 @@ The fixture publishes these local endpoints:
 Call both healthchecks:
 
 ```bash
-node /tmp/day0-call-tool.mjs http://127.0.0.1:13000 day0-operator healthcheck
-node /tmp/day0-call-tool.mjs http://127.0.0.1:13001 day0-operator healthcheck
+day0_call 13000 day0-operator healthcheck
+day0_call 13001 day0-operator healthcheck
 ```
 
 Expected output from each command includes:
@@ -208,21 +216,10 @@ deployment is handed to agents.
 
 ## Milestone 1 - Memory Core Connection
 
-Use the Memory Core endpoint from Milestone 0 or your deployed public URL.
+Check that Memory Core reports a database connection for the same demo identity.
 
 ```bash
-export NEO_MC_MCP_BASE_URL="http://127.0.0.1:13001"
-export NEO_OPERATOR_IDENTITY="day0-operator"
-```
-
-Call the `healthcheck` tool using the same identity header your deployment
-trusts:
-
-```bash
-node /tmp/day0-call-tool.mjs \
-  "$NEO_MC_MCP_BASE_URL" \
-  "$NEO_OPERATOR_IDENTITY" \
-  healthcheck
+day0_call 13001 day0-operator healthcheck
 ```
 
 Expected payload fields:
@@ -250,21 +247,18 @@ Then write and query one memory from the same identity:
 cat > /tmp/day0-memory.json <<'JSON'
 {
   "prompt": "day-0 tutorial smoke",
-  "thought": "Memory Core write path reached over remote MCP",
+  "decisionContext": "Use the fixture identity so a fresh client can find the same turn.",
   "response": "memory-core-ok",
   "agent": "day0-operator"
 }
 JSON
 
-node /tmp/day0-call-tool.mjs \
-  "$NEO_MC_MCP_BASE_URL" \
-  "$NEO_OPERATOR_IDENTITY" \
-  add_memory \
-  /tmp/day0-memory.json
+day0_call 13001 day0-operator add_memory /tmp/day0-memory.json
 ```
 
-Expected write result includes a memory id. A follow-up query should return
-that memory for the same tenant identity:
+The write returns a memory ID. The fixture indexes the turn asynchronously.
+Run the query with the same identity. If the turn is still pending, repeat
+the query after the next drain without submitting another write.
 
 ```bash
 cat > /tmp/day0-memory-query.json <<'JSON'
@@ -274,11 +268,7 @@ cat > /tmp/day0-memory-query.json <<'JSON'
 }
 JSON
 
-node /tmp/day0-call-tool.mjs \
-  "$NEO_MC_MCP_BASE_URL" \
-  "$NEO_OPERATOR_IDENTITY" \
-  query_raw_memories \
-  /tmp/day0-memory-query.json
+day0_call 13001 day0-operator query_raw_memories /tmp/day0-memory-query.json
 ```
 
 Expected result: at least one returned memory includes `memory-core-ok`.
@@ -292,20 +282,10 @@ Failure signatures:
 
 ## Milestone 2 - Knowledge Base Connection Over Neo-Shared Content
 
-Use the KB endpoint from Milestone 0 or your deployed public URL.
+Check the Knowledge Base connection on the other fixture port.
 
 ```bash
-export NEO_KB_MCP_BASE_URL="http://127.0.0.1:13000"
-export NEO_KB_MCP_URL="http://127.0.0.1:13000/mcp"
-```
-
-Call the KB `healthcheck` tool:
-
-```bash
-node /tmp/day0-call-tool.mjs \
-  "$NEO_KB_MCP_BASE_URL" \
-  "$NEO_OPERATOR_IDENTITY" \
-  healthcheck
+day0_call 13000 day0-operator healthcheck
 ```
 
 Expected payload fields:
@@ -336,7 +316,7 @@ docker compose \
   -p "$NEO_DAY0_PROJECT" \
   -f deploy/cloud/docker-compose.test.yml \
   exec -T kb-server \
-  npm run ai:sync-kb
+  node ./ai/scripts/maintenance/syncKnowledgeBase.mjs
 ```
 
 For a production compose stack, use the same one-shot form against the deployed
@@ -355,22 +335,18 @@ cat > /tmp/day0-kb-query.json <<'JSON'
 }
 JSON
 
-node /tmp/day0-call-tool.mjs \
-  "$NEO_KB_MCP_BASE_URL" \
-  "$NEO_OPERATOR_IDENTITY" \
-  ask_knowledge_base \
-  /tmp/day0-kb-query.json
+day0_call 13000 day0-operator ask_knowledge_base /tmp/day0-kb-query.json
 ```
 
-Expected result: a synthesized answer with references that include
-`learn/agentos/cloud-deployment/TenantIngestionModel.md` or a neighboring
-cloud-deployment guide.
+Check the returned references for indexed source paths. The fixture’s chat
+provider echoes up to 240 characters of its input. Use a real provider to
+evaluate answer quality and whether the most relevant guide ranks first.
 
 Failure signatures:
 
 | Signature | Meaning | Fix |
 |---|---|---|
-| `collection does not exist` | The KB collection was not initialized. | Run the one-shot `kb-server` `npm run ai:sync-kb` command above, or inspect KB startup logs. |
+| `collection does not exist` | The KB collection was not initialized. | Run the one-shot `kb-server` sync above, or inspect KB startup logs. |
 | Empty answer with healthy DB | The curated Neo content is not indexed. | Verify the image contains the Neo source trees and re-run the one-shot Neo-shared KB sync before tenant onboarding. |
 | `Tool not found: ask_knowledge_base` | The endpoint is not the KB MCP server. | Verify `/kb/mcp` routing and `NEO_PUBLIC_URL`. |
 
@@ -408,11 +384,7 @@ Submit it to the local fixture through the MCP tool helper. The helper sends
 the trusted tenant identity header, so the server can stamp the tenant context:
 
 ```bash
-node /tmp/day0-call-tool.mjs \
-  "$NEO_KB_MCP_BASE_URL" \
-  "$NEO_KB_TENANT_ID" \
-  ingest_source_files \
-  /tmp/day0-envelope.json
+day0_call 13000 "$NEO_KB_TENANT_ID" ingest_source_files /tmp/day0-envelope.json
 ```
 
 Production repo-push automation should use the deployable client and token
@@ -446,16 +418,12 @@ cat > /tmp/day0-tenant-query.json <<'JSON'
 }
 JSON
 
-node /tmp/day0-call-tool.mjs \
-  "$NEO_KB_MCP_BASE_URL" \
-  "$NEO_KB_TENANT_ID" \
-  ask_knowledge_base \
-  /tmp/day0-tenant-query.json
+day0_call 13000 "$NEO_KB_TENANT_ID" ask_knowledge_base /tmp/day0-tenant-query.json
 ```
 
-Expected result: the answer or references include `docs/hello.md` and the tenant
-content. If the same query is run as a different tenant, private tenant content
-must not leak.
+Look for `docs/hello.md` in the references. The mock provider’s echo alone
+doesn’t prove retrieval. The same query from a different tenant must never
+return private tenant content.
 
 Failure signatures:
 
@@ -468,21 +436,14 @@ Failure signatures:
 
 ## Milestone 4 - One Client-Side Parser
 
-Client-side parsing is the default for tenant-owned or non-JS formats. Use the
-minimal external workspace as the executable shape:
-
-```bash
-cd ai/examples/cloud-deployment/minimal-external-workspace
-npm install
-```
-
-For the worked `.proto` file, emit one `parsed-chunk-v1` record on the client
-side and submit it as an ingestion envelope:
+From the Brain checkout root, read the example workspace’s `.proto` file and
+submit its contents as a single `parsed-chunk-v1` record. Node’s built-in file
+reader is enough for this example.
 
 ```bash
 node - <<'NODE' > /tmp/day0-proto-envelope.json
 const fs = require('fs');
-const content = fs.readFileSync('proto/example.proto', 'utf8');
+const content = fs.readFileSync('ai/examples/cloud-deployment/minimal-external-workspace/proto/example.proto', 'utf8');
 
 process.stdout.write(JSON.stringify({
   tenantId: 'client-org',
@@ -506,12 +467,7 @@ process.stdout.write(JSON.stringify({
 }));
 NODE
 
-cd ../../..
-node /tmp/day0-call-tool.mjs \
-  "$NEO_KB_MCP_BASE_URL" \
-  "$NEO_KB_TENANT_ID" \
-  ingest_source_files \
-  /tmp/day0-proto-envelope.json
+day0_call 13000 "$NEO_KB_TENANT_ID" ingest_source_files /tmp/day0-proto-envelope.json
 ```
 
 Expected output:
@@ -571,7 +527,7 @@ cat /tmp/day0-bulk.jsonl | docker compose \
   -p "$NEO_DAY0_PROJECT" \
   -f deploy/cloud/docker-compose.test.yml \
   exec -T kb-server \
-  node ./buildScripts/ai/ingestTenant.mjs client-org --from-stdin --batch-size 2
+  node ./ai/scripts/maintenance/ingestTenant.mjs client-org --from-stdin --batch-size 2
 ```
 
 Expected output:
@@ -640,15 +596,10 @@ Expected output:
 }
 ```
 
-Verify the chunks landed:
-
-```bash
-node /tmp/day0-call-tool.mjs \
-  "$NEO_KB_MCP_BASE_URL" \
-  "client-org" \
-  ask_knowledge_base \
-  /tmp/day0-tenant-query.json   # re-use the query envelope from Milestone 3
-```
+With your [authenticated KB client](./ClientAuthentication.md), call
+`ask_knowledge_base` as the tenant you configured. Ask about a phrase unique
+to the synced repository and verify the returned source path. The earlier
+fixture query checks a different repository.
 
 Failure signatures:
 
@@ -726,23 +677,9 @@ Minimum handoff checklist:
 [ ] endpoint URLs, token source, tenant id, repo slug, and known failure signatures are documented for the next agent.
 ```
 
-Use the authenticated Memory Core caller from Milestone 1 for the live handoff
-probe (passing `{"sections":"all"}` because a bare `get_sandman_handoff` call defaults to
-`sections: ["goldenPath"]` and returns `sections.goldenPath` with `content: null`):
-
-```bash
-cat > /tmp/day0-handoff-args.json <<'JSON'
-{
-  "sections": "all"
-}
-JSON
-
-node /tmp/day0-call-tool.mjs \
-  "$NEO_MC_MCP_BASE_URL" \
-  "$NEO_OPERATOR_IDENTITY" \
-  get_sandman_handoff \
-  /tmp/day0-handoff-args.json
-```
+Use your [authenticated Memory Core client](./ClientAuthentication.md) on the
+deployment to call `get_sandman_handoff` with `{"sections":"all"}`. The default
+response includes only `goldenPath` and leaves `content` null.
 
 Run it after the orchestrator reports a successful `golden-path` cycle and
 record `path`, `mtimeMs`, plus a hash of `content`. Run it again immediately
@@ -831,6 +768,6 @@ you to discover it from missing messages.
 - [Overview](./Overview.md) - cloud ingestion concepts and tenant/Neo-shared split.
 - [llama.cpp Profile](./LlamaCppProfile.md) - OpenAI-compatible llama.cpp provider profile and dual-residency smoke.
 - [Tenant Ingestion Model](./TenantIngestionModel.md) - repo identity, parser dispatch, and source-family inventory.
-- [Hook Wiring](./HookWiring.md) - `ai:kb-push-client`, `ingest_source_files`, and `ai:ingest-tenant`.
+- [Hook Wiring](./HookWiring.md) - `ai:kb-push-client`, `ingest_source_files`, and bulk ingestion.
 - [Custom Parsers](./CustomParsers.md) - client-side `parsed-chunk-v1` parser contract.
 - [Security](./Security.md) - tenant stamping, spoof rejection, and parser trust.
