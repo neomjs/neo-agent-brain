@@ -1,7 +1,8 @@
 import Base                                                                                                                                                                                                                                                                    from 'neo.mjs/src/core/Base.mjs';
 import StorageRouter                                                                                                                                                                                                                                                           from './managers/StorageRouter.mjs';
 import {CHANNEL_SEPARATION_NOTICE, assertOneOf, buildDegradedQueryResponse, buildInvalidTrustTierResponse, buildLeaseYieldFields, buildMemoryQueryWhere, buildUnavailableWriteVisibility, parsePositiveInt, projectBaseMemoryRow, projectClientProvenance, projectQueryScores} from './helpers/memoryReadProjection.mjs';
-import {applyChromaFacetMetadata, buildFacetChromaWhere, extractMemoryFacets, matchesRequestedFacets, normalizeFacetFilter}                                                                                                                                                    from './helpers/memoryFacets.mjs';
+import {applyChromaFacetMetadata, buildFacetChromaWhere, composeFacetSearchText, extractMemoryFacets, matchesRequestedFacets, normalizeFacetFilter}                                                                                                                                                    from './helpers/memoryFacets.mjs';
+import {describeInvalidSelectorAxes, matchBriefingSelectors, normalizeBriefingSelectors, resolvePreBriefLimit, resolveWalWorkspaceProvenance, scoreQueryTokenHits}                                                                                                                            from './helpers/briefingSelectors.mjs';
 import {matchesLegacyTenant, resolveSharingPolicy}                                                                                                                                                                                                                             from './helpers/resolveSharingPolicy.mjs';
 import {canonicalRawMemoryGraphId, RAW_MEMORY_NODE_LABEL}                                                                                                                                                                                                                      from './helpers/rawMemoryGraphIdentity.mjs';
 import {queryMiniSummariesMap, queryPendingMiniSummaryIds, restoreTimedOutArchives}                                                                                                                                                                                            from './helpers/miniSummaryBacklog.mjs';
@@ -40,7 +41,7 @@ import {CONCEPT_EXPANSION_EDGE_TYPES, MEMORY_TERMINAL_EDGE_TYPES, enrichWithConc
 import {buildMemoryResolveCandidate}                                                     from './conceptWalkMemoryGate.mjs';
 import MemoryCoreRecorderService                                                         from './MemoryCoreRecorderService.mjs';
 import {redactReadFailure}                                                               from '../fleet/redactReadFailure.mjs';
-import {CORPUS_PROJECTION_CONSUMER, resolveCorpusProjectionAdmission}                    from '../graph/corpusProjectionContract.mjs';
+import {CORPUS_GRAPH_ORIGIN, CORPUS_PROJECTION_CONSUMER, resolveCorpusProjectionAdmission} from '../graph/corpusProjectionContract.mjs';
 import {readCorpusProjectionReceipt}                                                     from '../graph/corpusProjectionReceiptStore.mjs';
 import {writerStamp}                                                                     from '../../daemons/wake/sunsetReceipt.mjs';
 
@@ -65,14 +66,20 @@ function buildLoggedErrorResponse(logContext, errorSummary, code, error) {
 
 /**
  * @summary Projects the common recency turn fields shared by summary and full hydration passes.
+ * Stored workspace provenance rides along when the row carries one (graph `properties.workspace` or
+ * the pending-WAL record's workspace), so selector matching can judge ticket locality against each
+ * turn's own workspace; rows without provenance keep the key absent and the caller's corpus-origin
+ * fallback applies (legacy rows).
  * @param {Object} row Graph or pending WAL turn row.
- * @returns {{id: String, sessionId: String, timestamp: String, projectionPending: Boolean}}
+ * @returns {{id: String, sessionId: String, timestamp: String, projectionPending: Boolean, workspace: String|undefined}}
  */
 function projectRecentTurnBase(row) {
+    const workspace = firstNonblankString(row.workspace);
     return {
         id               : row.id,
         sessionId        : row.sessionId,
         timestamp        : row.timestamp,
+        ...(workspace ? {workspace} : {}),
         projectionPending: row.projectionPending === true
     }
 }
@@ -167,6 +174,31 @@ function walRecordTimestampIso(record) {
     const timestampMs = Number(record?.metadata?.timestamp ?? record?.timestamp);
     return Number.isFinite(timestampMs) ? new Date(timestampMs).toISOString() : null
 }
+
+/**
+ * @summary Returns the first non-blank string across the candidate values, or `null` when every
+ * candidate is absent, non-string, empty, or whitespace-only. Workspace provenance resolution uses
+ * this so an empty/whitespace value at one level never masks a valid value at a later level and
+ * never qualifies as provenance itself (the round-3 `??` chain let `''` mask a valid
+ * `metadata.workspaceKey` and let `' '` block the corpus fallback while `''` did not).
+ * @param {...*} candidates Candidate values in priority order.
+ * @returns {String|null} First non-blank string (trimmed), or null.
+ */
+function firstNonblankString(...candidates) {
+    for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+            return candidate.trim();
+        }
+    }
+    return null;
+}
+
+/**
+ * `resolveWalWorkspaceProvenance` is imported from `./helpers/briefingSelectors.mjs` (see the
+ * import below): ONE shared resolver for the pending recency overlay, the graph-projection drain,
+ * AND the standalone SQLite row indexing (B2/B3 r6), so all three compile the exact same
+ * record -> metadata -> stored-projection -> blank precedence instead of drifting apart.
+ */
 
 /**
  * The `add_memory` success message. Deliberately says ACCEPTED rather than "successfully added":
@@ -978,6 +1010,13 @@ class MemoryService extends Base {
 
     /**
      * @summary Rebuilds graph-projection inputs from a WAL record.
+     *
+     * Workspace precedence (B4 r5, one resolver — see {@link resolveWalWorkspaceProvenance}): the
+     * record's fresh resolved workspace is the source of truth for its own turn, so on drain it
+     * UPDATES the node's `memoryProperties.workspace` — overriding even a conflicting stored
+     * projection value — which makes the post-drain projected view agree with the pre-drain
+     * pending view (record-first) instead of flipping search results across the transition. A
+     * blank resolved workspace leaves the stored properties untouched (blank never masks).
      * @param {Object} record WAL memory record.
      * @returns {Object} Options for {@link _projectMemoryToGraph}.
      * @private
@@ -985,7 +1024,11 @@ class MemoryService extends Base {
     _graphProjectionOptionsFromWalRecord(record) {
         const meta          = record.metadata || {},
               timestamp     = walRecordTimestampIso(record) ?? new Date().toISOString(),
-              storedOptions = record.graphProjection || {};
+              storedOptions = record.graphProjection || {},
+              // B4 r5: ONE resolver for pending and projected WAL provenance — the same
+              // record-first value the pending overlay carries is written into the node here.
+              resolvedWorkspace = resolveWalWorkspaceProvenance(record),
+              storedProperties  = storedOptions.memoryProperties;
 
         return {
             memoryId        : record.id,
@@ -994,12 +1037,17 @@ class MemoryService extends Base {
             segmentKey      : record.segmentKey,
             walDir          : aiConfig.memoryWal.dir,
             requestIdentity : storedOptions.requestIdentity,
-            memoryProperties: storedOptions.memoryProperties || {
-                ...(meta.agentIdentity ? { agentIdentity: meta.agentIdentity } : {}),
-                ...(meta.userId ? { userId: normalizeUserId(meta.userId) } : {}),
-                sessionId: meta.sessionId,
-                timestamp
-            }
+            memoryProperties: storedProperties
+                ? (resolvedWorkspace
+                    ? {...storedProperties, workspace: resolvedWorkspace}
+                    : storedProperties)
+                : {
+                    ...(meta.agentIdentity ? { agentIdentity: meta.agentIdentity } : {}),
+                    ...(meta.userId ? { userId: normalizeUserId(meta.userId) } : {}),
+                    ...(resolvedWorkspace ? { workspace: resolvedWorkspace } : {}),
+                    sessionId: meta.sessionId,
+                    timestamp
+                }
         };
     }
 
@@ -1110,6 +1158,12 @@ class MemoryService extends Base {
                     sessionId        : meta.sessionId,
                     timestamp,
                     miniSummary      : meta.miniSummary ?? null,
+                    // Stored workspace provenance rides the pending overlay too — ONE resolver
+                    // (record-first, see resolveWalWorkspaceProvenance), so ticket locality judges
+                    // the record's own workspace exactly like the graph-projected path instead of
+                    // falling back to the corpus origin — and an empty/whitespace value never masks
+                    // a valid later candidate or qualifies as provenance itself (SF1).
+                    workspace        : resolveWalWorkspaceProvenance(record),
                     projectionPending: true
                 });
             }
@@ -1666,7 +1720,8 @@ class MemoryService extends Base {
                 SELECT memory.id                                            AS id,
                        json_extract(memory.data, '$.properties.sessionId')   AS sessionId,
                        json_extract(memory.data, '$.properties.timestamp')   AS timestamp,
-                       json_extract(memory.data, '$.properties.miniSummary') AS miniSummary
+                       json_extract(memory.data, '$.properties.miniSummary') AS miniSummary,
+                       json_extract(memory.data, '$.properties.workspace')   AS workspace
                 FROM Nodes memory
                 WHERE json_extract(memory.data, '$.label') = 'AGENT_MEMORY'
                   AND json_extract(memory.data, '$.properties.agentIdentity') = ?
@@ -1678,7 +1733,22 @@ class MemoryService extends Base {
             `).all(...params);
 
             const graphIds = new Set(graphRows.map(row => row.id));
-            const rows     = [...graphRows, ...pendingRows.filter(row => !graphIds.has(row.id))]
+            // B4 r5 (one resolver, record-first): a still-pending WAL record is the read-after-write
+            // source of truth for its own turn — when a record is pending for an ALREADY-VISIBLE
+            // graph row, the record's resolved workspace overrides the node's stale stored workspace
+            // until the drain propagates the same record-first value into the node (see
+            // _graphProjectionOptionsFromWalRecord), so searches never flip across the transition.
+            // Only admitted pending rows (identity/tenant/cursor-filtered above) can override, and a
+            // blank record workspace never masks the node's stored value.
+            const pendingWorkspaceById = new Map(
+                pendingRows
+                    .filter(row => graphIds.has(row.id) && row.workspace)
+                    .map(row => [row.id, row.workspace])
+            );
+            const rows     = [
+                ...graphRows.map(row => pendingWorkspaceById.has(row.id) ? {...row, workspace: pendingWorkspaceById.get(row.id)} : row),
+                ...pendingRows.filter(row => !graphIds.has(row.id))
+            ]
                 .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)) || String(b.id).localeCompare(String(a.id)))
                 .slice(0, boundedLimit);
             const turns = sessionsOnly ? rows.map(projectRecentTurnBase) : detail === 'full'
@@ -2723,54 +2793,319 @@ class MemoryService extends Base {
     }
 
     /**
-     * @summary Contextualizes an agent by loading high-weight neighbors and episodic context for a target node.
+     * @summary Contextualizes an agent by loading high-weight neighbors and episodic context for a target node,
+     * and/or by searching the caller's tenant-scoped recent turns through the shared `query`/`files`/`ticket`
+     * selector contract (ai/services/memory-core/helpers/briefingSelectors.mjs) — the same contract the
+     * standalone `npx neo-memory-core` surface implements deterministically over SQLite.
+     *
+     * WORKSPACE SCOPE: selector searches bind to ONE workspace before matching, ranking, and limiting.
+     * An absent or blank `workspace` binds the plane's ACTIVE workspace — the corpus graph origin
+     * (`neomjs/neo`), the same terminal fallback real recency reads apply to rows that carry no stored
+     * workspace provenance (plane-native `addMemory` writes stamp none, so they resolve there). An
+     * explicit key scopes to exactly that workspace — explicit slugs stay distinct from Git-derived
+     * keys — and `'*'` opts into cross-workspace recall. Returned turns carry their resolved
+     * `workspace` plus the harness provenance the store carries (`harness`/`agent`/`model` when present).
+     *
+     * MIXING RULE (exactly one): `targetId` resolves FIRST — before limit and selector validation. An
+     * unknown `targetId` returns `NODE_NOT_FOUND` regardless of any supplied selectors or limit. A known
+     * `targetId` returns the legacy `{target, context}` brief verbatim; when selectors are also supplied,
+     * the brief is enriched with the selector-matched `decisions`, `failures`, `artifacts`, and `turns`.
+     * A known `targetId` combined with a malformed selector — an unparseable ticket string OR a
+     * wrong-typed axis (non-string `query`, non-array `files` or non-string entries, non-string
+     * `ticket`, non-string `workspace`) — fails closed with `INVALID_PARAMETERS`
+     * AFTER the graph lookup succeeds — distinct from the unknown-target `NODE_NOT_FOUND`.
+     * Without `targetId`, the call is a pure selector search over the caller's tenant-scoped recent
+     * turns: zero matches returns a valid empty briefing (`count: 0`), never an error — explicitly
+     * distinct from `NODE_NOT_FOUND`. A FAILED recency read (the `query_recent_turns` error envelope)
+     * surfaces verbatim for pure and mixed calls alike — it is never composed into a successful
+     * zero-count briefing; a genuine empty page (including the tenant-scoped fail-closed empty read)
+     * still returns the valid empty briefing. At least one of `targetId`, `query`, `files`, `ticket`
+     * must be supplied (`INVALID_PARAMETERS` otherwise; `workspace` alone supplies no axis).
+     * Limit contract: a supplied value below 1 fails closed with `INVALID_PARAMETERS` on the selector
+     * surface and for negative values everywhere — EXCEPT the legacy targetId-only call with limit
+     * exactly 0, which keeps the pre-selector behavior (the target with an empty context). An absent
+     * or unparseable limit keeps the default.
+     *
      * @param {Object} options
-     * @param {String} options.targetId The Target Epic / Node ID to brief against.
-     * @param {Number} [options.limit=5] Max context neighbors to pull.
+     * @param {String} [options.targetId] The Target Epic / Node ID to brief against. Resolves first, before limit and selector validation.
+     * @param {String} [options.query] Optional lexical query; every token must match and the axis ranks within the narrowed pool (match strength, then recency).
+     * @param {String[]} [options.files] Optional normalized relative paths (structured artifacts or exact path mentions; root-level names match bare and `./`-prefixed occurrences).
+     * @param {String} [options.ticket] Optional project-local ticket reference ('#42' [not-ticket-ref: selector-syntax example], '42', or 'owner/repo#42' [not-ticket-ref: selector-syntax example]).
+     * @param {String} [options.workspace] Optional workspace scope: absent/blank binds the active workspace (the corpus graph origin), an explicit key scopes to exactly that workspace, and '*' opts into cross-workspace recall.
+     * @param {Number} [options.limit=5] Max context neighbors (legacy targetId brief) and max selector-matched turns (clamped 1..50; supplied values below 1 are rejected, except the legacy targetId-only zero).
      * @returns {Promise<Object>}
      */
-    async preBriefSession({ targetId, limit = 5 }) {
+    async preBriefSession({targetId, query, files, ticket, workspace, limit = 5} = {}) {
         try {
-            const baseNode = GraphService.getNode({ id: targetId });
-            if (!baseNode) {
-                return {error: `Node ${targetId} not found in the Native Graph.`, code: 'NODE_NOT_FOUND'};
+            const hasTarget = typeof targetId === 'string' && targetId.trim().length > 0;
+
+            // MIXING RULE: `targetId` resolves FIRST — before limit and selector validation — so an
+            // unknown target returns NODE_NOT_FOUND regardless of any supplied selectors or limit.
+            let brief    = null;
+            let baseNode = null;
+
+            if (hasTarget) {
+                baseNode = GraphService.getNode({ id: targetId });
+                if (!baseNode) {
+                    return {error: `Node ${targetId} not found in the Native Graph.`, code: 'NODE_NOT_FOUND'};
+                }
             }
 
-            let {neighbors} = GraphService.getNeighbors(limit > 50 ? { id: targetId, limit } : { id: targetId });
+            // Selectors normalize before the limit resolves (pure derivation, no side effects) so the
+            // legacy zero-limit exception below can tell a targetId-only call from a selector call.
+            const selectors = normalizeBriefingSelectors({query, files, ticket});
 
-            // Focus purely on highest-weight semantic and architectural relationships
-            neighbors = Array.isArray(neighbors)
-                ? neighbors
-                    .filter(n => n.weight >= 0.5) // filter weak noise
-                    .sort((a, b) => b.weight - a.weight)
-                    .slice(0, limit)
-                : [];
+            // Limit resolves after the target: supplied values below 1 fail closed (zero must never
+            // silently become the default limit); absent or unparseable input keeps the default.
+            // Legacy contract: a targetId-only call with limit EXACTLY 0 keeps the pre-selector
+            // behavior — the target with an empty context (the neighbor slice yields none) — instead
+            // of failing closed. The selector surface has no legacy equivalent, so zero stays
+            // rejected there, and negative values stay rejected on every call shape.
+            const limitResolution = resolvePreBriefLimit(limit, {defaultValue: 5, maxValue: 50});
+            const legacyZeroLimit = hasTarget && !selectors.supplied && !limitResolution.ok && limitResolution.raw === 0;
+            if (!limitResolution.ok && !legacyZeroLimit) {
+                return {error: limitResolution.error, code: 'INVALID_PARAMETERS'};
+            }
+            const turnLimit = legacyZeroLimit ? 0 : limitResolution.value;
 
-            const brief      = {target: baseNode, context: []},
-                  collection = await StorageRouter.getSummaryCollection(),
-                  userId     = normalizeUserId(RequestContextService.getUserId());
+            // Malformed supplied axes (wrong types) fail closed AFTER the graph lookup succeeded —
+            // the same position as the unparseable-ticket rule — instead of silently degenerating
+            // into "axis not supplied" and returning a legacy brief. Target-first is preserved: an
+            // unknown target still returns NODE_NOT_FOUND above, before this validation runs.
+            const axisErrors = describeInvalidSelectorAxes(selectors, {query, files, ticket});
+            if (workspace !== undefined && workspace !== null && typeof workspace !== 'string') {
+                axisErrors.push(`Invalid workspace selector: expected a string, received ${JSON.stringify(workspace)}.`);
+            }
 
-            for (const neighbor of neighbors) {
-                let episodicContext = null;
+            // Workspace scope: absent/blank binds the plane's ACTIVE workspace — the corpus graph
+            // origin, the same terminal fallback real recency reads apply to workspace-less rows —
+            // an explicit key scopes to exactly that workspace (slugs stay distinct from Git-derived
+            // keys), and '*' opts into cross-workspace recall. The scope binds before matching,
+            // ranking, and limiting inside _searchBriefingTurns.
+            const workspaceScope = typeof workspace === 'string' && workspace.trim()
+                ? workspace.trim()
+                : CORPUS_GRAPH_ORIGIN;
 
-                if (neighbor.semanticVectorId) {
-                    try {
-                        ({content: episodicContext} = await fetchNeighborSummaryDocument(collection, neighbor.semanticVectorId, userId));
-                    } catch (e) {
-                         // Missing vector is fine, we still have structural graph data
+            if (axisErrors.length > 0 || (!hasTarget && !selectors.supplied)) {
+                return {
+                    error: axisErrors.length > 0
+                        ? axisErrors.join(' ')
+                        : 'pre_brief_session requires targetId or at least one of query, files, ticket.',
+                    code: 'INVALID_PARAMETERS'
+                };
+            }
+
+            if (hasTarget) {
+                let {neighbors} = GraphService.getNeighbors(limitResolution.raw > 50 ? { id: targetId, limit: limitResolution.raw } : { id: targetId });
+
+                // Focus purely on highest-weight semantic and architectural relationships
+                neighbors = Array.isArray(neighbors)
+                    ? neighbors
+                        .filter(n => n.weight >= 0.5) // filter weak noise
+                        .sort((a, b) => b.weight - a.weight)
+                        .slice(0, limitResolution.raw)
+                    : [];
+
+                brief      = {target: baseNode, context: []};
+                const collection = await StorageRouter.getSummaryCollection(),
+                      userId     = normalizeUserId(RequestContextService.getUserId());
+
+                for (const neighbor of neighbors) {
+                    let episodicContext = null;
+
+                    if (neighbor.semanticVectorId) {
+                        try {
+                            ({content: episodicContext} = await fetchNeighborSummaryDocument(collection, neighbor.semanticVectorId, userId));
+                        } catch (e) {
+                             // Missing vector is fine, we still have structural graph data
+                        }
                     }
+
+                    const {id, type, name, relationship, weight} = neighbor;
+                    brief.context.push({id, type, name, relationship, weight, episodicContext});
                 }
 
-                const {id, type, name, relationship, weight} = neighbor;
-                brief.context.push({id, type, name, relationship, weight, episodicContext});
+                brief._channelSeparation = CHANNEL_SEPARATION_NOTICE;
             }
 
-            brief._channelSeparation = CHANNEL_SEPARATION_NOTICE;
-            return brief;
+            // Legacy targetId-only calls keep the exact pre-existing result shape.
+            if (!selectors.supplied) {
+                return brief;
+            }
+
+            const selectorBrief = await this._searchBriefingTurns(selectors, turnLimit, workspaceScope);
+
+            // A failed recency read surfaces its error envelope verbatim — pure and mixed calls
+            // alike — never merged into a successful brief.
+            if (selectorBrief && typeof selectorBrief.code === 'string' && !Array.isArray(selectorBrief.turns)) {
+                return selectorBrief;
+            }
+
+            // Documented mixing rule: legacy target fields verbatim + selector-matched briefing fields.
+            return brief ? {...brief, ...selectorBrief} : selectorBrief;
 
         } catch (error) {
             return buildLoggedErrorResponse('Error in preBriefSession', 'Failed to generate contextual brief', 'PRE_BRIEF_ERROR', error);
         }
+    }
+
+    /**
+     * @summary Runs the shared selector contract over the caller's tenant-scoped recent turns and composes
+     * the structured briefing envelope (`decisions`, `failures`, `artifacts`, `turns`).
+     *
+     * The candidate pool is the same tenant-scoped recency read `query_recent_turns` serves. A FAILED
+     * read answers with the service's error envelope (`{error, message, code}`) and is returned
+     * verbatim — never composed into a successful zero-count briefing; a genuine page, including the
+     * tenant-scoped fail-closed EMPTY read (no resolvable tenant or agent identity), still composes a
+     * valid empty briefing. The pool is a FIXED recency window (up to the `query_recent_turns` page
+     * ceiling of 100 turns), independent of the output `limit`: selectors apply to the whole window
+     * first and `limit` then caps only the returned turns, so which turns can match never changes
+     * with `limit`.
+     *
+     * Workspace scope binds BEFORE matching, ranking, and limiting: each candidate's workspace
+     * provenance (turn or metadata `workspace`/`workspaceKey`, first nonblank) falls back to the
+     * corpus graph origin for legacy rows, and only candidates inside `workspaceScope` are judged —
+     * `'*'` admits every workspace (explicit cross-workspace recall). Ticket locality still derives
+     * from each candidate turn's own workspace key, matching the standalone backend's stored
+     * workspace key. `query` matches every token and ranks within the narrowed pool by match
+     * strength (query-token occurrence count) before recency; without a query the pool keeps pure
+     * recency order. Returned turns carry their resolved `workspace`, `projectionPending`, and the
+     * harness provenance the store carries (`harness`/`agent`/`model` when present).
+     *
+     * @param {Object} selectors Normalized selectors from {@link normalizeBriefingSelectors}.
+     * @param {Number} limit Maximum briefing turns (`1..50`), applied to the OUTPUT only.
+     * @param {String} workspaceScope Resolved workspace scope: a workspace key, the corpus graph origin (active workspace), or '*' for cross-workspace recall.
+     * @returns {Promise<Object>} Briefing envelope, or the recency read's error envelope when the read failed.
+     * @protected
+     */
+    async _searchBriefingTurns(selectors, limit, workspaceScope = CORPUS_GRAPH_ORIGIN) {
+        // Fixed recency window, independent of the output limit: the query_recent_turns page ceiling.
+        const recency = await this.queryRecentTurns({
+            agentIdentity: '@me',
+            limit        : 100,
+            detail       : 'full',
+            projection   : 'private'
+        });
+
+        // Read failure vs empty page: queryRecentTurns answers failures with the service's error
+        // envelope ({error, message, code}) and genuine pages — including genuine empty ones — with
+        // a turns array. Anything without a turns array is a FAILED read: surface the envelope
+        // verbatim instead of composing a successful zero-count briefing from it.
+        if (!recency || !Array.isArray(recency.turns)) {
+            return recency && typeof recency.code === 'string'
+                ? recency
+                : {error: 'Failed to query recent turns', code: 'RECENT_TURNS_ERROR'};
+        }
+
+        const candidateTurns = recency.turns;
+
+        const metadataById = candidateTurns.length > 0
+            ? await this._fetchMemoryMetadataWithWalFallback(
+                candidateTurns.map(turn => turn.id),
+                meta => !meta || (meta.prompt == null && meta.response == null)
+            )
+            : new Map();
+
+        const matched = [];
+
+        for (const turn of candidateTurns) {
+            const meta   = metadataById.get(turn.id) || {};
+            const facets = extractMemoryFacets(meta);
+            const text   = [
+                turn.prompt ?? meta.prompt,
+                turn.decisionContext ?? meta.thought ?? meta.decisionContext,
+                turn.response ?? meta.response,
+                composeFacetSearchText(facets)
+            ].filter(Boolean).join('\n');
+
+            // Candidate workspace provenance (first nonblank across turn/metadata levels), with
+            // the corpus-origin fallback for legacy rows that carry no stored workspace — the same
+            // terminal fallback the active-workspace scope itself uses, so plane-native writes
+            // (which stamp no workspace) resolve into the default scope. Empty/whitespace values
+            // neither mask a valid later candidate nor qualify as provenance themselves.
+            const workspaceKey = firstNonblankString(turn.workspace, turn.workspaceKey, meta.workspace, meta.workspaceKey) ?? CORPUS_GRAPH_ORIGIN;
+
+            // Workspace scope binds before matching, ranking, and limiting: cross-workspace recall
+            // happens only through the explicit '*' opt-in.
+            if (workspaceScope !== '*' && workspaceKey !== workspaceScope) {
+                continue;
+            }
+
+            if (!matchBriefingSelectors(
+                {text, artifacts: facets.artifacts, workspaceKey},
+                selectors,
+                {workspaceKey: CORPUS_GRAPH_ORIGIN}
+            )) {
+                continue;
+            }
+
+            matched.push({turn, meta, facets, workspaceKey, hits: selectors.query ? scoreQueryTokenHits(text, selectors.query) : 0});
+        }
+
+        // Plane ranking: query-match strength within the narrowed pool first (a stronger hit
+        // outranks a weaker one regardless of recency), then recency (newest first, id tiebreak).
+        // Without a query axis every hit count is zero and the pool keeps pure recency order.
+        matched.sort((a, b) =>
+            (b.hits - a.hits) ||
+            String(b.turn.timestamp).localeCompare(String(a.turn.timestamp)) ||
+            String(b.turn.id).localeCompare(String(a.turn.id))
+        );
+
+        const page = matched.slice(0, limit);
+
+        const turns = page.map(({turn, meta, facets, workspaceKey}) => ({
+            id             : turn.id,
+            sessionId      : turn.sessionId,
+            timestamp      : turn.timestamp,
+            workspace      : workspaceKey,
+            projectionPending: turn.projectionPending === true,
+            ...(firstNonblankString(meta.harness, meta.clientName) ? {harness: firstNonblankString(meta.harness, meta.clientName)} : {}),
+            ...(firstNonblankString(meta.agent) ? {agent: firstNonblankString(meta.agent)} : {}),
+            ...(firstNonblankString(meta.model) ? {model: firstNonblankString(meta.model)} : {}),
+            summary        : this._rawSummaryFromMeta(meta) ?? turn.miniSummary ?? null,
+            summaryFallback: true,
+            decisions      : facets.decisions,
+            failures       : facets.failures,
+            artifacts      : facets.artifacts
+        }));
+
+        const aggregate = key => {
+            const seen  = new Set();
+            const items = [];
+
+            for (const {facets} of page) {
+                for (const item of facets[key]) {
+                    if (!seen.has(item)) {
+                        seen.add(item);
+                        items.push(item);
+                        if (items.length >= 50) {
+                            return items;
+                        }
+                    }
+                }
+            }
+
+            return items;
+        };
+
+        return {
+            mode           : 'plane',
+            workspace      : workspaceScope,
+            selectors      : {
+                query : selectors.query,
+                files : selectors.files,
+                ticket: selectors.ticket ? selectors.ticket.raw : null
+            },
+            count          : turns.length,
+            decisions      : aggregate('decisions'),
+            failures       : aggregate('failures'),
+            artifacts      : aggregate('artifacts'),
+            turns,
+            harnesses      : [...new Set(turns.map(turn => turn.harness).filter(Boolean))].sort(),
+            retrievalMode  : 'plane-recency',
+            summaryFallback: true,
+            _channelSeparation: CHANNEL_SEPARATION_NOTICE
+        };
     }
 
     /**

@@ -11,10 +11,32 @@ import {
     normalizeFacetFilter,
     serializeFacetsToSqliteColumns
 } from './memoryFacets.mjs';
+import {
+    describeInvalidSelectorAxes,
+    matchBriefingSelectors,
+    normalizeBriefingSelectors,
+    resolvePreBriefLimit,
+    resolveWalWorkspaceProvenance
+} from './briefingSelectors.mjs';
 
 export {MEMORY_FACET_KEYS, extractMemoryFacets as extractMetadataFacets};
 
 const WAL_SEGMENT_FILE_RE = /^wal-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+
+/**
+ * Workspace-resolver semantics version stamped into `index_meta` (`workspaceResolverVersion`).
+ * B2 (r7): the pre-r6 coercion `String(record.workspace || metadata.workspace || 'default')`
+ * stored stale workspace values (a blank `' '` record workspace is truthy and masks a valid
+ * metadata.workspace), and its persisted WAL watermark replays ZERO rows on reopen — freezing
+ * the stale value. An index whose stamp is absent (written by the pre-r6 implementation or by
+ * the r6 code before this stamp existed) or older than this version triggers a one-time full
+ * WAL replay that ignores the watermark and re-derives every row with the current
+ * {@link resolveWalWorkspaceProvenance} resolver, making the reopened index identical to a
+ * fresh one. Version 1 was the legacy coercion (never stamped); 2 is the first-nonblank
+ * provenance resolver (r6). Bump when the resolver semantics change again.
+ * @type {Number}
+ */
+const WORKSPACE_RESOLVER_VERSION = 2;
 
 /**
  * @summary Resolves the display harness identifier for a stored standalone turn row.
@@ -193,6 +215,15 @@ function normalizeTimestamp(rawTimestamp) {
  */
 export class StandaloneSqliteIndex {
     #allWorkspaceStmt  = null;
+    #briefingFtsCandidatesStmt = null;
+    #briefingRecencyAllStmt   = null;
+    #briefingRecencyWsStmt    = null;
+    #briefingRecencyIdsAllStmt = null;
+    #briefingRecencyIdsWsStmt  = null;
+    #briefingRowByIdStmt      = null;
+    // SF3 test instrumentation: logs every briefing point-fetch id so a spec can assert Phase B
+    // never re-fetches an id Phase A already verified (restoring the old full-row Phase B fails).
+    #briefingPointFetchLog    = null;
     #countMemoriesStmt = null;
     #countSessionStmt  = null;
     #deleteFtsStmt     = null;
@@ -206,6 +237,12 @@ export class StandaloneSqliteIndex {
     #sessionPageStmt   = null;
     #setMetaStmt       = null;
     #upsertMemoryStmt  = null;
+    // B2 (r7): set on open when the persisted workspace-resolver stamp is absent/stale — the
+    // next syncFromWalWatermark then replays the WAL from byte 0 (ignoring the watermark) and
+    // stamps the current version, correcting rows the pre-r6 coercion indexed with stale
+    // workspace values. B2 (r8): cleared only AFTER a successful migration COMMIT, so a rejected
+    // COMMIT leaves the handle retryable (the flag stays set and the next sync replays again).
+    #workspaceResolverMigrationPending = false;
 
     /**
      * @summary Opens or initializes the derived SQLite WAL/FTS5 index and replays pending WAL bytes.
@@ -229,6 +266,10 @@ export class StandaloneSqliteIndex {
         this.db = new DatabaseSync(this.indexPath);
         this.#initializeSchema();
         this.#prepareStatements();
+        // B2 (r7): an index persisted without the current resolver stamp (pre-r6 coercion, or
+        // r6 code before the stamp existed) gets a one-time full WAL replay on the first sync.
+        const stampedVersion = Number(this.#getMetaStmt.get('workspaceResolverVersion')?.value ?? 0);
+        this.#workspaceResolverMigrationPending = !Number.isInteger(stampedVersion) || stampedVersion < WORKSPACE_RESOLVER_VERSION;
         this.syncFromWalWatermark();
     }
 
@@ -395,6 +436,58 @@ export class StandaloneSqliteIndex {
               AND (? = '*' OR m.workspace = ?)
             ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
         `);
+
+        // pre_brief_session streaming statements. The recency pair splits the workspace predicate so
+        // the common single-workspace scan rides idx_memories_workspace_ts (no temp b-tree sort);
+        // the `'*'` variant keeps the historical cross-workspace recall shape.
+        //
+        // TIE-BREAK DISCIPLINE (intentional, pinned by the mixed-case tie spec): every briefing
+        // ordering resolves equal keys by `id DESC` in SQLite's BINARY collation — byte-wise, so
+        // 'a' (0x61) sorts ahead of 'A' (0x41) under DESC. This is deterministic across locales and
+        // matches the SQL ranking exactly; a localeCompare-based tiebreak must never replace it
+        // (it would order 'A' before 'a' and diverge from the stored rank order).
+        this.#briefingRecencyWsStmt = this.db.prepare(`
+            SELECT * FROM memories
+            WHERE workspace = ?
+            ORDER BY timestamp DESC, id DESC
+        `);
+
+        this.#briefingRecencyAllStmt = this.db.prepare(`
+            SELECT * FROM memories
+            ORDER BY timestamp DESC, id DESC
+        `);
+
+        // Narrow id-only twins of the recency pair: phase B of a query-ranked search streams these
+        // and point-fetches only the non-hit rows, so an exhaustive low-selectivity search never
+        // materializes every full row just to skip the FTS hits it already judged.
+        this.#briefingRecencyIdsWsStmt = this.db.prepare(`
+            SELECT id FROM memories
+            WHERE workspace = ?
+            ORDER BY timestamp DESC, id DESC
+        `);
+
+        this.#briefingRecencyIdsAllStmt = this.db.prepare(`
+            SELECT id FROM memories
+            ORDER BY timestamp DESC, id DESC
+        `);
+
+        // Narrow FTS candidate stream in final rank order (bm25 ASC, timestamp DESC, id DESC — the
+        // id tiebreak is SQLite BINARY order, see the tie-break discipline note above). Only
+        // id/timestamp/score cross the sort, so populating the ranking never materializes prompt
+        // payloads; full rows are point-fetched per candidate that actually gets verified.
+        this.#briefingFtsCandidatesStmt = this.db.prepare(`
+            SELECT
+                m.id        AS id,
+                m.timestamp AS timestamp,
+                bm25(memories_fts) AS bm25_score
+            FROM memories_fts
+            JOIN memories m ON m.id = memories_fts.id
+            WHERE memories_fts MATCH ?
+              AND (? = '*' OR m.workspace = ?)
+            ORDER BY bm25_score ASC, m.timestamp DESC, m.id DESC
+        `);
+
+        this.#briefingRowByIdStmt = this.db.prepare('SELECT * FROM memories WHERE id = ?');
     }
 
     /**
@@ -411,7 +504,13 @@ export class StandaloneSqliteIndex {
         const metadata                = record.metadata && typeof record.metadata === 'object' ? record.metadata : {};
         const {epochMs, isoTimestamp} = normalizeTimestamp(record.timestamp ?? metadata.timestamp);
         const sessionId               = String(metadata.sessionId || record.sessionId || 'standalone-session');
-        const workspace               = String(record.workspace || metadata.workspace || 'default');
+        // B3 (r6): ONE shared first-nonblank resolver (record -> metadata -> stored projection,
+        // see resolveWalWorkspaceProvenance in briefingSelectors.mjs) — the same order the plane
+        // pending overlay and drain compile. The round-5 `||` chain let a whitespace-only record
+        // workspace (' ' is truthy) mask a valid metadata.workspace, so the row indexed blank and
+        // BOTH workspace filtering and ticket locality missed it while the plane found it. The
+        // terminal 'default' fallback is the standalone row convention for workspace-less rows.
+        const workspace               = resolveWalWorkspaceProvenance(record) ?? 'default';
         const workspaceSource         = String(record.workspaceSource || metadata.workspaceSource || 'wal');
         const prompt                  = String(metadata.prompt ?? record.prompt ?? '');
         const thought                 = String(metadata.thought ?? metadata.decisionContext ?? record.thought ?? '');
@@ -509,6 +608,12 @@ export class StandaloneSqliteIndex {
 
     /**
      * @summary Incrementally catches up new WAL bytes across segments or rebuilds from byte 0 when empty.
+     * B2 (r7): when a workspace-resolver migration is pending (the persisted stamp is absent or
+     * older than {@link WORKSPACE_RESOLVER_VERSION}), every segment replays from byte 0 — the
+     * persisted watermark is ignored for that one pass so rows the pre-r6 coercion indexed with
+     * stale workspace values are re-derived with the current resolver, then the current version
+     * is stamped. Cost: one full WAL read on the first open after the upgrade, equivalent to
+     * rebuilding the derived index; subsequent opens are incremental again.
      * @returns {{replayedRecords: Number, segmentsChecked: Number}}
      */
     syncFromWalWatermark() {
@@ -524,10 +629,13 @@ export class StandaloneSqliteIndex {
         // Read outside BEGIN IMMEDIATE: a concurrent writer regressing this map only triggers safe idempotent re-upserts.
         const memoryCount   = Number(this.#countMemoriesStmt.get()?.cnt || 0);
         const storedMapRaw  = this.#getMetaStmt.get('walFileSizesJson')?.value ?? null;
-        const prevSizesMap  = memoryCount === 0 ? {} : safeParseJson(storedMapRaw, {});
+        // B2 (r7): a pending resolver migration replays every segment from byte 0 — the persisted
+        // watermark must not freeze rows the old coercion indexed with stale workspace values.
+        const migrating     = this.#workspaceResolverMigrationPending;
+        const prevSizesMap  = memoryCount === 0 || migrating ? {} : safeParseJson(storedMapRaw, {});
         const nextSizesMap  = {};
         const rowsToUpsert  = [];
-        let   metaChanged   = memoryCount === 0 || storedMapRaw === null;
+        let   metaChanged   = memoryCount === 0 || storedMapRaw === null || migrating;
 
         for (const fileName of segmentFiles) {
             const match      = fileName.match(WAL_SEGMENT_FILE_RE);
@@ -613,12 +721,29 @@ export class StandaloneSqliteIndex {
             this.#setMetaStmt.run('walFileSizesJson', JSON.stringify(nextSizesMap));
             this.#setMetaStmt.run('latestSegmentKey', latestSegmentKey);
             this.#setMetaStmt.run('latestSegmentBytes', latestSegmentBytes);
+            if (migrating) {
+                // Stamp the current resolver version in the same transaction as the re-derived
+                // rows, so a crash mid-migration simply retries the full replay on next open.
+                this.#setMetaStmt.run('workspaceResolverVersion', String(WORKSPACE_RESOLVER_VERSION));
+            }
             this.db.exec('COMMIT');
         } catch (error) {
             try {
                 this.db.exec('ROLLBACK');
             } catch {}
             throw error;
+        }
+        if (migrating) {
+            // B2 (r8): clear the in-memory pending flag ONLY after a successful COMMIT. The r7
+            // order cleared it before COMMIT, so a rejected COMMIT (deferred constraint) rolled
+            // back the rows, watermark and stamp while the flag stayed cleared — the same-handle
+            // retry then replayed ZERO rows against the rolled-back watermark and the stale
+            // workspaces stayed frozen until a reopen. With the reset after COMMIT, a failed
+            // migration leaves the handle retryable: the flag is still set, the next sync replays
+            // the full WAL again, and only a successful COMMIT clears it. Crash safety is
+            // unchanged — the stamp commits with the rows, so a crash before COMMIT retries on
+            // the next open and a crash after COMMIT needs no retry.
+            this.#workspaceResolverMigrationPending = false;
         }
 
         return {
@@ -857,6 +982,226 @@ export class StandaloneSqliteIndex {
             workspace    : effectiveWorkspace,
             count        : results.length,
             results
+        };
+    }
+
+    /**
+     * @summary Deterministic zero-LLM `pre_brief_session` briefing over the derived SQLite index.
+     *
+     * Shares one parameter contract with the plane `MemoryService.preBriefSession` via
+     * {@link module:ai/services/memory-core/helpers/briefingSelectors}: optional `query`, `files`,
+     * and `ticket` axes narrow CONJUNCTIVELY inside the workspace scope. `files` matches normalized
+     * relative paths against structured `artifacts` metadata and exact normalized path mentions
+     * (never loose FTS OR-token bleed; mention-side separator spellings normalize like selectors,
+     * and absolute mentions never satisfy relative selectors); `ticket` enforces project-local
+     * identity against each candidate turn's own workspace key (bare `#42` [not-ticket-ref: selector-syntax example] and local qualified
+     * `owner/repo#42` [not-ticket-ref: selector-syntax example] admitted, foreign qualified references and `#420` [not-ticket-ref: selector-syntax example] strictly excluded). `query`
+     * matches every token case-insensitively and ranks within the narrowed pool (FTS5 BM25 when
+     * supplied, recency otherwise).
+     *
+     * Streaming execution: candidates iterate in final rank order and verification stops as soon as
+     * `limit` matches are collected, so a populated index never materializes every row before
+     * filtering, sorting, and slicing. The workspace predicate rides the SQL index; FTS hits stream
+     * narrow (id/timestamp/score) in rank order with full rows point-fetched per verified candidate;
+     * recency scans early-terminate. Ranking with `query` supplied: FTS hits first by
+     * (bm25 ASC, timestamp DESC, id DESC), then non-hit substring matches by recency — identical
+     * results to materialize-then-sort, at a fraction of the cost.
+     *
+     * Cross-harness recency: the workspace key spans every checkout/harness sharing one Git origin,
+     * and each returned turn carries its `harness` provenance tag plus a sorted `harnesses` list.
+     * Branch scope is intentionally absent — no branch selector exists.
+     *
+     * @param {Object} [options={}]
+     * @param {String} [options.query] Optional lexical query (all tokens must match; ranks by BM25).
+     * @param {String[]} [options.files] Optional normalized relative paths (artifact or mention match).
+     * @param {String} [options.ticket] Optional project-local ticket reference (`#42` [not-ticket-ref: selector-syntax example], `42`, `owner/repo#42` [not-ticket-ref: selector-syntax example]).
+     * @param {String} [options.workspace='*'] Workspace key or `'*'` for explicit cross-workspace recall.
+     * @param {Number} [options.limit=10] Maximum briefing turns (clamped `1..50`; supplied values below 1 are rejected).
+     * @returns {Object} Briefing envelope, or a structured `INVALID_PARAMETERS` receipt when no
+     * selector axis is supplied, the ticket selector is unparseable, or a supplied limit is below 1.
+     * A valid search with zero matches returns a clean empty envelope — never an error.
+     */
+    preBriefSession({query, files, ticket, workspace = '*', limit = 10} = {}) {
+        this.syncFromWalWatermark();
+
+        const effectiveWorkspace = typeof workspace === 'string' && workspace.trim() ? workspace.trim() : '*';
+
+        // Limit resolves before selector semantics: supplied values below 1 fail closed (zero must
+        // never silently become the default limit); absent or unparseable input keeps the default.
+        const limitResolution = resolvePreBriefLimit(limit, {defaultValue: 10, maxValue: 50});
+        if (!limitResolution.ok) {
+            return {
+                error    : limitResolution.error,
+                code     : 'INVALID_PARAMETERS',
+                mode     : 'standalone',
+                workspace: effectiveWorkspace
+            };
+        }
+        const clampedLimit = limitResolution.value;
+
+        // SF3 test instrumentation: reset the point-fetch log for this call. Enabled by assigning
+        // an array to #briefingPointFetchLog before the call (see getBriefingPointFetchLog).
+        if (this.#briefingPointFetchLog) {
+            this.#briefingPointFetchLog.length = 0;
+        }
+
+        const selectors = normalizeBriefingSelectors({query, files, ticket});
+
+        // Malformed supplied axes (wrong types) fail closed instead of silently degenerating into
+        // "axis not supplied" — the same rule the plane service applies after its target lookup.
+        const axisErrors = describeInvalidSelectorAxes(selectors, {query, files, ticket});
+
+        if (axisErrors.length > 0 || !selectors.supplied) {
+            return {
+                error    : axisErrors.length > 0
+                    ? axisErrors.join(' ')
+                    : 'pre_brief_session requires at least one of query, files, or ticket.',
+                code     : 'INVALID_PARAMETERS',
+                mode     : 'standalone',
+                workspace: effectiveWorkspace
+            };
+        }
+
+        // FTS match expression for the query-axis ranking (OR token union, as query_raw_memories).
+        // A query with no indexable tokens ranks by recency only — the legacy map-less path.
+        const matchExpr = selectors.query ? buildSafeFts5MatchExpression(selectors.query) : null;
+
+        const matched = [];
+        const hitIds  = new Set();
+
+        /**
+         * @summary Verifies one full row against every supplied selector axis and collects it on match.
+         * @param {Object} row Full `memories` row.
+         * @returns {Boolean} True when the row matched and was collected.
+         */
+        const verifyRow = row => {
+            const metadata = safeParseJson(row.metadata_json, {});
+            const facets   = extractSqliteRowFacets(row, metadata);
+            const text     = [row.prompt, row.thought, row.response, composeFacetSearchText(facets)]
+                .filter(Boolean)
+                .join('\n');
+
+            if (!matchBriefingSelectors({text, artifacts: facets.artifacts, workspaceKey: row.workspace}, selectors, {workspaceKey: row.workspace})) {
+                return false;
+            }
+
+            matched.push({row, metadata, facets});
+            return true;
+        };
+
+        // Recency stream for the unranked path and for non-hit remainder collection. The
+        // single-workspace variant rides idx_memories_workspace_ts (no temp b-tree sort).
+        const recencyStmt = effectiveWorkspace === '*'
+            ? this.#briefingRecencyAllStmt
+            : this.#briefingRecencyWsStmt;
+        const recencyParams = effectiveWorkspace === '*' ? [] : [effectiveWorkspace];
+
+        if (matchExpr) {
+            // Phase A: FTS hits stream in final rank order (bm25 ASC, timestamp DESC, id DESC) with
+            // narrow columns; full rows are point-fetched per candidate. Stop at `limit` matches —
+            // later hits rank worse and non-hit matches rank after every hit, so the page is exact.
+            for (const candidate of this.#briefingFtsCandidatesStmt.iterate(matchExpr, effectiveWorkspace, effectiveWorkspace)) {
+                hitIds.add(candidate.id);
+
+                const row = this.#briefingRowByIdStmt.get(candidate.id);
+                this.#briefingPointFetchLog?.push(candidate.id);
+                if (!row) {
+                    continue;
+                }
+
+                if (verifyRow(row) && matched.length >= clampedLimit) {
+                    break;
+                }
+            }
+
+            // Phase B: only when phase A exhausted the hits below `limit`. Non-hit rows that still
+            // match every token as substrings rank after all hit matches, by recency — stream the
+            // narrow id twin, skip the ids phase A already judged, and point-fetch only the rows
+            // that actually get verified.
+            if (matched.length < clampedLimit) {
+                const idStmt = effectiveWorkspace === '*'
+                    ? this.#briefingRecencyIdsAllStmt
+                    : this.#briefingRecencyIdsWsStmt;
+
+                for (const {id} of idStmt.iterate(...recencyParams)) {
+                    if (hitIds.has(id)) {
+                        continue;
+                    }
+
+                    const row = this.#briefingRowByIdStmt.get(id);
+                    this.#briefingPointFetchLog?.push(id);
+                    if (!row) {
+                        continue;
+                    }
+
+                    if (verifyRow(row) && matched.length >= clampedLimit) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            // No query ranking: pure recency order — the first `limit` matches in scan order are
+            // exactly the top page, so the stream early-terminates.
+            for (const row of recencyStmt.iterate(...recencyParams)) {
+                if (verifyRow(row) && matched.length >= clampedLimit) {
+                    break;
+                }
+            }
+        }
+
+        // `matched` is already in final rank order (phase A rank order, then recency order).
+        const page = matched.slice(0, clampedLimit);
+
+        const turns = page.map(({row, metadata, facets}) => ({
+            id             : row.id,
+            sessionId      : row.session_id,
+            timestamp      : row.iso_timestamp,
+            workspace      : row.workspace,
+            workspaceSource: row.workspace_source,
+            harness        : resolveTurnHarness(row, metadata),
+            agent          : row.agent,
+            summary        : buildDeterministicSummary({prompt: row.prompt, response: row.response}),
+            summaryFallback: true,
+            decisions      : facets.decisions,
+            failures       : facets.failures,
+            artifacts      : facets.artifacts
+        }));
+
+        const aggregate = key => {
+            const seen  = new Set();
+            const items = [];
+
+            for (const {facets} of page) {
+                for (const item of facets[key]) {
+                    if (!seen.has(item)) {
+                        seen.add(item);
+                        items.push(item);
+                        if (items.length >= 50) {
+                            return items;
+                        }
+                    }
+                }
+            }
+
+            return items;
+        };
+
+        return {
+            mode           : 'standalone',
+            workspace      : effectiveWorkspace,
+            selectors      : {
+                query : selectors.query,
+                files : selectors.files,
+                ticket: selectors.ticket ? selectors.ticket.raw : null
+            },
+            count          : turns.length,
+            decisions      : aggregate('decisions'),
+            failures       : aggregate('failures'),
+            artifacts      : aggregate('artifacts'),
+            turns,
+            harnesses      : [...new Set(turns.map(turn => turn.harness))].sort(),
+            retrievalMode  : 'wal-sqlite',
+            summaryFallback: true
         };
     }
 
@@ -1266,6 +1611,27 @@ export class StandaloneSqliteIndex {
             meta[row.key] = row.value;
         }
         return meta;
+    }
+
+    /**
+     * @summary Test instrumentation: enables or disables the briefing point-fetch log. When
+     * enabled, every `#briefingRowByIdStmt` point-fetch during `preBriefSession` records its id;
+     * a spec asserts no id appears twice (Phase B skips ids Phase A already verified).
+     * @param {Boolean} [enabled=true] Whether to enable the log.
+     * @returns {void}
+     */
+    setBriefingPointFetchLogging(enabled = true) {
+        this.#briefingPointFetchLog = enabled ? [] : null;
+    }
+
+    /**
+     * @summary Test instrumentation: returns the log of briefing point-fetch ids from the last
+     * `preBriefSession` call (null when instrumentation was not enabled). A spec asserts no id
+     * appears twice — Phase B must skip ids Phase A already verified as FTS hits.
+     * @returns {String[]|null}
+     */
+    getBriefingPointFetchLog() {
+        return this.#briefingPointFetchLog;
     }
 
     /**
