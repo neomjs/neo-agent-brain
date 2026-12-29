@@ -42,17 +42,32 @@ function bindingWindows(capacity, now) {
 }
 
 /**
+ * @summary Decide throttle and reset from the same binding windows for Fleet and the roster.
+ * A full window alone establishes a limit. Otherwise every binding window supports the reading.
+ * @param {Object|undefined} capacity A seat's effective capacity, including any pooled windows.
+ * @param {Number|Date|String} [now=Date.now()] Clock source.
+ * @returns {{state: String, until: Number|null, windows: Object[]}}
+ */
+export function observeCapacityThrottle(capacity, now = Date.now()) {
+    const binding = bindingWindows(capacity, now) ?? [],
+          full    = binding.filter(window => window.percentUsed >= 100),
+          resets  = full.map(window => Date.parse(window.resetsAt)).filter(Number.isFinite);
+
+    return {
+        state  : full.length ? 'rate-limited' : binding.length ? 'none' : 'unknown',
+        until  : resets.length ? Math.max(...resets) : null,
+        windows: full.length ? full : binding
+    }
+}
+
+/**
  * @summary Maps one seat's capacity reading onto the throttle taxonomy.
  * @param {Object|undefined} capacity A `who_is_online` row's `capacity`.
  * @param {Number|Date|String} [now=Date.now()] Clock source.
  * @returns {'rate-limited'|'none'|'unknown'}
  */
 export function throttleStateFromCapacity(capacity, now = Date.now()) {
-    const binding = bindingWindows(capacity, now);
-
-    if (!binding?.length) return 'unknown';
-
-    return binding.some(window => window.percentUsed >= 100) ? 'rate-limited' : 'none'
+    return observeCapacityThrottle(capacity, now).state
 }
 
 /**
@@ -66,12 +81,7 @@ export function throttleStateFromCapacity(capacity, now = Date.now()) {
  * @returns {Number|null} Epoch milliseconds, or null when the reading names no wait.
  */
 export function exhaustedUntil(capacity, now = Date.now()) {
-    const resets = (bindingWindows(capacity, now) ?? [])
-        .filter(window => window.percentUsed >= 100 && window.resetsAt)
-        .map(window => Date.parse(window.resetsAt))
-        .filter(Number.isFinite);
-
-    return resets.length ? Math.max(...resets) : null
+    return observeCapacityThrottle(capacity, now).until
 }
 
 /**

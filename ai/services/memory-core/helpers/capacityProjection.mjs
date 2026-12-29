@@ -1,4 +1,5 @@
-import {exhaustedUntil, throttleStateFromCapacity, withPoolWindows} from '../../fleet/capacityThrottleState.mjs';
+import {observeCapacityThrottle, withPoolWindows} from '../../fleet/capacityThrottleState.mjs';
+import {normalizeThrottleState}                   from '../../fleet/fleetThrottleStateAdapter.mjs';
 
 /**
  * @summary Pool readings cross-check their account's measured windows, never a seat's
@@ -41,20 +42,47 @@ export function capacityPools(capacityByIdentity) {
     return pools
 }
 
-
 /**
- * @summary A single read model supplies verbose pool diagnostics and the sparse terse quota map.
+ * @summary Project one effective reading per seat. The oldest contributing sample bounds freshness
+ * across measured rows. Unknown rows contribute neither a timestamp nor a fabricated reset.
  * @param {Map<String,Object>} capacityByIdentity
  * @param {Number} nowMs
- * @returns {{pools: Object, quotaProjection: Object}}
+ * @returns {{pools: Object, quotaProjection: Object, throttle: Object}}
  */
 export function projectCapacityRoster(capacityByIdentity, nowMs) {
     const pools       = capacityPools(capacityByIdentity),
-          rateLimited = Object.fromEntries([...capacityByIdentity].flatMap(([identity, capacity]) => {
-              const merged = withPoolWindows(capacity, pools[capacity.poolKey]);
-              if (throttleStateFromCapacity(merged, nowMs) !== 'rate-limited') return [];
-              const until = exhaustedUntil(merged, nowMs);
-              return [[identity, until === null ? 'unknown-reset' : new Date(until).toISOString()]]
-          }));
-    return {pools, quotaProjection: Object.keys(rateLimited).length ? {rateLimited} : {}}
+          byIdentity  = new Map(),
+          missing     = [],
+          rateLimited = {};
+
+    let capturedAt = null;
+
+    for (const [identity, capacity] of capacityByIdentity) {
+        const merged  = withPoolWindows(capacity, pools[capacity.poolKey]),
+              reading = observeCapacityThrottle(merged, nowMs),
+              state   = normalizeThrottleState(reading.state);
+
+        if (state === 'unknown') {
+            missing.push(identity);
+            continue
+        }
+
+        const evidence = reading.windows.map(({kind, model, observedAt, source}) => {
+            if (observedAt && (!capturedAt || Date.parse(observedAt) < Date.parse(capturedAt))) {
+                capturedAt = observedAt
+            }
+            return {kind, ...(model ? {model} : {}), observedAt, source: source ?? null}
+        });
+
+        byIdentity.set(identity, {state, evidence});
+        if (state === 'rate-limited') {
+            rateLimited[identity] = reading.until === null ? 'unknown-reset' : new Date(reading.until).toISOString()
+        }
+    }
+
+    return {
+        pools,
+        quotaProjection: Object.keys(rateLimited).length ? {rateLimited} : {},
+        throttle       : {byIdentity, capturedAt, missing}
+    }
 }
