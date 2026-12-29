@@ -189,10 +189,37 @@ export const ROTATION_ATTEMPT_TIMED_OUT = 'session-rotate-attempt-timed-out';
 export const ROTATION_TIMEOUT_CONFIRMED_DELIVERED = 'session-rotate-timeout-confirmed-delivered';
 
 /**
- * Maximum post-timeout re-dispatch attempts allowed when the concrete baseline session still holds the seat.
+ * Maximum post-timeout or post-clean-exit re-dispatch attempts allowed when the concrete baseline session still holds the seat.
  * @type {Number}
  */
 export const ROTATION_MAX_TIMEOUT_RETRIES = 1;
+
+/**
+ * How long after a clean GUI rotation script exit the receiver waits for a new session to claim the seat before
+ * treating the prompt as lost and re-asking once inside the hold.
+ * @type {Number}
+ */
+export const ROTATION_CONFIRM_WAIT_MS = 60 * 1000;
+
+/**
+ * Defer reason: a GUI rotation script exited cleanly, and the receiver is waiting up to {@link ROTATION_CONFIRM_WAIT_MS}
+ * for a new seat session id to replace the recorded baseline holder before marking `delivered`.
+ * @type {String}
+ */
+export const ROTATION_AWAITING_SESSION_START = 'session-rotate-awaiting-session-start';
+
+/**
+ * Delivered reason: a clean GUI rotation exit was confirmed by observing a concrete new seat session id.
+ * @type {String}
+ */
+export const ROTATION_SESSION_CONFIRMED_DELIVERED = 'session-rotate-session-confirmed-delivered';
+
+/**
+ * Failure reason: a clean GUI rotation exit left the seat on the old session past {@link ROTATION_CONFIRM_WAIT_MS}
+ * with no remaining retry budget.
+ * @type {String}
+ */
+export const ROTATION_SESSION_NOT_STARTED = 'session-rotate-session-not-started';
 
 /**
  * Defer reason: a person used the keyboard or pointer within {@link HUMAN_INPUT_QUIET_MS}.
@@ -403,8 +430,55 @@ export function evaluateRotationGuard({baseline = null, holder = null, postTimeo
 }
 
 /**
- * @summary Evaluates pre-dispatch GUI rotation guards (late-attempt settlement, post-timeout
- * confirmation/fail-closed, deadline expiration, holder supersession, and locked-screen deferral).
+ * @summary Decides whether a clean GUI rotation script exit can immediately finish as `delivered` or must park
+ * awaiting a concrete new seat session id (`isNewSeatSession`).
+ * @param {Object} [options]
+ * @param {String|null} [options.baseline=null] Holder recorded before the attempt.
+ * @param {String|null} [options.holder=null] Live holder read after the clean exit.
+ * @returns {{action: 'delivered'|'defer', outcomeReason: String|null}}
+ */
+export function evaluateCleanRotationExit({baseline = null, holder = null} = {}) {
+    if (!extractHolderSessionId(baseline)) return {action: 'delivered', outcomeReason: null};
+    if (isNewSeatSession(baseline, holder)) return {action: 'delivered', outcomeReason: ROTATION_SESSION_CONFIRMED_DELIVERED};
+    return {action: 'defer', outcomeReason: ROTATION_AWAITING_SESSION_START}
+}
+
+/**
+ * @summary Resolves the post-dispatch outcome for a GUI rotation attempt across clean-exit confirmation,
+ * post-retry session confirmation, and timeout deferral under the shared bounded retry cap.
+ * @param {Object} options
+ * @param {Object} options.record Dispatching receiver record.
+ * @param {String} options.outcome Adapter outcome string.
+ * @param {String|undefined} [options.outcomeReason] Adapter outcome reason.
+ * @param {String|null} options.holder Live seat holder read after dispatch.
+ * @param {Number} options.now Clock epoch ms.
+ * @returns {{outcome: String, outcomeReason: String|undefined}}
+ */
+export function resolveGuiRotationOutcome({record, outcome, outcomeReason, holder, now}) {
+    const usedRetries = (record.attemptTimeoutCount || 0) + (record.sessionStartMissCount || 0);
+
+    if (usedRetries > 0 && outcome !== 'delivered' && isNewSeatSession(record.seatHolder, holder)) {
+        return {outcome: 'delivered', outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED}
+    }
+    if (outcome === 'delivered') {
+        const clean = evaluateCleanRotationExit({baseline: record.seatHolder, holder});
+        return {outcome: clean.action === 'defer' ? 'deferred' : clean.action, outcomeReason: clean.outcomeReason ?? outcomeReason}
+    }
+    if (outcome === 'unknown') {
+        const decision = evaluateRotationAttemptTimeout({
+            baseline      : record.seatHolder,
+            holder,
+            expired       : isRotationExpired(record, now),
+            timeoutRetries: usedRetries
+        });
+        return {outcome: decision.action === 'defer' ? 'deferred' : decision.action, outcomeReason: decision.outcomeReason}
+    }
+    return {outcome, outcomeReason}
+}
+
+/**
+ * @summary Evaluates pre-dispatch GUI rotation guards (clean-exit session confirmation, late-attempt settlement,
+ * post-timeout confirmation/fail-closed, deadline expiration, holder supersession, and locked-screen deferral).
  * @param {Object} options
  * @param {Object} options.record Dispatching receiver record.
  * @param {String|null} options.holder Current seat holder.
@@ -412,39 +486,81 @@ export function evaluateRotationGuard({baseline = null, holder = null, postTimeo
  * @param {Boolean|null} options.screenLocked Current host lock state.
  * @param {Boolean} [options.latePending=false] Whether a prior timed-out attempt is still unsettled.
  * @param {String|Object|null} [options.lateOutcome=null] Settled outcome of the prior timed-out attempt, if any.
- * @returns {Object} Either `{action: 'dispatch', seatHolder, postTimeout}` or `{action: 'transition'|'defer', state, patch, logLevel, log, retryKind?}`.
+ * @param {Number} [options.confirmWaitMs=ROTATION_CONFIRM_WAIT_MS] Clean-exit session-start confirmation window.
+ * @returns {Object} Either `{action: 'dispatch', seatHolder, postTimeout, sessionStartMissCount?}` or `{action: 'transition'|'defer', state, patch, logLevel, log, retryKind?}`.
  */
-export function evaluateGuiRotationDispatch({record, holder, now, screenLocked, latePending = false, lateOutcome = null}) {
-    const postTimeout = (record.attemptTimeoutCount || 0) > 0,
-          baseline    = record.seatHolder === undefined ? holder : record.seatHolder,
-          nowIso      = new Date(now).toISOString(),
-          sub         = record.subscriptionId,
-          end         = (state, patch, logLevel, log, action = 'transition', extra = {}) => ({action, state, patch, logLevel, log, ...extra});
+export function evaluateGuiRotationDispatch({record, holder, now, screenLocked, latePending = false, lateOutcome = null, confirmWaitMs = ROTATION_CONFIRM_WAIT_MS}) {
+    const baseline = record.seatHolder === undefined ? holder : record.seatHolder,
+          nowIso   = new Date(now).toISOString(),
+          sub      = record.subscriptionId,
+          end      = (state, patch, logLevel, log, action = 'transition', extra = {}) => ({action, state, patch, logLevel, log, ...extra});
+
+    let sessionStartMissCount = record.sessionStartMissCount || 0;
+
+    if (record.deferReason === ROTATION_AWAITING_SESSION_START) {
+        if (isNewSeatSession(baseline, holder)) {
+            return end('delivered', {
+                outcomeReason         : ROTATION_SESSION_CONFIRMED_DELIVERED, cleanExitAt: null, holdStartedAt: null,
+                lastTranscriptGrowthAt: null, waitStage: 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
+            }, 'log', `[Wake Receiver] rotation delivered ${sub} (${ROTATION_SESSION_CONFIRMED_DELIVERED})`)
+        }
+        const cleanExitMs = Date.parse(record.cleanExitAt),
+              waitElapsed = !Number.isFinite(cleanExitMs) || (now - cleanExitMs) >= confirmWaitMs;
+        if (!waitElapsed && !isRotationExpired(record, now)) {
+            return end('pending', {
+                deferredAt : nowIso, deferReason: ROTATION_AWAITING_SESSION_START,
+                cleanExitAt: record.cleanExitAt, seatHolder: baseline ?? null
+            }, null, null, 'defer')
+        }
+        if (isRotationExpired(record, now)) {
+            return end('failed', {outcomeReason: ROTATION_EXPIRED, cleanExitAt: null, dispatchFinishedAt: nowIso}, 'error',
+                `[Wake Receiver] rotation EXPIRED ${sub}: no new session started before its hold ended`)
+        }
+        if (!extractHolderSessionId(holder)) {
+            return end('failed', {outcomeReason: ROTATION_SESSION_NOT_STARTED, cleanExitAt: null, dispatchFinishedAt: nowIso}, 'error',
+                `[Wake Receiver] rotation FAILED ${sub} (${ROTATION_SESSION_NOT_STARTED}): holder unreadable after clean exit`)
+        }
+        if (holder !== baseline) {
+            return end('failed', {outcomeReason: ROTATION_SUPERSEDED, cleanExitAt: null, dispatchFinishedAt: nowIso}, 'error',
+                `[Wake Receiver] rotation SUPERSEDED ${sub}: another session holds ${record.envelope.agentIdentity} since the first attempt; failed without a keystroke`)
+        }
+        const usedRetries = (record.attemptTimeoutCount || 0) + sessionStartMissCount;
+        if (usedRetries >= ROTATION_MAX_TIMEOUT_RETRIES) {
+            return end('failed', {outcomeReason: ROTATION_SESSION_NOT_STARTED, cleanExitAt: null, dispatchFinishedAt: nowIso}, 'error',
+                `[Wake Receiver] rotation FAILED ${sub} (${ROTATION_SESSION_NOT_STARTED}): no new session started within ${confirmWaitMs} ms on retry`)
+        }
+        sessionStartMissCount += 1;
+    }
+
+    const postTimeout = (record.attemptTimeoutCount || 0) > 0 || sessionStartMissCount > 0;
 
     if (postTimeout) {
+        const hadTimeout = (record.attemptTimeoutCount || 0) > 0;
         if (isDeliveredOutcome(lateOutcome) || isNewSeatSession(baseline, holder)) {
+            const outcomeReason = hadTimeout ? ROTATION_TIMEOUT_CONFIRMED_DELIVERED : ROTATION_SESSION_CONFIRMED_DELIVERED;
             return end('delivered', {
-                outcomeReason: ROTATION_TIMEOUT_CONFIRMED_DELIVERED, holdStartedAt: null, lastTranscriptGrowthAt: null,
-                waitStage    : 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
-            }, 'log', `[Wake Receiver] rotation delivered ${sub} (${ROTATION_TIMEOUT_CONFIRMED_DELIVERED})`)
+                outcomeReason, holdStartedAt: null, lastTranscriptGrowthAt: null,
+                waitStage: 'delivered', recipientObservedAt: nowIso, dispatchFinishedAt: nowIso
+            }, 'log', `[Wake Receiver] rotation delivered ${sub} (${outcomeReason})`)
         }
-        if (latePending && !isRotationExpired(record, now)) {
+        if (hadTimeout && latePending && !isRotationExpired(record, now)) {
             return end('pending', {deferredAt: nowIso, deferReason: ROTATION_ATTEMPT_TIMED_OUT, seatHolder: baseline ?? null},
                 null, null, 'defer', {retryKind: 'app'})
         }
         if (!extractHolderSessionId(baseline) || !extractHolderSessionId(holder)) {
-            return end('unknown', {
-                outcomeReason: ROTATION_ATTEMPT_TIMED_OUT, holdStartedAt: null, lastTranscriptGrowthAt: null, dispatchFinishedAt: nowIso
-            }, 'warn', `[Wake Receiver] rotation unknown ${sub} (${ROTATION_ATTEMPT_TIMED_OUT})`)
+            const reason = hadTimeout ? ROTATION_ATTEMPT_TIMED_OUT : ROTATION_SESSION_NOT_STARTED;
+            return end(hadTimeout ? 'unknown' : 'failed', {
+                outcomeReason: reason, holdStartedAt: null, lastTranscriptGrowthAt: null, dispatchFinishedAt: nowIso
+            }, hadTimeout ? 'warn' : 'error', `[Wake Receiver] rotation ${hadTimeout ? 'unknown' : 'FAILED'} ${sub} (${reason})`)
         }
     }
 
     if (isRotationExpired(record, now)) {
-        return end('failed', {outcomeReason: ROTATION_EXPIRED, dispatchFinishedAt: nowIso}, 'error',
+        return end('failed', {outcomeReason: ROTATION_EXPIRED, cleanExitAt: null, dispatchFinishedAt: nowIso}, 'error',
             `[Wake Receiver] rotation EXPIRED ${sub}: not opened by its hold's end, or ${ROTATION_MAX_AGE_MS} ms after its accept without a hold`)
     }
     if (holder !== baseline) {
-        return end('failed', {outcomeReason: ROTATION_SUPERSEDED, dispatchFinishedAt: nowIso}, 'error',
+        return end('failed', {outcomeReason: ROTATION_SUPERSEDED, cleanExitAt: null, dispatchFinishedAt: nowIso}, 'error',
             `[Wake Receiver] rotation SUPERSEDED ${sub}: another session holds ${record.envelope.agentIdentity} since the first attempt; failed without a keystroke`)
     }
 
@@ -452,18 +568,21 @@ export function evaluateGuiRotationDispatch({record, holder, now, screenLocked, 
 
     if (screenLocked === true) {
         const holdUntil = record.envelope.payload?.holdUntil;
-        return end('pending', {deferredAt: nowIso, deferReason: ROTATION_SCREEN_LOCKED, seatHolder},
+        return end('pending', {
+            deferredAt: nowIso, deferReason: ROTATION_SCREEN_LOCKED, cleanExitAt: null, seatHolder,
+            ...(sessionStartMissCount > 0 ? {sessionStartMissCount} : {})
+        },
             record.deferReason !== ROTATION_SCREEN_LOCKED ? 'warn' : null,
             `[Wake Receiver] rotation WAITING ${sub}: the screen is locked; it types after the unlock${holdUntil ? `, never past ${holdUntil}` : `, inside ${ROTATION_MAX_AGE_MS} ms of its accept`}`,
             'defer')
     }
 
-    return {action: 'dispatch', seatHolder, postTimeout}
+    return {action: 'dispatch', seatHolder, postTimeout, sessionStartMissCount}
 }
 
 /**
  * @summary Builds the state transition for a deferred GUI rotation outcome, enforcing activation-loss
- * and System Events bounds while tracking post-timeout retry counts.
+ * and System Events bounds while tracking post-timeout and clean-exit retry counts.
  * @param {Object} options
  * @param {Object} options.record Dispatching receiver record.
  * @param {String} [options.outcomeReason] Defer cause.
@@ -477,6 +596,7 @@ export function evaluateRotationDeferredOutcome({record, outcomeReason, now, rot
           frontLost                    = (record.frontLostCount || 0) + (outcomeReason === ROTATION_ACTIVATION_LOST ? 1 : 0),
           systemEventsUnavailableCount = (record.systemEventsUnavailableCount || 0) + (outcomeReason === SYSTEM_EVENTS_UNAVAILABLE ? 1 : 0),
           attemptTimeoutCount          = (record.attemptTimeoutCount || 0) + (outcomeReason === ROTATION_ATTEMPT_TIMED_OUT ? 1 : 0),
+          sessionStartMissCount        = record.sessionStartMissCount || 0,
           nowIso                       = new Date(now).toISOString(),
           sub                          = record.subscriptionId;
 
@@ -498,13 +618,17 @@ export function evaluateRotationDeferredOutcome({record, outcomeReason, now, rot
     const retryMs = (outcomeReason === ROTATION_APP_CLOSED || outcomeReason === ROTATION_ATTEMPT_TIMED_OUT) ? appRetryMs : rotationRetryMs;
 
     return {
-        state: 'pending', retryMs, logLevel: 'warn',
+        state: 'pending', retryMs, logLevel: outcomeReason === ROTATION_AWAITING_SESSION_START ? 'log' : 'warn',
         patch: {
             deferCount, deferredAt: nowIso, deferReason: outcomeReason || 'unknown',
             seatHolder: record.seatHolder ?? null, frontLostCount: frontLost, systemEventsUnavailableCount,
-            ...(attemptTimeoutCount > 0 ? {attemptTimeoutCount} : {})
+            ...(outcomeReason === ROTATION_AWAITING_SESSION_START ? {cleanExitAt: nowIso} : {cleanExitAt: null}),
+            ...(attemptTimeoutCount > 0 ? {attemptTimeoutCount} : {}),
+            ...(sessionStartMissCount > 0 ? {sessionStartMissCount} : {})
         },
-        log  : `[Wake Receiver] rotation DEFERRED ${sub} (${outcomeReason}); asked again in ${retryMs} ms until it types or its deadline passes (defer #${deferCount}, front lost ${frontLost}/${ROTATION_MAX_ACTIVATION_LOSSES})`
+        log  : outcomeReason === ROTATION_AWAITING_SESSION_START
+            ? `[Wake Receiver] rotation AWAITING-SESSION ${sub}: script exited cleanly; waiting for new seat session before delivered`
+            : `[Wake Receiver] rotation DEFERRED ${sub} (${outcomeReason}); asked again in ${retryMs} ms until it types or its deadline passes (defer #${deferCount}, front lost ${frontLost}/${ROTATION_MAX_ACTIVATION_LOSSES})`
     }
 }
 
@@ -559,8 +683,8 @@ export const RECEIVER_ENDED_STATES = Object.freeze(['failed', 'skipped', 'unknow
  *   stays the bound.
  * - `waiting`: `pending`, which includes a deferral (`deferReason`, a locked screen or a closed app among
  *   them), or `dispatching`.
- * - `delivered`: the prompt was typed at `at`. That proves the keystrokes ran, not that a session started:
- *   the fresh session's marker completes the receipt.
+ * - `delivered`: the rotation succeeded at `at` — confirmed by a new seat session when the seat has a holder
+ *   record, or by the clean dispatch exit when none exists. The fresh session's marker completes the receipt.
  * - `ended`: one of {@link RECEIVER_ENDED_STATES}; nothing more happens on the host. An expired rotation's
  *   reason names what it waited for.
  *
