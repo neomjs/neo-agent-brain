@@ -75,11 +75,11 @@ import {FORGE_PAT_BEARER_CLASSES,
         assertFleetPlaneBearerClass,
         assertFleetViewerMcAuthorizationClass,
         declaresFleetPlaneBearer}                                         from './fleetServer.mjs';
-import {assertLoopbackPlaneBase}                           from './loopbackPlaneIngress.mjs';
-import {createOwnModeSeatTokenProvisioner}                 from './ownModeSeatTokenProvisioner.mjs';
-import {openPlaneCredentialChannel, planeCredentialAnswer} from './planeCredentialChannel.mjs';
-import {createPlaneFleetClient}                            from './planeFleetClient.mjs';
-import {createPlaneMailboxClient}                          from './planeMailboxClient.mjs';
+import {assertLoopbackPlaneBase, normalizeLoopbackPlaneBase} from './loopbackPlaneIngress.mjs';
+import {createOwnModeSeatTokenProvisioner}                   from './ownModeSeatTokenProvisioner.mjs';
+import {openPlaneCredentialChannel, planeCredentialAnswer}   from './planeCredentialChannel.mjs';
+import {createPlaneFleetClient}                              from './planeFleetClient.mjs';
+import {createPlaneMailboxClient}                            from './planeMailboxClient.mjs';
 import {createPlaneWakeIdentitiesReader,
         createPlaneWakeObservationsReader}                               from './planeWakeIdentitiesReader.mjs';
 import {createCapacityThrottleOptions}    from './capacityThrottleState.mjs';
@@ -107,6 +107,7 @@ import {createExternalIssueReplyRound}                   from './externalIssueRe
 import {wireFleetOpenWorkWakes}                          from './wireFleetOpenWorkWakes.mjs';
 import {wireFleetHostAxes}                               from './wireFleetHostAxes.mjs';
 import {wireFleetHostDiskPressure}                       from './wireFleetHostDiskPressure.mjs';
+import DeploymentUpdateService                           from './DeploymentUpdateService.mjs';
 import {wireFleetOpenWorkCopy}                           from './wireFleetOpenWorkCopy.mjs';
 import {wireFleetRecentTurnsSource}                      from './wireFleetRecentTurnsSource.mjs';
 import {wireFleetSessionMemoriesSource}                  from './wireFleetSessionMemoriesSource.mjs';
@@ -361,6 +362,7 @@ async function boot() {
         harnessAcquisition            = null,
         hostAxesRound                 = null,
         hostDiskPressureRound         = null,
+        deploymentUpdate              = null,
         nativeWakePump                = null,
         wakeRound                     = null,
         server                        = null,
@@ -508,6 +510,7 @@ async function boot() {
             Promise.resolve().then(() => openWork?.stop()),
             Promise.resolve().then(() => hostAxesRound?.stop()),
             Promise.resolve().then(() => hostDiskPressureRound?.stop()),
+            Promise.resolve().then(() => deploymentUpdate?.stop()).finally(() => deploymentUpdate?.destroy()),
             Promise.resolve().then(() => wakeRound?.stop()),
             Promise.resolve().then(() => harnessAcquisition?.stop()),
             Promise.resolve().then(() => { FleetManager.harnessAcquisitionStatusReader = null }),
@@ -1086,6 +1089,17 @@ async function boot() {
             isEnabled: () => AiConfig.fleet.openWorkWakes
         }) : null;
 
+        deploymentUpdate = wakeRound && normalizeLoopbackPlaneBase(planeBase) ? Neo.create(DeploymentUpdateService, {
+            store         : fileStore(path.join(FleetRegistryService.getDataDir(), 'deployment-update-episode.json'), {fsync: true}),
+            readDeployment: () => deploymentStateSource?.produceDeploymentState(),
+            readGeneration: () => runtime.verified,
+            listAgents    : () => FleetRegistryService.listAgents(),
+            readPresence,
+            isEnabled     : () => AiConfig.fleet.openWorkWakes,
+            admitWake     : observation => planeClient.callTool('admit_open_work_wake', observation),
+            readDelivery  : messageIds => planeClient.callTool('read_open_work_wake_delivery', {messageIds})
+        }) : null;
+
         openWork = wireFleetOpenWorkSource({registry: FleetRegistryService, readPresence,
             onPulse: (state, {gitlabState, ...projectionInputs} = {}) => {
                 recordOpenWorkPulse(state, gitlabState);
@@ -1095,6 +1109,7 @@ async function boot() {
                 // Trigger off the awaited GitHub pulse so a slow recursive disk walk never stalls review wakes;
                 // `wireFleetHostDiskPressure` owns its single-flight lifetime and `closeObservedWorkAndPlane` drains it.
                 void hostDiskPressureRound?.pulse();
+                void deploymentUpdate?.pulse();
                 return Promise.all([wakeRound?.(state), copyRound?.(state, projectionInputs), hostAxesRound?.publishNow(), externalIssueRead])
             }});
 

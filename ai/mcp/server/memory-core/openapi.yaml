@@ -3674,18 +3674,37 @@ paths:
                 repo:
                   type: string
                   nullable: true
-                  description: "`owner/name`, or `null` for `host-disk-pressure` and `host-disk-pressure-summary`."
+                  description: "`owner/name`, or null for disk pressure and deployment observations."
                 number:
                   type: integer
                   nullable: true
-                  description: "The pull request or issue number named by the observation, or `null` for `host-disk-pressure` and `host-disk-pressure-summary`."
+                  description: "The pull request or issue number, or null for disk pressure and deployment observations."
                 head:
                   type: string
                   nullable: true
-                  description: "The full 40-character head commit id, or `null` for `closeout`, `external-issue-reply`, `host-disk-pressure`, and `host-disk-pressure-summary`."
+                  description: "The full head commit id, or null for closeout, external issue replies, disk pressure and deployment observations."
                 kind:
                   type: string
-                  description: "The producer's action kind, such as `repair-ci`, `post-merge`, `closeout`, or `host-disk-pressure`; `openWorkWakeMessage.mjs` lists them."
+                  description: "The action kind from openWorkWakeMessage.mjs. A deployment-update requires one registered agent, a UTC millisecond episode, updates and reminder."
+                reminder:
+                  type: integer
+                  minimum: 0
+                  maximum: 1000000
+                  description: "Only for deployment-update. Zero initially, incremented on the next confirmed daily reminder."
+                updates:
+                  type: array
+                  minItems: 1
+                  maxItems: 4
+                  description: "Only for deployment-update. One fresh reading per overdue component."
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [component, revision, behindBy, ageHours]
+                    properties:
+                      component: {type: string, enum: [mc-server, kb-server, fm-brain, fm-product]}
+                      revision: {type: string, pattern: '^[0-9a-f]{40}$'}
+                      behindBy: {type: integer, minimum: 1, maximum: 10000000}
+                      ageHours: {type: integer, minimum: 24, maximum: 1000000}
                 to:
                   type: string
                   description: "The recipient `@identity` (or `AGENT:*` for `host-disk-pressure-summary` only)."
@@ -3907,7 +3926,7 @@ paths:
                   description: "Include lifecycle stage projections joining coalescing queues and receiver spool records."
       responses:
         '200':
-          description: "`{deliveryReadable, deliveryReadReason, messages}` keyed by message id (`{state, at}`), plus optional `messageStages`."
+          description: "Dispatch verdicts keyed by message id in messages. Deployment reminders also carry readAt when the recipient read them, independently of dispatch. Optional messageStages."
           content:
             application/json:
               schema:

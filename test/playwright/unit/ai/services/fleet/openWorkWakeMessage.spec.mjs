@@ -61,7 +61,11 @@ const
     }),
     stranded   = (overrides = {}) => open({kind: 'holder-unreachable', holder: HOLDER, ...overrides}),
     ESCALATED  = ['holder-unreachable', 'holder-silent'],
-    valid      = kind => kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : kind === 'host-disk-pressure' ? hostDisk() : kind === 'host-disk-pressure-summary' ? hostDiskSummary() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
+    update     = (overrides = {}) => open({
+        kind   : 'deployment-update', head: null, number: null, repo: null, reminder: 0,
+        updates: [{component: 'fm-product', revision: HEAD, ageHours: 24, behindBy: 3}], ...overrides
+    }),
+    valid      = kind => kind === 'deployment-update' ? update() : kind === 'post-merge' ? merge() : kind === 'unblocked' ? unblocked() : kind === 'closeout' ? closeout() : kind === 'external-issue-reply' ? issueReply() : kind === 'host-disk-pressure' ? hostDisk() : kind === 'host-disk-pressure-summary' ? hostDiskSummary() : ESCALATED.includes(kind) ? stranded({kind}) : open({kind}),
     refusals   = args => validateOpenWorkObservation(args).errors;
 
 test.describe('openWorkWakeMessage — the plane admits tokens, never text (#1607)', () => {
@@ -221,7 +225,7 @@ test.describe('openWorkWakeMessage — the plane admits tokens, never text (#160
         for (const head of [HEAD, 'a1', '', undefined]) {
             expect(refusals(closeout({head})), String(head)).toEqual(['head must be null for closeout'])
         }
-        for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS).filter(item => !['closeout', 'external-issue-reply', 'host-disk-pressure', 'host-disk-pressure-summary'].includes(item))) {
+        for (const kind of Object.keys(OPEN_WORK_WAKE_REASONS).filter(item => !['deployment-update', 'closeout', 'external-issue-reply', 'host-disk-pressure', 'host-disk-pressure-summary'].includes(item))) {
             expect(refusals({...valid(kind), head: null})[0], kind).toBe('head must be a full 40-character lowercase commit id')
         }
     });
@@ -369,6 +373,22 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
             head        : null,
             episode     : INSTANT
         })
+    });
+
+    test('deployment wakes carry distinct, bounded readings and a stable reminder identity', () => {
+        const args = update(), row = args.updates[0], {observation} = validateOpenWorkObservation(args);
+        for (const patch of [
+            {to: 'AGENT:*'}, {reminder: -1}, {episode: '2026-02-31T00:00:00.000Z'}, {head: HEAD},
+            {updates: []}, {updates: [row, row]}, {updates: Array(2)},
+            ...[{revision: 'HEAD'}, {behindBy: 0}, {ageHours: 23}, {ageHours: 24.5}, {component: 'arbitrary'}, {body: 'text'}]
+                .map(fields => ({updates: [{...row, ...fields}]}))
+        ]) expect(refusals(update(patch))).not.toEqual([]);
+        expect(refusals(open({updates: []}))).not.toEqual([]);
+        row.revision = 'changed';
+        const wake = composeOpenWorkWake(observation);
+        expect(wake.body).toContain(HEAD.slice(0, 12));
+        expect(wake.task.id).toBe(composeOpenWorkWake(update()).task.id);
+        expect(wake.task.id).not.toBe(composeOpenWorkWake(update({reminder: 1})).task.id)
     });
 
     test('host-disk-pressure and host-disk-pressure-summary validate strict token payloads and compose @system messages (#2451)', () => {

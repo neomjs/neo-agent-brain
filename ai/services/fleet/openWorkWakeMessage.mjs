@@ -32,6 +32,7 @@ export const OPEN_WORK_WAKE_REASONS = Object.freeze({
     'holder-unreachable'        : "the seat holding this pull request's next action has no deliverable wake route",
     'holder-silent'             : "the seat holding this pull request's next action was asked and has not acted",
     'host-disk-pressure'        : 'host disk free space fell below the configured threshold',
+    'deployment-update'         : 'running components have been behind dev for at least a day',
     'host-disk-pressure-summary': 'host disk pressure includes asleep seats or shared hotspots'
 });
 
@@ -292,6 +293,37 @@ function validEpisode({repo, number, head, kind, episode, unblocks}) {
     return INSTANT.test(pulse) && episode === mergeEpisodeOf({repo, number, head}, pulse)
 }
 
+/** @summary Only measured local components may appear in an update reminder. */
+export const UPDATE_COMPONENTS = Object.freeze(['mc-server', 'kb-server', 'fm-brain', 'fm-product']);
+
+/**
+ * @summary Bind an admission and its read receipt to the same intended peer and daily reminder.
+ * @param {Object} observation
+ * @returns {String}
+ */
+export function deploymentTaskId({to, episode, reminder}) {
+    return `deployment-update:${JSON.stringify([to, episode, reminder])}`
+}
+
+/**
+ * @summary Accept one bounded reading per component. Sparse arrays and extra fields carry no evidence.
+ * @param {Object[]} updates
+ * @returns {Boolean}
+ */
+function validUpdates(updates) {
+    if (!Array.isArray(updates) || !updates.length || updates.length > UPDATE_COMPONENTS.length) return false;
+
+    const seen = new Set();
+    for (const row of updates) {
+        if (!row || Object.keys(row).length !== 4 || !UPDATE_COMPONENTS.includes(row.component) || seen.has(row.component) ||
+            typeof row.revision !== 'string' || !OID.test(row.revision) ||
+            !Number.isInteger(row.behindBy) || row.behindBy < 1 || row.behindBy > 1e7 ||
+            !Number.isInteger(row.ageHours) || row.ageHours < 24 || row.ageHours > 1e6) return false;
+        seen.add(row.component)
+    }
+    return true
+}
+
 /**
  * @summary Validates the observation a producer submits, and answers it normalized, or every reason it is refused.
  * Unknown fields are the tool schema's to refuse; this checks the fields the message is composed from.
@@ -304,7 +336,15 @@ export function validateOpenWorkObservation(args) {
         errors     = [],
         isHostDisk = kind === 'host-disk-pressure' || kind === 'host-disk-pressure-summary';
 
-    if (isHostDisk) {
+    if (kind === 'deployment-update') {
+        if (!validUpdates(args.updates)) errors.push('updates must contain distinct overdue deployment readings');
+        if (!Number.isSafeInteger(args.reminder) || args.reminder < 0 || args.reminder > 1e6) errors.push('invalid reminder index');
+        if (typeof episode !== 'string' || !Number.isFinite(Date.parse(episode)) || new Date(episode).toISOString() !== episode) errors.push('invalid deployment episode')
+    } else if (Object.hasOwn(args ?? {}, 'updates') || Object.hasOwn(args ?? {}, 'reminder')) {
+        errors.push('updates and reminder belong to deployment-update only')
+    }
+
+    if (isHostDisk || kind === 'deployment-update') {
         if (repo !== null) errors.push(`repo must be null for ${kind}`);
         if (number !== null) errors.push(`number must be null for ${kind}`);
         if (head !== null) errors.push(`head must be null for ${kind}`);
@@ -388,6 +428,7 @@ export function validateOpenWorkObservation(args) {
                 ...(ciRepair.incompleteReads ? {incompleteReads: [...ciRepair.incompleteReads]} : {})}} : {}),
             ...(kind === 'unblocked' ? {unblocks} : {}), ...(OPEN_WORK_HOLDER_KINDS.has(kind) ? {holder} : {}),
             ...(requestReviewer !== null && OPEN_WORK_REQUEST_REVIEWER_KINDS.has(kind) ? {requestReviewer} : {}),
+            ...(kind === 'deployment-update' ? {updates: args.updates.map(row => ({...row})), reminder: args.reminder} : {}),
             ...(kind === 'host-disk-pressure' ? {hostDisk: {
                 ...hostDisk,
                 topFolders    : hostDisk.topFolders.map(folder => ({...folder})),
@@ -442,6 +483,25 @@ function failingOf(names, snapshot = false) {
  * @returns {Object} An `addMessage` payload.
  */
 export function composeOpenWorkWake(observation) {
+    if (observation.kind === 'deployment-update') {
+        const {kind, episode, to, reminder, updates} = observation;
+
+        return {
+            to,
+            subject: '[deployment-update] Check the local Agent OS and Fleet Manager installation',
+            body   : [
+                'Fleet observed these running versions behind dev for at least a day.',
+                ...updates.map(({component, revision, behindBy, ageHours}) =>
+                    `- ${component} at ${revision.slice(0, 12)} · ${behindBy} commit${behindBy === 1 ? '' : 's'} behind · ${ageHours} h since first drift`),
+                'Verify the live versions and coordinate maintenance under the existing update policy. This reminder grants no activation permission.'
+            ].join('\n'),
+            taggedConcepts: [kind],
+            priority      : 'normal',
+            wakeSuppressed: false,
+            task          : {id: deploymentTaskId(observation), state: 'Submitted', producerRole: 'fleet-host', kind, episode, reminder}
+        }
+    }
+
     if (observation.kind === 'host-disk-pressure') {
         const
             {episode, to, hostDisk} = observation,

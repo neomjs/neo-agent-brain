@@ -61,6 +61,79 @@ test.describe('openWorkWakeIntake', () => {
     // Each test admits its observations afresh; a repeated admission is its own test
     test.beforeEach(() => resetOpenWorkWakeAdmissions?.());
 
+    test('the operator sees a read deployment reminder even when coalescing prevented a wake', async () => {
+        const {default: wake}          = await import('../../../../../../ai/services/memory-core/WakeSubscriptionService.mjs'),
+              {projectMessageDelivery} = await import('../../../../../../ai/services/memory-core/wakeDeliveryProjection.mjs'),
+              prior                    = wake.wakeDeliveryReadFn,
+              records                  = [],
+              args                     = {
+                  repo   : null, number: null, head: null, kind: 'deployment-update', to: seat, episode: '2026-12-29T11:00:00.000Z',
+                  updates: [{component: 'mc-server', revision: HEAD, behindBy: 1, ageHours: 24}], reminder: 0
+              };
+        wake.wakeDeliveryReadFn = async ({messageIds}) => ({
+            deliveryReadable: true, deliveryReadReason: 'observed', messages: projectMessageDelivery(records, messageIds)
+        });
+        try {
+            const {messageId} = await as(operator, () => admitOpenWorkWake(args)),
+                  delivery    = async () => (await as(operator, () => callTool('read_open_work_wake_delivery', {messageIds: [messageId]}))).messages[messageId];
+            owned.add(messageId);
+            await MailboxService.drainPendingMessageGraphProjections({ids: [messageId]});
+            expect(await delivery()).toEqual({state: 'undelivered', at: null});
+            const {readAt} = await as(seat, () => MailboxService.getMessage({messageId}, {recordRead: true}));
+            expect(Date.parse(readAt)).toBeGreaterThan(0);
+            expect(await delivery()).toMatchObject({state: 'undelivered', readAt});
+            records.push({state: 'skipped', reason: 'source-events-already-handled', sourceEventIds: [messageId]});
+            expect(await delivery()).toMatchObject({state: 'skipped', readAt});
+            const {properties} = GraphService.db.nodes.get(messageId);
+            GraphService.upsertNode({id: messageId, type: 'MESSAGE', properties: {...properties, to: '@intake-agent'}});
+            expect(await delivery()).not.toHaveProperty('readAt')
+        } finally { wake.wakeDeliveryReadFn = prior }
+    });
+
+    test('a deployment reminder survives cache loss before and after projection without a second send', async () => {
+        const args = {
+            repo   : null, number: null, head: null, kind: 'deployment-update', to: seat, episode: '2026-12-29T10:00:00.000Z',
+            updates: [{component: 'kb-server', revision: HEAD, behindBy: 2, ageHours: 24}], reminder: 0
+        }, send = () => as(operator, () => callTool('admit_open_work_wake', args));
+        await expect(as(seat, () => admitOpenWorkWake(args))).rejects.toThrow(/operator/);
+        await expect(as(operator, () => admitOpenWorkWake({...args, to: operator}))).rejects.toThrow(/registered agent/);
+
+        const add = MailboxService.addMessage, ids = new Set();
+        for (const reminder of [0, 1]) {
+            args.reminder = reminder;
+            let writes = 0;
+            MailboxService.addMessage = function(...params) {
+                writes++;
+                return add.apply(this, params)
+            };
+            const first = as(operator, () => admitOpenWorkWake(args));
+            resetOpenWorkWakeAdmissions();
+            const [{messageId, sentAt}, concurrent] = await Promise.all([first, send()]).finally(() => { MailboxService.addMessage = add });
+            expect(concurrent).toMatchObject({messageId, sentAt});
+            expect(writes).toBe(1);
+            expect(messageId).toMatch(/^MESSAGE:/);
+            owned.add(messageId);
+            ids.add(messageId);
+            MailboxService.addMessage = () => { throw new Error('redelivery') };
+            try {
+                resetOpenWorkWakeAdmissions();
+                expect(await send()).toMatchObject({messageId, sentAt});
+                await MailboxService.drainPendingMessageGraphProjections({ids: [messageId]});
+                const node = GraphService.db.nodes.get(messageId);
+                expect(node.properties).toMatchObject({from: SYSTEM_SENDER.id, to: seat, task: {observedBy: operator, reminder}});
+                resetOpenWorkWakeAdmissions();
+                expect(await send()).toMatchObject({messageId, sentAt});
+                const original = structuredClone(node.properties);
+                for (const change of [{from: operator}, {to: '@intake-agent'}, {task: {id: 'wrong'}}]) {
+                    GraphService.upsertNode({id: messageId, type: 'MESSAGE', properties: {...original, ...change}});
+                    resetOpenWorkWakeAdmissions();
+                    await expect(as(operator, () => admitOpenWorkWake(args))).rejects.toThrow(/conflicting receipt/)
+                }
+            } finally { MailboxService.addMessage = add }
+        }
+        expect(ids.size).toBe(2)
+    });
+
     test.afterAll(() => {
         GraphService.removeNodes([...owned, ...(seededSystem ? [SYSTEM_SENDER.id] : [])]);
         GraphService.db.autoSave = originalAutoSave
@@ -360,7 +433,7 @@ test('outside repair planner, wire, schema and intake preserve exact evidence wi
         };
         const modules = new Map([
             ['./GraphService.mjs', 'export default {requireDb() {return {};}};'],
-            ['./MailboxService.mjs', 'export default globalThis.fixtureOpenWorkMailbox; export const isHumanOperatorIdentity = (db, id) => id === "@fixture-operator"; export const resolvePrincipalClass = (db, id) => id === "@neo-opus-ada" ? "agent" : null;'],
+            ['./MailboxService.mjs', 'export default globalThis.fixtureOpenWorkMailbox; export function readBackgroundDeliveryState() { throw new Error("unexpected receipt read") } export function acceptedMessageProperties() { throw new Error("unexpected deployment read") } export const isHumanOperatorIdentity = (db, id) => id === "@fixture-operator"; export const resolvePrincipalClass = (db, id) => id === "@neo-opus-ada" ? "agent" : null;'],
             ['./WakeSubscriptionService.mjs', 'export default {};']
         ]);
         const hooks = registerHooks({resolve(specifier, info, nextResolve) {

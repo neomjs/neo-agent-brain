@@ -10,16 +10,17 @@ import {
     formatPlaneModeRefusedLine,
     topicsForFleetMethod
 } from '../../../../../../ai/services/fleet/devFleetServer.mjs';
-import {createFleetWakeFanout} from '../../../../../../ai/services/fleet/fleetWakeFanout.mjs';
+import {createFleetWakeFanout}      from '../../../../../../ai/services/fleet/fleetWakeFanout.mjs';
+import {normalizeLoopbackPlaneBase} from '../../../../../../ai/services/fleet/loopbackPlaneIngress.mjs';
 
 const source = fs.readFileSync(new URL('../../../../../../ai/services/fleet/devFleetServer.mjs', import.meta.url), 'utf8');
 
 /** @summary Execute the actual post-admission boot statements with isolated transport/observer seams. */
-function bootSlice({enabled = true, plane = true, start, manifestPath = null, stateDir = manifestPath ? '/fixture/receiver/state' : null}) {
+function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:3102', start, manifestPath = null, stateDir = manifestPath ? '/fixture/receiver/state' : null}) {
     const begin = source.indexOf('        // Claim the transport before starting an observer'),
         end     = source.indexOf('        // AWAITED plane teardown', begin);
     if (begin < 0 || end < 0) throw new Error('Fleet boot statement anchors changed');
-    let wakeOptions, replyOptions, hostDiskOptions, acquireOptions, onPulse;
+    let wakeOptions, replyOptions, hostDiskOptions, acquireOptions, onPulse, deploymentOptions, updatePulses = 0;
     const events = [], pulses = [], topics = [], round = state => { pulses.push(['wake', state]) },
         seams    = {
             AcpWakeService        : {beginShutdown() {}, createHttpHandler: () => null, resolveRoute: null, stopping: false},
@@ -48,6 +49,15 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null, st
                 return {status: () => [{family: 'claude-desktop', state: 'checked', outcome: 'rejected'}], stop() {}}
             },
             planeCredential              : null,
+            planeBase, normalizeLoopbackPlaneBase,
+            runtime                : {verified: {identity: ['installed']}},
+            deploymentStateSource  : {produceDeploymentState: () => ({state: 'ok'})},
+            DeploymentUpdateService: 'update',
+            Neo                    : {create(type, options) {
+                expect(type).toBe('update');
+                deploymentOptions = options;
+                return {pulse() { if (options.isEnabled()) updatePulses++ }}
+            }},
             FleetRegistryService         : {getDataDir: () => '/fixture/fleet'}, RequestContextService: {run() {}},
             path,
             fileStore                    : (file, options) => ({file, options}),
@@ -83,9 +93,10 @@ function bootSlice({enabled = true, plane = true, start, manifestPath = null, st
             emitFleetTopic                       : topic => topics.push(topic),
             console                              : {log() {}, warn() {}}, port: 1, bearerToken: 'fixture', viewer: {}, origins: []
         },
-        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, hostDiskPressureRound, nativeWakePump; ${source.slice(begin, end)} })()`);
+        run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, hostDiskPressureRound, deploymentUpdate, nativeWakePump; ${source.slice(begin, end)} })()`);
     return {events, pulses, topics, manager: seams.FleetManager, config: seams.AiConfig, wakeOptions: () => wakeOptions,
         replyOptions: () => replyOptions, hostDiskOptions: () => hostDiskOptions, acquireOptions: () => acquireOptions,
+        update      : () => deploymentOptions, updatePulses: () => updatePulses,
         pulse       : state => onPulse(state), run: () => run(...Object.values(seams))}
 }
 
@@ -129,6 +140,8 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             expect(h.topics).toEqual(['health', 'roster']);
             // one pulse reaches the wake round when it is wired and the copy + host-axes publisher whenever a plane session exists
             await h.pulse(state);
+            expect(h.updatePulses()).toBe(wakes ? 1 : 0);
+            expect(Boolean(h.update())).toBe(wakes);
             expect(h.pulses.filter(([kind]) => kind !== 'watch-replies' && kind !== 'host-disk')).toEqual([...plane ? [['host-axes']] : [], ...wakes ? [['wake', state]] : [], ...plane ? [['copy', state], ['host-axes']] : []]);
             expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(wakes ? 1 : 0);
             expect(h.pulses.filter(([kind]) => kind === 'host-disk')).toHaveLength(wakes ? 1 : 0);
@@ -147,6 +160,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 h.config.fleet.openWorkWakes = false;
                 expect(h.wakeOptions().isEnabled()).toBe(false);
                 await h.pulse(state);
+                expect(h.updatePulses()).toBe(1);
                 expect(h.pulses.filter(([kind]) => kind === 'watch-replies')).toHaveLength(1);
                 expect(h.pulses.filter(([kind]) => kind === 'host-disk')).toHaveLength(1);
                 expect(h.hostDiskOptions().store).toEqual({file: path.join('/fixture/fleet', 'host-disk-pressure-episode.json'), options: {fsync: true}})
@@ -155,6 +169,19 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 expect(h.hostDiskOptions()).toBeUndefined()
             }
         }
+    });
+
+    test('only the local plane gets the verified runtime, durable ledger and update delivery reader', async () => {
+        const remote = bootSlice({planeBase: 'https://remote.example.org'}), local = bootSlice({});
+        await remote.run();
+        await local.run();
+        expect(remote.update()).toBeUndefined();
+        const update = local.update();
+        expect(update.store).toEqual({file: path.join('/fixture/fleet', 'deployment-update-episode.json'), options: {fsync: true}});
+        expect(update.readGeneration()).toEqual({identity: ['installed']});
+        expect(update.readDeployment()).toEqual({state: 'ok'});
+        await update.readDelivery(['MESSAGE:1']);
+        expect(local.pulses.at(-1)).toEqual(['read_open_work_wake_delivery', {messageIds: ['MESSAGE:1']}])
     });
 
     test('cleanup waits for an active callback before closing the plane, even when another stop rejects', async () => {
@@ -167,6 +194,7 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                 openWork               : {stop: () => { events.push('observer'); return active }},
                 hostAxesRound          : {stop() { events.push('host-axes') }},
                 hostDiskPressureRound  : {stop() { events.push('host-disk') }},
+                deploymentUpdate       : {stop() { events.push('update'); return active }, destroy() { events.push('destroy') }},
                 wakeRound              : {stop: async () => { events.push('wake'); throw new Error('stop failure') }},
                 harnessAcquisition     : {stop() { events.push('acquisition') }},
                 FleetManager           : manager,
@@ -175,11 +203,11 @@ test.describe('Fleet open-work boot custody (#761)', () => {
             }),
             running = stop();
         await Promise.resolve();
-        expect(events).toEqual(['stream', 'observer', 'host-axes', 'host-disk', 'wake', 'acquisition', 'native-pump']);
+        expect(events).toEqual(['stream', 'observer', 'host-axes', 'host-disk', 'update', 'wake', 'acquisition', 'native-pump']);
         expect(manager.harnessAcquisitionStatusReader).toBeNull();
         release();
         await expect(running).rejects.toThrow('stop failure');
-        expect(events.at(-1)).toBe('plane');
+        expect(events.slice(-2)).toEqual(['destroy', 'plane']);
         expect(source.slice(source.indexOf('    } catch (error) {', source.indexOf('// Each seat')))).toContain('await closeObservedWorkAndPlane()')
     });
 
@@ -416,8 +444,8 @@ test.describe('Fleet open-work boot custody (#761)', () => {
                   createManifestAcpRouteResolver: () => () => null,
                   runtime,
                   lifecycle,
-                  runtimeGenerationPin         : gen => gen,
-                  createRetainedRuntimePrefetch: ({previous}) => {
+                  runtimeGenerationPin          : gen => gen,
+                  createRetainedRuntimePrefetch : ({previous}) => {
                       events.push(['prefetch-retained', previous]);
                       return {release: async () => { events.push('release-prefetch') }}
                   },
