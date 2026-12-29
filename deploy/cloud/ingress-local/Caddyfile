@@ -50,7 +50,7 @@
 
 		@mcPost {
 			method POST
-			path /mc/mcp
+			path /mc/mcp /mc/service
 		}
 		route @mcPost {
 			log_name mc_gateway

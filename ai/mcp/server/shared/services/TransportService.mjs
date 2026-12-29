@@ -29,7 +29,7 @@ const SESSION_IDLE_MS = 1800000;
  * - **Authenticated Context Consumption:** Delegates authentication installation to AuthService,
  *   then consumes the resulting `req.auth` without interpreting authentication configuration.
  * - **CORS Enforcement:** Ensures cross-origin compatibility for modern browser-based AI agents.
- * - **Request-Context Propagation:** Each `/mcp` request is wrapped in
+ * - **Request-Context Propagation:** Each `/mcp` or `/service` request is wrapped in
  *   `RequestContextService.run({userId, username, sessionId}, ...)` before dispatching to the MCP
  *   transport. This bridges the gap between Express's per-request `req.auth` context and the
  *   service layer that runs inside `callTool(name, args)` — downstream services read the
@@ -351,14 +351,16 @@ class TransportService extends Base {
 
         const watchIdle = this.createIdleWatch({idleMs: sessionIdleMs, logger, server});
 
-        app.all('/mcp', async (req, res) => {
+        // Bind the audience at registration. Both routes use the same authentication middleware.
+        const sessionDoors = new WeakMap();
+        const mount        = (route, door) => app.all(route, async (req, res) => {
             const sessionId = req.headers['mcp-session-id'];
             let transport;
             let mcpServerInstance;
 
             if (sessionId) {
                 transport = this.transports.get(sessionId);
-                if (!transport) {
+                if (!transport || sessionDoors.get(transport) !== door) {
                     res.status(404).json({ error: 'Session not found' });
                     return;
                 }
@@ -374,8 +376,9 @@ class TransportService extends Base {
                     onsessionclosed: (id) => this.endSession(id, server)
                 });
 
+                sessionDoors.set(transport, door);
                 if (typeof server.createMcpServer === 'function') {
-                    mcpServerInstance = server.createMcpServer();
+                    mcpServerInstance = server.createMcpServer({door});
                 } else {
                     mcpServerInstance = server.mcpServer;
                 }
@@ -422,8 +425,11 @@ class TransportService extends Base {
                 requestContext.sessionId = transport.sessionId;
             }
 
-            await RequestContextService.run(requestContext, () => transport.handleRequest(req, res, req.body));
+            await RequestContextService.run({...requestContext, door}, () => transport.handleRequest(req, res, req.body));
         });
+
+        mount('/mcp', 'agent');
+        mount('/service', 'service');
 
         const port = aiConfig.mcpHttpPort;
         await new Promise((resolve, reject) => {

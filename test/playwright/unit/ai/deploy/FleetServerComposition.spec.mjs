@@ -79,7 +79,9 @@ test.describe('optional Fleet server composition', () => {
                         awk '$1 == "HTTP/1.1" { print $1, $2 }'
                 }
                 probe --post-data=private-mc-probe 'http://127.0.0.1:8080/mc/mcp?q=private-mc-probe'
+                probe --post-data=private-mc-probe 'http://127.0.0.1:8080/mc/service?q=private-mc-probe'
                 probe http://127.0.0.1:8080/mc/mcp
+                probe http://127.0.0.1:8080/mc/service
                 probe http://127.0.0.1:8080/fleet/probe
                 caddy stop
                 cat /tmp/caddy.log
@@ -90,9 +92,9 @@ test.describe('optional Fleet server composition', () => {
               requests = output.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
                   .filter(entry => entry.logger?.startsWith('http.log.'));
 
-        expect(statuses).toEqual([502, 502, 404]);
+        expect(statuses).toEqual([502, 502, 502, 502, 404]);
         expect(output).not.toContain('private-mc-probe');
-        expect(requests).toEqual([{
+        expect(requests).toEqual(Array(2).fill({
             category: 'connection_refused',
             duration: expect.any(Number),
             level   : 'error',
@@ -101,7 +103,7 @@ test.describe('optional Fleet server composition', () => {
             service : 'memory-core',
             status  : 502,
             ts      : expect.any(Number)
-        }])
+        }))
     });
 
     test('the local profile elects Fleet without changing the ingress dependency gate', () => {

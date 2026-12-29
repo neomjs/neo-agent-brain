@@ -1,11 +1,17 @@
-import BaseServer                              from '../BaseServer.mjs';
-import logger                                  from './logger.mjs';
-import {buildToolCatalog, listTools, callTool} from './toolService.mjs';
-import AuthMiddleware                          from '../shared/services/AuthMiddleware.mjs';
-import RequestContextService                   from '../shared/services/RequestContextService.mjs';
-import StdioIdentityResolver                   from '../shared/services/StdioIdentityResolver.mjs';
-import BootEnvelopeResolver                    from '../shared/services/BootEnvelopeResolver.mjs';
-import {formatHostEndpoint}                    from '../shared/helpers/hostEndpoint.mjs';
+import BaseServer from '../BaseServer.mjs';
+import logger     from './logger.mjs';
+import {
+    buildToolCatalog,
+    callTool,
+    describeAdvertisedSurface,
+    listTools,
+    surfaceDigestCarrierTool
+} from './toolService.mjs';
+import AuthMiddleware        from '../shared/services/AuthMiddleware.mjs';
+import RequestContextService from '../shared/services/RequestContextService.mjs';
+import StdioIdentityResolver from '../shared/services/StdioIdentityResolver.mjs';
+import BootEnvelopeResolver  from '../shared/services/BootEnvelopeResolver.mjs';
+import {formatHostEndpoint}  from '../shared/helpers/hostEndpoint.mjs';
 import {
     buildSqliteHolderDiagnostics,
     formatHarnessGroups
@@ -151,7 +157,7 @@ class Server extends BaseServer {
      * @returns {{listTools: Function, callTool: Function}}
      */
     getToolService() {
-        return {buildToolCatalog, listTools, callTool};
+        return {buildToolCatalog, listTools, callTool, describeAdvertisedSurface, surfaceDigestCarrierTool};
     }
 
     /**
@@ -305,10 +311,11 @@ class Server extends BaseServer {
      * mcpServer instance with `CoalescingEngineService` so it can broadcast wake events to
      * the SDK's `experimental.neo-wake-substrate` capability subscribers. Used both at boot
      * and per-request (Streamable HTTP mode) to provision dedicated server objects per connection.
+     * @param {Object} [options] Session audience from the shared transport.
      * @returns {McpServer}
      */
-    createMcpServer() {
-        const mcpServer = super.createMcpServer();
+    createMcpServer(options) {
+        const mcpServer = super.createMcpServer(options);
         CoalescingEngineService.addMcpServer(mcpServer);
         return mcpServer;
     }
