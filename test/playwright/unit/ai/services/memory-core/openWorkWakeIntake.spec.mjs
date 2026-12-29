@@ -171,6 +171,51 @@ test.describe('openWorkWakeIntake', () => {
         expect(stored.task).toMatchObject({state: 'Submitted', producerRole: 'fleet-open-work', kind: 'repair-ci', head: HEAD, observedBy: operator, assignee: seat})
     });
 
+    test('a merge ends the open notices to people about that pull request, and nothing else (#3062)', async () => {
+        const
+            about     = {failedChecks: undefined, kind: 'review', to: operator},
+            merged    = (number, at, to = seat) => observation({
+                episode: `acme/app#${number}@${HEAD}:merged:open->merged#${at}`, failedChecks: undefined, kind: 'post-merge', number, to
+            }),
+            move      = MailboxService.transitionTask,
+            ask       = async (from, message) => {
+                const {messageId} = await as(from, () => MailboxService.addMessage({subject: 'q', body: 'q', to: operator, task: {state: 'Submitted'}, ...message}));
+                owned.add(messageId);
+                return messageId
+            },
+            notices   = {
+                review    : await admitted(observation({...about, number: 31})),
+                older     : await admitted(observation({...about, number: 31, episode: '2026-11-10T08:00:00.000Z'})),
+                otherPull : await admitted(observation({...about, number: 32})),
+                otherRepo : await admitted(observation({...about, number: 31, repo: 'acme/lib'})),
+                toSeat    : await admitted(observation({...about, number: 31, to: seat})),
+                ownMerge  : await admitted(merged(33, '2026-11-10T09:00:00.000Z', operator)),
+                fromPeer  : GraphService.db.nodes.get(await ask(seat, {subject: '[open-work:review] acme/app#31: a peer asks'})).properties
+            },
+            states    = () => Object.fromEntries(Object.entries(notices).map(([name, {task}]) => [name, task.state]));
+
+        MailboxService.transitionTask = async () => { throw new Error('locked') };
+
+        try {
+            expect((await admitted(merged(31, '2026-11-11T20:00:00.000Z'))).task.state).toBe('Submitted')
+        } finally {
+            MailboxService.transitionTask = move
+        }
+
+        expect(new Set(Object.values(states()))).toEqual(new Set(['Submitted']));
+
+        await admitted(merged(31, '2026-11-11T20:01:00.000Z'));
+        await admitted(merged(33, '2026-11-11T20:01:00.000Z'));
+
+        expect(states()).toEqual({
+            review: 'Canceled', older: 'Canceled', otherPull: 'Submitted', otherRepo: 'Submitted', toSeat: 'Submitted', ownMerge: 'Submitted', fromPeer: 'Submitted'
+        });
+
+        const {messages} = await as(operator, () => MailboxService.listMessages({box: 'inbox', limit: 50, status: 'all', taskStates: ['Submitted', 'Working', 'InputRequired']}));
+
+        expect(messages.filter(({subject}) => subject.includes('[open-work:review] acme/app#31')).map(({from}) => from)).toEqual([seat])
+    });
+
     test('only the operator\'s own session is admitted: an agent, an external human and a non-operator human are refused', async () => {
         for (const caller of ['@intake-agent', '@intake-outsider', '@intake-not-operator']) {
             await expect(as(caller, () => admitOpenWorkWake(observation())), caller).rejects.toThrow(/human operator only/)
