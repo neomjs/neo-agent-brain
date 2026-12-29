@@ -1,3 +1,5 @@
+import 'neo.mjs/src/Neo.mjs';
+import 'neo.mjs/src/core/_export.mjs';
 import {test, expect}          from '@playwright/test';
 import {mkdtemp, readFile, rm} from 'fs/promises';
 import os                      from 'os';
@@ -52,25 +54,47 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
     const embeddingFunction = {name: 'dummy'},
           embedFn           = async docs => docs.map(() => [0.1, 0.2]);
 
-    function makeSeams({coverage, extractResults = {}, repairResults = {}, client}) {
-        const calls = {audit: [], extract: [], repair: [], clearState: [], writeState: []};
+    function makeSeams({coverage, extractResults = {}, repairResults = {}, live = {}}) {
+        const calls = {audit: [], extract: [], repair: [], clearState: [], writeState: [], reads: []},
+              rows  = coverage.collections.map(row => ({collectionId: row.name, ...row}));
 
-        return {
-            calls,
-            client            : client || {getCollection: async ({name}) => ({_name: name})},
-            auditFn           : async args => { calls.audit.push(args);   return coverage; },
-            extractFn         : async args => { calls.extract.push(args); return extractResults[args.collection._name]; },
+        const client = {
+            async getCollection({name}) {
+                const {id, ids} = live[name] ?? {id: name, ids: rows.find(row => row.name === name)?.allIds};
+
+                return {
+                    id, name,
+                    async get({include, offset, limit}) {
+                        calls.reads.push({name, include, offset});
+                        if (ids instanceof Error) throw ids;
+                        return {ids: ids.slice(offset, offset + limit)}
+                    }
+                }
+            }
+        };
+
+        const seams = {
+            auditFn  : async args => { calls.audit.push(args); return {collections: rows} },
+            extractFn: async args => {
+                calls.extract.push(args);
+                return extractResults[args.collection.name] ?? {unrecoverable: [], counts: {total: args.allIds.length}}
+            },
             repairCollectionFn: async args => {
                 calls.repair.push(args);
                 return repairResults[args.collectionName] || {
                     collectionName: args.collectionName,
                     promotion     : {promoted: args.collectionName},
-                    counts        : extractResults[args.collection._name]?.counts || {}
+                    counts        : extractResults[args.collection.name]?.counts || {}
                 };
             },
             clearStateFn: async args => { calls.clearState.push(args); },
             writeStateFn: async args => { calls.writeState.push(args); }
         };
+
+        return {calls, run: (collections, overrides) => repairMemoryCoreCollectionsViaFullEnumeration({
+            client, collections, snapshotPath: '/snap', persistDir: '/persist', embedFn, embeddingFunction,
+            statePath: '/state', log: () => {}, ...seams, ...overrides
+        })};
     }
 
     test('full-enumeration audit feeds resumable repair per collection (happy path)', async () => {
@@ -82,17 +106,17 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
                   'mc-memory': {collectionName: 'mc-memory', promotion: {promoted: 'mc-memory'}, counts: {total: 3, intact: 2, reEmbedded: 1, unrecoverable: 0}},
                   'mc-graph' : {collectionName: 'mc-graph',  promotion: {promoted: 'mc-graph'},  counts: {total: 1, intact: 1, reEmbedded: 0, unrecoverable: 0}}
               },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, repairResults});
+              live = {'mc-memory': {id: 'mc-memory', ids: ['c', 'a', 'b']}},
+              {calls, run} = makeSeams({coverage, repairResults, live});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory', 'mc-graph'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: () => {}
-        });
+        const {results} = await run(['mc-memory', 'mc-graph']);
 
         // exactly one enumeration call, uncapped (includeFullIds), over the requested collections
         expect(calls.audit).toHaveLength(1);
         expect(calls.audit[0].includeFullIds).toBe(true);
         expect(calls.audit[0].collectionNames).toEqual(['mc-memory', 'mc-graph']);
+
+        expect(calls.reads).toEqual(['mc-memory', 'mc-graph'].map(name => ({name, include: [], offset: 0})));
 
         // mutating repair receives the FULL {allIds, missingVectorIds} from the coverage, per collection
         expect(calls.repair.map(c => c.allIds)).toEqual([['a', 'b', 'c'], ['x']]);
@@ -113,16 +137,10 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
                   {name: 'mc-graph', collectionId: 'stale-id', allIds: ['stale'], missingVectorIds: ['stale']},
                   {name: 'mc-graph', collectionId: 'live-id',  allIds: ['live'],  missingVectorIds: []}
               ]},
-              repairResults = {
-                  'mc-graph': {collectionName: 'mc-graph', promotion: {promoted: 'mc-graph'}, counts: {total: 1, intact: 1, reEmbedded: 0, unrecoverable: 0}}
-              },
-              client = {getCollection: async ({name}) => ({_name: name, id: 'live-id'})},
-              {calls, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, repairResults, client});
+              live = {'mc-graph': {id: 'live-id', ids: ['live']}},
+              {calls, run} = makeSeams({coverage, live});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-graph'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: () => {}
-        });
+        const {results} = await run(['mc-graph']);
 
         expect(calls.repair).toHaveLength(1);
         expect(calls.repair[0].allIds).toEqual(['live']);
@@ -135,16 +153,41 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
                   {name: 'mc-graph', collectionId: 'stale-id', allIds: ['stale'], missingVectorIds: ['stale']},
                   {name: 'mc-graph', collectionId: 'other-id', allIds: ['other'], missingVectorIds: []}
               ]},
-              client = {getCollection: async ({name}) => ({_name: name, id: 'live-id'})},
-              {calls, auditFn, extractFn, repairCollectionFn} = makeSeams({coverage, client});
+              live = {'mc-graph': {id: 'live-id', ids: ['live']}},
+              {calls, run} = makeSeams({coverage, live});
 
-        await expect(repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-graph'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', auditFn, extractFn, repairCollectionFn, log: () => {}
-        })).rejects.toThrow(/none match live collection id 'live-id'/);
+        await expect(run(['mc-graph'])).rejects.toThrow(/none match live collection id 'live-id'/);
 
         expect(calls.extract).toHaveLength(0);
         expect(calls.repair).toHaveLength(0);
+    });
+
+    test('a stale later collection stops the whole repair before extraction or shadow work', async () => {
+        const row         = {name: 'mc-graph', collectionId: 'live-id', allIds: ['a', 'b'], missingVectorIds: ['b']},
+              resumeState = {phase: 'memory-core-repair-shadow-loading', collectionName: 'mc-graph', shadowName: 'resume'};
+
+        for (const [id, ids, matches, reason] of [
+            ['other',   ['a', 'b'],      [row],      /none match live collection id/],
+            [null,      ['a', 'b'],      [row],      /live collection id is unavailable/],
+            [' ',       ['a', 'b'],      [row],      /live collection id is unavailable/],
+            ['live-id', ['a', 'b'],      [row, row], /multiple coverage rows/],
+            ['live-id', ['a', 'b', 'c'], [row],      /metadata ids/],
+            ['live-id', ['a'],           [row],      /metadata ids/],
+            ['live-id', ['a', 'c'],      [row],      /metadata ids/],
+            ['live-id', ['a', 'a'],      [row],      /metadata ids/],
+            ['live-id', new Error('page failed'), [row], /page failed/],
+            ['live-id', ['a', 'b'], [{...row, collectionId: null}], /none match live collection id/],
+            ['live-id', ['a', 'b'], [{...row, allIds: 'ab'}], /metadata ids/],
+            ['live-id', ['a', 'b'], [{...row, allIds: ['a', 'a']}], /metadata ids/]
+        ]) {
+            for (const mode of [{dryRun: true}, {}, {resumeState}]) {
+                const coverage     = {collections: [{name: 'mc-memory', allIds: ['ok'], missingVectorIds: []}, ...matches]},
+                      {calls, run} = makeSeams({coverage, live: {'mc-graph': {id, ids}}});
+
+                await expect(run(['mc-memory', 'mc-graph'], mode)).rejects.toThrow(reason);
+                expect(calls).toMatchObject({extract: [], repair: [], writeState: [], clearState: []});
+            }
+        }
     });
 
     test('fail-loud: unrecoverable rows abort that collection promotion (no silent drop)', async () => {
@@ -154,13 +197,9 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
               repairResults = {
                   'mc-memory': {collectionName: 'mc-memory', aborted: true, shadowName: 'mc-memory-shadow-resume', loadedCount: 1, sourceCount: 2, unrecoverable, counts: {total: 2, intact: 1, reEmbedded: 0, unrecoverable: 1}}
               },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, repairResults});
+              {calls, run} = makeSeams({coverage, repairResults});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', stateBase: {targetName: 'memory-core'},
-            auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: message => logs.push(message)
-        });
+        const {results} = await run(['mc-memory'], {stateBase: {targetName: 'memory-core'}, log: message => logs.push(message)});
 
         expect(calls.repair).toHaveLength(1);
         expect(results[0].aborted).toBe(true);
@@ -204,13 +243,9 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
                       counts        : {total: 1, intact: 1, reEmbedded: 0, unrecoverable: 0}
                   }
               },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, repairResults});
+              {calls, run} = makeSeams({coverage, repairResults});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory', 'mc-graph'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', stateBase: {targetName: 'memory-core'},
-            auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: () => {}
-        });
+        const {results} = await run(['mc-memory', 'mc-graph'], {stateBase: {targetName: 'memory-core'}});
 
         expect(calls.repair.map(call => call.collectionName)).toEqual(['mc-memory', 'mc-graph']);
         expect(results[0].partialPromoted).toBe(true);
@@ -239,25 +274,11 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
                   collectionName: 'mc-sessions',
                   shadowName    : 'mc-sessions-shadow-resume'
               },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, repairResults});
+              {calls, run} = makeSeams({coverage, repairResults});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client,
-            collections : ['mc-memory', 'mc-sessions'],
-            snapshotPath: '/snap',
-            persistDir  : '/persist',
-            embedFn,
-            embeddingFunction,
-            statePath   : '/state',
-            auditFn,
-            extractFn,
-            repairCollectionFn,
-            clearStateFn,
-            writeStateFn,
-            resumeState,
-            log         : () => {}
-        });
+        const {results} = await run(['mc-memory', 'mc-sessions'], {resumeState});
 
+        expect(calls.reads.map(read => read.name)).toEqual(['mc-sessions']);
         expect(calls.repair.map(call => call.collectionName)).toEqual(['mc-sessions']);
         expect(calls.repair[0].resumeState).toBe(resumeState);
         expect(results).toHaveLength(1);
@@ -269,23 +290,10 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
         const coverage = {collections: [
                   {name: 'mc-memory', allIds: ['a'], missingVectorIds: ['a']}
               ]},
-              {client, auditFn, extractFn, repairCollectionFn} = makeSeams({coverage});
+              {run} = makeSeams({coverage});
 
-        await expect(repairMemoryCoreCollectionsViaFullEnumeration({
-            client,
-            collections : ['mc-memory'],
-            snapshotPath: '/snap',
-            persistDir  : '/persist',
-            embedFn,
-            embeddingFunction,
-            statePath   : '/state',
-            auditFn,
-            extractFn,
-            repairCollectionFn,
-            resumeState : {
-                phase: 'memory-core-repair-shadow-loading'
-            },
-            log: () => {}
+        await expect(run(['mc-memory'], {
+            resumeState: {phase: 'memory-core-repair-shadow-loading'}
         })).rejects.toThrow(/missing collectionName or shadowName/);
     });
 
@@ -294,13 +302,9 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
               extractResults = {
                   'mc-memory': {data: {ids: ['a', 'b'], embeddings: [[1], [2]], documents: ['', 'doc'], metadatas: [{}, {}]}, unrecoverable: [], counts: {total: 2, intact: 1, reEmbedded: 1, unrecoverable: 0}}
               },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, extractResults});
+              {calls, run} = makeSeams({coverage, extractResults});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', dryRun: true,
-            auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: () => {}
-        });
+        const {results} = await run(['mc-memory'], {dryRun: true});
 
         expect(calls.audit[0].includeFullIds).toBe(true);
         expect(calls.extract).toHaveLength(1);
@@ -321,13 +325,9 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
               extractResults = {
                   'mc-memory': {data: {ids: ['a'], embeddings: [[1]], documents: [''], metadatas: [{}]}, unrecoverable, counts: {total: 2, intact: 1, reEmbedded: 0, unrecoverable: 1}}
               },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, extractResults});
+              {calls, run} = makeSeams({coverage, extractResults});
 
-        const {results} = await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', dryRun: true,
-            auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: message => logs.push(message)
-        });
+        const {results} = await run(['mc-memory'], {dryRun: true, log: message => logs.push(message)});
 
         expect(calls.repair).toHaveLength(0);
         expect(calls.clearState).toHaveLength(0);
@@ -346,25 +346,16 @@ test.describe('repairMemoryCoreCollectionsViaFullEnumeration (#14020)', () => {
     });
 
     test('throws when the enumeration returns no coverage row for a requested collection', async () => {
-        const {client, auditFn, extractFn, repairCollectionFn} = makeSeams({coverage: {collections: []}, extractResults: {}});
+        const {run} = makeSeams({coverage: {collections: []}});
 
-        await expect(repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, statePath: '/state', auditFn, extractFn, repairCollectionFn, log: () => {}
-        })).rejects.toThrow(/no coverage row for 'mc-memory'/);
+        await expect(run(['mc-memory'])).rejects.toThrow(/no coverage row for 'mc-memory'/);
     });
 
     test('omitting statePath skips all state-marker ops (no marker lifecycle without a path)', async () => {
-        const coverage       = {collections: [{name: 'mc-memory', allIds: ['a'], missingVectorIds: []}]},
-              extractResults = {
-                  'mc-memory': {data: {ids: ['a'], embeddings: [[1]], documents: [''], metadatas: [{}]}, unrecoverable: [], counts: {total: 1, intact: 1, reEmbedded: 0, unrecoverable: 0}}
-              },
-              {calls, client, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn} = makeSeams({coverage, extractResults});
+        const coverage     = {collections: [{name: 'mc-memory', allIds: ['a'], missingVectorIds: []}]},
+              {calls, run} = makeSeams({coverage});
 
-        await repairMemoryCoreCollectionsViaFullEnumeration({
-            client, collections: ['mc-memory'], snapshotPath: '/snap', persistDir: '/persist',
-            embedFn, embeddingFunction, auditFn, extractFn, repairCollectionFn, clearStateFn, writeStateFn, log: () => {}
-        });
+        await run(['mc-memory'], {statePath: undefined});
 
         expect(calls.clearState).toHaveLength(0);
         expect(calls.writeState).toHaveLength(0);
