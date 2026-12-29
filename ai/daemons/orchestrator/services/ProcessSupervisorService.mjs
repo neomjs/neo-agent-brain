@@ -1015,12 +1015,11 @@ export class ProcessSupervisorService extends Base {
     }
 
     /**
-     * True when a task that declares bounded completion fields exited 0 with an outcome that never
+     * @summary True when a task declaring bounded completion fields exited 0 with an outcome that never
      * parsed — parse error, capture overflow, or missing stdout. The declared payload is the only
      * evidence of what such a child did, and it is absent, so the exit must not be persisted as a
      * success. Tasks that declare no completion fields keep the historical exit-0-means-success
-     * behavior, and a parsed outcome (even one carrying no declared field) is readable and stays
-     * on the ordinary completion path.
+     * behavior. Parsed values go through the separate completeness and vocabulary check.
      * @param {Object} task Task definition.
      * @param {{details: Object, outcome: Object|null}} stdoutOutcome Parsed capture result.
      * @returns {Boolean}
@@ -1034,24 +1033,19 @@ export class ProcessSupervisorService extends Base {
     }
 
     /**
-     * True when a task that declares bounded completion fields exited 0 with a PARSED outcome
-     * that carries at least one declared field but does NOT carry the complete, vocabulary-valid
-     * set — a PARTIAL pair (a lone field) or an INVALID record (a present value outside its
-     * declared vocabulary). The declared payload is the only attempt-level evidence of what such
-     * a child did, and an incomplete or invalid record proves nothing, so the exit must not be
-     * persisted as a success: no lastSuccessAt is stamped and an open failure streak keeps its
-     * anchor. An outcome carrying NONE of the declared fields is the ordinary success path (the
-     * full result payload) and stays on the ordinary completion path.
+     * @summary Rejects partial records and values outside the declared vocabulary. A normal backup
+     * can omit its policy fields. A task opting into `requireCompletionDetails` must prove completion
+     * even after a successful exit. Structured deferrals are handled before this check.
      * @param {Object} task Task definition.
      * @param {Object|null} outcome Parsed child stdout JSON.
      * @returns {Boolean}
      */
     hasInvalidOrPartialCompletionDetails(task, outcome) {
-        const fields = task.completionDetailFields;
+        const fields   = task.completionDetailFields,
+              required = task.requireCompletionDetails === true;
 
-        if (!Array.isArray(fields) || fields.length === 0 || !outcome || typeof outcome !== 'object') {
-            return false;
-        }
+        if (!Array.isArray(fields) || !fields.length) return false;
+        if (!outcome || typeof outcome !== 'object') return required;
 
         const allowed = task.completionDetailValues ?? {};
         let   present = 0;
@@ -1071,8 +1065,7 @@ export class ProcessSupervisorService extends Base {
             }
         }
 
-        // At least one declared field present, but not the complete set → a partial record.
-        return present > 0 && present < fields.length;
+        return present < fields.length && (required || present > 0);
     }
 
     /**
