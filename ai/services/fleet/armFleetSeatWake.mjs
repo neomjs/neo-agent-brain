@@ -1,3 +1,4 @@
+import {isSelfOwningHarness}        from '../../../src/fleet/contract/harnessTypes.mjs';
 import {armSeatWakeRoute}           from '../../daemons/wake/armSeatWakeRoute.mjs';
 import {SESSION_ROTATE_TRIGGER}     from '../../daemons/wake/sessionRotation.mjs';
 import {createPlaneMailboxClient}   from './planeMailboxClient.mjs';
@@ -77,15 +78,50 @@ export const FLEET_ROUTE_CLASSES = Object.freeze({
     rotation: Object.freeze({dispatchTable: GUI_ROTATION_DISPATCH, trigger: SESSION_ROTATE_TRIGGER})
 });
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
+
 /**
- * @summary Arms one launched GUI seat: proves its plane credential, subscribes its route, and
- * publishes the route to the host receiver.
+ * @summary Normalizes the loopback Fleet host URL for an `acp-session` wake route, ensuring it
+ * targets `POST /wake/acp` on loopback `http:` and rejecting non-loopback or invalid URLs.
+ * @param {*} rawHostUrl Loopback Fleet server base URL or `/wake/acp` endpoint URL.
+ * @returns {String|null}
+ * @private
+ */
+function normalizeAcpWakeHostUrl(rawHostUrl) {
+    if (typeof rawHostUrl !== 'string' || !rawHostUrl.trim()) return null;
+
+    let parsed;
+
+    try {
+        parsed = new URL(rawHostUrl.trim())
+    } catch {
+        return null
+    }
+
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+
+    if (parsed.protocol !== 'http:' || !LOOPBACK_HOSTS.has(host) || parsed.username || parsed.password || parsed.search || parsed.hash) {
+        return null
+    }
+
+    if (!parsed.pathname || parsed.pathname === '/') {
+        parsed.pathname = '/wake/acp'
+    }
+
+    return parsed.href
+}
+
+/**
+ * @summary Arms one launched GUI or self-owning ACP seat: proves its plane credential, subscribes
+ * its route, and publishes the route to the host receiver.
  * @param {Object} options
  * @param {Object} options.agent Registry definition (`id`, `harnessType`, `githubUsername`, `mcpTarget`).
  * @param {String} options.instanceHome The started seat's harness home (from its lifecycle status).
  * @param {String} options.planeBase The plane this Fleet is attached to (`fleet.planeBase`).
  * @param {String} options.receiverBase The receiver's plane-facing base (`fleet.wakeReceiverBase`).
  * @param {String} options.manifestPath The receiver's route manifest (`fleet.wakeReceiverManifestPath`).
+ * @param {String|null} [options.acpWakeHostUrl=null] Loopback Fleet server base URL (or `/wake/acp`
+ *     endpoint) for `ownsProcess` seats using the `acp-session` adapter.
  * @param {Object} options.tenantService Resolves the seat's plane resources and credential.
  * @param {AbortSignal} [options.startSignal] Pending Start fence. The caller holds the seat home
  *     through this operation, so cancellation cleanup cannot withdraw a newer Start's subscription.
@@ -93,10 +129,8 @@ export const FLEET_ROUTE_CLASSES = Object.freeze({
  * @param {Function} [options.createClient=createPlaneMailboxClient] Plane MCP client seam.
  * @param {Function} [options.armRoute=armSeatWakeRoute] Publish seam.
  * @param {Object} [options.logger=console]
- * @returns {Promise<Object|null>} `{state: 'ready'|'unarmed', reason, adapter, addressType,
- *     instanceAddress, subscriptionId}`, or `null` when no GUI wake applies to the family.
- *     A canceled attempt whose withdrawal cannot be confirmed also returns `cleanupUnresolved: true`
- *     and the candidate `subscriptionId` when known; it never reports that route ready or removed.
+ * @returns {Promise<Object|null>} `{state: 'ready'|'unarmed', reason, adapter, ... , subscriptionId}`,
+ *     or `null` when no Fleet-armed wake applies to the family.
  */
 export async function armFleetSeatWake({
     agent,
@@ -104,6 +138,8 @@ export async function armFleetSeatWake({
     planeBase,
     receiverBase,
     manifestPath,
+    acpWakeHostUrl = null,
+    hostUrl        = null,
     primarySession = null,
     tenantService,
     startSignal,
@@ -116,24 +152,41 @@ export async function armFleetSeatWake({
 
     if (!routeSpec) throw new Error(`armFleetSeatWake: unknown route class '${routeClass}'`);
 
+    const isSelfOwning    = routeClass === 'wake' && isSelfOwningHarness(agent?.harnessType);
     const supportsPrimary = routeClass === 'wake'
         ? PRIMARY_SESSION_WAKE_FAMILIES.includes(agent?.harnessType)
         : routeClass === 'rotation' && PRIMARY_SESSION_ROTATION_FAMILIES.includes(agent?.harnessType);
-    const dispatch = supportsPrimary && (routeClass === 'wake' || primarySession)
-        ? {adapter: 'primary-session'}
-        : routeSpec.dispatchTable[agent?.harnessType];
+    const resolvedAcpHostUrl = isSelfOwning ? normalizeAcpWakeHostUrl(acpWakeHostUrl ?? hostUrl) : null;
+    const dispatch           = isSelfOwning
+        ? {adapter: 'acp-session', seatId: agent.id, ...(resolvedAcpHostUrl ? {hostUrl: resolvedAcpHostUrl} : {})}
+        : supportsPrimary && (routeClass === 'wake' || primarySession)
+            ? {adapter: 'primary-session'}
+            : routeSpec.dispatchTable[agent?.harnessType];
 
     if (!dispatch) return null;
 
-    const address = deriveHarnessWakeAddress({harnessType: agent.harnessType, instanceHome});
+    if (isSelfOwning && !resolvedAcpHostUrl) {
+        return {
+            state         : 'unarmed',
+            reason        : 'no loopback Fleet host URL is declared for acp-session wake delivery',
+            adapter       : 'acp-session',
+            seatId        : agent.id,
+            hostUrl       : null,
+            subscriptionId: null
+        }
+    }
 
-    if (!address) {
+    const address = isSelfOwning ? null : deriveHarnessWakeAddress({harnessType: agent.harnessType, instanceHome});
+
+    if (!isSelfOwning && !address) {
         return {state: 'unarmed', reason: 'the seat has no launched profile to address', adapter: dispatch.adapter, subscriptionId: null}
     }
 
     // Every reason lands on a public status, and the plane, the publisher and thrown errors author most
     // of them: each one passes the Fleet's diagnostic reduction.
-    const route   = {adapter: dispatch.adapter, ...address, subscriptionId: null},
+    const route = isSelfOwning
+              ? {adapter: dispatch.adapter, seatId: agent.id, hostUrl: resolvedAcpHostUrl, subscriptionId: null}
+              : {adapter: dispatch.adapter, ...address, subscriptionId: null},
           unarmed = reason => ({state: 'unarmed', reason: redactReadFailure(reason), ...route}),
           login   = typeof agent.githubUsername === 'string' ? agent.githubUsername.trim().replace(/^@/, '') : '',
           target  = agent.mcpTarget;
@@ -207,9 +260,11 @@ export async function armFleetSeatWake({
 
     const client  = createClient({baseUrl: plan.resources['memory-core'].url, credential});
     const publish = () => armRoute({
-        listSubscriptions    : async () => (await client.callTool('manage_wake_subscription', {action: 'list'}))?.subscriptions,
+        listSubscriptions: async () => (await client.callTool('manage_wake_subscription', {action: 'list'}))?.subscriptions,
         manifestPath,
-        tuple                : {identity, instanceAddress: address.instanceAddress, instanceType: address.addressType},
+        tuple            : isSelfOwning
+            ? {identity}
+            : {identity, instanceAddress: address.instanceAddress, instanceType: address.addressType},
         adapterConfigById    : primarySession && subscriptionId ? {[subscriptionId]: {primarySession}} : undefined,
         desiredSubscriptionId: subscriptionId,
         desiredAdapter       : dispatch.adapter,
@@ -240,7 +295,9 @@ export async function armFleetSeatWake({
             trigger              : routeSpec.trigger,
             filters              : {},
             harnessTarget        : 'a2a-webhook',
-            harnessTargetMetadata: primarySession ? {...dispatch, url} : {...dispatch, url, ...address}
+            harnessTargetMetadata: isSelfOwning
+                ? {adapter: 'acp-session', seatId: agent.id, hostUrl: resolvedAcpHostUrl, url}
+                : primarySession ? {...dispatch, url} : {...dispatch, url, ...address}
         }) ?? {});
 
         if (!subscriptionId) return unarmed('the plane accepted the subscription without naming it');

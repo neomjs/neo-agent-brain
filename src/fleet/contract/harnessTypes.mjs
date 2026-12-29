@@ -16,18 +16,21 @@
  * accepts effort through `CLAUDE_CODE_EFFORT_LEVEL`, while its model remains app-owned, and both Claude types
  * read a declared compact window from the checkout's `.claude/settings.local.json` (`'claude-settings'`). Consumers
  * offering individual fields use {@link resolveHarnessSeatSetting}; paired readers stay conservative.
- * @type {ReadonlyArray<{type: String, label: String, tenantMcpTarget: Boolean, modelFamily: String|null, product: String, runsAs: String|null, seatSettings: String|null, seatSettingOverrides?: Object}>}
+ * `ownsProcess: true` marks a protocol-driven harness whose seat owns its own process, session, and MCP handover
+ * rather than relying on product-specific config files and external process templates.
+ * @type {ReadonlyArray<{type: String, label: String, tenantMcpTarget: Boolean, modelFamily: String|null, product: String, runsAs: String|null, seatSettings: String|null, seatSettingOverrides?: Object, ownsProcess?: Boolean}>}
  */
 export const HARNESS_TYPES = Object.freeze([
-    Object.freeze({type: 'codex',          label: 'Codex',         tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'cli', seatSettings: 'codex-config'}),
-    Object.freeze({type: 'codex-desktop',  label: 'Codex Desktop', tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'app', seatSettings: 'codex-config'}),
-    Object.freeze({type: 'claude-code',    label: 'Claude Code',   tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'cli', seatSettings: 'args', seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings'})}),
-    Object.freeze({type: 'claude-desktop', label: 'Claude',        tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings', reasoningEffort: 'claude-env'})}),
+    Object.freeze({type: 'codex',            label: 'Codex',            tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'cli', seatSettings: 'codex-config'}),
+    Object.freeze({type: 'codex-desktop',    label: 'Codex Desktop',    tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'app', seatSettings: 'codex-config'}),
+    Object.freeze({type: 'claude-code',      label: 'Claude Code',      tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'cli', seatSettings: 'args', seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings'})}),
+    Object.freeze({type: 'claude-desktop',   label: 'Claude',           tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings', reasoningEffort: 'claude-env'})}),
     Object.freeze({type: 'opencode',         label: 'OpenCode',         tenantMcpTarget: true,  modelFamily: null,     product: 'opencode',    runsAs: 'cli', seatSettings: null}),
     Object.freeze({type: 'opencode-desktop', label: 'OpenCode Desktop', tenantMcpTarget: true,  modelFamily: null,     product: 'opencode',    runsAs: 'app', seatSettings: null}),
-    Object.freeze({type: 'kimi-code',      label: 'Kimi Code',     tenantMcpTarget: true,  modelFamily: 'kimi',   product: 'kimi-code',   runsAs: 'cli', seatSettings: null}),
-    Object.freeze({type: 'antigravity',    label: 'Antigravity',   tenantMcpTarget: true,  modelFamily: 'gemini', product: 'antigravity', runsAs: 'app', seatSettings: null}),
-    Object.freeze({type: 'native-neo',     label: 'Native',        tenantMcpTarget: false, modelFamily: null,     product: 'native-neo',  runsAs: null,  seatSettings: null})
+    Object.freeze({type: 'kimi-code',        label: 'Kimi Code',        tenantMcpTarget: true,  modelFamily: 'kimi',   product: 'kimi-code',   runsAs: 'cli', seatSettings: null}),
+    Object.freeze({type: 'antigravity',      label: 'Antigravity',      tenantMcpTarget: true,  modelFamily: 'gemini', product: 'antigravity', runsAs: 'app', seatSettings: null}),
+    Object.freeze({type: 'acp',              label: 'ACP Agent',        tenantMcpTarget: true,  modelFamily: null,     product: 'acp',         runsAs: 'cli', seatSettings: null, ownsProcess: true}),
+    Object.freeze({type: 'native-neo',       label: 'Native',           tenantMcpTarget: false, modelFamily: null,     product: 'native-neo',  runsAs: null,  seatSettings: null})
 ]);
 
 /**
@@ -41,6 +44,7 @@ const PRODUCT_LABELS = Object.freeze({
     opencode    : 'OpenCode',
     'kimi-code' : 'Kimi Code',
     antigravity : 'Antigravity',
+    acp         : 'ACP Agent',
     'native-neo': 'Native'
 });
 
@@ -92,6 +96,17 @@ export function resolveHarnessType(type) {
     const entry = HARNESS_TYPES.find(item => item.type === type);
 
     return entry ? copyHarnessType(entry) : null
+}
+
+/**
+ * @summary Whether a registered harness type owns its own process, session, and MCP handover
+ * (rather than launching via product-specific external process templates and config files).
+ * Unknown types fail closed to `false`.
+ * @param {String} type
+ * @returns {Boolean}
+ */
+export function isSelfOwningHarness(type) {
+    return HARNESS_TYPES.some(entry => entry.type === type && entry.ownsProcess === true)
 }
 
 /**

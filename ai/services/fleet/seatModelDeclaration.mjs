@@ -1,4 +1,4 @@
-import {resolveHarnessSeatSetting} from '../../../src/fleet/contract/harnessTypes.mjs';
+import {isSelfOwningHarness, resolveHarnessSeatSetting} from '../../../src/fleet/contract/harnessTypes.mjs';
 
 /**
  * A model id as harnesses name one: an alias (`opus`), a full id (`claude-opus-5-5`) or a provider path
@@ -69,4 +69,56 @@ export function normalizeSeatModelDeclaration(harnessType, fields) {
     }
 
     return declaration
+}
+
+/**
+ * @summary Validates `acpAgent` and optional `acpVersion` fields for a self-owning harness definition.
+ * Unknown or missing `acpAgent` refuses with the sorted list of known agent IDs from the ACP registry.
+ * @param {Object}      options
+ * @param {String}      options.method
+ * @param {String}      options.harnessType
+ * @param {*}           [options.acpAgent]
+ * @param {*}           [options.acpVersion]
+ * @param {Object}      options.acpRegistry
+ * @param {Object|null} [options.existing=null]
+ * @returns {{acpAgent?: String, acpVersion?: String|null}}
+ */
+export function validateAcpSeatDeclaration({method, harnessType, acpAgent, acpVersion, acpRegistry, existing = null}) {
+    if (!isSelfOwningHarness(harnessType)) {
+        if (acpAgent != null || acpVersion != null) {
+            throw new TypeError(`FleetRegistryService.${method}: 'acpAgent' and 'acpVersion' are only valid for self-owning harness types.`)
+        }
+        return {}
+    }
+
+    const
+        candidate = acpAgent !== undefined ? acpAgent : existing?.acpAgent,
+        trimmed   = typeof candidate === 'string' ? candidate.trim() : '',
+        knownIds  = (acpRegistry.listAgents?.()?.agents ?? [])
+            .map(entry => entry?.id)
+            .filter(entryId => typeof entryId === 'string' && entryId.length > 0)
+            .sort();
+
+    if (!trimmed || !knownIds.includes(trimmed)) {
+        const listed = knownIds.length ? knownIds.join(', ') : '(none)';
+        throw new Error(`FleetRegistryService.${method}: unknown acpAgent '${trimmed}'. Known agents: ${listed}.`)
+    }
+
+    const result = {acpAgent: trimmed};
+
+    if (acpVersion !== undefined) {
+        if (acpVersion === null) {
+            result.acpVersion = null
+        } else {
+            const version = typeof acpVersion === 'string' ? acpVersion.trim() : '';
+
+            if (!version || version === '.' || version === '..' || /[/\\\0\u0000-\u001f\u007f]/.test(version)) {
+                throw new TypeError(`FleetRegistryService.${method}: 'acpVersion' must be a non-empty version string without path separators.`)
+            }
+
+            result.acpVersion = version
+        }
+    }
+
+    return result
 }

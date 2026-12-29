@@ -85,7 +85,7 @@ test.describe('installed Fleet client contract', () => {
     });
 
     test('public harness capabilities preserve tenant support without exposing target policy', () => {
-        const supported = ['antigravity', 'codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'opencode', 'opencode-desktop', 'kimi-code'];
+        const supported = ['antigravity', 'codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'opencode', 'opencode-desktop', 'kimi-code', 'acp'];
         for (const entry of contract.listHarnessTypes()) {
             expect(entry.tenantMcpTarget).toBe(supported.includes(entry.type));
             expect(contract.supportsTenantMcpTarget(entry.type)).toBe(entry.tenantMcpTarget);
@@ -116,7 +116,7 @@ test.describe('installed Fleet client contract', () => {
         expect(contract.listHarnessTypes().map(({type, modelFamily}) => [type, modelFamily])).toEqual([
             ['codex', 'gpt'], ['codex-desktop', 'gpt'],
             ['claude-code', 'claude'], ['claude-desktop', 'claude'],
-            ['opencode', null], ['opencode-desktop', null], ['kimi-code', 'kimi'], ['antigravity', 'gemini'], ['native-neo', null]
+            ['opencode', null], ['opencode-desktop', null], ['kimi-code', 'kimi'], ['antigravity', 'gemini'], ['acp', null], ['native-neo', null]
         ]);
         expect(contract.resolveHarnessFamily('codex-desktop')).toBe('gpt');
         const copy = contract.resolveHarnessType('codex-desktop');
@@ -132,7 +132,7 @@ test.describe('installed Fleet client contract', () => {
             ['codex', 'codex', 'cli'], ['codex-desktop', 'codex', 'app'],
             ['claude-code', 'claude', 'cli'], ['claude-desktop', 'claude', 'app'],
             ['opencode', 'opencode', 'cli'], ['opencode-desktop', 'opencode', 'app'], ['kimi-code', 'kimi-code', 'cli'],
-            ['antigravity', 'antigravity', 'app'], ['native-neo', 'native-neo', null]
+            ['antigravity', 'antigravity', 'app'], ['acp', 'acp', 'cli'], ['native-neo', 'native-neo', null]
         ]);
     });
 
@@ -145,6 +145,7 @@ test.describe('installed Fleet client contract', () => {
             ['opencode', 'OpenCode', ['opencode', 'opencode-desktop']],
             ['kimi-code', 'Kimi Code', ['kimi-code']],
             ['antigravity', 'Antigravity', ['antigravity']],
+            ['acp', 'ACP Agent', ['acp']],
             ['native-neo', 'Native', ['native-neo']]
         ]);
 

@@ -5,6 +5,7 @@ import path                           from 'node:path';
 import {parse as parseToml}           from 'smol-toml';
 import {prepareManagedAgentWorkspace} from '../../../../../../ai/services/fleet/prepareManagedAgentWorkspace.mjs';
 import {LAUNCHABLE_HARNESS_TYPES}     from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
+import {isSelfOwningHarness}          from '../../../../../../src/fleet/contract/harnessTypes.mjs';
 
 /**
  * @summary A seat folder copied to another agents root, on real temp folders: every Fleet-owned file
@@ -20,8 +21,8 @@ const MCP_ENTRYPOINTS = [
     'ai/mcp/server/gitlab-workflow/mcp-server.mjs'
 ];
 
-// Antigravity prepares no workspace (its own test below), so it has nothing to relocate.
-const PREPARED_HARNESS_TYPES = LAUNCHABLE_HARNESS_TYPES.filter(harnessType => harnessType !== 'antigravity');
+// Antigravity prepares no workspace (its own test below), and self-owning harnesses render no harness config files.
+const PREPARED_HARNESS_TYPES = LAUNCHABLE_HARNESS_TYPES.filter(harnessType => harnessType !== 'antigravity' && !isSelfOwningHarness(harnessType));
 
 const tenantTarget = (endpoint = 'https://tenant.example.com/agentos') => ({
     kind            : 'tenant',

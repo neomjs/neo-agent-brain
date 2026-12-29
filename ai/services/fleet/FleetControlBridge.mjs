@@ -61,7 +61,7 @@ const START_REFUSAL_CALLERS = Object.freeze([
  * @type {String[]}
  */
 const PLANE_DECLARATION_FIELDS = Object.freeze([
-    'id', 'githubUsername', 'harnessType', 'forge', 'forgeHost', 'gitName', 'gitEmail',
+    'id', 'githubUsername', 'harnessType', 'acpAgent', 'acpVersion', 'forge', 'forgeHost', 'gitName', 'gitEmail',
     'memoryImport', 'metadata', 'modelProvider', 'mcpServers', 'mcpTarget'
 ]);
 

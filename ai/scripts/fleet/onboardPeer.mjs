@@ -514,11 +514,13 @@ export function planOnboarding({intent, facts = {}} = {}) {
             ? 'in-app sign-in inside the Fleet-launched window (operator-owned; if closed, restart through this command --commit or Fleet cockpit Start)'
             : getHarnessAuthMode(intent.harnessType) === 'env-key'
                 ? 'auth rides the spawned env (provider API key in the seat env) — no per-home login step; verify the key is provisioned before start'
-                : facts.authRequired === false
-                    ? 'per-home credentials already present — no login step required'
-                    : facts.authRequired === true
-                        ? 'per-home login required once (surfaced via status().authRequired after launch)'
-                        : 'auth state UNKNOWN until the long-lived owner returns live launch status');
+                : getHarnessAuthMode(intent.harnessType) === 'protocol'
+                    ? 'protocol-driven login — the started agent announces its own auth methods if sign-in is required'
+                    : facts.authRequired === false
+                        ? 'per-home credentials already present — no login step required'
+                        : facts.authRequired === true
+                            ? 'per-home login required once (surfaced via status().authRequired after launch)'
+                            : 'auth state UNKNOWN until the long-lived owner returns live launch status');
 
     return {phase: 'B', segments, gateMessage: null}
 }
@@ -623,6 +625,15 @@ export function deriveAuthHandoff({harnessType, status} = {}) {
             kind : 'done',
             lines: ['  [DONE] auth — env-key family: the provider API key rides the spawned env; no per-home login step exists (verify the seat env carries it before start)']
         };
+    }
+
+    if (getHarnessAuthMode(harnessType) === 'protocol') {
+        return status.authRequired === true
+            ? {
+                kind : 'login-required',
+                lines: ['  LOGIN REQUIRED — start the agent login flow in the Fleet cockpit (startSeatLogin) using one of its advertised auth methods.']
+            }
+            : {kind: 'done', lines: ['  [DONE] auth — protocol-managed seat requires no separate per-home login command']};
     }
 
     if (status.authRequired === true) {

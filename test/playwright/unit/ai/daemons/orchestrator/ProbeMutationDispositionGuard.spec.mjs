@@ -111,8 +111,8 @@ const
         },
         'services/fleet/FleetLifecycleService.mjs': {
             probeSurface     : false,
-            deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
-            role             : 'Seat start/stop lifecycle cancellation and OpenCode wake session bootstrap POST.'
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Seat start/stop lifecycle cancellation.'
         },
         'services/fleet/acp/Connection.mjs': {
             probeSurface     : false,
@@ -178,6 +178,11 @@ const
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'GitLab GraphQL open-work, lane, and activity query reader for Fleet Manager.'
+        },
+        'services/fleet/opencodeWakeBootstrap.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'OpenCode wake session bootstrap POST timeout.'
         },
         'services/fleet/opencodeWakeEnvelopePlugin.mjs': {
             probeSurface     : true,

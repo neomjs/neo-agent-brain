@@ -181,9 +181,16 @@ export async function armSeatWakeRoute({
         return {armed: false, reason: 'no manifest path was supplied'};
     }
 
-    const tuple = knownTuple
-        ? validateKnownTuple(knownTuple)
-        : await resolveInstanceTuple({env, fs, harness, homeDir});
+    const tuple = desiredAdapter === 'acp-session'
+        ? (() => {
+            const bare = toBareIdentity(knownTuple?.identity);
+            return bare
+                ? {identity: `@${bare}`, instanceAddress: undefined, instanceType: undefined}
+                : {skipped: true, reason: 'the supplied tuple names no identity'}
+        })()
+        : knownTuple
+            ? validateKnownTuple(knownTuple)
+            : await resolveInstanceTuple({env, fs, harness, homeDir});
 
     if (tuple.skipped) {
         return {armed: false, reason: tuple.reason};
@@ -269,7 +276,7 @@ export async function armSeatWakeRoute({
             return {armed: false, identity: tuple.identity, routeCount: ownRoutes.length,
                 reason: `the publish carried no route for ${desiredSubscriptionId}`, skipped: result?.skipped ?? []}
         }
-        if (desiredSubscriptionId && !['osascript', 'primary-session'].includes(desiredAdapter)) {
+        if (desiredSubscriptionId && !['osascript', 'primary-session', 'acp-session'].includes(desiredAdapter)) {
             return {armed: false, identity: tuple.identity, routeCount: ownRoutes.length,
                 reason: 'the desired subscription adapter is invalid', skipped: result?.skipped ?? []}
         }
@@ -284,6 +291,7 @@ export async function armSeatWakeRoute({
             const expected = route.subscriptionId === desiredSubscriptionId ? desiredAdapter : null;
             if (expected && route.adapter !== expected) return true;
             if (route.adapter === ARMED_ADAPTER) return false;
+            if (route.adapter === 'acp-session' && desiredSubscriptionId && desiredAdapter === 'acp-session') return false;
             return route.adapter !== 'primary-session' || !desiredSubscriptionId || !route.hostNativeAdmitted ||
                 (expected === 'primary-session' && !adapterConfigById?.[route.subscriptionId]?.primarySession)
         });
