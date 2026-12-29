@@ -242,6 +242,25 @@ test.describe('defectObservationFold — the defect-channel read model', () => {
         expect(reopened[0].state).toBe('red');
     });
 
+    test('quiet records retain their last transition and a new sighting reopens a recovery', () => {
+        const now      = Date.parse('2026-08-10T08:00:00Z'),
+              open     = {subject: NOTE, sentAt: '2026-08-01T08:00:00Z'},
+              recovery = {subject: NOTE.replace('defect-note:', 'defect-note: [recovered]'), sentAt: '2026-08-02T08:00:00Z'},
+              fresh    = {subject: NOTE, sentAt: '2026-08-10T08:00:00Z'};
+
+        expect(foldDefectObservations([{...open, sentAt: recovery.sentAt}], {now}))
+            .toMatchObject([{state: 'quiet', lastTransition: 'red'}]);
+
+        for (const rows of [[open, recovery], [recovery, open]]) {
+            expect(foldDefectObservations(rows, {now}))
+                .toMatchObject([{state: 'quiet', lastTransition: 'recovered'}]);
+        }
+        for (const rows of [[open, recovery, fresh], [fresh, recovery, open]]) {
+            expect(foldDefectObservations(rows, {now}))
+                .toMatchObject([{state: 'red', lastTransition: 'red'}]);
+        }
+    });
+
     test('aging is a fold parameter: a stale record reads quiet, and quiet never mutates the trail', () => {
         const rows    = [{from: '@a', sentAt: '2026-08-01T08:00:00Z', subject: NOTE}],
               records = foldDefectObservations(rows, {now: Date.parse('2026-08-15T10:00:00Z'), quietAfterMs: 7 * 24 * 60 * 60 * 1000});
