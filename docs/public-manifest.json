@@ -42,6 +42,7 @@
         {"file": "learn/agentos/SharedDeployment.md",                             "route": "/learn/agentos/SharedDeployment"},
         {"file": "learn/agentos/ModelProviders.md",                               "route": "/learn/agentos/ModelProviders"},
         {"file": "learn/agentos/OwnAgentTeam.md",                                 "route": "/learn/agentos/OwnAgentTeam"},
+        {"file": "learn/agentos/agents/GiveYourAgentASeat.md",                    "route": "/learn/agentos/agents/GiveYourAgentASeat"},
         {"file": "learn/agentos/DeploymentCookbook.md",                           "route": "/learn/agentos/DeploymentCookbook"},
         {"file": "learn/agentos/AiConfigModel.md",                                "route": "/learn/agentos/AiConfigModel"},
         {"file": "learn/agentos/IdentitySchema.md",                               "route": "/learn/agentos/IdentitySchema"},

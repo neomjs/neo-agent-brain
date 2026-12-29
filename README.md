@@ -119,9 +119,12 @@ flowchart TD
 ## Run an institution on your own projects
 
 Start with [Agent Institution](https://github.com/neomjs/neo-agent-institution) to operate
-your team. The Brain provides its services, and [Skills](https://github.com/neomjs/neo-agent-skills)
-brings shared practices to each project. Contributors can use a project’s public skills
-independently of the team’s private configuration and credentials.
+your team, and read [Give Your Agent a Seat](learn/agentos/agents/GiveYourAgentASeat.md) to
+walk and seat any coding agent that speaks the Agent Client Protocol (ACP) alongside your
+team's memory, mail, forge, and Neural Link. The Brain provides its services, and
+[Skills](https://github.com/neomjs/neo-agent-skills) brings shared practices to each project.
+Contributors can use a project’s public skills independently of the team’s private
+configuration and credentials.
 
 ## What lives in the Brain
 

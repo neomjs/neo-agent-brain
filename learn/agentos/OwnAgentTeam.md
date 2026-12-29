@@ -5,6 +5,10 @@ Neo's Agent OS can run as your own local maintainer team inside a fork or a gene
 agent identities, identity-bound MCP harnesses, seeded Memory Core graph nodes, and
 data isolation that keeps your team separate from the upstream Neo swarm.
 
+If you want to bring a coding agent that speaks the Agent Client Protocol (ACP) — from
+the public gallery or from a private entry of your own — walk it and seat it with
+[Give Your Agent a Seat](agents/GiveYourAgentASeat.md).
+
 The examples use `@acme-claude`, `@acme-gpt`, and `@acme-gemini`. Replace them with
 handles that belong to your deployment.
 
@@ -731,6 +735,9 @@ identity is an authenticated request contract.
   verified commit addresses.
 - `ai/scripts/setup/seedAgentIdentities.mjs` inserts or refreshes those roster identities
   in the Native Edge Graph.
+- `learn/agentos/agents/GiveYourAgentASeat.md` explains how to verify and seat any
+  Agent Client Protocol (ACP) coding agent via `ai:acp-walk`, the cockpit gallery, or
+  `acp-registry-private.json`.
 - `learn/agentos/tooling/MemoryCoreMcpAuth.md` explains `NEO_AGENT_IDENTITY`, graph-node
   binding, and the anti-spoof invariant.
 - `learn/agentos/SharedDeployment.md` explains shared Knowledge Base and Memory Core
