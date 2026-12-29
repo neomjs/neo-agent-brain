@@ -608,7 +608,7 @@ test.describe('OpenApiValidator: strict-client JSON-Schema compliance', () => {
         expect(listMessagesSchema.properties.limit.default).toBe(50);
         expect(listMessagesSchema.properties.offset.default).toBe(0);
 
-        expect(adapter.enum).toEqual(['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'opencode-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']);
+        expect(adapter.enum).toEqual(['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']);
 
         expect(coalesceWindow.type).toBe('integer');
         expect(coalesceWindow.minimum).toBe(0);

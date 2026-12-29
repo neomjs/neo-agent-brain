@@ -2,8 +2,8 @@ import path from 'node:path';
 
 /**
  * The seat memory-layer SSOT: Markdown scaffolds and supported loading descriptions. Antigravity
- * uses native workspace `GEMINI.md` includes; Kimi Code and OpenCode use the Grace-pattern hot index
- * and harness-specific loading mechanisms. Codex uses the same seat-owned files, but Fleet projects
+ * uses native workspace `GEMINI.md` includes; Kimi Code uses the Grace-pattern hot index
+ * and its hook-based loading mechanism. Codex uses the same seat-owned files, but Fleet projects
  * the two boot files inline into home `AGENTS.md`; no Codex-specific byte cap or post-compaction reload
  * is claimed here.
  *
@@ -14,10 +14,6 @@ import path from 'node:path';
  *   emitted `identityAnchorHook.mjs` (wired as `UserPromptSubmit` + `PostCompact` `[[hooks]]` in
  *   the seat's `config.toml`): first prompt of a session and first prompt after a compaction
  *   inject the boot files; every other prompt is silent (zero per-turn cost); fail-open.
- * - **OpenCode** has no hook surface into context but auto-loads `opencode.jsonc` →
- *   `instructions`, so ONLY the boot files ride that array — every instructions entry costs
- *   context every turn, so detail files deliberately stay out of it (the first OpenCode seat's
- *   measurement: 27.2KB all-loaded reshapes to ~10KB hot + on-demand detail).
  *
  * Purity discipline (sibling of the generators): pure params→content functions, no config
  * imports, no env reads, no fs access — callers resolve every path.
@@ -26,9 +22,8 @@ import path from 'node:path';
  */
 
 /**
- * The always-loaded file set, in load order. Single source for the OpenCode `instructions`
- * array AND the Kimi identity-anchor hook's boot list — the two harness mechanisms can never
- * drift apart on WHAT loads, only on HOW.
+ * The always-loaded file set, in load order. Single source for the Kimi identity-anchor hook's
+ * boot list and Codex inline boot projections.
  * @type {ReadonlyArray<String>}
  */
 export const MEMORY_LAYER_BOOT_FILES = Object.freeze(['MEMORY.md', 'identity.md']);
@@ -37,15 +32,15 @@ export const MEMORY_LAYER_BOOT_FILES = Object.freeze(['MEMORY.md', 'identity.md'
  * The harnesses this template knows how to describe a load mechanism for.
  * @type {ReadonlyArray<String>}
  */
-const HARNESSES = Object.freeze(['antigravity', 'codex', 'codex-desktop', 'kimi-code', 'opencode']);
+const HARNESSES = Object.freeze(['antigravity', 'codex', 'codex-desktop', 'kimi-code']);
 
 /**
- * Render the seat's `MEMORY.md`. Kimi/OpenCode receive the capped hot-index skeleton; Codex gets a
+ * Render the seat's `MEMORY.md`. Kimi receives the capped hot-index skeleton; Codex gets a
  * small seat-owned index without unsupported size or post-compaction claims. Sections are deliberately
  * near-empty at birth — the index ACCRETES from the seat's own public record (weak-spots are
  * per-seat: another seat's mistakes are not this seat's content).
  * @param {Object} options
- * @param {String} options.harness 'antigravity' | 'codex' | 'codex-desktop' | 'kimi-code' | 'opencode'
+ * @param {String} options.harness 'antigravity' | 'codex' | 'codex-desktop' | 'kimi-code'
  * @returns {String}
  */
 export function renderMemoryIndexMd({harness} = {}) {
@@ -87,9 +82,7 @@ export function renderMemoryIndexMd({harness} = {}) {
         ].join('\n')
     }
 
-    const loadLine = harness === 'kimi-code'
-        ? 'Loaded at session boot + post-compact by the identity-anchor hook (`hooks/identityAnchorHook.mjs`, wired as UserPromptSubmit + PostCompact in `config.toml`).'
-        : 'Loaded every session via `opencode.jsonc` → `instructions` (this file + `identity.md` only — detail files stay on-demand by path).';
+    const loadLine = 'Loaded at session boot + post-compact by the identity-anchor hook (`hooks/identityAnchorHook.mjs`, wired as UserPromptSubmit + PostCompact in `config.toml`).';
 
     return [
         '# Seat memory index',
@@ -130,7 +123,7 @@ export function renderMemoryIndexMd({harness} = {}) {
  * HOW it loads in this harness (the mechanism, so a recovering agent can diagnose a broken load
  * instead of re-learning the lesson), and the discipline that keeps the layer cheap.
  * @param {Object} options
- * @param {String} options.harness 'codex' | 'codex-desktop' | 'kimi-code' | 'opencode' — selects the mechanism paragraph.
+ * @param {String} options.harness 'antigravity' | 'codex' | 'codex-desktop' | 'kimi-code' — selects the mechanism paragraph.
  * @returns {String}
  */
 export function renderAboutThisLayerMd({harness} = {}) {
@@ -178,23 +171,16 @@ export function renderAboutThisLayerMd({harness} = {}) {
         ].join('\n')
     }
 
-    const mechanism = harness === 'kimi-code'
-        ? [
-            'Kimi Code auto-loads the PROJECT `AGENTS.md` and ships no per-seat `instructions` slot',
-            '(`SessionStart` is observation-only — its stdout never enters context). The harness hook',
-            'contract DOES append `UserPromptSubmit` stdout to context, so the layer loads via',
-            '`hooks/identityAnchorHook.mjs` (emitted beside `config.toml` in the harness home, wired as',
-            '`UserPromptSubmit` + `PostCompact` `[[hooks]]`): the first prompt of a session and the first',
-            'prompt after a compaction inject `MEMORY.md` + `identity.md`; every other prompt is silent.',
-            'Fail-open: a broken hook never blocks a turn — if the index is absent from context after a',
-            'boot, check the two `[[hooks]]` entries in `config.toml` first.'
-        ]
-        : [
-            'OpenCode has no auto-memory layer, so `opencode.jsonc` → `instructions` carries',
-            '`MEMORY.md` + `identity.md` into EVERY session\'s context. Detail files stay OUT of the',
-            'instructions array — each entry costs context every turn — and load on demand by path',
-            '(the first seat measured 27.2KB all-loaded; the Grace reshape targets ~10KB hot).'
-        ];
+    const mechanism = [
+        'Kimi Code auto-loads the PROJECT `AGENTS.md` and ships no per-seat `instructions` slot',
+        '(`SessionStart` is observation-only — its stdout never enters context). The harness hook',
+        'contract DOES append `UserPromptSubmit` stdout to context, so the layer loads via',
+        '`hooks/identityAnchorHook.mjs` (emitted beside `config.toml` in the harness home, wired as',
+        '`UserPromptSubmit` + `PostCompact` `[[hooks]]`): the first prompt of a session and the first',
+        'prompt after a compaction inject `MEMORY.md` + `identity.md`; every other prompt is silent.',
+        'Fail-open: a broken hook never blocks a turn — if the index is absent from context after a',
+        'boot, check the two `[[hooks]]` entries in `config.toml` first.'
+    ];
 
     return [
         '# About this layer',

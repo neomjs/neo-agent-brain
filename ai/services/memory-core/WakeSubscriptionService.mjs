@@ -207,23 +207,21 @@ class WakeSubscriptionService extends Base {
      *
      * @protected
      */
-    validAppNames = ['Antigravity', 'Claude', 'Codex', 'OpenCode']
+    validAppNames = ['Antigravity', 'Claude', 'Codex']
 
     /**
      * @member {String[]} validAdapters
      *
      * Delivery-adapter identifiers accepted in `harnessTargetMetadata.adapter`. The first three
      * dispatch through GUI/CLI control planes (osascript, tmux, the Codex app-server);
-     * `opencode-server` routes through the seat's embedded HTTP server via its seat envelope
-     * and is exempt from the bridge-daemon `appName` requirement; `kimi-server` routes through
-     * the seat's local `kimi server` REST surface via its wake envelope (same exemption);
-     * `kimi-pull-bridge` appends the digest to the seat's local wake-outbox for the owning
-     * session's own cron poll to steer in-process (same envelope authority, same exemption;
-     * never touches the web-server twin surface).
+     * `kimi-server` routes through the seat's local `kimi server` REST surface via its wake envelope
+     * and is exempt from the bridge-daemon `appName` requirement; `kimi-pull-bridge` appends the
+     * digest to the seat's local wake-outbox for the owning session's own cron poll to steer
+     * in-process (same envelope authority, same exemption; never touches the web-server twin surface).
      *
      * @protected
      */
-    validAdapters = ['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'opencode-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']
+    validAdapters = ['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']
 
     /**
      * In-memory write-through cache for sub-millisecond trigger evaluation.
@@ -1418,10 +1416,10 @@ class WakeSubscriptionService extends Base {
             Object.keys(metadata).some(key => !['adapter', 'url', 'signingKey', 'coalesceWindow'].includes(key)))) {
             throw new Error('primary-session requires a2a-webhook and carries no host coordinates');
         }
-        // The osascript-style bridge-daemon routes need an appName target; the opencode-server and
-        // kimi-server adapters route by seat envelope instead and are exempt (their authority is
-        // the envelope file); kimi-pull-bridge shares the envelope authority (same exemption).
-        if (harnessTarget === 'bridge-daemon' && !['opencode-server', 'kimi-server', 'kimi-pull-bridge', 'acp-session'].includes(metadata.adapter) && !metadata.appName) {
+        // The osascript-style bridge-daemon routes need an appName target; kimi-server and
+        // kimi-pull-bridge route by seat envelope instead and are exempt (their authority is
+        // the envelope file); acp-session routes directly through the resident ACP Seat.
+        if (harnessTarget === 'bridge-daemon' && !['kimi-server', 'kimi-pull-bridge', 'acp-session'].includes(metadata.adapter) && !metadata.appName) {
             throw new Error('Shape C (bridge-daemon) requires harnessTargetMetadata.appName.');
         }
         for (const field of ['envelopePath', 'outboxPath']) {

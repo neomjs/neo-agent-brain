@@ -8,7 +8,6 @@ import {
     createDesktopLaunchBinding,
     createAntigravityLaunchBinding,
     createCodexLaunchBinding,
-    createOpenCodeLaunchBinding,
     isLaunchProfileBinding,
     recoverLaunchProfileGrants,
     spawnEnvForLaunchAdmission
@@ -413,83 +412,6 @@ test.describe('Codex original profile custody', () => {
 
     test('the closed codec refuses extra fields, a foreign kind and a relative home', async () => {
         for (const invalid of [{...binding, capability: grant.capability}, {...binding, kind: 'desktop'}, {...binding, codexHome: 'relative'}]) {
-            expect(isLaunchProfileBinding(invalid)).toBe(false);
-            await expect(recover({binding: invalid})).rejects.toMatchObject({reason: 'invalid-binding'});
-        }
-    });
-});
-
-test.describe('launchProfileCustody (OpenCode home config v4)', () => {
-    let opencodeConfigDir, homeConfig, projectConfig, homeSource, row;
-
-    test.beforeEach(async () => {
-        opencodeConfigDir = path.join(home, 'opencode');
-        homeConfig        = path.join(opencodeConfigDir, 'opencode.jsonc');
-        workspace         = path.join(root, 'workspace');
-        projectConfig     = path.join(workspace, 'opencode.jsonc');
-        await fs.mkdir(opencodeConfigDir, {recursive: true, mode: 0o700});
-        await fs.mkdir(workspace, {recursive: true, mode: 0o755});
-        row = {
-            type       : 'local',
-            command    : ['/runtime/host', '/runtime/ai/mcp/client/fleetMcpLauncher.mjs', '--server', 'neural-link'],
-            enabled    : true,
-            environment: {
-                NEO_AGENT_IDENTITY     : 'seat-login',
-                NEO_FLEET_LAUNCH_ISSUER: 'http://127.0.0.1:47123',
-                NEO_FLEET_LAUNCH_GRANT : grant.capability
-            }
-        };
-        homeSource = JSON.stringify({
-            $schema: 'https://opencode.ai/config.json',
-            theme  : 'dark',
-            mcp    : {'neo-mjs-neural-link': row}
-        }, null, 2) + '\n';
-        binding = createOpenCodeLaunchBinding({
-            identity     : 'seat-login',
-            issuer       : 'http://127.0.0.1:47123',
-            opencodeConfigDir,
-            workspaceRoot: workspace,
-            source       : homeSource
-        });
-        await write(homeConfig, homeSource);
-        await write(projectConfig, '// generated JSONC header\n' + JSON.stringify({
-            $schema: 'https://opencode.ai/config.json',
-            mcp    : {
-                'neo-mjs-memory-core': {type: 'local', command: ['/runtime/host', '/runtime/mc.mjs'], enabled: true},
-                personal             : {type: 'local', command: ['/operator/server'], enabled: true}
-            }
-        }, null, 2) + '\n');
-    });
-
-    test('unchanged home config recovers the grant while binding stores hashes only', async () => {
-        expect(isLaunchProfileBinding(binding)).toBe(true);
-        expect(await recover()).toEqual({'neural-link': grant.capability});
-        expect(JSON.stringify(binding)).not.toContain(grant.secret);
-        expect(JSON.stringify(binding)).not.toContain(grant.capability);
-    });
-
-    test('resident settings and non-neo MCP entries stay editable in both files', async () => {
-        const editedHome = JSON.parse(homeSource);
-        editedHome.theme = 'light';
-        editedHome.mcp.mine = {type: 'local', command: ['/operator/mine'], enabled: true};
-        await write(homeConfig, JSON.stringify(editedHome, null, 2) + '\n');
-        expect(await recover()).toEqual({'neural-link': grant.capability});
-    });
-
-    test('tampered home row or project shadowing refuses fail-closed', async () => {
-        await write(homeConfig, homeSource.replace('/runtime/host', '/other/runtime'));
-        await expect(recover()).rejects.toMatchObject({reason: 'projection-mismatch'});
-
-        await write(homeConfig, homeSource);
-        await write(projectConfig, JSON.stringify({mcp: {'neo-mjs-neural-link': {type: 'local', command: ['/operator/nl'], enabled: true}}}) + '\n');
-        await expect(recover()).rejects.toMatchObject({reason: 'workspace-mismatch'});
-    });
-
-    test('non-0600 home config and malformed v4 bindings refuse fail-closed', async () => {
-        await fs.chmod(homeConfig, 0o644);
-        await expect(recover()).rejects.toMatchObject({reason: 'file-custody'});
-
-        for (const invalid of [{...binding, capability: grant.capability}, {...binding, kind: 'codex'}, {...binding, opencodeConfigDir: 'relative'}]) {
             expect(isLaunchProfileBinding(invalid)).toBe(false);
             await expect(recover({binding: invalid})).rejects.toMatchObject({reason: 'invalid-binding'});
         }

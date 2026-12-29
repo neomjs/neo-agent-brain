@@ -76,21 +76,6 @@ const HARNESS_LAUNCH_CONTRACTS = {
         authMode        : 'marker',
         versionProbeArgs: null
     },
-    // Isolation is a TWO-var XDG pair, not a single homeEnvVar: the derivation points BOTH
-    // XDG_CONFIG_HOME and XDG_DATA_HOME at the instance home (plus XDG_CACHE_HOME at a child),
-    // so config AND state unify beneath it — see the derivation branch + the fn JSDoc probe record.
-    'opencode': {
-        authMode        : 'env-key',
-        modeArgs        : ['serve', '--hostname', '127.0.0.1', '--port', '0'],
-        versionProbeArgs: ['--version']
-    },
-    // Native Electron desktop app: embeds its own OpenCode sidecar honoring XDG_CONFIG_HOME /
-    // XDG_DATA_HOME while isolating Chromium's single-instance lock under <instanceHome>/electron-profile.
-    'opencode-desktop': {
-        authMode        : 'env-key',
-        homeArgFlag     : '--user-data-dir',
-        versionProbeArgs: null
-    },
     // v0.28+: `kimi web` is the resident server mode (`kimi server` is hard-deprecated). Isolation
     // is the single KIMI_CODE_HOME var — config AND state unify beneath it. Probe record in the fn JSDoc.
     'kimi-code': {
@@ -213,30 +198,12 @@ export function getHarnessAuthMode(harnessType) {
  *   `--version` without booting the app, so `versionProbeArgs` is `null` (`binaryVersion` stays
  *   honestly `null`). Auth is in-app sign-in (`authRequired: null`).
  *
- * - **`'opencode'`** → `{command: binaryPath, args: ['serve', '--hostname', '127.0.0.1', '--port',
- *   '0'], env: {XDG_CONFIG_HOME: instanceHome, XDG_DATA_HOME: instanceHome, XDG_CACHE_HOME:
- *   '<instanceHome>/cache'}}`. The headless `serve` mode is the supervisable shape: stdio-
- *   indifferent (stays resident on an EOF'd stdin as well as a held pipe) and SIGTERM-clean.
- *   `--port 0` auto-assigns; the bound port is discovered from the server's listening log line.
- *   Isolation is a TWO-var XDG pair, not one home var: OpenCode reads its seat config from
- *   `$XDG_CONFIG_HOME/opencode/opencode.json(c)` and its state (db, logs, repos) from
- *   `$XDG_DATA_HOME/opencode/` — pointing BOTH at the instance home unifies the whole footprint
- *   as `<instanceHome>/opencode/` (the seat-config generator's planting target), with
- *   `XDG_CACHE_HOME=<instanceHome>/cache` containing the model-catalog cache; the bun runtime
- *   cache stays HOME-relative (harmless artifact). Probed (opencode-ai 1.18.3, darwin-arm64):
- *   `serve` alive at 4s with stdin held AND with stdin EOF, clean SIGTERM; unified-home census
- *   `<home>/opencode/{opencode.jsonc, opencode.db, log/, repos/}`; `--version` answers `1.18.3`
- *   in milliseconds. Auth is `'env-key'`: the provider API key rides the seat env (the portable
- *   flatrate property — the OpenCode+Kimi path), so NO per-home auth step exists; OAuth via
- *   `opencode auth login` writes provider state into the data home but is not the fleet path,
- *   and no documented marker exists, so `authRequired` stays honestly `null`.
- *
  * - **`'kimi-code'`** → `{command: binaryPath, args: ['web', '--no-open', '--port', '0'], env:
  *   {KIMI_CODE_HOME: instanceHome}}`. The resident `web` server mode is the supervisable shape
  *   (v0.28 hard-deprecated the `server` subcommand in its favor): stdio-indifferent (stays
  *   resident on an EOF'd stdin) and SIGTERM-clean; `--port 0` auto-assigns, with the bound port
- *   + bearer token printed on the startup banner (the supervisor's discovery surface, opencode
- *   parity). Isolation is the single `KIMI_CODE_HOME` var: config and state unify beneath it.
+ *   + bearer token printed on the startup banner (the supervisor's discovery surface).
+ *   Isolation is the single `KIMI_CODE_HOME` var: config and state unify beneath it.
  *   Probed (kimi 0.28.0, darwin-arm64, 2026-07-20): `web --no-open --port 0` alive at 5s on an
  *   EOF'd stdin, bound-port banner line, clean SIGTERM exit, isolation census
  *   `<home>/{device_id, server/, server.token, workspaces.json, telemetry/}`, and a per-home
@@ -268,13 +235,6 @@ export function getHarnessAuthMode(harnessType) {
  *                                      never guessed here).
  * @param {String} [options.cwd]        Final provisioned checkout; required + absolute for
  *                                      `codex-desktop`, ignored by other families.
- * @param {String} [options.serverPassword] Opt-in per-seat wake-server password (`opencode`
- *                                      family only): provisions `OPENCODE_SERVER_USERNAME` /
- *                                      `OPENCODE_SERVER_PASSWORD` into the seat env so the
- *                                      embedded server demands basic auth and the seat-side
- *                                      wake-envelope plugin can copy the pair. Caller-generated
- *                                      (seat generator / lifecycle); this derivation stays
- *                                      deterministic — absent ⇒ no auth keys are provisioned.
  * @param {String} [options.model]           The seat's declared model; `claude-code` takes it as
  *                                           `--model`. A Codex family reads its own from `config.toml`.
  * @param {String} [options.reasoningEffort] The seat's declared reasoning effort; `claude-code` takes it
@@ -288,7 +248,7 @@ export function getHarnessAuthMode(harnessType) {
  * @throws {Error} If any argument is not a non-empty string, or `harnessType` is not a launchable
  * family.
  */
-export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, cwd, serverPassword, model, reasoningEffort} = {}) {
+export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, cwd, model, reasoningEffort} = {}) {
     assertNonEmptyString(harnessType,  'harnessType');
     assertNonEmptyString(instanceHome, 'instanceHome');
     assertNonEmptyString(binaryPath,   'binaryPath');
@@ -336,26 +296,6 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
         };
     }
 
-    if (harnessType === 'opencode' || harnessType === 'opencode-desktop') {
-        const isDesktop = harnessType === 'opencode-desktop';
-
-        return {
-            command: binaryPath,
-            args   : isDesktop ? [`${contract.homeArgFlag}=${guiProfileDir(harnessType, instanceHome)}`] : [...contract.modeArgs],
-            env    : {
-                XDG_CONFIG_HOME: instanceHome,
-                XDG_DATA_HOME  : instanceHome,
-                XDG_CACHE_HOME : path.join(instanceHome, 'cache'),
-                XDG_STATE_HOME : path.join(instanceHome, 'state'),
-                ...(!isDesktop && serverPassword ? {
-                    OPENCODE_SERVER_USERNAME: 'opencode',
-                    OPENCODE_SERVER_PASSWORD: serverPassword
-                } : {})
-            },
-            versionProbeArgs: isDesktop ? null : [...contract.versionProbeArgs]
-        };
-    }
-
     if (contract.homeEnvVar) {
         const extraArgs = harnessType === 'claude-code' ? [
             '--mcp-config', path.join(instanceHome, 'mcp-config.json'),
@@ -388,7 +328,7 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
 
 /**
  * @summary The `--user-data-dir` a Fleet-launched GUI family runs with: `<instanceHome>/electron-profile`
- * for `codex-desktop` and `opencode-desktop`, the instance home itself for `claude-desktop` and
+ * for `codex-desktop`, the instance home itself for `claude-desktop` and
  * `antigravity`. The launch argv and the wake route both read it from here, and so does recovery when
  * a seat's helpers still need their cleanup, so the profile the receiver matches and the profile the
  * window was started with are one value by construction.
@@ -397,7 +337,7 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
  * @returns {String}
  */
 export function guiProfileDir(harnessType, instanceHome) {
-    return harnessType === 'codex-desktop' || harnessType === 'opencode-desktop'
+    return harnessType === 'codex-desktop'
         ? path.join(instanceHome, 'electron-profile')
         : instanceHome
 }
@@ -435,25 +375,6 @@ export function deriveHarnessWakeAddress({harnessType, instanceHome} = {}) {
 }
 
 /**
- * @summary True when CLI version output contains a semver triple `>= min` (`[major, minor, patch]`).
- * @param {String}   output Raw `--version` stdout/stderr.
- * @param {Number[]} min    Minimum `[major, minor, patch]` triple.
- * @returns {Boolean}
- * @private
- */
-function hasMinSemver(output, min) {
-    const match = /(?:^|\s)v?(\d+)\.(\d+)\.(\d+)(?:[-+][^\s]+)?(?:\s|$)/.exec(String(output ?? ''));
-    if (!match) return false;
-
-    const parts = [Number(match[1]), Number(match[2]), Number(match[3])];
-
-    for (let i = 0; i < 3; i++) {
-        if (parts[i] !== min[i]) return parts[i] > min[i]
-    }
-    return true
-}
-
-/**
  * @summary Remote-MCP CLI capability probe contract per harness family (`args` + output `accepts`
  * predicate), or `null` for families that expose no remote MCP artifact grammar.
  * @param {String} harnessType
@@ -468,9 +389,6 @@ export function resolveRemoteMcpCapabilityProbe(harnessType) {
     }
     if (harnessType === 'kimi-code') {
         return {args: ['--version'], accepts: output => /(?:^|\s)0\.29\.1(?:\s|$)/.test(output)}
-    }
-    if (harnessType === 'opencode') {
-        return {args: ['--version'], accepts: output => hasMinSemver(output, [1, 18, 5])}
     }
     return null
 }
@@ -507,14 +425,12 @@ export const ENV_KEY_PATTERN = /^[A-Z][A-Z0-9_]*$/;
 // entry — `resolveLaunch` fails loud instead of guessing a command for it.
 /** @summary AiConfig `fleet.harnessBinaries` leaf key per launchable harness family. */
 export const HARNESS_BINARY_LEAF_KEYS = {
-    'antigravity'     : 'antigravity',
-    'claude-code'     : 'claudeCode',
-    'claude-desktop'  : 'claudeDesktop',
-    'codex'           : 'codex',
-    'codex-desktop'   : 'codexDesktop',
-    'kimi-code'       : 'kimiCode',
-    'opencode'        : 'openCode',
-    'opencode-desktop': 'openCodeDesktop'
+    'antigravity'   : 'antigravity',
+    'claude-code'   : 'claudeCode',
+    'claude-desktop': 'claudeDesktop',
+    'codex'         : 'codex',
+    'codex-desktop' : 'codexDesktop',
+    'kimi-code'     : 'kimiCode'
 };
 
 // Per-family auth-marker files inside an instance home: present ⇒ the home has completed its
@@ -639,8 +555,7 @@ export function parseCodexMcpList(output) {
  * @param {Object} lifecycle Lifecycle service instance exposing `getHarnessBinaryPath` and `getInstanceRoot`.
  * @param {Object} agent Raw agent definition.
  * @param {Object} [opts={}] Start options; the final provisioned `cwd` is launch input for
- *                           `codex-desktop` and the owner directory for Fleet-managed OpenCode.
- * @param {String} [opts.serverPassword] Supervisor-generated OpenCode server credential.
+ *                           `codex-desktop`.
  * @returns {{command: String, args: String[], env: Object, instanceHome: String|null}}
  */
 export function resolveAgentLaunchSpec(lifecycle, agent, opts = {}) {
@@ -673,8 +588,7 @@ export function resolveAgentLaunchSpec(lifecycle, agent, opts = {}) {
                 binaryPath,
                 cwd            : opts.cwd,
                 model          : agent.model,
-                reasoningEffort: agent.reasoningEffort,
-                serverPassword : opts.serverPassword
+                reasoningEffort: agent.reasoningEffort
             }),
             // carried for observability: `status` computes the live per-home authRequired from it
             instanceHome

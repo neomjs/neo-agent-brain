@@ -137,11 +137,13 @@ export function applyAcpSeatConfigureFields(def, {acpFields, existing, nextHarne
     if (!isSelfOwningHarness(nextHarnessType)) {
         delete def.acpAgent;
         delete def.acpVersion;
+        delete def.legacyHarnessType;
         delete def.sessionId;
         return
     }
 
     if (existing.acpAgent && existing.acpAgent !== acpFields.acpAgent) {
+        delete def.legacyHarnessType;
         delete def.sessionId;
         delete def.acpVersion
     }

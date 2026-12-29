@@ -62,13 +62,11 @@ function isLoopbackHost(hostname) {
 }
 const ABORTABLE_ADAPTERS = new Set([
     'acp-session',
-    'opencode-server',
     'kimi-server',
     'webhook',
     'test-hang-abortable'
 ]);
-const OPENCODE_REBIND_SETTLE_MS = 50;
-let   deliveryPromise           = Promise.resolve();
+let deliveryPromise = Promise.resolve();
 
 /**
  * @summary Formats the structured Shape-B digest into the resident wake prompt.
@@ -254,7 +252,7 @@ export async function dispatchLocalWake(record, dependencies = {}) {
         return await Promise.race([attempt, timeout]);
     } catch (error) {
         // The SHARED boundary — every adapter's errors arrive here, not only osascript's. Discarding
-        // the cause at this catch loses it for opencode-server, tmux, codex-app-server and the webhook
+        // the cause at this catch loses it for tmux, codex-app-server and the webhook
         // path alike, which is the same defect the osascript branch fixes one level down.
         return {outcome: 'failed', outcomeReason: String(error?.message || error?.code || 'adapter-error')}
     } finally {
@@ -343,10 +341,6 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
     if (adapter === ACP_SESSION_ADAPTER) {
         return deliverAcpSession({adapterConfig, digest, effects, meta, record, signal, skipped});
     }
-    if (adapter === 'opencode-server') {
-        await deliverOpenCode({digest, effects, meta, record, signal});
-        return 'delivered';
-    }
     if (adapter === COURIER_ADAPTER) {
         return deliverClaudeCourier({digest, effects, meta, record});
     }
@@ -378,164 +372,6 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
     }
 
     return skipped(`unknown-adapter:${adapter}`);
-}
-
-/**
- * @summary Delivers into one live OpenCode session using its 0600 loopback envelope.
- * @private
- */
-async function deliverOpenCode({digest, effects, meta, record, signal}) {
-    const envelopePath = meta.envelopePath
-        || path.join(effects.homedir(), '.local', 'share', 'opencode', 'wake-envelope.json');
-    const first = await readOpenCodeEnvelope(effects, envelopePath);
-
-    // Before the first POST, never after: the point is that no request is issued against a session
-    // this wake does not own.
-    assertOpenCodeEnvelopeOwner(first, record);
-
-    try {
-        await postOpenCodeDigest(effects, first, digest, signal);
-    } catch (error) {
-        if (!isConnectionRefused(error) || signal.aborted) throw error;
-
-        effects.log.warn?.(`[Wake Receiver] opencode-server target refused connection for ${record.subscriptionId}; re-reading the authoritative envelope once.`);
-        await new Promise(resolve => setTimeout(resolve, OPENCODE_REBIND_SETTLE_MS));
-
-        const rebound = await readOpenCodeEnvelope(effects, envelopePath);
-
-        // Re-checked rather than assumed: a rebind re-reads the file, and the seat that rewrote it
-        // in between is exactly the case this guard exists for. The tuple check below compares the
-        // envelope against ITSELF across the retry and cannot see an owner change.
-        assertOpenCodeEnvelopeOwner(rebound, record);
-
-        if (
-            rebound.sessionId !== first.sessionId ||
-            rebound.projectId !== first.projectId ||
-            rebound.directory !== first.directory
-        ) {
-            throw new Error('opencode-server authority tuple changed during coordinate rebind; refusing session retarget');
-        }
-        if (
-            rebound.hostname === first.hostname &&
-            rebound.port === first.port &&
-            rebound.username === first.username &&
-            rebound.password === first.password
-        ) {
-            const unchanged = new Error('opencode-server coordinates did not change after connection refusal');
-            unchanged.code  = 'ECONNREFUSED';
-            throw unchanged;
-        }
-
-        await postOpenCodeDigest(effects, rebound, digest, signal);
-    }
-}
-
-/**
- * The OpenCode seat envelope's required string fields, beside the integer `port`. The reader below
- * validates against this list, and both producers (the seat-config boot hook and the OpenCode plant)
- * are pinned to it by `opencodeSeatEnvelopeParity.spec.mjs`, because the plant runs outside this repo
- * and cannot import it. This envelope carries no owner epoch: `pid` / `pidStartedAt` belong to the
- * kimi-pull-bridge envelope `consumeWakeOutbox.mjs` reads.
- * @type {String[]}
- */
-export const OPENCODE_SEAT_ENVELOPE_FIELDS = Object.freeze(['agentIdentity', 'hostname', 'sessionId', 'projectId', 'directory', 'username', 'password']);
-
-/**
- * @summary Reads and validates the OpenCode seat envelope used as route authority.
- * @private
- */
-async function readOpenCodeEnvelope(effects, envelopePath) {
-    const envelope                                                                             = await readJson(effects.fs, envelopePath, 'opencode-server seat envelope');
-    const {agentIdentity, hostname, port, sessionId, projectId, directory, username, password} = envelope;
-
-    for (const key of OPENCODE_SEAT_ENVELOPE_FIELDS) {
-        if (typeof envelope[key] !== 'string' || envelope[key].length === 0) {
-            throw new Error(`opencode-server envelope requires '${key}'`);
-        }
-    }
-    if (!path.isAbsolute(directory)) throw new Error('opencode-server envelope requires an absolute directory');
-    if (!validPort(port)) throw new Error('opencode-server envelope requires a valid port');
-    if (!isLoopbackHost(hostname)) throw new Error('opencode-server envelope requires loopback');
-
-    return {agentIdentity, hostname, port, sessionId, projectId, directory, username, password};
-}
-
-/**
- * @summary Refuses an OpenCode envelope written by a different seat.
- *
- * The envelope path is per-seat BY DESIGN — the generated boot hook writes
- * `<XDG_DATA_HOME>/opencode/wake-envelope.json`. Two seats sharing one `HOME` with no per-seat
- * `XDG_DATA_HOME` resolve to the SAME file, and then whichever seat booted last silently owns wake
- * delivery for every OpenCode seat on that host. Nothing on the path noticed, because the reader
- * above validated six coordinate fields and never the owner.
- *
- * `deliverKimiPullBridge` already performs exactly this check against `record.route.agentIdentity`;
- * the OpenCode adapter is the sibling that was missing it, so this restores a contract the file
- * already keeps rather than introducing a new one.
- *
- * Fail CLOSED. A wake is a turn-creation primitive, not a notification, so a misdelivered one does
- * not merely surface in the wrong place — it starts a turn on somebody else's lane. Queued beats
- * delivered-to-the-wrong-seat.
- *
- * @param {Object} envelope Already-validated envelope.
- * @param {Object} record   Durable receiver record, carrying the route's target identity.
- * @private
- */
-function assertOpenCodeEnvelopeOwner(envelope, record) {
-    const expected = record?.route?.agentIdentity;
-
-    if (typeof expected === 'string' && expected.length > 0 && envelope.agentIdentity !== expected) {
-        throw new Error('opencode-server envelope does not match the configured seat owner');
-    }
-}
-
-/**
- * @summary Posts one digest against already-validated OpenCode coordinates.
- * @private
- */
-async function postOpenCodeDigest(effects, envelope, digest, signal) {
-    const {hostname, port, sessionId, username, password} = envelope;
-    const deliverySignal                                  = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-    const response                                        = await effects.fetch(
-        `http://${hostname}:${port}/session/${encodeURIComponent(sessionId)}/prompt_async`,
-        {
-            method : 'POST',
-            headers: {
-                'content-type' : 'application/json',
-                'authorization': 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64')
-            },
-            body    : JSON.stringify({parts: [{type: 'text', text: digest}]}),
-            redirect: 'error',
-            signal  : deliverySignal
-        }
-    );
-
-    if (response.status !== 204) {
-        throw openCodePromptRefusal(response.status);
-    }
-}
-
-/**
- * @summary The error a `prompt_async` answer other than 204 becomes, for this adapter and the wake
- * daemon's alike. A 404 is named: the server answered, but has no session by the id the envelope
- * carries, so the coordinates are stale (the seat ended or replaced that session). That is the same
- * class as a connection refusal whose coordinates never changed, and no retry fixes it either: the
- * route never retargets another session on its own. Any other status keeps its plain reading.
- * @param {Number} status
- * @returns {Error}
- */
-export function openCodePromptRefusal(status) {
-    return new Error(status === 404
-        ? 'opencode-server coordinates are stale: the server has no session by the id the envelope names (HTTP 404)'
-        : `opencode-server prompt_async expected HTTP 204, received ${status}`)
-}
-
-/**
- * @summary True only when transport coordinates refused the connection.
- * @private
- */
-function isConnectionRefused(error) {
-    return error?.code === 'ECONNREFUSED' || error?.cause?.code === 'ECONNREFUSED';
 }
 
 /**
@@ -754,8 +590,7 @@ async function deliverOsascript({digest, effects, meta, record, signal}) {
 
     // A rotation opens a session in one seat's window and submits a prompt there. Only Claude Desktop
     // uses osascript for session/rotate (Antigravity rotates natively via primary-session). A2A
-    // wake/digest typing is retired for Antigravity, Claude, and Codex; only OpenCode remains here
-    // until evaluated separately.
+    // wake/digest typing via osascript is retired across all apps.
     if (rotation) {
         if (!resolvedMeta.freshSessionShortcut) {
             return {outcome: 'failed', outcomeReason: `session-rotate-without-fresh-session-shortcut:${appName}`}
@@ -765,7 +600,7 @@ async function deliverOsascript({digest, effects, meta, record, signal}) {
         }
     } else if (['Antigravity', 'Claude', 'Codex'].includes(appName)) {
         return skipped(`osascript-wake-retired:${appName}`);
-    } else if (appName !== 'OpenCode') {
+    } else {
         return skipped(`osascript-unsupported-app:${appName}`);
     }
 
@@ -1230,9 +1065,6 @@ export async function probeSessionContext(record, dependencies = {}) {
     };
 
     try {
-        if (adapter === 'opencode-server') {
-            return await probeOpenCodeSession({effects, meta, record});
-        }
         if (adapter === 'kimi-server' || adapter === 'kimi-pull-bridge') {
             return await probeKimiWireSession({effects, meta});
         }
@@ -1241,57 +1073,6 @@ export async function probeSessionContext(record, dependencies = {}) {
     }
 
     return null;
-}
-
-/**
- * @summary Reads the OpenCode session's context size through its own loopback server — the same
- * 0600 envelope authority the delivery path uses, so a session rotation automatically re-points
- * the probe at the fresh (cheap) session.
- * @probeDisposition intervention (abort-in-flight)
- * @private
- */
-async function probeOpenCodeSession({effects, meta, record}) {
-    const envelopePath = meta.envelopePath
-        || path.join(effects.homedir(), '.local', 'share', 'opencode', 'wake-envelope.json');
-    const envelope = await readOpenCodeEnvelope(effects, envelopePath);
-
-    // The probe READS another session's messages, so a misrouted one leaks a peer's transcript
-    // rather than merely misplacing a wake. Same guard, same reason.
-    assertOpenCodeEnvelopeOwner(envelope, record);
-
-    const {hostname, port, sessionId, username, password} = envelope;
-
-    const response = await effects.fetch(
-        `http://${hostname}:${port}/session/${encodeURIComponent(sessionId)}/message?limit=30`,
-        {
-            headers: {'authorization': 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64')},
-            signal : AbortSignal.timeout(4000)
-        }
-    );
-    if (!response.ok) return null;
-
-    const messages = await response.json();
-    if (!Array.isArray(messages) || messages.length === 0) return null;
-
-    let contextTokens  = null,
-        lastActivityAt = null;
-
-    for (let i = messages.length - 1; i >= 0; i--) {
-        const info    = messages[i]?.info || messages[i];
-        const created = info?.time?.created;
-
-        if (lastActivityAt === null && Number.isFinite(created)) lastActivityAt = created;
-
-        const tokens = info?.tokens;
-        if (info?.role === 'assistant' && tokens && Number.isFinite(tokens.input)) {
-            contextTokens = (tokens.input || 0) + (tokens.cache?.read || 0);
-            break;
-        }
-    }
-
-    if (!Number.isFinite(contextTokens)) return null;
-
-    return {contextTokens, lastActivityAt, sessionId};
 }
 
 /**

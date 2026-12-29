@@ -65,9 +65,9 @@ const
             role             : 'Sidecar lifecycle shutdown cancels the interval on SIGTERM or SIGINT.'
         },
         'daemons/wake/localWakeAdapters.mjs': {
-            probeSurface     : true,
+            probeSurface     : false,
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
-            role             : 'OpenCode loopback session telemetry probe (`probeOpenCodeSession`) alongside wake delivery adapters.'
+            role             : 'Outbound local wake delivery adapters (`dispatchLocalWake`, `deliverKimiServer`).'
         },
         'mcp/server/memory-core/helpers/recordTurnPresenceOverMcp.mjs': {
             probeSurface     : false,
@@ -179,16 +179,6 @@ const
             deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'GitLab GraphQL open-work, lane, and activity query reader for Fleet Manager.'
         },
-        'services/fleet/opencodeWakeBootstrap.mjs': {
-            probeSurface     : false,
-            deadlineSpellings: ['AbortSignal.timeout()'],
-            role             : 'OpenCode wake session bootstrap POST timeout.'
-        },
-        'services/fleet/opencodeWakeEnvelopePlugin.mjs': {
-            probeSurface     : true,
-            deadlineSpellings: ['new AbortController()'],
-            role             : 'OpenCode loopback `/session/:id` verification probe (`getSession`).'
-        },
         'services/fleet/providerValidation.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['AbortSignal.timeout()'],
@@ -252,16 +242,12 @@ const
 
     /**
      * Explicit allowlist of non-probe functions inside probe-surface modules that arm an execution
-     * deadline (`daemons/wake/localWakeAdapters.mjs` shares wake-delivery adapters with
-     * `probeOpenCodeSession`, and `opencodeWakeEnvelopePlugin.mjs` wraps `getSession` inside the
-     * `NeoWakeEnvelope` plugin factory). Any other deadline-abort or probe-helper function added to
+     * deadline. Any other deadline-abort or probe-helper function added to
      * a probe-surface module is treated as a probe site and must be declared in `PROBE_POPULATION_CENSUS`.
      */
     NON_PROBE_ABORT_SITES_IN_PROBE_MODULES = Object.freeze({
         // runTask fences its own lifecycle completion; the supervisor's readiness probes remain declared below.
-        'daemons/orchestrator/services/ProcessSupervisorService.mjs': Object.freeze(['runTask']),
-        'daemons/wake/localWakeAdapters.mjs'                        : Object.freeze(['dispatchLocalWake', 'postOpenCodeDigest', 'deliverKimiServer']),
-        'services/fleet/opencodeWakeEnvelopePlugin.mjs'             : Object.freeze(['NeoWakeEnvelope'])
+        'daemons/orchestrator/services/ProcessSupervisorService.mjs': Object.freeze(['runTask'])
     }),
 
     JS_CONTROL_KEYWORDS = new Set([
@@ -476,14 +462,6 @@ const
             note             : 'Schedules `task.livenessProbe()` and chains `runLivenessReadinessHook` on confirmation.'
         },
         {
-            module           : 'daemons/wake/localWakeAdapters.mjs',
-            symbol           : 'probeOpenCodeSession',
-            disposition      : 'intervention',
-            effects          : ['abort-in-flight'],
-            armsDeadlineAbort: true,
-            note             : 'Issues `GET /session/:id/message?limit=30` with `AbortSignal.timeout(4000)`.'
-        },
-        {
             module           : 'scripts/diagnostics/fleetHealthcheck.mjs',
             symbol           : 'probeFleetHealth',
             disposition      : 'intervention',
@@ -538,14 +516,6 @@ const
             effects          : ['abort-in-flight', 'advance-state'],
             armsDeadlineAbort: true,
             note             : 'Executes `owners[name].prove(value, {signal: controller.signal})` and aborts on `proofTimeoutMs`.'
-        },
-        {
-            module           : 'services/fleet/opencodeWakeEnvelopePlugin.mjs',
-            symbol           : 'getSession',
-            disposition      : 'intervention',
-            effects          : ['abort-in-flight'],
-            armsDeadlineAbort: true,
-            note             : 'Issues `GET /session/:id` with `new AbortController()` + `setTimeout` abort.'
         },
         {
             module           : 'services/fleet/providerValidation.mjs',
@@ -1263,7 +1233,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(41);
+        expect(liveModules.length).toBe(39);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

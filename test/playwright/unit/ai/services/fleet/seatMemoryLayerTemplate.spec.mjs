@@ -95,8 +95,8 @@ test.describe('seatMemoryLayerTemplate — Codex home instruction memory', () =>
         }
     });
 
-    test('Kimi and OpenCode birth files teach summary discovery sweeps and author-scoped agentIdentity on query_raw_memories (#1290)', () => {
-        for (const harness of ['kimi-code', 'opencode']) {
+    test('Kimi birth files teach summary discovery sweeps and author-scoped agentIdentity on query_raw_memories (#1290)', () => {
+        for (const harness of ['kimi-code']) {
             const index = renderMemoryIndexMd({harness}),
                   about = renderAboutThisLayerMd({harness});
 

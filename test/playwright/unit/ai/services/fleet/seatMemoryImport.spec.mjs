@@ -57,7 +57,7 @@ test.describe('seatMemoryImport — an adopted seat keeps its memory', () => {
     test('every memory-capable family uses its seat-owned memory folder', () => {
         expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType: 'claude-desktop'})).toBe(path.join(agents, 'a', 'memory'));
         expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType: 'claude-code'})).toBe(path.join(agents, 'a', 'memory'));
-        for (const harnessType of ['codex', 'codex-desktop', 'opencode', 'kimi-code']) {
+        for (const harnessType of ['codex', 'codex-desktop', 'kimi-code']) {
             expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType})).toBe(path.join(agents, 'a', 'memory'))
         }
         expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType: 'antigravity'})).toBeNull()
@@ -213,7 +213,7 @@ test.describe('seatMemoryImport — an adopted seat keeps its memory', () => {
 
         expect(await holds(seat()), 'never started').toBe(false);
         expect(await holds(seat(null, 'codex')), 'a Codex seat, never started').toBe(false);
-        expect(await holds(seat(null, 'opencode')), 'a family that keeps no markdown memory').toBe(false);
+        expect(await holds(seat(null, 'native-neo')), 'a family that keeps no markdown memory').toBe(false);
 
         write(memoryDestination({instanceRoot: agents, agentId: 'neo-vega', harnessType: 'claude-desktop'}), {'MEMORY.md': 'the seat wrote this'});
 
@@ -433,7 +433,7 @@ test.describe('seatMemoryImport — an adopted seat keeps its memory', () => {
             };
 
         // a family that keeps no markdown memory, then a consent that names no memory folder
-        await refuse(seat(claudeSource(), 'opencode'));
+        await refuse(seat(claudeSource(), 'native-neo'));
         write(path.join(home, '.ssh'), {'id_rsa': 'never'});
         await refuse(seat(path.join(home, '.ssh')));
 

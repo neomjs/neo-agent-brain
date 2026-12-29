@@ -806,8 +806,8 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
         const alicePrincipal = `owner:${connectionId}:101`;
 
         // Register two real seats in FleetRegistryService: one operated by Alice, one unowned.
-        FleetRegistryService.defineAgent({credential: 'test-pat-alice', githubUsername: 'alice-seat', harnessType: 'opencode', id: 'alice-seat'}, {ownerPrincipal: alicePrincipal});
-        FleetRegistryService.defineAgent({credential: 'test-pat-unowned', githubUsername: 'unowned-seat', harnessType: 'opencode', id: 'unowned-seat'});
+        FleetRegistryService.defineAgent({credential: 'test-pat-alice', githubUsername: 'alice-seat', harnessType: 'codex', id: 'alice-seat'}, {ownerPrincipal: alicePrincipal});
+        FleetRegistryService.defineAgent({credential: 'test-pat-unowned', githubUsername: 'unowned-seat', harnessType: 'codex', id: 'unowned-seat'});
 
         // No custom authorizeSeatStream override: exercises the production default FleetRegistryService.operatesSeat path.
         const fleet = await startTestFleetServer({

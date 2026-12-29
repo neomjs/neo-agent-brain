@@ -3931,7 +3931,7 @@ paths:
                         description: Fleet registry seat identifier.
                       harnessType:
                         type: string
-                        enum: [codex, codex-desktop, claude-code, claude-desktop, opencode, opencode-desktop, kimi-code, antigravity, acp, native-neo]
+                        enum: [codex, codex-desktop, claude-code, claude-desktop, kimi-code, antigravity, acp, native-neo]
                         description: Registered canonical HARNESS_TYPES key.
       responses:
         '200':
@@ -4216,12 +4216,12 @@ paths:
                   description: Required for subscribe; specifies how wake events are delivered.
                 harnessTargetMetadata:
                   type: object
-                  description: Channel-specific metadata. appName is required for osascript-style bridge-daemon routes (exempt for envelope-routed adapters 'opencode-server', 'kimi-server', 'kimi-pull-bridge'); url is required for a2a-webhook; coalesceWindow is an optional override. instanceAddress + addressType (local bridge-daemon only) target a specific receiver instance; userDataDir is a legacy compatibility field. envelopePath overrides the seat wake-envelope location. lockPath/tokenPath/cwd tune kimi-server coordinate discovery. 'kimi-pull-bridge' requires only a readable wake envelope; outboxPath overrides the seat outbox location and lockPath/tokenPath are retired when it is selected.
+                  description: Channel-specific metadata. appName is required for osascript-style bridge-daemon routes (exempt for envelope-routed adapters 'kimi-server', 'kimi-pull-bridge', and 'acp-session'); url is required for a2a-webhook; coalesceWindow is an optional override. instanceAddress + addressType (local bridge-daemon only) target a specific receiver instance; userDataDir is a legacy compatibility field. envelopePath overrides the seat wake-envelope location. lockPath/tokenPath/cwd tune kimi-server coordinate discovery. 'kimi-pull-bridge' requires only a readable wake envelope; outboxPath overrides the seat outbox location and lockPath/tokenPath are retired when it is selected.
                   properties:
                     url:              {type: string}
                     coalesceWindow:   {type: integer, minimum: 0, maximum: 600}
                     daemonSocketPath: {type: string}
-                    adapter:          {type: string, enum: [osascript, tmux, claude-courier, codex-app-server, opencode-server, kimi-server, kimi-pull-bridge, primary-session, acp-session]}
+                    adapter:          {type: string, enum: [osascript, tmux, claude-courier, codex-app-server, kimi-server, kimi-pull-bridge, primary-session, acp-session]}
                     appName:          {type: string}
                     hostUrl:          {type: string}
                     seatId:           {type: string}

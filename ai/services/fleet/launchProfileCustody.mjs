@@ -23,15 +23,12 @@ import {
 export const DESKTOP_PROFILE_RECEIPT = '.neo-fleet-claude-desktop-profile.json';
 /** @summary A Codex seat's own config in its `CODEX_HOME`, the carrier of its capability-bearing tables. */
 export const CODEX_HOME_CONFIG = 'config.toml';
-/** @summary An OpenCode seat's own config in its `XDG_CONFIG_HOME`, the carrier of its capability-bearing rows. */
-export const OPENCODE_HOME_CONFIG = path.join('opencode', 'opencode.jsonc');
-const PROFILE                 = 'claude_desktop_config.json', PREFIX = 'neo-mjs-', MAX_BYTES = 8 * 1024 * 1024;
-const CODEX_PROJECT_CONFIG    = path.join('.codex', 'config.toml');
-const OPENCODE_PROJECT_CONFIG = 'opencode.jsonc';
-const SEAT_SETTINGS           = new Set(['enabled', 'tools']);
-const digest                  = value => createHash('sha256').update(value).digest('hex');
-const isHash                  = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-const exact                   = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
+const PROFILE              = 'claude_desktop_config.json', PREFIX = 'neo-mjs-', MAX_BYTES = 8 * 1024 * 1024;
+const CODEX_PROJECT_CONFIG = path.join('.codex', 'config.toml');
+const SEAT_SETTINGS        = new Set(['enabled', 'tools']);
+const digest               = value => createHash('sha256').update(value).digest('hex');
+const isHash               = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const exact                = (value, keys) => value && typeof value === 'object' && !Array.isArray(value) &&
     Object.keys(value).sort().join(',') === [...keys].sort().join(',');
 const absolute   = value => typeof value === 'string' && !value.includes('\0') && path.isAbsolute(value) && path.resolve(value) === value;
 const serverKeys = new Set(MCP_SERVERS.map(row => row.key));
@@ -492,59 +489,9 @@ function scanJsonValueEnd(source, start) {
 }
 
 /**
- * @summary The canonical Neo-owned MCP entries of an OpenCode config (`mcp["neo-mjs-*"]`), mapped into the
- * shared `{type, enabled, command, args, env}` custody projection hashed by binding and recovery.
- * Non-`neo-mjs-*` servers and unrelated user settings stay outside the projection.
- * @param {String} source JSON/JSONC.
- * @returns {Object} The `neo-mjs-*` server rows.
- */
-export function opencodeProfileProjection(source) {
-    let normalized;
-    try { normalized = normalizeJsonc(source) } catch { throw refuse('invalid-json') }
-    const parsed = parseUnambiguous(normalized);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw refuse('invalid-json');
-    const mcp = parsed.mcp;
-    if (mcp !== undefined && (!mcp || typeof mcp !== 'object' || Array.isArray(mcp))) throw refuse('invalid-json');
-    return JSON.parse(canonicalJson(Object.fromEntries(
-        Object.entries(mcp || {})
-            .filter(([name]) => name.startsWith(PREFIX))
-            .map(([name, row]) => [name, row && typeof row === 'object' && !Array.isArray(row) &&
-                row.type === 'local' && Array.isArray(row.command) && row.command.length > 0 &&
-                row.command.every(arg => typeof arg === 'string')
-                ? {
-                    type   : row.type,
-                    enabled: row.enabled,
-                    command: row.command[0],
-                    args   : row.command.slice(1),
-                    env    : row.environment && typeof row.environment === 'object' && !Array.isArray(row.environment) ? row.environment : {}
-                }
-                : row])
-    )))
-}
-
-/**
- * @summary Binds an OpenCode seat's original Start to the capability-bearing entries of its home config
- * (`<XDG_CONFIG_HOME>/opencode/opencode.jsonc`). The home config lives outside every checkout; a project
- * `opencode.jsonc` would win over it for an entry both name, so recovery also proves the original workspace
- * names none of the bound entries.
- * @param {Object} options
- * @param {String} options.identity Validated forge login.
- * @param {String} options.issuer The original loopback origin.
- * @param {String} options.opencodeConfigDir Canonical `<instanceHome>/opencode` directory holding `opencode.jsonc`.
- * @param {String} options.workspaceRoot Canonical original workspace.
- * @param {String} options.source The home config exactly as preparation writes it.
- * @returns {Object} Closed non-secret binding: hashes, identity, issuer and the two roots.
- */
-export function createOpenCodeLaunchBinding({identity, issuer, opencodeConfigDir, workspaceRoot, source}) {
-    if (!absolute(opencodeConfigDir) || !absolute(workspaceRoot) || typeof source !== 'string') throw refuse('invalid-binding');
-    const {projectionSha256, grants} = createDesktopLaunchBinding({rows: opencodeProfileProjection(source), identity, issuer});
-    return {version: 4, kind: 'opencode', identity, issuer, opencodeConfigDir, workspaceRoot, projectionSha256, grants}
-}
-
-/**
  * @summary Removes env slots owned exclusively by an admitted `neural-link` launcher (`bridgeTokenEnvVar`
  * and `NEO_NL_PORT`) from the spawned harness child env while leaving the parent `env` intact for admission
- * activation. Prevents env-forwarding harnesses (such as OpenCode Desktop) from passing static values that
+ * activation. Prevents env-forwarding harnesses from passing static values that
  * collide with `fleetMcpLauncher.composeTargetEnv`'s fail-closed check.
  * @param {Object}      env               Resolved harness environment passed to admission activation.
  * @param {Object|null} launchAdmission   Reserved launch admission descriptor for this Start, if any.
@@ -557,7 +504,7 @@ export function spawnEnvForLaunchAdmission(env, launchAdmission, bridgeTokenEnvV
 }
 
 /**
- * @summary Validates the closed Claude JSON (v1), Antigravity invoker (v2), Codex TOML (v3) or OpenCode JSONC (v4) binding without file access.
+ * @summary Validates the closed Claude JSON (v1), Antigravity invoker (v2) or Codex TOML (v3) binding without file access.
  * @param {*} value Candidate non-secret original-Start profile metadata.
  * @returns {Boolean} Unknown fields, formats, paths and server sets refuse.
  */
@@ -571,10 +518,6 @@ export function isLaunchProfileBinding(value) {
     if (value.version === 3) {
         return exact(value, ['version', 'kind', 'identity', 'issuer', 'codexHome', 'workspaceRoot', 'projectionSha256', 'grants']) &&
             value.kind === 'codex' && absolute(value.codexHome) && absolute(value.workspaceRoot) && isHash(value.projectionSha256)
-    }
-    if (value.version === 4) {
-        return exact(value, ['version', 'kind', 'identity', 'issuer', 'opencodeConfigDir', 'workspaceRoot', 'projectionSha256', 'grants']) &&
-            value.kind === 'opencode' && absolute(value.opencodeConfigDir) && absolute(value.workspaceRoot) && isHash(value.projectionSha256)
     }
     return Boolean(value.version === 2 && exact(value, ['version', 'kind', 'identity', 'issuer', 'instanceHome', 'workspaceRoot', 'workspaceSha256', 'invokerSha256', 'grants']) &&
         value.kind === 'antigravity' && absolute(value.instanceHome) && absolute(value.workspaceRoot) && isHash(value.workspaceSha256) &&
@@ -722,26 +665,6 @@ export async function recoverLaunchProfileGrants({managedRoot, instanceHome, wor
                     const named = codexProfileProjection((await read(project, false)).toString('utf8'));
                     if (Object.keys(binding.grants).some(key => Object.hasOwn(named, PREFIX + key))) throw refuse('workspace-mismatch');
                 }
-            }
-        } else if (binding.version === 4) {
-            const below = path.relative(home, binding.opencodeConfigDir);
-            if (below.startsWith('..') || path.isAbsolute(below) || workspaceRoot !== binding.workspaceRoot ||
-                await fileSystem.realpath(workspaceRoot) !== workspaceRoot) throw refuse('profile-binding-mismatch');
-            let current = home;
-            for (const part of below ? below.split(path.sep) : []) {
-                current = path.join(current, part);
-                await directory(current);
-            }
-            const rows = opencodeProfileProjection((await read(path.join(binding.opencodeConfigDir, OPENCODE_PROJECT_CONFIG))).toString('utf8'));
-            if (digest(canonicalJson(rows)) !== binding.projectionSha256) throw refuse('projection-mismatch');
-            if (canonicalJson(Object.keys(rows).sort()) !== canonicalJson(Object.keys(binding.grants).map(key => PREFIX + key).sort())) throw refuse('row-set-mismatch');
-            for (const key of Object.keys(binding.grants)) capabilities[key] = capability(rows[PREFIX + key], key);
-            // A project mcp entry wins over home for a server both name: the workspace must leave the bound ones to home.
-            await directory(workspaceRoot);
-            const project = path.join(workspaceRoot, OPENCODE_PROJECT_CONFIG);
-            if (await present(project)) {
-                const named = opencodeProfileProjection((await read(project, false)).toString('utf8'));
-                if (Object.keys(binding.grants).some(key => Object.hasOwn(named, PREFIX + key))) throw refuse('workspace-mismatch');
             }
         } else {
             if (home !== binding.instanceHome || workspaceRoot !== binding.workspaceRoot ||

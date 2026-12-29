@@ -18,17 +18,16 @@ import {
     prepareManagedAgentWorkspace,
     refreshAntigravityMemoryLoader
 } from '../../../../../../ai/services/fleet/prepareManagedAgentWorkspace.mjs';
-import {renderAntigravityMemoryLoader}                  from '../../../../../../ai/services/fleet/seatMemoryLayerTemplate.mjs';
-import {mcpDeclarationRefusal}                          from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
-import {mintLaunchGrant}                                from '../../../../../../ai/services/fleet/mcpLaunchAdmission.mjs';
-import {MCP_SERVERS}                                    from '../../../../../../src/fleet/contract/mcpServers.mjs';
-import {isUnmodifiedGeneration, stampWakeEnvelopePlant} from '../../../../../../ai/services/fleet/generateOpenCodeSeatConfig.mjs';
-import {deriveNodeRuntimeEnv}                           from '../../../../../../ai/services/fleet/deriveNodeRuntimeEnv.mjs';
-import {importSeatMemory}                               from '../../../../../../ai/services/fleet/seatMemoryImport.mjs';
-import {startAgentProvisioned}                          from '../../../../../../ai/services/fleet/startAgentProvisioned.mjs';
-import {excludeManagedWorkspaceFiles}                   from '../../../../../../ai/services/fleet/excludeManagedWorkspaceFiles.mjs';
-import {registerAntigravityProject}                     from '../../../../../../ai/services/fleet/antigravityProjectRegistry.mjs';
-import {carrySeatSessions}                              from '../../../../../../ai/services/fleet/carrySeatSessions.mjs';
+import {renderAntigravityMemoryLoader} from '../../../../../../ai/services/fleet/seatMemoryLayerTemplate.mjs';
+import {mcpDeclarationRefusal}         from '../../../../../../ai/services/fleet/managedAgentWorkspacePlan.mjs';
+import {mintLaunchGrant}               from '../../../../../../ai/services/fleet/mcpLaunchAdmission.mjs';
+import {MCP_SERVERS}                   from '../../../../../../src/fleet/contract/mcpServers.mjs';
+import {deriveNodeRuntimeEnv}          from '../../../../../../ai/services/fleet/deriveNodeRuntimeEnv.mjs';
+import {importSeatMemory}              from '../../../../../../ai/services/fleet/seatMemoryImport.mjs';
+import {startAgentProvisioned}         from '../../../../../../ai/services/fleet/startAgentProvisioned.mjs';
+import {excludeManagedWorkspaceFiles}  from '../../../../../../ai/services/fleet/excludeManagedWorkspaceFiles.mjs';
+import {registerAntigravityProject}    from '../../../../../../ai/services/fleet/antigravityProjectRegistry.mjs';
+import {carrySeatSessions}             from '../../../../../../ai/services/fleet/carrySeatSessions.mjs';
 
 // Temp-filesystem contract tests: the real artifact writer runs, while checkout hydration is an
 // injected recorder. `hydrateCurrentWorktree` has its own real temp-checkout suite; this spec proves
@@ -587,10 +586,10 @@ test.describe('managed workspace logical plan → host apply boundary', () => {
             })
         }
 
-        // a GitHub seat holds no GitLab PAT; Kimi and OpenCode render fixed server lists without the server
+        // a GitHub seat holds no GitLab PAT; Kimi renders a fixed server list without the server
         expect(mcpDeclarationRefusal({harnessType: 'codex', mcpMatrix: gitlab})).toMatch(/needs a seat bound to a GitLab instance/);
 
-        for (const harnessType of ['kimi-code', 'opencode']) {
+        for (const harnessType of ['kimi-code']) {
             expect(mcpDeclarationRefusal({harnessType, mcpMatrix: gitlab, forge: 'gitlab'}), harnessType).toMatch(/fixed server list without it/)
         }
 
@@ -1238,7 +1237,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(deriveNodeRuntimeEnv('/app/Electron', {...runtime, versions: {}})).toEqual({});
     });
 
-    for (const harnessType of ['codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'kimi-code', 'opencode']) {
+    for (const harnessType of ['codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'kimi-code']) {
         test(`${harnessType}: upgrade the exact prior MCP runtime without changing login files`, async () => {
             const opts = {
                 ...options(makeAgent(harnessType)),
@@ -1250,8 +1249,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
                 'codex-desktop' : path.join(opts.targetRepoRoot, '.codex/config.toml'),
                 'claude-code'   : path.join(first.instanceHome, 'mcp-config.json'),
                 'claude-desktop': path.join(first.instanceHome, 'claude_desktop_config.json'),
-                'kimi-code'     : path.join(opts.targetRepoRoot, '.kimi-code/mcp.json'),
-                opencode        : path.join(opts.targetRepoRoot, 'opencode.jsonc')
+                'kimi-code'     : path.join(opts.targetRepoRoot, '.kimi-code/mcp.json')
             }[harnessType];
             const before     = await read(configPath);
             const authPath   = path.join(first.instanceHome, 'auth.json');
@@ -1748,16 +1746,14 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(await read(envFile), 'a re-entry rewrites nothing of the operator\'s').toBe(operatorBytes)
     });
 
-    test('OpenCode and Kimi point --env-file at the seat-folder .env and upgrade legacy repo-root .env configs', async () => {
-        for (const harnessType of ['opencode', 'opencode-desktop', 'kimi-code']) {
+    test('Kimi points --env-file at the seat-folder .env and upgrades legacy repo-root .env configs', async () => {
+        for (const harnessType of ['kimi-code']) {
             const
                 agentId = `seat-env-${harnessType}`,
                 opts    = options(makeAgent(harnessType, {id: agentId})),
                 envFile = path.join(instanceRoot, agentId, '.env'),
                 repoEnv = path.join(opts.targetRepoRoot, '.env'),
-                cfgPath = harnessType === 'kimi-code'
-                    ? path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json')
-                    : path.join(opts.targetRepoRoot, 'opencode.jsonc');
+                cfgPath = path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json');
 
             const first = await prepareManagedAgentWorkspace(opts);
 
@@ -2632,7 +2628,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
     });
 
     test('every family keeps common seat memory; only Claude families get an auto-memory pin', async () => {
-        for (const harnessType of ['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode']) {
+        for (const harnessType of ['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code']) {
             const
                 opts      = options(makeAgent(harnessType, {id: harnessType})),
                 memoryDir = path.join(instanceRoot, harnessType, 'memory');
@@ -2966,113 +2962,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(await read(configPath)).toContain('default_permission_mode = "ask"');
     });
 
-    test('OpenCode: birth emits the slim instructions layer + matrix-narrowed servers + wake hook + plant', async () => {
-        const
-            opts        = options(makeAgent('opencode')),
-            result      = await prepareManagedAgentWorkspace(opts),
-            jsoncSource = await read(path.join(opts.targetRepoRoot, 'opencode.jsonc')),
-            config      = JSON.parse(jsoncSource.split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n'));
-
-        // 9 artifacts: common seat memory directory + opencode.jsonc + 4 memory-layer files + hook + plant + transport receipt.
-        // The plant is a SIBLING artifact, not a payload inside the hook: the hook runs after the server
-        // is listening, so a plant it installed could only be loaded by a later process. Converged here,
-        // before spawn, at the seat's own plugins path.
-        expect(result.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
-
-        // The always-loaded slot carries the boot files ONLY; detail files load on demand by path.
-        expect(config.instructions).toEqual([
-            path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md'),
-            path.join(instanceRoot, 'agent-a', 'memory', 'identity.md')
-        ]);
-        expect(Object.keys(config.mcp).sort()).toEqual(['neo-mjs-github-workflow', 'neo-mjs-knowledge-base', 'neo-mjs-memory-core', 'neo-mjs-neural-link']);
-        // Permission allow-list covers the seat home, the managed repo, and the canonical checkout.
-        expect(config.permission.external_directory[result.instanceHome + '/**']).toBe('allow');
-        expect(config.permission.external_directory[opts.targetRepoRoot + '/**']).toBe('allow');
-        expect(config.permission.external_directory['*']).toBe('ask');
-
-        const hook = await read(path.join(result.instanceHome, 'write-wake-envelope.mjs'));
-        expect(hook).toContain('GENERATED by ai/services/fleet/generateOpenCodeSeatConfig.mjs');
-
-        // The seat's FIRST process must find the plant, so it lands in the seat's own plugins dir and
-        // carries no base64 payload — the hook's own bytes prove the inlined shape is gone.
-        const plantPath = path.join(result.instanceHome, 'opencode', 'plugins', 'neo-wake-envelope.mjs'),
-              plant     = await read(plantPath);
-
-        expect(plant, 'the plant is in the seat\'s own plugins dir before OpenCode ever starts').toContain('export const NeoWakeEnvelope');
-        expect(
-            plant.replace(/^\/\* GENERATED by generateOpenCodeSeatConfig — plant generation sha256:[0-9a-f]{64} \*\/\n/, ''),
-            'and apart from its generation marker its bytes are the Brain copy, not a re-serialization'
-        ).toBe(await read(path.join(PROJECT_ROOT, 'ai/services/fleet/opencodeWakeEnvelopePlugin.mjs')));
-        expect(
-            isUnmodifiedGeneration(plant),
-            'the marker agrees with the body it stamps, which is what makes the file replaceable'
-        ).toBe(true);
-        expect(hook, 'and the hook carries no plant payload').not.toMatch(/[A-Za-z0-9+/]{500,}={0,2}/);
-
-        expect(await read(path.join(instanceRoot, 'agent-a', 'memory', 'about-this-layer.md'))).toContain('Grace-pattern');
-    });
-
-    test('OpenCode: re-entry is MATCH and bearer edits are never clobbered', async () => {
-        const
-            opts   = options(makeAgent('opencode')),
-            first  = await prepareManagedAgentWorkspace(opts),
-            memory = path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md');
-
-        await fs.writeFile(memory, '# bearer index\n', 'utf8');
-
-        const second = await prepareManagedAgentWorkspace(opts);
-
-        expect(second.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
-        expect(await read(memory)).toBe('# bearer index\n');
-    });
-
-    test('OpenCode: an EARLIER GENERATION of the plant is replaced and reported UPDATED, not refused', async () => {
-        // The gap the plant's own convergence exists to close. The Fleet's general text rule is
-        // create-or-refuse, so without provenance the FIRST plant edit after provisioning is refused on
-        // every seat: the file on disk is an earlier generation, and a bare byte-compare cannot tell that
-        // from a hand edit. This arm is that earlier generation on disk.
-        const
-            opts      = options(makeAgent('opencode')),
-            first     = await prepareManagedAgentWorkspace(opts),
-            plantPath = path.join(first.instanceHome, 'opencode', 'plugins', 'neo-wake-envelope.mjs'),
-            pristine  = await read(plantPath);
-
-        // An EARLIER generation: a body from a previous emission, carrying a marker that agrees with it.
-        // Built through the generator's own stamper so the marker is real rather than hand-forged.
-        const earlier = stampWakeEnvelopePlant(pristine.replace(/^export default NeoWakeEnvelope;$/m, 'export default NeoWakeEnvelope;\n// an earlier generation\n'));
-
-        await fs.writeFile(plantPath, earlier, 'utf8');
-
-        const second = await prepareManagedAgentWorkspace(opts);
-
-        expect(await read(plantPath), 'the seat now carries the CURRENT generation').toBe(pristine);
-        expect(
-            second.artifacts.find(artifact => artifact.path === plantPath).status,
-            'and the receipt says the Fleet moved its own file forward'
-        ).toBe(WORKSPACE_ARTIFACT_STATES.UPDATED);
-    });
-
-    test('OpenCode: a hand-edited plant is refused, while a planted-but-edited one is refused too', async () => {
-        // Both halves of the provenance rule. A file with no marker is a person's. So is one that KEPT
-        // its marker and was edited underneath it — which is why the marker carries a content hash
-        // rather than being a bare word.
-        const
-            opts      = options(makeAgent('opencode')),
-            first     = await prepareManagedAgentWorkspace(opts),
-            plantPath = path.join(first.instanceHome, 'opencode', 'plugins', 'neo-wake-envelope.mjs'),
-            pristine  = await read(plantPath);
-
-        await fs.writeFile(plantPath, '// hand edit\n', 'utf8');
-        await expect(prepareManagedAgentWorkspace(opts)).rejects.toThrow(/hand-edited wake-envelope plant/);
-
-        // marker kept, body changed underneath it: the hash no longer agrees
-        await fs.writeFile(plantPath, `${pristine}\n// sneaky edit\n`, 'utf8');
-        await expect(prepareManagedAgentWorkspace(opts)).rejects.toThrow(/hand-edited wake-envelope plant/);
-
-        // and the refusal never clobbers: the file is still exactly what the person left
-        expect(await read(plantPath)).toBe(`${pristine}\n// sneaky edit\n`);
-    });
-
     test('remote adapters emit each harness exact grammar while Neural Link remains local', async () => {
         const cases = [{
             harnessType: 'codex',
@@ -3133,27 +3022,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
                     enabled          : true
                 });
                 expect(config.mcpServers['neo-mjs-neural-link'].command).toBe(NODE_PATH)
-            }
-        }, {
-            harnessType: 'opencode',
-            inspect    : async opts => {
-                const config = parseJsonc(await read(path.join(opts.targetRepoRoot, 'opencode.jsonc')));
-
-                expect(config.mcp['neo-mjs-memory-core']).toEqual({
-                    type   : 'remote',
-                    url    : 'https://tenant.example.com/agentos/mc/mcp',
-                    enabled: true,
-                    headers: {Authorization: 'Bearer {env:NEO_MCP_REMOTE_TOKEN}'},
-                    oauth  : false
-                });
-                expect(config.mcp['neo-mjs-knowledge-base']).toEqual({
-                    type   : 'remote',
-                    url    : 'https://tenant.example.com/agentos/kb/mcp',
-                    enabled: true,
-                    headers: {Authorization: 'Bearer {env:NEO_MCP_REMOTE_TOKEN}'},
-                    oauth  : false
-                });
-                expect(config.mcp['neo-mjs-neural-link'].type).toBe('local')
             }
         }];
 
@@ -3419,10 +3287,9 @@ test.describe('prepareManagedAgentWorkspace', () => {
         }
     });
 
-    test('Claude, Kimi, and legal OpenCode JSONC preserve operator bytes across the full transport lifecycle', async () => {
+    test('Claude and Kimi preserve operator bytes across the full transport lifecycle', async () => {
         const
             strictOperatorBlock = '  "operatorOwned": {\n    "keep": true\n  },\n',
-            jsoncOperatorBlock  = '  /* operator bytes include structural noise: } [ */\n  "operatorOwned": {\n    "keep": true, // legal JSONC inline comment\n  },\n',
             cases               = [{
                 harnessType  : 'claude-code',
                 artifactPath : (opts, result) => path.join(result.instanceHome, 'mcp-config.json'),
@@ -3431,10 +3298,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
                 harnessType  : 'kimi-code',
                 artifactPath : opts => path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json'),
                 operatorBlock: strictOperatorBlock
-            }, {
-                harnessType  : 'opencode',
-                artifactPath : opts => path.join(opts.targetRepoRoot, 'opencode.jsonc'),
-                operatorBlock: jsoncOperatorBlock
             }];
 
         for (const entry of cases) {
@@ -3973,10 +3836,10 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
         await absent(receipt)
     });
 
-    test('Kimi and OpenCode loaders and OpenCode grants follow common seat memory across an agents-root move', async () => {
+    test('Kimi loaders follow common seat memory across an agents-root move', async () => {
         const movedRoot = path.join(root, 'agents-root-moved');
 
-        for (const harnessType of ['kimi-code', 'opencode']) {
+        for (const harnessType of ['kimi-code']) {
             const
                 id        = `memory-root-${harnessType}`,
                 opts      = options(makeAgent(harnessType, {id})),
@@ -3993,26 +3856,15 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
             expect(await fs.stat(path.join(newMemory, 'identity.md'))).toBeTruthy();
             await absent(path.join(first.instanceHome, 'memory', 'MEMORY.md'));
 
-            if (harnessType === 'kimi-code') {
-                const hook = await read(path.join(moved.instanceHome, 'hooks', 'identityAnchorHook.mjs'));
+            const hook = await read(path.join(moved.instanceHome, 'hooks', 'identityAnchorHook.mjs'));
 
-                expect(hook).toContain(`const MEMORY_DIR  = "${newMemory}";`);
-                expect(hook).not.toContain(oldMemory)
-            } else {
-                const
-                    jsonc  = await read(path.join(opts.targetRepoRoot, 'opencode.jsonc')),
-                    config = JSON.parse(jsonc.split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n'));
-
-                expect(config.instructions).toEqual([path.join(newMemory, 'MEMORY.md'), path.join(newMemory, 'identity.md')]);
-                expect(config.instructions.join('\n')).not.toContain(oldMemory);
-                expect(config.permission.external_directory[newMemory + '/**']).toBe('allow');
-                expect(config.permission.external_directory[oldMemory + '/**']).not.toBe('allow')
-            }
+            expect(hook).toContain(`const MEMORY_DIR  = "${newMemory}";`);
+            expect(hook).not.toContain(oldMemory)
         }
     });
 
-    test('a renamed seat\'s Kimi and OpenCode files rendered under its previous id are re-derived, not read as hand edits (#1173)', async () => {
-        for (const harnessType of ['kimi-code', 'opencode']) {
+    test('a renamed seat\'s Kimi files rendered under its previous id are re-derived, not read as hand edits (#1173)', async () => {
+        for (const harnessType of ['kimi-code']) {
             const
                 previousId = `neo-${harnessType}`,
                 id         = `${previousId}-renamed`,
@@ -4033,19 +3885,10 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
             expect(first.instanceHome).toBe(path.join(instanceRoot, previousId, 'harness', harnessType));
             expect(moved.instanceHome).toBe(path.join(instanceRoot, id, 'harness', harnessType));
 
-            if (harnessType === 'kimi-code') {
-                const hook = await read(path.join(moved.instanceHome, 'hooks', 'identityAnchorHook.mjs'));
+            const hook = await read(path.join(moved.instanceHome, 'hooks', 'identityAnchorHook.mjs'));
 
-                expect(hook).toContain(`const MEMORY_DIR  = "${newMemory}";`);
-                expect(hook).not.toContain(oldMemory)
-            } else {
-                const
-                    jsonc  = await read(path.join(renamed.targetRepoRoot, 'opencode.jsonc')),
-                    config = JSON.parse(jsonc.split('\n').filter(line => !line.trimStart().startsWith('//')).join('\n'));
-
-                expect(config.instructions).toEqual([path.join(newMemory, 'MEMORY.md'), path.join(newMemory, 'identity.md')]);
-                expect(config.permission.external_directory[oldMemory + '/**']).not.toBe('allow')
-            }
+            expect(hook).toContain(`const MEMORY_DIR  = "${newMemory}";`);
+            expect(hook).not.toContain(oldMemory)
         }
     });
 
@@ -4095,10 +3938,10 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
         expect(await read(homeOf(result, 'codex'))).toContain(await read(path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md')))
     });
 
-    test('populated legacy Kimi/OpenCode memory is preserved and refuses before writing a new seat-memory scaffold', async () => {
+    test('populated legacy Kimi memory is preserved and refuses before writing a new seat-memory scaffold', async () => {
         const observedNewFiles = {};
 
-        for (const harnessType of ['kimi-code', 'opencode']) {
+        for (const harnessType of ['kimi-code']) {
             const
                 agent       = makeAgent(harnessType, {id: `legacy-${harnessType}`}),
                 opts        = options(agent),
@@ -4115,17 +3958,10 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
             await fs.mkdir(oldMemory, {recursive: true});
             for (const [name, contents] of Object.entries(legacyFiles)) await fs.writeFile(path.join(oldMemory, name), contents);
 
-            if (harnessType === 'kimi-code') {
-                const hookPath = path.join(first.instanceHome, 'hooks', 'identityAnchorHook.mjs'),
-                      hook     = (await read(hookPath)).split(seatMemory).join(oldMemory);
+            const hookPath = path.join(first.instanceHome, 'hooks', 'identityAnchorHook.mjs'),
+                  hook     = (await read(hookPath)).split(seatMemory).join(oldMemory);
 
-                await fs.writeFile(hookPath, hook)
-            } else {
-                const configPath = path.join(opts.targetRepoRoot, 'opencode.jsonc'),
-                      config     = (await read(configPath)).split(seatMemory).join(oldMemory);
-
-                await fs.writeFile(configPath, config)
-            }
+            await fs.writeFile(hookPath, hook);
 
             await fs.rm(seatMemory, {recursive: true, force: true});
 
@@ -4141,7 +3977,7 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
             })
         }
 
-        expect(observedNewFiles).toEqual({'kimi-code': [], opencode: []})
+        expect(observedNewFiles).toEqual({'kimi-code': []})
     })
 });
 
@@ -4321,113 +4157,5 @@ test.describe('prepareManagedAgentWorkspace: project MCP files recognised by rec
             sha256  : expect.stringMatching(/^[a-f0-9]{64}$/),
             previous: expect.stringMatching(/^[a-f0-9]{64}$/)
         });
-    });
-
-    test('OpenCode Desktop routes admitted Neural Link into 0600 home config, migrates legacy 4-server JSONC bidirectionally, and refreshes stale packaged runtime permissions (#2230)', async () => {
-        const
-            agentId         = 'eos-nl-seat',
-            opts            = options(makeAgent('opencode-desktop', {id: agentId}), agentId),
-            projectPath     = path.join(opts.targetRepoRoot, 'opencode.jsonc'),
-            issuer          = 'http://127.0.0.1:47199',
-            grantA          = 'aaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-            grantB          = 'cccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddd',
-            admissionA      = {issuer, identity: agentId, grants: {'neural-link': grantA}},
-            admissionB      = {issuer, identity: agentId, grants: {'neural-link': grantB}},
-            packagedOldRoot = path.join(opts.agentosRuntimeRoot, 'brain', 'runtime', 'oldhash111', 'host.runtime', 'Contents', 'Resources', 'organism'),
-            packagedNewRoot = path.join(opts.agentosRuntimeRoot, 'brain', 'runtime', 'newhash222', 'host.runtime', 'Contents', 'Resources', 'organism');
-
-        // Seed launcher + server entrypoints in both packaged runtime roots
-        for (const rootDir of [packagedOldRoot, packagedNewRoot]) {
-            for (const rel of [
-                'ai/mcp/client/fleetMcpLauncher.mjs',
-                'ai/mcp/server/memory-core/mcp-server.mjs',
-                'ai/mcp/server/github-workflow/mcp-server.mjs',
-                'ai/mcp/server/knowledge-base/mcp-server.mjs',
-                'ai/mcp/server/neural-link/mcp-server.mjs'
-            ]) {
-                await fs.mkdir(path.dirname(path.join(rootDir, rel)), {recursive: true});
-                await fs.writeFile(path.join(rootDir, rel), 'export {};\n', 'utf8');
-            }
-        }
-
-        // 1. Pre-fix seat: all 4 servers in project opencode.jsonc at old packaged runtime, plus OpenCode's 0644 home file
-        const first          = await prepareManagedAgentWorkspace({...opts, agentosRuntimeRoot: packagedOldRoot});
-        const homeConfigPath = path.join(first.instanceHome, 'opencode', 'opencode.jsonc');
-        await fs.mkdir(path.dirname(homeConfigPath), {recursive: true});
-        await fs.writeFile(homeConfigPath, JSON.stringify({$schema: 'https://opencode.ai/config.json', theme: 'dark'}, null, 2) + '\n', {mode: 0o644});
-
-        // Add operator JSONC comment, operator external_directory grant, and resident MCP entry
-        const seededProject = (await read(projectPath))
-            .replace('"*": "ask",', '"*": "ask",\n      "/operator/docs/**": "allow",')
-            .replace('"mcp": {', '/* keep operator comment */\n  "mcp": {\n    "operator-tool": {"type": "local", "command": ["/bin/true"], "enabled": true},');
-        await fs.writeFile(projectPath, seededProject, 'utf8');
-
-        // 2. Upgrade to new packaged runtime WITH launch admission (exact live Eos transition!)
-        const admitted = await prepareManagedAgentWorkspace({
-            ...opts,
-            agentosRuntimeRoot: packagedNewRoot,
-            launchAdmission   : admissionA
-        });
-
-        expect(admitted.launchAdmissionBinding).toMatchObject({
-            version          : 4,
-            kind             : 'opencode',
-            identity         : agentId,
-            issuer,
-            opencodeConfigDir: path.dirname(homeConfigPath),
-            workspaceRoot    : opts.targetRepoRoot
-        });
-
-        const projectAfter = await read(projectPath);
-        expect(projectAfter).toContain('/* keep operator comment */');
-        expect(projectAfter).toContain('"operator-tool"');
-        expect(projectAfter).toContain('"/operator/docs/**"');
-        expect(projectAfter).toContain(`${packagedNewRoot}/**`);
-        expect(projectAfter).not.toContain(`${packagedOldRoot}/**`);
-        expect(projectAfter).not.toContain('"neo-mjs-neural-link"');
-
-        const homeAfter = JSON.parse(await read(homeConfigPath));
-        expect((await fs.stat(homeConfigPath)).mode & 0o777).toBe(0o600);
-        expect(homeAfter.theme).toBe('dark');
-        expect(homeAfter.mcp['neo-mjs-neural-link']).toMatchObject({
-            type       : 'local',
-            command    : [opts.nodePath, path.join(packagedNewRoot, 'ai/mcp/client/fleetMcpLauncher.mjs'), '--server', 'neural-link'],
-            enabled    : true,
-            environment: expect.objectContaining({
-                NEO_AGENT_IDENTITY     : agentId,
-                NEO_FLEET_LAUNCH_ISSUER: issuer,
-                NEO_FLEET_LAUNCH_GRANT : grantA
-            })
-        });
-
-        // 3. Second admitted Start rotates grant cleanly via projection receipt
-        const rotated = await prepareManagedAgentWorkspace({
-            ...opts,
-            agentosRuntimeRoot: packagedNewRoot,
-            launchAdmission   : admissionB
-        });
-        expect(JSON.parse(await read(homeConfigPath)).mcp['neo-mjs-neural-link'].environment.NEO_FLEET_LAUNCH_GRANT).toBe(grantB);
-        expect(rotated.artifacts.find(a => a.path === homeConfigPath)?.status).toBe(WORKSPACE_ARTIFACT_STATES.UPDATED);
-
-        // 4. Unrecorded hand-edit to home launcher row refuses fail-closed
-        const tampered = (await read(homeConfigPath)).replace(grantB, 'eeeeeeeeeeeeeeeeeeeeeeee.fffffffffffffffffffffffffffffffffffffffffff');
-        await fs.writeFile(homeConfigPath, tampered, {mode: 0o600});
-        await expect(prepareManagedAgentWorkspace({
-            ...opts,
-            agentosRuntimeRoot: packagedNewRoot,
-            launchAdmission   : admissionA
-        })).rejects.toMatchObject({code: 'FLEET_WORKSPACE_DIVERGENT'});
-
-        // Restore recorded home config and transition back to non-admitted mode (neural-link returns to project, home row retires)
-        await fs.writeFile(homeConfigPath, tampered.replace('eeeeeeeeeeeeeeeeeeeeeeee.fffffffffffffffffffffffffffffffffffffffffff', grantB), {mode: 0o600});
-        await prepareManagedAgentWorkspace({
-            ...opts,
-            agentosRuntimeRoot: packagedNewRoot
-        });
-        expect(await read(projectPath)).toContain('"neo-mjs-neural-link"');
-        expect(await read(projectPath)).toContain('"operator-tool"');
-        const retiredHome = JSON.parse(await read(homeConfigPath));
-        expect(retiredHome.theme).toBe('dark');
-        expect(retiredHome.mcp).toBeUndefined();
     });
 });

@@ -381,10 +381,9 @@ Fleet does not launch has two supported options:
    `manage_wake_subscription` `poll-digest` directly and needs no entry in
    `routes.json`.
 2. **A supported receiver adapter** (`a2a-webhook` + `ai:wake-manifest`):
-   `codex-app-server` (Codex CLI with `--adapter-config`), `opencode-server`,
-   `kimi-server`, `kimi-pull-bridge`, `tmux` (explicit `tmuxSession` or
-   loopback `webhookUrl`), or `osascript` for `OpenCode` only (with
-   `--instance userDataDir|pid` and `--instance-address`).
+   `codex-app-server` (Codex CLI with `--adapter-config`), `acp-session`,
+   `kimi-server`, `kimi-pull-bridge`, or `tmux` (explicit `tmuxSession` or
+   loopback `webhookUrl`).
 
 For a fresh install of an unmanaged receiver-backed seat (for example a Codex
 CLI seat using `codex-app-server`), each resident creates its own signed
@@ -410,8 +409,7 @@ it. Each seat runs the generator for its own identity (per-peer and additive:
 one seat cannot unprovision another, and concurrent builds serialize under a
 strict lock). Save the output of `manage_wake_subscription` `list` from your
 authenticated Memory Core session, then pass `--adapter-config` for
-`codex-app-server` (or `--instance` + `--instance-address` for `OpenCode`
-`osascript` routes):
+`codex-app-server`:
 
 ```sh
 npm run ai:wake-manifest -- \

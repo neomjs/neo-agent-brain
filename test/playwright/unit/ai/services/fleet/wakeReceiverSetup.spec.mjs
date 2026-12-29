@@ -829,11 +829,11 @@ test.describe('wakeReceiverSetup', () => {
                     id                   : 'WAKE_SUB:00000000-0000-4000-8000-000000000077',
                     status               : 'active',
                     agentIdentity        : '@neo-gemini-maryam',
-                    trigger              : 'SENT_TO_ME',
+                    trigger              : 'SESSION_ROTATE',
                     harnessTarget        : 'a2a-webhook',
                     harnessTargetMetadata: {
                         adapter        : 'osascript',
-                        appName        : 'OpenCode',
+                        appName        : 'Claude',
                         addressType    : 'userDataDir',
                         instanceAddress: outsideSeat,
                         signingKey     : 'f'.repeat(64)

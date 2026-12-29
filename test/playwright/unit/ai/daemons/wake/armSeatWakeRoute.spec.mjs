@@ -50,7 +50,7 @@ function makeSubscription({agentIdentity = '@neo-preview', adapter = ARMED_ADAPT
             adapter,
             signingKey : 'a'.repeat(64),
             url        : 'http://127.0.0.1:3199/wake',
-            appName    : 'OpenCode',
+            appName    : 'Claude',
             addressType: 'userDataDir',
             ...rest
         }
@@ -80,14 +80,14 @@ test.describe('resolveInstanceTuple — every refusal is named', () => {
 
         const tuple = await resolveInstanceTuple({
             env    : {NEO_AGENT_IDENTITY: '@neo-preview'},
-            harness: 'opencode',
+            harness: 'claude',
             homeDir: '/home/op',
             fs
         });
 
         expect(tuple).toEqual({
             identity       : '@neo-preview',
-            instanceAddress: `/home/op/${INSTANCE_DIR_BY_HARNESS.opencode}/neo-preview`,
+            instanceAddress: `/home/op/${INSTANCE_DIR_BY_HARNESS.claude}/neo-preview`,
             instanceType   : 'userDataDir'
         });
     });
@@ -109,7 +109,7 @@ test.describe('resolveInstanceTuple — every refusal is named', () => {
     test('an absent identity is declined — a seat that cannot name itself cannot be addressed', async () => {
         const tuple = await resolveInstanceTuple({
             env    : {},
-            harness: 'opencode',
+            harness: 'claude',
             homeDir: '/home/op',
             fs     : {stat: async () => ({isDirectory: () => true})}
         });
@@ -123,7 +123,7 @@ test.describe('resolveInstanceTuple — every refusal is named', () => {
 
         const tuple = await resolveInstanceTuple({
             env    : {NEO_AGENT_IDENTITY: '@neo-preview'},
-            harness: 'opencode',
+            harness: 'claude',
             homeDir: '/home/op',
             fs
         });
@@ -137,7 +137,7 @@ test.describe('resolveInstanceTuple — every refusal is named', () => {
 
         const tuple = await resolveInstanceTuple({
             env    : {NEO_AGENT_IDENTITY: '@neo-preview'},
-            harness: 'opencode',
+            harness: 'claude',
             homeDir: '/home/op',
             fs
         });
@@ -160,7 +160,7 @@ test.describe('armSeatWakeRoute — preconditions', () => {
 
     test.beforeAll(async () => {
         homeDir = await mkdtemp(path.join(os.tmpdir(), 'neo-wake-arm-'));
-        await mkdir(path.join(homeDir, INSTANCE_DIR_BY_HARNESS.opencode, 'neo-preview'), {recursive: true});
+        await mkdir(path.join(homeDir, INSTANCE_DIR_BY_HARNESS.claude, 'neo-preview'), {recursive: true});
     });
 
     test.afterAll(async () => {
@@ -172,7 +172,7 @@ test.describe('armSeatWakeRoute — preconditions', () => {
     const base = () => ({
         env         : {NEO_AGENT_IDENTITY: '@neo-preview'},
         homeDir,
-        harness     : 'opencode',
+        harness     : 'claude',
         manifestPath: path.join(homeDir, 'routes.json')
     });
 
@@ -241,7 +241,7 @@ test.describe('armSeatWakeRoute — a success must mean a reachable seat', () =>
 
     test.beforeAll(async () => {
         homeDir = await mkdtemp(path.join(os.tmpdir(), 'neo-wake-arm-'));
-        await mkdir(path.join(homeDir, INSTANCE_DIR_BY_HARNESS.opencode, 'neo-preview'), {recursive: true});
+        await mkdir(path.join(homeDir, INSTANCE_DIR_BY_HARNESS.claude, 'neo-preview'), {recursive: true});
     });
 
     test.afterAll(async () => {
@@ -252,7 +252,7 @@ test.describe('armSeatWakeRoute — a success must mean a reachable seat', () =>
     const base = () => ({
         env              : {NEO_AGENT_IDENTITY: '@neo-preview'},
         homeDir,
-        harness          : 'opencode',
+        harness          : 'claude',
         manifestPath     : path.join(homeDir, 'routes.json'),
         listSubscriptions: async () => [makeSubscription()]
     });
@@ -290,12 +290,12 @@ test.describe('armSeatWakeRoute — a success must mean a reachable seat', () =>
         // subscription's own adapter, and nothing notices the delivery path never moved.
         const result = await armSeatWakeRoute({
             ...base(),
-            listSubscriptions: async () => [makeSubscription({adapter: 'opencode-server'})],
-            runBuilder       : makeBuilder({routes: [ownRouteOn('opencode-server')]})
+            listSubscriptions: async () => [makeSubscription({adapter: 'kimi-server'})],
+            runBuilder       : makeBuilder({routes: [ownRouteOn('kimi-server')]})
         });
 
         expect(result.armed).toBe(false);
-        expect(result.adapter).toBe('opencode-server');
+        expect(result.adapter).toBe('kimi-server');
         expect(result.reason).toMatch(/delivery path was NOT switched/);
         expect(result.reason).toMatch(new RegExp(`update the subscription's adapter to '${ARMED_ADAPTER}'`));
     });
@@ -305,7 +305,7 @@ test.describe('armSeatWakeRoute — a success must mean a reachable seat', () =>
         // must arm: comparing the request with itself would always agree, and always lie.
         const result = await armSeatWakeRoute({
             ...base(),
-            listSubscriptions: async () => [makeSubscription({adapter: 'opencode-server'})],
+            listSubscriptions: async () => [makeSubscription({adapter: 'kimi-server'})],
             runBuilder       : makeBuilder({routes: [ownRouteOn(ARMED_ADAPTER)]})
         });
 
@@ -332,13 +332,13 @@ test.describe('armSeatWakeRoute — a success must mean a reachable seat', () =>
             ...base(),
             runBuilder: makeBuilder({routes: [
                 ownRouteOn(ARMED_ADAPTER),
-                ownRouteOn('opencode-server')
+                ownRouteOn('kimi-server')
             ]})
         });
 
         expect(result.armed).toBe(false);
         expect(result.routeCount).toBe(2);
-        expect(result.adapter).toContain('opencode-server');
+        expect(result.adapter).toContain('kimi-server');
         expect(result.reason).toContain('MIXED');
     });
 

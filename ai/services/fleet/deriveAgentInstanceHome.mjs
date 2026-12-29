@@ -27,21 +27,30 @@ import {
  * `instanceRoot` is required, never defaulted, derived or read from env here: the consuming service
  * passes the resolved `AiConfig.fleet.agentsRoot`.
  *
- * @param {Object} options
- * @param {String} options.instanceRoot An absolute path to the trusted agents root.
- * @param {String} options.agentId      The Fleet agent id (untrusted).
- * @param {String} options.harnessType  The harness family, e.g. `'codex'` (untrusted).
- * @returns {String} `<instanceRoot>/<agentId>/harness/<harnessType>`, absolute, stable, contained.
- * @throws {Error} If `instanceRoot` is not an absolute path, `agentId` / `harnessType` fails the
- * segment rule, or (defense-in-depth) the resolved path escapes `instanceRoot`.
+ * @param {Object}      options
+ * @param {String}      options.instanceRoot        An absolute path to the trusted agents root.
+ * @param {String}      options.agentId             The Fleet agent id (untrusted).
+ * @param {String}      options.harnessType         The harness family, e.g. `'codex'` or `'acp'` (untrusted).
+ * @param {String|null} [options.legacyHarnessType] Preserved retired harness segment for migrated `acp` seats.
+ * @returns {String} `<instanceRoot>/<agentId>/harness/<segment>`, absolute, stable, contained.
+ * @throws {Error} If `instanceRoot` is not an absolute path, `agentId` / `harnessType` / `legacyHarnessType`
+ * fails the segment rule, or (defense-in-depth) the resolved path escapes `instanceRoot`.
  */
-export function deriveAgentInstanceHome({instanceRoot, agentId, harnessType} = {}) {
+export function deriveAgentInstanceHome({instanceRoot, agentId, harnessType, legacyHarnessType = null} = {}) {
     const root = assertRoot(instanceRoot, 'instanceRoot', 'deriveAgentInstanceHome');
 
     assertSeatSegment(agentId,     'agentId',     'deriveAgentInstanceHome');
     assertSeatSegment(harnessType, 'harnessType', 'deriveAgentInstanceHome');
 
-    return assertContained(root, path.resolve(root, agentId, HARNESS_SEGMENT, harnessType), 'deriveAgentInstanceHome')
+    const legacySegment = harnessType === 'acp' && typeof legacyHarnessType === 'string' && legacyHarnessType.trim()
+        ? legacyHarnessType.trim()
+        : null;
+
+    if (legacySegment) {
+        assertSeatSegment(legacySegment, 'legacyHarnessType', 'deriveAgentInstanceHome')
+    }
+
+    return assertContained(root, path.resolve(root, agentId, HARNESS_SEGMENT, legacySegment ?? harnessType), 'deriveAgentInstanceHome')
 }
 
 /**

@@ -1,22 +1,20 @@
-import {execFile, spawn}                                                                        from 'child_process';
-import fs                                                                                       from 'fs';
-import os                                                                                       from 'os';
-import path                                                                                     from 'path';
-import {isDeepStrictEqual}                                                                      from 'node:util';
-import AiConfig                                                                                 from '../../config.mjs';
-import {generateLocalBearerToken}                                                               from '../../mcp/server/shared/helpers/localBearer.mjs';
-import Base                                                                                     from 'neo.mjs/src/core/Base.mjs';
-import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                                           from '../../../src/fleet/contract/mcpServers.mjs';
-import {isSelfOwningHarness}                                                                    from '../../../src/fleet/contract/harnessTypes.mjs';
-import {startSelfOwningSeat, stopAllSelfOwningSeats, stopSelfOwningSeat}                        from './acp/seatLifecycle.mjs';
-import {observeOpenCodeWakeBootstrap, resolveOpenCodeOwnerDirectory, teardownOpenCodeWakeRoute} from './opencodeWakeBootstrap.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                                 from './mcpServers.mjs';
-import {normalizeExpectedPlaneTarget}                                                           from './mcpWireParsing.mjs';
-import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}                             from './operatorPresenceRecord.mjs';
-import {normalizeAmbientPath, resolveExecutable}                                                from './ambientPath.mjs';
-import {deriveAgentInstanceHome}                                                                from './deriveAgentInstanceHome.mjs';
-import {toBareIdentity}                                                                         from '../../daemons/wake/armSeatWakeRoute.mjs';
-import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                                                 from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
+import {execFile, spawn}                                                 from 'child_process';
+import fs                                                                from 'fs';
+import os                                                                from 'os';
+import path                                                              from 'path';
+import {isDeepStrictEqual}                                               from 'node:util';
+import AiConfig                                                          from '../../config.mjs';
+import Base                                                              from 'neo.mjs/src/core/Base.mjs';
+import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}                    from '../../../src/fleet/contract/mcpServers.mjs';
+import {isSelfOwningHarness}                                             from '../../../src/fleet/contract/harnessTypes.mjs';
+import {startSelfOwningSeat, stopAllSelfOwningSeats, stopSelfOwningSeat} from './acp/seatLifecycle.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}          from './mcpServers.mjs';
+import {normalizeExpectedPlaneTarget}                                    from './mcpWireParsing.mjs';
+import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath}      from './operatorPresenceRecord.mjs';
+import {normalizeAmbientPath, resolveExecutable}                         from './ambientPath.mjs';
+import {deriveAgentInstanceHome}                                         from './deriveAgentInstanceHome.mjs';
+import {toBareIdentity}                                                  from '../../daemons/wake/armSeatWakeRoute.mjs';
+import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                          from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
 import {AGENT_IDENTITY_ENV_VAR, AGENT_IDENTITY_PATTERN, AMBIENT_ENV_KEYS, ENV_KEY_PATTERN, HARNESS_AUTH_MARKERS,
         HARNESS_BINARY_LEAF_KEYS, SURVIVING_HARNESS_TYPES, authHomeOf, deriveCodexHome, deriveHarnessLaunchSpec,
         guiProfileDir, isCuratedAntigravity, isPlainObject, mergeValidatedEnv, normalizeAgentIdentity,
@@ -91,9 +89,9 @@ function hasExactKeys(items, byKey, expectedKeys) {
 }
 
 /** @summary Projects a tracked wake or rotation route into its non-secret status shape. */
-function projectRoute(route, includeOpenCode = false) {
+function projectRoute(route) {
     if (!route) return null;
-    const keys   = [...(includeOpenCode ? ['port', 'sessionId', 'projectId', 'directory', 'envelopePath'] : []), 'adapter', 'addressType', 'instanceAddress', 'subscriptionId'],
+    const keys   = ['adapter', 'addressType', 'instanceAddress', 'subscriptionId'],
           result = {
               state : route.state,
               reason: route.reason,
@@ -155,9 +153,7 @@ function abortPendingStarts(pendingStarts, id, channel, reason) {
  * families (claude-desktop / antigravity) are stdin-indifferent — the held pipe is harmless there,
  * and pid/SIGTERM is the supervision handle (probed per family: dual-instance coexistence on
  * distinct `--user-data-dir` homes, SIGTERM-clean exit 0). The launch templates pin the
- * per-family long-lived mode args. Stdout is discarded except for Fleet-managed OpenCode, whose
- * exact listening banner is the authoritative bound-port surface for the supervisor-owned wake
- * bootstrap; stderr is drained byte-counted as below.
+ * per-family long-lived mode args. Stdout is discarded; stderr is drained byte-counted as below.
  *
  * **Seat survival (the app-bundle families):** those seats spawn detached into their own process
  * group with no stdio held here, so a teardown of this server's group never reaches them, and each
@@ -345,29 +341,6 @@ class FleetLifecycleService extends Base {
      * Values cross only into the child environment, never registry, status or generated files.
      */
     residentMcpEnvSource = null
-
-    /**
-     * Fetch implementation for the Fleet-owned OpenCode session-creation request. Defaults to the
-     * process-global `fetch`; injectable so unit witnesses can prove the exact request without a
-     * live server.
-     * @member {Function|null} fetchFn=null
-     */
-    fetchFn = null
-
-    /**
-     * Auxiliary-subprocess implementation for the generated OpenCode wake-envelope hook. Kept
-     * distinct from {@link #member-execFileFn}: version probes are best-effort, while this hook is
-     * an awaited boot contract whose failure degrades the route.
-     * @member {Function|null} openCodeHookExecFileFn=null
-     */
-    openCodeHookExecFileFn = null
-
-    /**
-     * Bound for observing the OpenCode listening banner before the wake route degrades fail-closed.
-     * Plain-field test seam; the production default is intentionally fixed rather than env-derived.
-     * @member {Number} openCodeBootstrapTimeoutMs=10000
-     */
-    openCodeBootstrapTimeoutMs = 10000
 
     /**
      * Installed-bundle capability probe for `codex-desktop`. Defaults to the read-only static
@@ -741,10 +714,8 @@ class FleetLifecycleService extends Base {
 
         const {bindAntigravityProject: _bind, resolvedProcessEnvironment: _env, ...launchOptions} = opts;
         const
-            curatedOpenCode                 = agent.harnessType === 'opencode' && !agent.metadata?.launch,
-            cwd                             = curatedOpenCode ? resolveOpenCodeOwnerDirectory(opts.cwd, id) : opts.cwd,
-            serverPassword                  = curatedOpenCode ? generateLocalBearerToken() : undefined,
-            launch                          = this.resolveLaunch(agent, {...launchOptions, cwd, serverPassword}),
+            cwd                             = opts.cwd,
+            launch                          = this.resolveLaunch(agent, {...launchOptions, cwd}),
             {command, args, env: launchEnv} = launch;
 
         if (bindAntigravityProject && !launch.instanceHome) fail('curated Antigravity has no isolated profile home for project binding.');
@@ -897,38 +868,16 @@ class FleetLifecycleService extends Base {
         //
         // stdio topology is the LIVENESS contract: stdin MUST be a held-open pipe — both supported
         // harness CLIs treat ignored/EOF'd stdin as session-end and exit immediately (probed on the
-        // exact binaries; see the class summary). Fleet-managed OpenCode is the one stdout consumer:
-        // its listening banner carries the OS-assigned port needed by the owner-session bootstrap.
-        // Every other family retains stdout=ignore; stderr is drained byte-counted below. A surviving
-        // (app-bundle) seat is the exception: its own group and no pipe, so it outlives this server.
+        // exact binaries; see the class summary). Stdout is ignored; stderr is drained byte-counted
+        // below. A surviving (app-bundle) seat is the exception: its own group and no pipe, so it
+        // outlives this server.
         const
             survivesFleetExit = Boolean(launch.instanceHome) && SURVIVING_HARNESS_TYPES.has(agent.harnessType),
             spawnOptions      = {
-                ...(survivesFleetExit ? {detached: true, stdio: 'ignore'} : {stdio: ['pipe', curatedOpenCode ? 'pipe' : 'ignore', 'pipe']}),
+                ...(survivesFleetExit ? {detached: true, stdio: 'ignore'} : {stdio: ['pipe', 'ignore', 'pipe']}),
                 env: spawnEnvForLaunchAdmission(env, opts.launchAdmission, this.bridgeTokenEnvVar),
                 ...(cwd != null && {cwd})
             };
-
-        let openCodeWakeRoute = null;
-
-        if (curatedOpenCode) {
-            const
-                hookPath     = path.join(launch.instanceHome, 'write-wake-envelope.mjs'),
-                envelopePath = path.join(launch.instanceHome, 'opencode', 'wake-envelope.json');
-
-            if (!fs.existsSync(hookPath) || !fs.statSync(hookPath).isFile()) {
-                fail(`Fleet-managed OpenCode agent '${id}' is missing its generated wake hook at '${hookPath}'. Prepare the managed workspace before launch.`);
-            }
-
-            // A stopped server can never own a live route. Remove its exact prior envelope BEFORE
-            // spawn so a failed new bootstrap cannot leave the daemon targeting stale coordinates.
-            fs.rmSync(envelopePath, {force: true});
-
-            openCodeWakeRoute = {
-                state    : 'starting', reason: null, port: null, sessionId: null, projectId: null,
-                directory: cwd, envelopePath, hookPath
-            };
-        }
 
         if (agent.harnessType === 'claude-desktop' && launch.instanceHome) {
             if (opts.startSignal?.aborted) return this.canceledStart(id);
@@ -962,16 +911,14 @@ class FleetLifecycleService extends Base {
             startedAt         : new Date().toISOString(),
             // Curated-launch observability: the family + isolated home let `status` compute the live
             // per-home `authRequired` heuristic; null for raw-launch agents (unknown layout).
-            harnessType             : launch.instanceHome ? agent.harnessType : null,
-            instanceHome            : launch.instanceHome ?? null,
-            authHome                : authHomeOf(agent.harnessType, launch, launch.instanceHome),
+            harnessType       : launch.instanceHome ? agent.harnessType : null,
+            instanceHome      : launch.instanceHome ?? null,
+            authHome          : authHomeOf(agent.harnessType, launch, launch.instanceHome),
             authCommand,
-            electronProfile         : launch.electronProfile ?? null,
-            crashpadExecutable      : codexDesktopCapability?.crashpadExecutable ?? null,
-            launchCommand           : launch.instanceHome ? resolvedCommand : null,
-            wakeRoute               : openCodeWakeRoute,
-            openCodeBootstrapStarted: false,
-            openCodeBootstrapTimer  : null,
+            electronProfile   : launch.electronProfile ?? null,
+            crashpadExecutable: codexDesktopCapability?.crashpadExecutable ?? null,
+            launchCommand     : launch.instanceHome ? resolvedCommand : null,
+            wakeRoute         : null,
             // what proves later that the leased pid still runs this seat ({@link probeSeat})
             launchInterpreter: survivesFleetExit ? readShebangLine(resolvedCommand) : null,
             profileArg       : survivesFleetExit ? profileArgOf(args) : null,
@@ -1010,7 +957,6 @@ class FleetLifecycleService extends Base {
 
         child.on?.('exit', (code, signal) => this.finalizeExitedProcess(record, {code, signal}));
         child.on?.('error', error => {
-            teardownOpenCodeWakeRoute(record, 'OpenCode process failed; wake route unavailable');
             Object.assign(record, {
                 state        : 'failed',
                 error        : error.message,
@@ -1038,8 +984,6 @@ class FleetLifecycleService extends Base {
             revokeAndStop(LAUNCH_ADMISSION_REASONS.STOP_REQUESTED);
             return this.canceledStart(id)
         }
-
-        if (openCodeWakeRoute) observeOpenCodeWakeBootstrap(this, record, {env});
 
         // A survivor no later server could re-adopt is not a launch: while this server still holds
         // its handle, it is stopped through the ordinary Stop, and the start fails with the reason.
@@ -1269,7 +1213,7 @@ class FleetLifecycleService extends Base {
             binaryVersion    : record?.binaryVersion ?? null,
             failureReason    : record?.failureReason ?? null,
             cleanupUnresolved: isUnresolvedCleanup(record),
-            wakeRoute        : projectRoute(record?.wakeRoute, true),
+            wakeRoute        : projectRoute(record?.wakeRoute),
             rotationRoute    : projectRoute(record?.rotationRoute),
             repos            : record?.repos ? record.repos.map(repo => ({...repo})) : null,
             sessionFolder    : record ? this.sessionFolderFor(record) : null,
@@ -1486,8 +1430,7 @@ class FleetLifecycleService extends Base {
 
     /**
      * @summary Records the wake route the Fleet armed for a GUI seat it started, so {@link status}
-     * reports whether a peer can wake the seat and why not. An OpenCode route belongs to the seat's own
-     * envelope lifecycle and is never replaced here.
+     * reports whether a peer can wake the seat and why not.
      *
      * A route describes one launch, and arming finishes after the start returns: a seat restarted in
      * the meantime runs at the same profile path, so only its `pid` and `startedAt` tell the launches
@@ -1495,8 +1438,8 @@ class FleetLifecycleService extends Base {
      * @param {String} id
      * @param {Object} route `{state, reason, adapter, addressType, instanceAddress, subscriptionId}`.
      * @param {Object} launch `{pid, startedAt}` from the status of the start the route was armed for.
-     * @returns {Boolean} `true` when recorded; `false` for an unknown seat, one that owns its route, or
-     *     a launch the seat has since replaced.
+     * @returns {Boolean} `true` when recorded; `false` for an unknown seat or a launch the seat has
+     *     since replaced.
      */
     setWakeRoute(id, route, launch) {
         return this.setLaunchRoute({id, field: 'wakeRoute', route, launch})
@@ -1513,10 +1456,10 @@ class FleetLifecycleService extends Base {
         return this.setLaunchRoute({id, field: 'rotationRoute', route, launch})
     }
 
-    /** @summary Records a launch-bound wake or rotation route, preserving OpenCode's hook-owned wake route. @private */
+    /** @summary Records a launch-bound wake or rotation route. @private */
     setLaunchRoute({id, field, route, launch}) {
         const record = this.launchRecord(id, launch);
-        if (!record || (field === 'wakeRoute' && record.wakeRoute?.hookPath)) return false;
+        if (!record) return false;
         record[field] = {...route};
         return true
     }
@@ -2123,10 +2066,6 @@ class FleetLifecycleService extends Base {
     finalizeExitedProcess(record, {code, signal}) {
         if (record.finalizePromise) return record.finalizePromise;
 
-        teardownOpenCodeWakeRoute(record, route => route.state === 'starting'
-            ? 'OpenCode server exited before the wake route became ready'
-            : 'OpenCode server exited; wake route unavailable', {appendCleanupFailure: true});
-
         Object.assign(record, {exitCode: code, signal, exitedAt: new Date().toISOString(), child: null});
 
         this.revokeProcessAdmission(record);
@@ -2248,8 +2187,8 @@ class FleetLifecycleService extends Base {
      * field entry when explicitly injected (the test/tenant override seam), else the family's
      * AiConfig `fleet.harnessBinaries.*` leaf — the SSOT owning the default and its env binding
      * (`NEO_FLEET_CODEX_BIN` / `NEO_FLEET_CODEX_DESKTOP_BIN` / `NEO_FLEET_CLAUDE_CODE_BIN` /
-     * `NEO_FLEET_CLAUDE_DESKTOP_BIN` / `NEO_FLEET_ANTIGRAVITY_BIN` /
-     * `NEO_FLEET_KIMI_CODE_BIN` / `NEO_FLEET_OPENCODE_BIN`). The codex leaf default is the
+     * `NEO_FLEET_CLAUDE_DESKTOP_BIN` / `NEO_FLEET_ANTIGRAVITY_BIN` / `NEO_FLEET_KIMI_CODE_BIN`).
+     * The codex leaf default is the
      * ChatGPT-app-bundled CLI, which updates with its app, so production fleets pin the leaf;
      * `status().binaryVersion` surfaces what actually ran. The app-bundle families default to
      * their macOS bundle MAIN binaries (directly spawnable — never an `open -n` launcher). An
@@ -2621,7 +2560,7 @@ class FleetLifecycleService extends Base {
         if (!launchBinaryPath) fail(`launch binary '${configuredLaunch || harnessType}' is unavailable for agent '${id}'.`);
 
         const proof = {harnessType, binaryPath, launchBinaryPath, ...(pinned && {harnessGeneration: pinned.harnessGeneration})};
-        if (harnessType === 'claude-desktop' || harnessType === 'opencode-desktop') return proof;
+        if (harnessType === 'claude-desktop') return proof;
 
         const probe = resolveRemoteMcpCapabilityProbe(harnessType);
         if (!probe) fail(`harnessType '${harnessType}' has no remote MCP artifact grammar.`);

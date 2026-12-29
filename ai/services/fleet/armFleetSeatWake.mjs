@@ -26,8 +26,8 @@ import {resolveSeatPlaneTarget}     from './resolveSeatPlaneTarget.mjs';
  *
  * **Never fails a start.** Every refusal is a returned `{state: 'unarmed', reason}`; the seat keeps
  * running and its status says why it cannot be woken. `null` means "no GUI wake applies to this
- * family" — the Fleet records nothing, and a family with its own route keeps it: OpenCode's, and the
- * pull route a Claude Desktop seat arms at its own SessionStart.
+ * family" — the Fleet records nothing, and a family with its own route keeps it (such as the pull
+ * route a Claude Desktop seat arms at its own SessionStart).
  *
  * **Two route classes, one path.** The `wake` class arms the `SENT_TO_ME` route that types a wake
  * digest. The `rotation` class arms the `SESSION_ROTATE` route that opens the seat's fresh session after
@@ -37,14 +37,11 @@ import {resolveSeatPlaneTarget}     from './resolveSeatPlaneTarget.mjs';
  */
 
 /**
- * The legacy `osascript` wake dispatch table. Codex Desktop and Antigravity use native
- * `primary-session` wake delivery and never fall back to GUI typing; Claude Desktop uses its own
- * SessionStart pull route. Only `opencode-desktop` stays here until evaluated separately.
+ * The legacy `osascript` wake dispatch table (retired — all GUI families use native
+ * `primary-session` wake delivery, ACP `acp-session`, or a SessionStart pull route).
  * @type {Object}
  */
-export const GUI_WAKE_DISPATCH = Object.freeze({
-    'opencode-desktop': Object.freeze({adapter: 'osascript', appName: 'OpenCode'})
-});
+export const GUI_WAKE_DISPATCH = Object.freeze({});
 
 /**
  * Families whose `SENT_TO_ME` wake route runs exclusively over native `primary-session` transport,

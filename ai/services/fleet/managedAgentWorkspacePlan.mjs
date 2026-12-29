@@ -1,11 +1,11 @@
-import path                                           from 'node:path';
-import {isDeepStrictEqual}                            from 'node:util';
-import {MCP_SERVERS}                                  from '../../../src/fleet/contract/mcpServers.mjs';
-import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                from './mcpServers.mjs';
-import {supportsTenantMcpTarget}                      from '../../../src/fleet/contract/harnessTypes.mjs';
+import path                                               from 'node:path';
+import {isDeepStrictEqual}                                from 'node:util';
+import {MCP_SERVERS}                                      from '../../../src/fleet/contract/mcpServers.mjs';
+import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                    from './mcpServers.mjs';
+import {supportsTenantMcpTarget}                          from '../../../src/fleet/contract/harnessTypes.mjs';
 import {AGENT_IDENTITY_ENV_VAR, LAUNCHABLE_HARNESS_TYPES} from './deriveHarnessLaunchSpec.mjs';
-import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR}  from './mcpLaunchAdmission.mjs';
-import {REPO_FORGES}                                  from './deriveAgentRepoPath.mjs';
+import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR}      from './mcpLaunchAdmission.mjs';
+import {REPO_FORGES}                                      from './deriveAgentRepoPath.mjs';
 
 const NEO_MCP_NAME_PREFIX = 'neo-mjs-';
 
@@ -92,7 +92,7 @@ export const MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS = Object.freeze({
  * @type {ReadonlyArray<String>}
  * @private
  */
-const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code', 'opencode', 'opencode-desktop']);
+const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code']);
 
 {
     const catalogKeys = new Set(MCP_SERVERS.map(entry => entry.key));
@@ -686,7 +686,7 @@ export function createRemoteServerMap(plan) {
 
 /**
  * @summary Filter a fixed seat-server catalog by the enabled entries in a workspace plan.
- * @param {Object[]} catalog Fixed harness server catalog (`KIMI_SEAT_SERVERS` / `OPENCODE_SEAT_SERVERS`).
+ * @param {Object[]} catalog Fixed harness server catalog (`KIMI_SEAT_SERVERS`).
  * @param {Object[]} plan    Resolved MCP server plan rows.
  * @param {String}   prefix  Managed server name prefix (`neo-mjs-`).
  * @returns {Object[]}

@@ -10,7 +10,7 @@
  * lines state its topic, never its author. A model name anywhere else names no author: a path such as
  * `.gemini/concepts/…`, or a sentence about what Claude Code reads. A provider's model id
  * (`anthropic/claude-sonnet-4-5`) and a versioned name (`Qwen3-Coder`) name their family. A harness
- * alone (Cursor, Copilot, OpenCode, Antigravity) names no family either, because it runs several
+ * alone (Cursor, Copilot, Cline, Antigravity) names no family either, because it runs several
  * vendors' models.
  *
  * Pure and roster-free: the merge-readiness verdict and the Fleet's open-work rows both read it, and

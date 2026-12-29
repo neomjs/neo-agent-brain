@@ -34,8 +34,7 @@ export const WELL_KNOWN_HARNESS_NAMES = Object.freeze({
     'claude-desktop'       : 'claude-desktop',
     'codex-mcp-client'     : 'codex',
     'cursor-vscode'        : 'cursor',
-    'gemini-cli-mcp-client': 'gemini-cli',
-    'opencode'             : 'opencode'
+    'gemini-cli-mcp-client': 'gemini-cli'
 });
 
 /**
@@ -150,12 +149,12 @@ export function createStandaloneToolService({
             const decisionContext = requireNonEmptyString(args.decisionContext, 'decisionContext');
             const response        = requireNonEmptyString(args.response, 'response');
 
-            const config                 = getConfig();
-            const sqliteIndex            = getSqliteIndex();
-            const workspaceInfo          = getWorkspaceInfo();
+            const config           = getConfig();
+            const sqliteIndex      = getSqliteIndex();
+            const workspaceInfo    = getWorkspaceInfo();
             const clientInfo       = typeof getClientInfo === 'function' ? getClientInfo() : null;
             const {agent, harness} = resolveStandaloneTurnIdentity(args.agent, clientInfo);
-            const sessionId              = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
+            const sessionId        = (typeof args.sessionId === 'string' && args.sessionId.trim().length > 0)
                 ? args.sessionId.trim()
                 : ((typeof config.sessionId === 'string' && config.sessionId.trim().length > 0)
                     ? config.sessionId.trim()

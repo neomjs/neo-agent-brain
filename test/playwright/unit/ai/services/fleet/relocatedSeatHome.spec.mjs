@@ -227,7 +227,7 @@ for (const harnessType of PREPARED_HARNESS_TYPES) {
     }
 }
 
-for (const [harnessType, file, container] of [['opencode', 'neomjs/neo/opencode.jsonc', 'mcp'], ['kimi-code', 'neomjs/neo/.kimi-code/mcp.json', 'mcpServers']]) {
+for (const [harnessType, file, container] of [['kimi-code', 'neomjs/neo/.kimi-code/mcp.json', 'mcpServers']]) {
     test(`an operator's own ${harnessType} MCP entry stays as written, even when it copies a Fleet entry line for line`, async () => {
         const
             rootB          = path.join(root, 'B'),
