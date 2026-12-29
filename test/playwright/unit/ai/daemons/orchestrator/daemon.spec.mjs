@@ -124,7 +124,10 @@ test.describe('ai/daemons/orchestrator/daemon.mjs (#11006/#11009)', () => {
         expect(tasks['core-corpus-projection'].captureStdoutJson).toBe(true);
 
         expect(tasks.backup.command).toBe('/test/node');
-        expect(tasks.backup.args).toEqual([path.join(scriptDir, 'maintenance', 'backup.mjs')]);
+        expect(tasks.backup.args).toEqual([
+            path.join(scriptDir, 'maintenance', 'backup.mjs'),
+            '--required-sync-policy=complete-local'
+        ]);
         expect(tasks.backup.label).toBe('agent OS backup');
         expect(tasks.backup.expectedCommand).toBe('backup.mjs');
 

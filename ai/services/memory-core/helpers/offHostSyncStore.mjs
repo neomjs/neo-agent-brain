@@ -204,8 +204,12 @@ function isProcessProvablyDead(pid) {
 /**
  * Writes the receipt atomically: a per-write unique temp path (pid + timestamp + monotonic counter
  * + random suffix — two writes inside the same millisecond on the same pid never collide), fsync,
- * rename. A torn write leaves the previous receipt intact. The stale-temp sweep only removes an old
- * temp when its encoded owner PID is provably dead; age alone is never treated as liveness proof.
+ * rename. A torn write leaves the previous receipt intact. The payload write itself is completed
+ * before publication: `FileHandle.write` may deliver fewer bytes than requested, so the writer
+ * loops until every byte is on disk, and a call that makes no progress rejects before the fsync
+ * and rename — resolution of this function always means the COMPLETE receipt was published. The
+ * stale-temp sweep only removes an old temp when its encoded owner PID is provably dead; age alone
+ * is never treated as liveness proof.
  * @param {Object} options
  * @param {String} options.filePath Receipt destination (inside `AiConfig.backupPath`).
  * @param {Object} options.receipt Envelope from {@link buildBackupReceipt}.
@@ -230,7 +234,25 @@ export async function writeBackupReceipt({filePath, receipt, now = Date.now()}) 
     await fs.promises.mkdir(path.dirname(filePath), {recursive: true});
     const handle = await fs.promises.open(tempPath, 'w');
     try {
-        await handle.write(payload, 0, 'utf8');
+        // A resolved write alone never proves persistence: FileHandle.write may deliver fewer
+        // bytes than requested, so loop until the whole payload is on disk. Each call passes the
+        // remaining BYTES (a buffer subarray, so multi-byte characters are never split) and lets
+        // the file position advance, which keeps the loop correct across short writes. A call
+        // that makes no progress rejects HERE — before the fsync and rename — so an incomplete
+        // receipt is never published and the previous receipt stays intact.
+        const buffer = Buffer.from(payload, 'utf8');
+        let written = 0;
+
+        while (written < bytes) {
+            const {bytesWritten} = await handle.write(buffer.subarray(written));
+
+            if (bytesWritten <= 0) {
+                throw new Error(`backup receipt write stalled at byte ${written} of ${bytes}`)
+            }
+
+            written += bytesWritten;
+        }
+
         await handle.sync(); // durable before the rename — a crash never yields a torn receipt
     } finally {
         await handle.close()
@@ -401,7 +423,15 @@ export async function readBackupReceipt({filePath}) {
     return {receipt, status: 'ok'}
 }
 
-const SYNC_STATUSES = new Set(['disabled', 'not-run-backup-failed', 'success', 'failed', 'timeout', 'validation-failed']);
+/**
+ * The closed vocabulary of off-host sync statuses. Shared by the receipt reader's shape validation
+ * below and the orchestrator's completion-payload boundary (the backup task definition declares it
+ * for the ledger's typed pair) so the two readers cannot drift apart.
+ * @type {String[]}
+ */
+export const OFFHOST_SYNC_STATUSES = Object.freeze(['disabled', 'not-run-backup-failed', 'success', 'failed', 'timeout', 'validation-failed']);
+
+const SYNC_STATUSES = new Set(OFFHOST_SYNC_STATUSES);
 
 /**
  * Projects a parsed receipt into the validated allowlisted shape — arbitrary schema-v1 JSON never
