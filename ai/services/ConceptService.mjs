@@ -330,9 +330,13 @@ class ConceptService extends Base {
     }
 
     /**
-     * @summary Loads the concept graph from JSONL files into memory.
+     * @summary Loads the concept graph from JSONL files into memory, treating a missing store pair as an empty graph and refusing partial stores.
      * Parses `nodes.jsonl` and `edges.jsonl`, validates structural integrity,
      * and builds indexed lookup maps for efficient traversal.
+     *
+     * When neither file exists, clears in-memory state, marks the graph loaded,
+     * and returns zero counts without writing to disk. When only one half of the
+     * pair exists, keeps `loaded = false` and throws an explicit incomplete-store error.
      *
      * Safe to call multiple times — subsequent calls clear and reload.
      *
@@ -352,6 +356,31 @@ class ConceptService extends Base {
         this.edgesByTarget.clear();
         this.aliasIndex.clear();
         this.loaded = false;
+
+        const
+            hasNodes = fs.existsSync(nodesPath),
+            hasEdges = fs.existsSync(edgesPath);
+
+        if (!hasNodes && !hasEdges) {
+            this.loaded = true;
+
+            return {
+                nodeCount: 0,
+                edgeCount: 0,
+                errors   : []
+            };
+        }
+
+        if (hasNodes !== hasEdges) {
+            const
+                missingFile = hasNodes ? path.basename(edgesPath) : path.basename(nodesPath),
+                presentFile = hasNodes ? path.basename(nodesPath) : path.basename(edgesPath),
+                missingPath = hasNodes ? edgesPath : nodesPath;
+
+            throw new Error(
+                `[ConceptService] Concept store is incomplete: missing ${missingFile} at ${missingPath} (${presentFile} exists).`
+            );
+        }
 
         const errors   = [],
               rawNodes = this.parseJsonl(nodesPath),

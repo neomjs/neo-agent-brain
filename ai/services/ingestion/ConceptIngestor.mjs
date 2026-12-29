@@ -22,6 +22,7 @@ import {
     adoptLegacyBareConcepts,
     inspectLegacyBareConcepts
 } from './helpers/adoptLegacyBareConcepts.mjs';
+import {loadConceptStoreForGraph} from './helpers/conceptStoreBoundary.mjs';
 
 const
     CONCEPT_PROJECTION_SOURCE  = 'concept-ontology-jsonl',
@@ -637,10 +638,11 @@ class ConceptIngestor extends Base {
      * repairing clobbered CONCEPT node labels, names, descriptions, and foreign summary_ vectors
      * alongside sha256 differential sync.
      *
-     * Main entry point. Loads the concept graph from JSONL via `ConceptService`, then upserts
-     * each concept as a CONCEPT-labelled node into the Native Edge Graph and independently
-     * reconciles its source-owned typed edges. Node payloads use sha256 differential sync
-     * guarded by field-integrity checks (`label === 'CONCEPT'`, `name`, `description`, and no
+     * Main entry point. Loads the concept graph from JSONL via `ConceptService` (refusing both
+     * partial stores and an absent store pair when the graph already holds projected `CONCEPT`
+     * nodes), then upserts each concept as a CONCEPT-labelled node into the Native Edge Graph and
+     * independently reconciles its source-owned typed edges. Node payloads use sha256 differential
+     * sync guarded by field-integrity checks (`label === 'CONCEPT'`, `name`, `description`, and no
      * foreign `summary_*` `semanticVectorId`), while edge membership never depends on that skip path.
      *
      * Orphan concepts (concepts with NO outbound IMPLEMENTED_BY edge) are counted in the
@@ -673,7 +675,11 @@ class ConceptIngestor extends Base {
         };
 
         try {
-            const loadStats = ConceptService.loadGraph();
+            const loadStats = loadConceptStoreForGraph({
+                caller        : 'ConceptIngestor',
+                conceptService: ConceptService,
+                graphService  : GraphService
+            });
 
             if (loadStats.errors?.length > 0) {
                 stats.errors.push(...loadStats.errors.map(e => `[ConceptService.loadGraph] ${e}`));

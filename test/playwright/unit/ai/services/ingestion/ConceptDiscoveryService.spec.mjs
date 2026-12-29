@@ -639,5 +639,292 @@ test.describe('Neo.ai.daemons.services.ConceptDiscoveryService', () => {
 
         const nodesContent = fs.readFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), 'utf8');
         expect(nodesContent).toContain('"disposable-ok"');
+        expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(true);
+        expect(fs.readFileSync(path.join(tmpConceptsDir, 'edges.jsonl'), 'utf8')).toBe('');
+    });
+
+    test('appendCandidates refuses both nodes-only and edges-only partial stores without mutating surviving bytes', async () => {
+        const nodesOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-discovery-nodes-only-'));
+        const edgesOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-discovery-edges-only-'));
+
+        try {
+            const nodesBytes = `${JSON.stringify({id: 'concept:neo-shared::existing', name: 'Existing', tier: 2})}\n`;
+            const edgesBytes = `${JSON.stringify({source: 'concept:neo-shared::existing', target: 'file:src/Neo.mjs', type: 'IMPLEMENTED_BY'})}\n`;
+
+            fs.writeFileSync(path.join(nodesOnlyDir, 'nodes.jsonl'), nodesBytes, 'utf8');
+            fs.writeFileSync(path.join(edgesOnlyDir, 'edges.jsonl'), edgesBytes, 'utf8');
+
+            await expect(
+                ConceptDiscoveryService.appendCandidates(
+                    [{id: 'concept:neo-shared::new-one', name: 'New One', tier: 3}],
+                    {conceptsDir: nodesOnlyDir}
+                )
+            ).rejects.toThrow(/incomplete concept store.*nodes\.jsonl exists without edges\.jsonl/);
+
+            expect(fs.readFileSync(path.join(nodesOnlyDir, 'nodes.jsonl'), 'utf8')).toBe(nodesBytes);
+            expect(fs.existsSync(path.join(nodesOnlyDir, 'edges.jsonl'))).toBe(false);
+
+            await expect(
+                ConceptDiscoveryService.appendCandidates(
+                    [{id: 'concept:neo-shared::new-two', name: 'New Two', tier: 3}],
+                    {conceptsDir: edgesOnlyDir}
+                )
+            ).rejects.toThrow(/incomplete concept store.*edges\.jsonl exists without nodes\.jsonl/);
+
+            expect(fs.readFileSync(path.join(edgesOnlyDir, 'edges.jsonl'), 'utf8')).toBe(edgesBytes);
+            expect(fs.existsSync(path.join(edgesOnlyDir, 'nodes.jsonl'))).toBe(false);
+        } finally {
+            fs.rmSync(nodesOnlyDir, {recursive: true, force: true});
+            fs.rmSync(edgesOnlyDir, {recursive: true, force: true});
+        }
+    });
+
+    test('appendCandidates reloads ConceptService only when targeting the active concepts directory', async () => {
+        const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-discovery-other-dir-'));
+
+        try {
+            ConceptService.defaultConceptsDir = tmpConceptsDir;
+
+            await ConceptDiscoveryService.appendCandidates([
+                {id: 'concept:neo-shared::active-candidate', name: 'Active Candidate', tier: 3}
+            ]);
+
+            expect(ConceptService.loaded).toBe(true);
+            expect(ConceptService.nodes.has('concept:neo-shared::active-candidate')).toBe(true);
+
+            await ConceptDiscoveryService.appendCandidates(
+                [{id: 'concept:neo-shared::other-candidate', name: 'Other Candidate', tier: 3}],
+                {conceptsDir: otherDir}
+            );
+
+            expect(fs.existsSync(path.join(otherDir, 'nodes.jsonl'))).toBe(true);
+            expect(fs.existsSync(path.join(otherDir, 'edges.jsonl'))).toBe(true);
+            expect(ConceptService.nodes.has('concept:neo-shared::active-candidate')).toBe(true);
+            expect(ConceptService.nodes.has('concept:neo-shared::other-candidate')).toBe(false);
+        } finally {
+            fs.rmSync(otherDir, {recursive: true, force: true});
+        }
+    });
+
+    test('runMessageConceptHarvest throws on partial stores even with zero eligible terms, preserving surviving bytes and unharvested messages', async () => {
+        const originalMarkMessages = ConceptDiscoveryService.markMessagesConceptHarvested;
+        let   marked               = false;
+
+        ConceptDiscoveryService.markMessagesConceptHarvested = () => {
+            marked = true;
+            return 1;
+        };
+
+        const zeroTermMessages = [
+            {
+                id            : 'MESSAGE:singleton-only',
+                subject       : '[single-occurrence-tag] below frequency threshold',
+                taggedConcepts: [],
+                properties    : {subject: '[single-occurrence-tag] below frequency threshold'}
+            }
+        ];
+
+        try {
+            // Edges-only partial store with zero eligible terms
+            const edgesBytes = `${JSON.stringify({source: 'concept:neo-shared::a', target: 'file:src/Neo.mjs', type: 'IMPLEMENTED_BY'})}\n`;
+            fs.writeFileSync(path.join(tmpConceptsDir, 'edges.jsonl'), edgesBytes, 'utf8');
+
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: zeroTermMessages, markHarvested: true})
+            ).rejects.toThrow(/Concept store is incomplete: missing nodes\.jsonl/);
+
+            expect(marked).toBe(false);
+            expect(llmCallCount).toBe(0);
+            expect(ConceptService.loaded).toBe(false);
+            expect(fs.readFileSync(path.join(tmpConceptsDir, 'edges.jsonl'), 'utf8')).toBe(edgesBytes);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'nodes.jsonl'))).toBe(false);
+
+            // Nodes-only partial store with zero eligible terms
+            fs.rmSync(path.join(tmpConceptsDir, 'edges.jsonl'));
+            const nodesBytes = `${JSON.stringify({id: 'concept:neo-shared::a', name: 'A', tier: 2})}\n`;
+            fs.writeFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), nodesBytes, 'utf8');
+
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: zeroTermMessages, markHarvested: true})
+            ).rejects.toThrow(/Concept store is incomplete: missing edges\.jsonl/);
+
+            expect(marked).toBe(false);
+            expect(llmCallCount).toBe(0);
+            expect(ConceptService.loaded).toBe(false);
+            expect(fs.readFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), 'utf8')).toBe(nodesBytes);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(false);
+
+            // runDiscoveryCycle also fails fast on a partial store before invoking the LLM
+            await expect(ConceptDiscoveryService.runDiscoveryCycle()).rejects.toThrow(
+                /Concept store is incomplete: missing edges\.jsonl/
+            );
+            expect(llmCallCount).toBe(0);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(false);
+        } finally {
+            ConceptDiscoveryService.markMessagesConceptHarvested = originalMarkMessages;
+        }
+    });
+
+    test('consecutive runMessageConceptHarvest calls on a fresh empty store dedupe across batch boundaries per tenant (A, A, B, B -> 1, 0, 1, 0)', async () => {
+        // Brand-new empty tmpConceptsDir — neither nodes.jsonl nor edges.jsonl exists.
+        expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+
+        const makeBatch = prefix => [
+            {
+                id            : `MESSAGE:${prefix}-1`,
+                subject       : '[signal-relay] first batch mention',
+                taggedConcepts: ['signal-relay'],
+                properties    : {subject: '[signal-relay] first batch mention', taggedConcepts: ['signal-relay']}
+            },
+            {
+                id            : `MESSAGE:${prefix}-2`,
+                subject       : '[signal-relay] second batch mention',
+                taggedConcepts: ['signal-relay'],
+                properties    : {subject: '[signal-relay] second batch mention', taggedConcepts: ['signal-relay']}
+            }
+        ];
+
+        const candidatePayload = {
+            candidates: [{
+                id         : 'signal-relay',
+                name       : 'Signal Relay',
+                description: 'Cross-batch process concept discovered from recurring messages.',
+                reasoning  : 'Needed to coordinate across message batches.',
+                aliases    : ['relay signal']
+            }]
+        };
+
+        llmResponses = [candidatePayload, candidatePayload, candidatePayload, candidatePayload];
+
+        const counts = [];
+
+        counts.push((await ConceptDiscoveryService.runMessageConceptHarvest({
+            messages     : makeBatch('a1'),
+            markHarvested: false,
+            tenant       : 'tenant-a'
+        })).candidatesAdded);
+
+        counts.push((await ConceptDiscoveryService.runMessageConceptHarvest({
+            messages     : makeBatch('a2'),
+            markHarvested: false,
+            tenant       : 'tenant-a'
+        })).candidatesAdded);
+
+        counts.push((await ConceptDiscoveryService.runMessageConceptHarvest({
+            messages     : makeBatch('b1'),
+            markHarvested: false,
+            tenant       : 'tenant-b'
+        })).candidatesAdded);
+
+        counts.push((await ConceptDiscoveryService.runMessageConceptHarvest({
+            messages     : makeBatch('b2'),
+            markHarvested: false,
+            tenant       : 'tenant-b'
+        })).candidatesAdded);
+
+        expect(counts).toEqual([1, 0, 1, 0]);
+        expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(true);
+        expect(fs.readFileSync(path.join(tmpConceptsDir, 'edges.jsonl'), 'utf8')).toBe('');
+
+        const rows = fs.readFileSync(path.join(tmpConceptsDir, 'nodes.jsonl'), 'utf8')
+            .trim()
+            .split('\n')
+            .map(line => JSON.parse(line));
+
+        const ids = rows.map(row => row.id);
+        expect(ids).toEqual([
+            'concept:tenant-a::signal-relay',
+            'concept:tenant-b::signal-relay'
+        ]);
+        expect(new Set(ids).size).toBe(ids.length);
+    });
+
+    test('absent store pair is allowed with unprojected CONCEPT stubs but refused when graph holds a projected CONCEPT or degraded graph init', async () => {
+        const
+            {Memory_GraphService: GraphService} = await import('../../../../../../ai/services.mjs'),
+            originalDb                          = GraphService.db,
+            originalInitError                   = GraphService.graphInitError,
+            validHash                           = 'a'.repeat(64);
+
+        const makeMessages = () => [
+            {
+                id            : 'MESSAGE:boundary-1',
+                subject       : '[boundary-signal] one',
+                taggedConcepts: ['boundary-signal'],
+                properties    : {subject: '[boundary-signal] one', taggedConcepts: ['boundary-signal']}
+            },
+            {
+                id            : 'MESSAGE:boundary-2',
+                subject       : '[boundary-signal] two',
+                taggedConcepts: ['boundary-signal'],
+                properties    : {subject: '[boundary-signal] two', taggedConcepts: ['boundary-signal']}
+            }
+        ];
+
+        llmResponses = [{
+            candidates: [{
+                id         : 'boundary-signal',
+                name       : 'Boundary Signal',
+                description: 'Allowed only when no projected concept exists.',
+                reasoning  : 'Verifies 64-hex payloadHash projection check.',
+                aliases    : []
+            }]
+        }];
+
+        try {
+            // 1. Degraded graph startup (db=null + graphInitError) fails closed on absent pair.
+            GraphService.db             = null;
+            GraphService.graphInitError = new Error('sqlite locked');
+
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: makeMessages(), markHarvested: false})
+            ).rejects.toThrow(/GraphService unavailable.*sqlite locked/);
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+            expect(llmCallCount).toBe(0);
+
+            // 2. Projected CONCEPT (label: CONCEPT + 64-hex payloadHash) in graph refuses absent pair.
+            GraphService.graphInitError = null;
+            GraphService.db             = {
+                nodes: {
+                    items: [{
+                        id        : 'concept:neo-shared::curated',
+                        label     : 'CONCEPT',
+                        properties: {payloadHash: validHash}
+                    }]
+                }
+            };
+
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: makeMessages(), markHarvested: false})
+            ).rejects.toThrow(/Concept store is missing.*projected CONCEPT/);
+            await expect(ConceptDiscoveryService.runDiscoveryCycle()).rejects.toThrow(
+                /Concept store is missing.*projected CONCEPT/
+            );
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+            expect(llmCallCount).toBe(0);
+
+            // 3. Unprojected CONCEPT stub (no 64-hex payloadHash) still allows genuine new-store initialization.
+            GraphService.db = {
+                nodes: {
+                    items: [{
+                        id        : 'concept:neo-shared::stub-only',
+                        label     : 'CONCEPT',
+                        properties: {isConceptEdgeStub: true}
+                    }]
+                }
+            };
+
+            const result = await ConceptDiscoveryService.runMessageConceptHarvest({
+                messages     : makeMessages(),
+                markHarvested: false
+            });
+
+            expect(result.candidatesAdded).toBe(1);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'nodes.jsonl'))).toBe(true);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(true);
+        } finally {
+            GraphService.db             = originalDb;
+            GraphService.graphInitError = originalInitError;
+        }
     });
 });

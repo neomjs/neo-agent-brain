@@ -21,6 +21,10 @@ import {
 } from '../shared/conceptIdentity.mjs';
 import {assertTestWriteIsolated} from '../shared/storeWriteGuard.mjs';
 import {readSecretCarrier}       from '../shared/secretCarrier.mjs';
+import {
+    assertAbsentConceptStoreAllowed,
+    loadConceptStoreForGraph
+} from './helpers/conceptStoreBoundary.mjs';
 
 const FORBIDDEN_REPOSITORY_SINK_SEGMENTS = new Set([
     '.agents',
@@ -337,12 +341,11 @@ class ConceptDiscoveryService extends Base {
      */
     getKnownConceptNameKeys({tenant = null} = {}) {
         if (!ConceptService.loaded) {
-            try {
-                ConceptService.loadGraph();
-            } catch (e) {
-                logger.warn('[ConceptDiscoveryService] ConceptService.loadGraph() failed while building dedupe index — continuing with an empty index.', e.message);
-                return new Set();
-            }
+            loadConceptStoreForGraph({
+                caller        : 'ConceptDiscoveryService',
+                conceptService: ConceptService,
+                graphService  : GraphService
+            });
         }
 
         const
@@ -904,20 +907,21 @@ class ConceptDiscoveryService extends Base {
     }
 
     /**
-     * @summary Runs the scheduled process/MX message-concept drainer.
+     * @summary Runs the scheduled process/MX message-concept drainer after reloading the active concept store.
+     * Reloads the active store unconditionally before scanning messages so cross-batch dedupe sees
+     * prior writes, and partial stores or absent stores with existing projected graph concepts fail
+     * before writing any file or marking any message harvested.
      * @param {Object} [options]
      * @param {Object[]} [options.messages] Optional message fixture/test seam.
      * @param {Boolean} [options.markHarvested=true] Persist `conceptHarvested` markers.
      * @returns {Promise<Object>} Harvest stats and candidates.
      */
     async runMessageConceptHarvest({messages, markHarvested = true, tenant = null, repoSlug = null} = {}) {
-        if (!ConceptService.loaded) {
-            try {
-                ConceptService.loadGraph();
-            } catch (e) {
-                logger.warn('[ConceptDiscoveryService] ConceptService.loadGraph() failed — message dedupe will be loose.', e.message);
-            }
-        }
+        loadConceptStoreForGraph({
+            caller        : 'ConceptDiscoveryService',
+            conceptService: ConceptService,
+            graphService  : GraphService
+        });
 
         const messageBatch = messages || this.loadUnharvestedMessages();
         const report       = this.buildMessageConceptFrequencyReport(messageBatch);
@@ -956,6 +960,7 @@ class ConceptDiscoveryService extends Base {
     }
 
     /**
+     * @summary Runs epic and PR concept mining after reloading the active concept store, merging, deduping, and appending candidates to `nodes.jsonl`.
      * Runs both mining strategies sequentially (PRs typically produce more candidates; running
      * in parallel would hit the LLM provider with too many concurrent requests), merges and
      * dedupes by candidate ID, and appends new rows to `nodes.jsonl`. Idempotent across runs:
@@ -969,13 +974,11 @@ class ConceptDiscoveryService extends Base {
      * @returns {Promise<Object>} `{candidatesAdded, candidates}`
      */
     async runDiscoveryCycle({tenant = null, repoSlug = null} = {}) {
-        if (!ConceptService.loaded) {
-            try {
-                ConceptService.loadGraph();
-            } catch (e) {
-                logger.warn('[ConceptDiscoveryService] ConceptService.loadGraph() failed — dedupe will be loose.', e.message);
-            }
-        }
+        loadConceptStoreForGraph({
+            caller        : 'ConceptDiscoveryService',
+            conceptService: ConceptService,
+            graphService  : GraphService
+        });
 
         const epicCandidates = await this.mineFromEpics({tenant, repoSlug});
         const prCandidates   = await this.mineFromPullRequests({tenant, repoSlug});
@@ -1033,8 +1036,11 @@ class ConceptDiscoveryService extends Base {
     }
 
     /**
-     * Appends candidate nodes as new JSONL rows. Pure filesystem operation — does not touch
-     * the graph. The next `ConceptIngestor.syncConceptsToGraph` picks them up.
+     * @summary Appends mined candidate concepts to `nodes.jsonl` after verifying store-pair integrity.
+     * Pure filesystem operation — does not touch the graph. Initializes an empty `edges.jsonl` on
+     * brand-new stores, refuses partial stores (and absent active stores when the graph already
+     * holds projected concepts), and reloads `ConceptService` when targeting the active directory.
+     * The next `ConceptIngestor.syncConceptsToGraph` picks them up.
      *
      * Each candidate serializes one per line matching the tenant-qualified provenance schema
      * (`{id, name, tenant, origin, discoveredFrom, discoveredAt, tier, description, uniqueToNeo, tags, aliases, validated, verifiedAt, source, reasoning}`),
@@ -1045,7 +1051,9 @@ class ConceptDiscoveryService extends Base {
      * @param {Object} [options]
      * @param {String|null} [options.conceptsDir=null] Optional isolated concepts directory override.
      * @throws {Error} `STORE_WRITE_GUARD` when invoked from a test-runner context against a
-     *   non-disposable concepts dir, or when the resolved sink targets a repository path.
+     *   non-disposable concepts dir, when the resolved sink targets a repository path, when
+     *   only one half of the `nodes.jsonl`/`edges.jsonl` store pair exists, or when the active
+     *   store pair is absent while the graph already holds projected concepts.
      * @protected
      */
     async appendCandidates(candidates, {conceptsDir: overrideDir = null} = {}) {
@@ -1057,20 +1065,71 @@ class ConceptDiscoveryService extends Base {
         // graph write-guard in SQLite.mjs.
         assertTestWriteIsolated({storePath: conceptsDir, subsystem: 'concept-ontology'});
 
+        const
+            edgesPath    = path.join(conceptsDir, 'edges.jsonl'),
+            nodesExisted = fs.existsSync(nodesPath),
+            edgesExisted = fs.existsSync(edgesPath);
+
+        if (nodesExisted !== edgesExisted) {
+            const
+                missingFile = nodesExisted ? 'edges.jsonl' : 'nodes.jsonl',
+                presentFile = nodesExisted ? 'nodes.jsonl' : 'edges.jsonl';
+
+            throw new Error(
+                `[ConceptDiscoveryService] Refusing to append candidates to incomplete concept store at ${conceptsDir}: ` +
+                `${presentFile} exists without ${missingFile}.`
+            );
+        }
+
+        let isActiveStore = !overrideDir;
+
+        if (!isActiveStore) {
+            try {
+                isActiveStore = conceptsDir === path.resolve(ConceptService.getConceptsDir());
+            } catch {
+                isActiveStore = false;
+            }
+        }
+
+        if (!nodesExisted && !edgesExisted && isActiveStore) {
+            assertAbsentConceptStoreAllowed({
+                caller      : 'ConceptDiscoveryService',
+                conceptsDir,
+                graphService: GraphService
+            });
+        }
+
+        if (!Array.isArray(candidates) || candidates.length === 0) {
+            return;
+        }
+
         await fs.promises.mkdir(conceptsDir, {recursive: true});
 
         let existing = '';
-        try {
+        if (nodesExisted) {
             existing = await fs.promises.readFile(nodesPath, 'utf8');
-        } catch (e) {
-            logger.warn(`[ConceptDiscoveryService] nodes.jsonl not readable at ${nodesPath}; creating new file.`);
         }
 
-        const needsLeadingNewline = existing.length > 0 && !existing.endsWith('\n');
-        const serialized          = candidates.map(c => JSON.stringify(c)).join('\n');
-        const toAppend            = (needsLeadingNewline ? '\n' : '') + serialized + '\n';
+        const
+            needsLeadingNewline = existing.length > 0 && !existing.endsWith('\n'),
+            serialized          = candidates.map(c => JSON.stringify(c)).join('\n'),
+            toAppend            = (needsLeadingNewline ? '\n' : '') + serialized + '\n';
 
         await fs.promises.appendFile(nodesPath, toAppend, 'utf8');
+
+        if (!nodesExisted && !edgesExisted) {
+            try {
+                await fs.promises.writeFile(edgesPath, '', {encoding: 'utf8', flag: 'wx'});
+            } catch (error) {
+                if (error?.code !== 'EEXIST') {
+                    throw error;
+                }
+            }
+        }
+
+        if (isActiveStore) {
+            ConceptService.loadGraph();
+        }
     }
 }
 

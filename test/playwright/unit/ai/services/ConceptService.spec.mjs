@@ -150,6 +150,98 @@ test.describe('Neo.ai.services.ConceptService', () => {
         fs.rmSync(tmpDir, {recursive: true});
     });
 
+    test('loadGraph treats a missing store pair as an empty loaded graph without writing to disk and preserves importEdges STORE_NOT_FOUND', () => {
+        const seededDir  = createMinimalFixture();
+        const emptyDir   = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-concept-empty-dir-'));
+        const missingDir = path.join(emptyDir, 'never-created');
+
+        try {
+            ConceptService.defaultConceptsDir = seededDir;
+            expect(ConceptService.loadGraph().nodeCount).toBe(4);
+            expect(ConceptService.aliasIndex.size).toBeGreaterThan(0);
+
+            // Empty existing dir: clears prior maps, marks loaded, writes nothing
+            ConceptService.defaultConceptsDir = emptyDir;
+            const emptyStats = ConceptService.loadGraph();
+
+            expect(emptyStats).toEqual({nodeCount: 0, edgeCount: 0, errors: []});
+            expect(ConceptService.loaded).toBe(true);
+            expect(ConceptService.nodes.size).toBe(0);
+            expect(ConceptService.edgesBySource.size).toBe(0);
+            expect(ConceptService.edgesByTarget.size).toBe(0);
+            expect(ConceptService.aliasIndex.size).toBe(0);
+            expect(fs.readdirSync(emptyDir)).toEqual([]);
+
+            // Non-existent dir: returns empty stats with zero directory/file creation
+            ConceptService.defaultConceptsDir = missingDir;
+            const missingStats = ConceptService.loadGraph();
+
+            expect(missingStats).toEqual({nodeCount: 0, edgeCount: 0, errors: []});
+            expect(ConceptService.loaded).toBe(true);
+            expect(fs.existsSync(missingDir)).toBe(false);
+
+            // importEdges still fails closed with STORE_NOT_FOUND on an empty dir
+            ConceptService.defaultConceptsDir = emptyDir;
+            const importReport = ConceptService.importEdges({
+                tenant: 'neo-shared',
+                rows  : [{source: 'alpha', target: 'file:src/Neo.mjs', type: 'IMPLEMENTED_BY'}]
+            });
+
+            expect(importReport.ok).toBe(false);
+            expect(importReport.written).toBe(false);
+            expect(importReport.code).toBe('STORE_NOT_FOUND');
+            expect(fs.readdirSync(emptyDir)).toEqual([]);
+        } finally {
+            fs.rmSync(seededDir, {recursive: true, force: true});
+            fs.rmSync(emptyDir,  {recursive: true, force: true});
+        }
+    });
+
+    test('loadGraph throws an explicit incomplete-store error and leaves loaded=false when only one JSONL half exists', () => {
+        const seededDir    = createMinimalFixture();
+        const nodesOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-concept-nodes-only-'));
+        const edgesOnlyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-concept-edges-only-'));
+
+        try {
+            fs.writeFileSync(
+                path.join(nodesOnlyDir, 'nodes.jsonl'),
+                `${JSON.stringify({id: 'only-node', name: 'Only Node', tier: 1, description: 'ok', uniqueToNeo: false, tags: []})}\n`,
+                'utf8'
+            );
+            fs.writeFileSync(
+                path.join(edgesOnlyDir, 'edges.jsonl'),
+                `${JSON.stringify({source: 'only-node', target: 'file:src/Neo.mjs', type: 'IMPLEMENTED_BY'})}\n`,
+                'utf8'
+            );
+
+            // nodes.jsonl without edges.jsonl
+            ConceptService.defaultConceptsDir = seededDir;
+            ConceptService.loadGraph();
+            expect(ConceptService.loaded).toBe(true);
+
+            ConceptService.defaultConceptsDir = nodesOnlyDir;
+            expect(() => ConceptService.loadGraph()).toThrow(/Concept store is incomplete: missing edges\.jsonl/);
+            expect(ConceptService.loaded).toBe(false);
+            expect(ConceptService.nodes.size).toBe(0);
+            expect(fs.existsSync(path.join(nodesOnlyDir, 'edges.jsonl'))).toBe(false);
+
+            // edges.jsonl without nodes.jsonl
+            ConceptService.defaultConceptsDir = seededDir;
+            ConceptService.loadGraph();
+            expect(ConceptService.loaded).toBe(true);
+
+            ConceptService.defaultConceptsDir = edgesOnlyDir;
+            expect(() => ConceptService.loadGraph()).toThrow(/Concept store is incomplete: missing nodes\.jsonl/);
+            expect(ConceptService.loaded).toBe(false);
+            expect(ConceptService.nodes.size).toBe(0);
+            expect(fs.existsSync(path.join(edgesOnlyDir, 'nodes.jsonl'))).toBe(false);
+        } finally {
+            fs.rmSync(seededDir,    {recursive: true, force: true});
+            fs.rmSync(nodesOnlyDir, {recursive: true, force: true});
+            fs.rmSync(edgesOnlyDir, {recursive: true, force: true});
+        }
+    });
+
     // ── ensureLoaded guard ────────────────────────────────────
 
     test('should throw if query methods are called before loadGraph', () => {

@@ -1217,4 +1217,286 @@ test.describe('Neo.ai.daemons.services.ConceptIngestor', () => {
             fs.rmSync(tmpRepo, {force: true, recursive: true});
         }
     });
+
+    test('projects a candidate harvested into a fresh empty concepts dir without pre-created JSONL files', async () => {
+        const
+            ConceptDiscoveryService = (await import('../../../../../../ai/services/ingestion/ConceptDiscoveryService.mjs')).default,
+            OpenAiCompatible        = (await import('../../../../../../ai/provider/OpenAiCompatible.mjs')).default,
+            originalGenerate        = OpenAiCompatible.prototype.generate;
+
+        // Fresh empty temp dir — neither nodes.jsonl nor edges.jsonl exists.
+        expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+
+        const initialSync = await ConceptIngestor.syncConceptsToGraph();
+        expect(initialSync.conceptsProcessed).toBe(0);
+        expect(initialSync.errors).toEqual([]);
+        expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+
+        OpenAiCompatible.prototype.generate = async () => ({
+            content: JSON.stringify({
+                candidates: [{
+                    id         : 'fresh-store-signal',
+                    name       : 'Fresh Store Signal',
+                    description: 'Harvested directly into a brand-new concepts directory.',
+                    reasoning  : 'Verifies empty-store harvest to graph projection.',
+                    aliases    : []
+                }]
+            })
+        });
+
+        try {
+            const harvest = await ConceptDiscoveryService.runMessageConceptHarvest({
+                tenant       : 'tenant-a',
+                markHarvested: false,
+                messages     : [
+                    {
+                        id            : 'MESSAGE:fresh-1',
+                        subject       : '[fresh-store-signal] one',
+                        taggedConcepts: ['fresh-store-signal'],
+                        properties    : {subject: '[fresh-store-signal] one', taggedConcepts: ['fresh-store-signal']}
+                    },
+                    {
+                        id            : 'MESSAGE:fresh-2',
+                        subject       : '[fresh-store-signal] two',
+                        taggedConcepts: ['fresh-store-signal'],
+                        properties    : {subject: '[fresh-store-signal] two', taggedConcepts: ['fresh-store-signal']}
+                    }
+                ]
+            });
+
+            expect(harvest.candidatesAdded).toBe(1);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'nodes.jsonl'))).toBe(true);
+            expect(fs.existsSync(path.join(tmpConceptsDir, 'edges.jsonl'))).toBe(true);
+            expect(fs.readFileSync(path.join(tmpConceptsDir, 'edges.jsonl'), 'utf8')).toBe('');
+            expect(ConceptService.loaded).toBe(true);
+
+            const syncStats = await ConceptIngestor.syncConceptsToGraph();
+            expect(syncStats.errors).toEqual([]);
+            expect(syncStats.conceptsProcessed).toBe(1);
+            expect(syncStats.conceptsUpserted).toBe(1);
+
+            const projected = GraphService.db.nodes.get('concept:tenant-a::fresh-store-signal');
+            expect(projected).toBeTruthy();
+            expect(projected.label).toBe('CONCEPT');
+            expect(projected.properties).toMatchObject({
+                tenant   : 'tenant-a',
+                tenantId : 'tenant-a',
+                validated: false,
+                origin   : 'discovery'
+            });
+        } finally {
+            OpenAiCompatible.prototype.generate = originalGenerate;
+        }
+    });
+
+    test('preserves previously projected SQLite REQUIRES edges when edges.jsonl goes missing on a partial store', async () => {
+        const
+            nodesPath = path.join(tmpConceptsDir, 'nodes.jsonl'),
+            edgesPath = path.join(tmpConceptsDir, 'edges.jsonl');
+
+        fs.writeFileSync(nodesPath, [
+            JSON.stringify({id: 'concept:neo-shared::base-a', name: 'Base A', tier: 1, description: 'Base concept A'}),
+            JSON.stringify({id: 'concept:neo-shared::dep-b', name: 'Dep B', tier: 2, description: 'Dependent concept B'})
+        ].join('\n') + '\n', 'utf8');
+
+        fs.writeFileSync(edgesPath, JSON.stringify({
+            source: 'concept:neo-shared::dep-b',
+            target: 'concept:neo-shared::base-a',
+            type  : 'REQUIRES',
+            weight: 1.0
+        }) + '\n', 'utf8');
+
+        const initial = await ConceptIngestor.syncConceptsToGraph();
+        expect(initial.errors).toEqual([]);
+        expect(initial.edgesAdded).toBe(1);
+
+        const countRequiresEdges = () => GraphService.db.storage.db
+            .prepare(`SELECT data FROM Edges`)
+            .all()
+            .map(row => JSON.parse(row.data))
+            .filter(edge =>
+                edge.source === 'concept:neo-shared::dep-b' &&
+                edge.target === 'concept:neo-shared::base-a' &&
+                edge.type   === 'REQUIRES'
+            ).length;
+
+        expect(countRequiresEdges()).toBe(1);
+
+        // Remove edges.jsonl while leaving nodes.jsonl intact (partial-pair store).
+        fs.unlinkSync(edgesPath);
+
+        const partial = await ConceptIngestor.syncConceptsToGraph();
+        expect(partial.errors.length).toBeGreaterThan(0);
+        expect(partial.errors[0]).toContain('missing edges.jsonl');
+        expect(partial.edgesRemoved).toBe(0);
+        expect(fs.existsSync(edgesPath)).toBe(false);
+        expect(ConceptService.loaded).toBe(false);
+        expect(countRequiresEdges()).toBe(1);
+    });
+
+    test('refuses absent store pair across sync and discovery once the graph holds projected concepts (cold-cache safe)', async () => {
+        const
+            ConceptDiscoveryService = (await import('../../../../../../ai/services/ingestion/ConceptDiscoveryService.mjs')).default,
+            OpenAiCompatible        = (await import('../../../../../../ai/provider/OpenAiCompatible.mjs')).default,
+            originalGenerate        = OpenAiCompatible.prototype.generate,
+            originalIssuesDir       = ConceptDiscoveryService.issuesDir,
+            originalPullsDir        = ConceptDiscoveryService.pullsDir,
+            tmpIssuesDir            = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-3010-absent-issues-')),
+            tmpPullsDir             = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-3010-absent-pulls-')),
+            nodesPath               = path.join(tmpConceptsDir, 'nodes.jsonl'),
+            edgesPath               = path.join(tmpConceptsDir, 'edges.jsonl');
+
+        let llmCalls = 0;
+
+        fs.writeFileSync(nodesPath, [
+            JSON.stringify({
+                id         : 'concept:neo-shared::base-a',
+                name       : 'Base A',
+                tier       : 1,
+                validated  : true,
+                description: 'Curated base concept A'
+            }),
+            JSON.stringify({
+                id         : 'concept:neo-shared::dep-b',
+                name       : 'Dep B',
+                tier       : 2,
+                validated  : true,
+                description: 'Curated dependent concept B'
+            })
+        ].join('\n') + '\n', 'utf8');
+
+        fs.writeFileSync(edgesPath, JSON.stringify({
+            source: 'concept:neo-shared::dep-b',
+            target: 'concept:neo-shared::base-a',
+            type  : 'REQUIRES'
+        }) + '\n', 'utf8');
+
+        const initial = await ConceptIngestor.syncConceptsToGraph();
+        expect(initial.errors).toEqual([]);
+        expect(initial.conceptsUpserted).toBe(2);
+        expect(initial.edgesAdded).toBe(1);
+
+        // Seed two unharvested MESSAGE nodes mentioning Dep B so we verify zero messages get marked.
+        const harvestMessages = [
+            {
+                id            : 'MESSAGE:absent-1',
+                subject       : '[Dep B] first mention',
+                taggedConcepts: ['Dep B'],
+                properties    : {subject: '[Dep B] first mention', taggedConcepts: ['Dep B']}
+            },
+            {
+                id            : 'MESSAGE:absent-2',
+                subject       : '[Dep B] second mention',
+                taggedConcepts: ['Dep B'],
+                properties    : {subject: '[Dep B] second mention', taggedConcepts: ['Dep B']}
+            }
+        ];
+
+        for (const msg of harvestMessages) {
+            GraphService.upsertNode({id: msg.id, type: 'MESSAGE', name: msg.subject, properties: msg.properties});
+        }
+
+        // Write an epic mentioning Dep B for runDiscoveryCycle().
+        fs.writeFileSync(
+            path.join(tmpIssuesDir, 'issue-3010.md'),
+            `---\nid: 3010\ntitle: Dep B Architecture\nlabels:\n  - epic\n---\n${'Dep B architecture discussion. '.repeat(20)}`,
+            'utf8'
+        );
+
+        ConceptDiscoveryService.issuesDir   = tmpIssuesDir;
+        ConceptDiscoveryService.pullsDir    = tmpPullsDir;
+        OpenAiCompatible.prototype.generate = async () => {
+            llmCalls++;
+            return {
+                content: JSON.stringify({
+                    candidates: [{
+                        id         : 'dep-b',
+                        name       : 'Dep B',
+                        description: 'Mined overwrite attempt',
+                        reasoning  : 'Should never be written when store pair is absent.',
+                        aliases    : []
+                    }]
+                })
+            };
+        };
+
+        try {
+            // Simulate missing mount / wrong NEO_CONCEPTS_DIR: delete BOTH JSONL files.
+            fs.unlinkSync(nodesPath);
+            fs.unlinkSync(edgesPath);
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+
+            // Simulate cold in-memory cache (fresh process restart): SQLite alone holds projected concepts.
+            GraphService.db.nodes.clearSilent();
+            GraphService.db.edges.clearSilent();
+            GraphService.db.vicinityLoadedNodes.clear();
+
+            // 1. syncConceptsToGraph() reports an error and changes nothing.
+            const syncStats = await ConceptIngestor.syncConceptsToGraph();
+            expect(syncStats.errors.length).toBeGreaterThan(0);
+            expect(syncStats.errors[0]).toMatch(/Concept store is missing.*projected CONCEPT/);
+            expect(syncStats.conceptsProcessed).toBe(0);
+            expect(syncStats.conceptsUpserted).toBe(0);
+            expect(syncStats.edgesRemoved).toBe(0);
+            expect(ConceptService.loaded).toBe(false);
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+
+            // 2. runMessageConceptHarvest() refuses cleanly, writes no file, and marks no message.
+            await expect(
+                ConceptDiscoveryService.runMessageConceptHarvest({messages: harvestMessages, markHarvested: true})
+            ).rejects.toThrow(/Concept store is missing.*projected CONCEPT/);
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+            expect(llmCalls).toBe(0);
+            expect(ConceptService.loaded).toBe(false);
+
+            for (const msg of harvestMessages) {
+                const persistedMsg = JSON.parse(
+                    GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get(msg.id).data
+                );
+                expect(persistedMsg.properties?.conceptHarvested).toBeUndefined();
+            }
+
+            // 3. runDiscoveryCycle() refuses cleanly and writes no file.
+            await expect(ConceptDiscoveryService.runDiscoveryCycle()).rejects.toThrow(
+                /Concept store is missing.*projected CONCEPT/
+            );
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+            expect(llmCalls).toBe(0);
+
+            // 4. Direct appendCandidates() on the absent active store also refuses without creating files.
+            await expect(
+                ConceptDiscoveryService.appendCandidates([{id: 'concept:neo-shared::dep-b', name: 'Dep B', tier: 3}])
+            ).rejects.toThrow(/Concept store is missing.*projected CONCEPT/);
+            expect(fs.readdirSync(tmpConceptsDir)).toEqual([]);
+
+            // 5. Curated Dep B and its REQUIRES edge survive intact in SQLite.
+            const persistedDepB = JSON.parse(
+                GraphService.db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get('concept:neo-shared::dep-b').data
+            );
+            expect(persistedDepB.label).toBe('CONCEPT');
+            expect(persistedDepB.properties).toMatchObject({
+                description: 'Curated dependent concept B',
+                tier       : 2,
+                validated  : true
+            });
+            expect(persistedDepB.properties.payloadHash).toMatch(/^[a-f0-9]{64}$/);
+
+            const requiresEdges = GraphService.db.storage.db
+                .prepare('SELECT data FROM Edges')
+                .all()
+                .map(row => JSON.parse(row.data))
+                .filter(edge =>
+                    edge.source === 'concept:neo-shared::dep-b'
+                    && edge.target === 'concept:neo-shared::base-a'
+                    && edge.type === 'REQUIRES'
+                );
+            expect(requiresEdges).toHaveLength(1);
+        } finally {
+            OpenAiCompatible.prototype.generate = originalGenerate;
+            if (originalIssuesDir === undefined) delete ConceptDiscoveryService.issuesDir; else ConceptDiscoveryService.issuesDir = originalIssuesDir;
+            if (originalPullsDir === undefined) delete ConceptDiscoveryService.pullsDir; else ConceptDiscoveryService.pullsDir = originalPullsDir;
+            fs.rmSync(tmpIssuesDir, {recursive: true, force: true});
+            fs.rmSync(tmpPullsDir, {recursive: true, force: true});
+        }
+    });
 });
