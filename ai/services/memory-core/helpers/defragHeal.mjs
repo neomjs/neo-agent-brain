@@ -28,8 +28,8 @@ import {
  *    verified bundle into `rewriteCollectionViaShadowPromotion`.
  * 6. Restarts `chroma` through the lifecycle-write envelope inside the lease to reclaim resident HNSW
  *    anonymous memory, then re-validates canonical row count, full ID set, and sampled embedding.
- * 7. On any post-restart mismatch (including an empty post-restart store), restores from `<bundleRoot>/kb`,
- *    restarts `kb-server` inside the lease, and returns `failed` with expected and observed counts.
+ * 7. Restores a mismatch from `<bundleRoot>/kb` during the original attempt, refreshes `kb-server` and
+ *    returns `failed` with both counts. On retry only a verified empty or missing collection can be restored.
  * 8. On any post-promotion throw (`chroma` restart, readiness wait, or re-validation), retains the durable
  *    attempt state (`bundleSha` + `bundleRoot`), restarts `kb-server` before releasing the lease, and returns
  *    structured `failed` details so the next run reconciles the unverified canonical collection.
@@ -767,7 +767,8 @@ export async function waitForKbWriteDrainAck({
  * state machine is deterministically unit-testable with zero live-service side effects. Once `promoteShadow`
  * mutates the canonical collection, every exit path refreshes `kb-server` inside the writer fence, preserves
  * `{bundleSha, bundleRoot, failedStep}` on failure, and keeps the durable attempt marker on disk until
- * post-restart validation (or bundle restore) and `kb-server` refresh both succeed.
+ * post-restart validation (or bundle restore) and `kb-server` refresh both succeed. A later lease cannot
+ * account for intervening writes. On a nonempty or indeterminate mismatch, retain both versions.
  *
  * @param {Object} collaborators
  * @param {Function} collaborators.getExpectedCollection Returns the canonical Knowledge Base collection name.
@@ -995,6 +996,28 @@ export function createDefragHealOperation({
                 }
 
                 if (!validation?.valid) {
+                    const mismatch = {
+                        ...baseDetail,
+                        expectedCount : validation?.expectedCount ?? bundleInfo.expectedCount,
+                        observedCount : validation?.observedCount ?? null,
+                        missingIdCount: validation?.missingIdCount ?? null,
+                        extraIdCount  : validation?.extraIdCount ?? null,
+                        sampleValid   : validation?.sampleValid ?? false
+                    };
+
+                    if (reconciledInterruptedAttempt && validation?.observedCount !== 0) {
+                        // Only a restart in this attempt needs a cache refresh. Rechecking an unchanged
+                        // conflict on each sweep must not repeatedly restart the KB server.
+                        return buildFailedOutcome({
+                            ...mismatch,
+                            reason          : 'reconcile-collection-conflict',
+                            validationReason: validation?.reason ?? null,
+                            failedStep      : 'post-restart-validation',
+                            restored        : false,
+                            ...(needsChromaRestart ? await refreshKbServerSafely() : {kbServerRestarted: false})
+                        });
+                    }
+
                     let restored     = false,
                         restoreError = null;
 
@@ -1030,14 +1053,9 @@ export function createDefragHealOperation({
                     }
 
                     return buildFailedOutcome({
-                        ...baseDetail,
-                        reason        : validation?.reason || 'post-restart-validation-mismatch',
+                        ...mismatch,
+                        reason: validation?.reason || 'post-restart-validation-mismatch',
                         failedStep,
-                        expectedCount : validation?.expectedCount ?? bundleInfo.expectedCount,
-                        observedCount : validation?.observedCount ?? null,
-                        missingIdCount: validation?.missingIdCount ?? null,
-                        extraIdCount  : validation?.extraIdCount ?? null,
-                        sampleValid   : validation?.sampleValid ?? false,
                         restored,
                         kbServerRestarted,
                         ...(combinedRestoreError ? {restoreError: combinedRestoreError} : {})
