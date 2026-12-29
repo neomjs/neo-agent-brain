@@ -16,6 +16,7 @@ import {CORPUS_PROJECTION_OWNER}   from '../graph/corpusProjectionContract.mjs';
 import {
     normalizeDiscussionRoutingProjection as normalizeSourceDiscussionRoutingProjection
 } from '../github-workflow/shared/discussionRoutingDisposition.mjs';
+import {legacyIssueNumbers} from '../github-workflow/shared/pullRequestDeclarations.mjs';
 
 const PULL_GAP_LABELS              = Object.freeze(['KB_GAP', 'TOOLING_GAP', 'RETROSPECTIVE']);
 const ANCHORED_ISSUE_EDGE_TYPE_SET = new Set(ANCHORED_ISSUE_EDGE_TYPES);
@@ -764,6 +765,51 @@ class IssueIngestor extends Base {
     }
 
     /**
+     * @summary Project a PR's declared targets, preserving independent or unowned historical links.
+     * Only a complete list from the syncer can retract an earlier declaration from the same feed.
+     * @param {String} prId Graph identity of the pull request.
+     * @param {Number[]} numbers Declared local issue numbers.
+     * @param {Boolean} reconcile Whether the source is being reconciled.
+     * @param {Object|null} owner Source coordinates, absent for legacy mirrors.
+     * @protected
+     */
+    projectPullRequestLinks(prId, numbers, reconcile, owner) {
+        if (!Array.isArray(numbers) || !numbers.every(n => Number.isSafeInteger(n) && n > 0)) return;
+
+        const targets = new Set(numbers.map(n => `issue-${n}`)),
+              source  = reconcile && owner ? {
+                  projectionSource: 'pull-request-declaration',
+                  sourceRepository: owner.sourceRepository,
+                  sourceRef       : owner.sourceRef
+              } : null;
+
+        for (const target of targets) {
+            projectLink(reconcile, prId, target, 'RESOLVES', 1, {
+                ...source,
+                justification: `PR #${prId.slice(3)} explicitly resolves Issue #${target.slice(6)}.`
+            });
+        }
+
+        if (!source) return;
+
+        const db    = GraphService.db,
+              stale = db.storage.db.prepare(`
+                  SELECT id, target FROM Edges
+                  WHERE source = ? AND type = 'RESOLVES' AND user_id IS NULL
+                    AND json_extract(data, '$.properties.userId') IS NULL
+                    AND json_extract(data, '$.properties.projectionSource') = ?
+                    AND json_extract(data, '$.properties.sourceRepository') = ?
+                    AND json_extract(data, '$.properties.sourceRef') = ?
+              `).all(prId, source.projectionSource, source.sourceRepository, source.sourceRef)
+                  .filter(edge => !targets.has(edge.target));
+
+        if (stale.length) {
+            db.getAdjacentNodes(prId, 'outbound');
+            db.edges.remove(stale.map(edge => edge.id));
+        }
+    }
+
+    /**
      * @summary Performs dual-path semantic mining on active and archived PR review documents to extract heuristic tags.
      * Parses `[KB_GAP]`, `[TOOLING_GAP]`, and `[RETROSPECTIVE]` tags. Each PULL_REQUEST node carries its
      * `author` login, and `assignees` only where the synced frontmatter holds that key: an absent key
@@ -859,19 +905,13 @@ class IssueIngestor extends Base {
                             }
                         }
 
-                        // Lexical scanning for Resolves/Closes/Fixes issue linkages
-                        const issueMatches = [...content.matchAll(/(?:(?:Resolves|Closes|Fixes)\s+#)(\d+)/gi)];
-                        for (const issueMatch of issueMatches) {
-                            const issueNumber = issueMatch[1];
-                            const issueNodeId = `issue-${issueNumber}`;
-
-                            // Create Hebbian edge for PR resolving Issue
-                            projectLink(reconcile, prId, issueNodeId, 'RESOLVES', 1.0, {
-                                justification: `PR #${id} explicitly resolves Issue #${issueNumber}.`
-                            });
-
-                            logger.debug(`[IssueIngestor] Linked PR ${prId} as resolving ${issueNodeId}`);
-                        }
+                        const legacy = !Object.hasOwn(meta, 'declaredIssueNumbers');
+                        this.projectPullRequestLinks(
+                            prId,
+                            legacy ? legacyIssueNumbers(content.slice(match[0].length)) : meta.declaredIssueNumbers,
+                            reconcile,
+                            legacy ? null : projectionContext
+                        );
                     }
                 } catch (e) {
                     if (strict) throw e;

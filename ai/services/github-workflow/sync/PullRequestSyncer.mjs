@@ -13,6 +13,7 @@ import {parseContentPath, pathSegmentOptionsFor}                  from '../share
 import {resolveArchivedLocation, validateContentIntegrity}        from '../shared/contentInventory.mjs';
 import {updateContentIndex}                                       from '../shared/contentIndex.mjs';
 import {createContentTrustSummary}                                from '../shared/conversationTrust.mjs';
+import {declaredIssueNumbers}                                     from '../shared/pullRequestDeclarations.mjs';
 import pruneEmptyDirs                                             from '../shared/pruneEmptyDirs.mjs';
 import {
     archiveCorpusItem,
@@ -300,18 +301,19 @@ class PullRequestSyncer extends Base {
         const projectedPr  = projectSyncAuthoredNode(pr, contentTrust, 'body', trustByLogin);
 
         const frontmatter = {
-            number   : pr.number,
-            title    : pr.title,
-            author   : pr.author?.login || 'unknown',
-            state    : pr.state,
-            createdAt: pr.createdAt,
-            updatedAt: pr.updatedAt,
-            closedAt : pr.closedAt,
-            mergedAt : pr.mergedAt,
-            head     : pr.headRefName,
-            base     : pr.baseRefName,
-            url      : pr.url,
-            contentTrust
+            number              : pr.number,
+            title               : pr.title,
+            author              : pr.author?.login || 'unknown',
+            state               : pr.state,
+            createdAt           : pr.createdAt,
+            updatedAt           : pr.updatedAt,
+            closedAt            : pr.closedAt,
+            mergedAt            : pr.mergedAt,
+            head                : pr.headRefName,
+            base                : pr.baseRefName,
+            url                 : pr.url,
+            contentTrust,
+            declaredIssueNumbers: declaredIssueNumbers(projectedPr.body || '')
         };
 
         let body = (projectedPr.body || '') + formatAuthoredCommentBlocks({
