@@ -7,7 +7,7 @@ Verified against the emit code (`PullRequestSyncer.mjs`, `DiscussionSyncer.mjs`,
 ## Common rules
 
 - Each file is `gray-matter` frontmatter followed by a markdown body.
-- The body opens with a `## Description` section (the item's own body text); type-specific sections follow.
+- The item's own text precedes the conversation sections. The heading depends on the item type.
 - Conversation entries are delimited by their `###` header. **Never split on a bare `---`** — horizontal rules appear inside entry bodies.
 - Timestamps are ISO-8601 UTC (`<ISO_Z>`, e.g. `2026-05-10T01:43:13Z`).
 
@@ -21,14 +21,13 @@ Verified against the emit code (`PullRequestSyncer.mjs`, `DiscussionSyncer.mjs`,
 
 ## Pull Requests — `PullRequestSyncer`
 
-- Frontmatter: `number, title, state` (`OPEN`|`MERGED`|`CLOSED`), `author, createdAt, updatedAt, closedAt, mergedAt` (null if never merged), `base, head, url`.
-- Sections, in order, each optional: `## Description`, `## Comments`, `## Reviews`, `## Commits`, `## Files Changed`.
-  - `## Comments` entries: `` ### `@user` commented on <ISO_Z> ``
-  - `## Reviews` entries: `` ### `@user` (<STATE>) reviewed on <ISO_Z> `` — `STATE` ∈ `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` (treat unknown as neutral).
-  - `## Commits`: `` - `<sha>` <message> (by <author>) `` lines.
-  - `## Files Changed`: a `` | `<file>` | +<adds> | -<dels> | `` table.
-- `## Comments` and `## Reviews` are **separate sections, not globally time-ordered** — a unified timeline must merge-sort by timestamp.
-- Common case: a PR with no review/comment activity (e.g. dependabot) has only `## Description`.
+- Frontmatter includes `number`, `title`, `state` (`OPEN`, `MERGED` or `CLOSED`), `author`, `createdAt`, `updatedAt`, `closedAt`, `mergedAt`, `base`, `head`, `url`, `contentTrust` and `declaredIssueNumbers`.
+- `declaredIssueNumbers` lists distinct positive local issue numbers in first-seen order. A closing line in the author's description starts with `Resolves`, `Closes` or `Fixes` and a local number. Historical trailing notes are allowed. Code blocks, the title and conversation entries supply no declarations.
+- An empty list means no declarations. Older mirrors can lack the field. Read only the prefix before a possible child section in that case. Neither missing nor malformed metadata authorizes link removal.
+- The author's description comes first, without a required heading. The syncer appends `## Comments` and `## Reviews` separately. Authors can use the same headings in their text.
+  - Comment entries start with `` ### `@user` commented on <ISO_Z> ``.
+  - Review entries start with `` ### `@user` (<STATE>) reviewed on <ISO_Z> ``. Treat unknown states as neutral.
+- To build one timeline, merge the entries by timestamp.
 
 ## Discussions — `DiscussionSyncer`
 

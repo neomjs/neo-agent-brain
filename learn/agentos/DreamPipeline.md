@@ -287,7 +287,14 @@ swarm into contradictory work.
 |---|---|
 | Issues | State, labels, parent/sub-issue edges, blockers, community/bug weighting, and open issue embeddings. |
 | Discussions | Open/closed lifecycle, category, title/body embedding, and `DISCUSSION` graph nodes. |
-| Pull requests | `PULL_REQUEST` nodes, `[KB_GAP]`, `[TOOLING_GAP]`, `[RETROSPECTIVE]` nodes, and `RESOLVES` edges from `Resolves`, `Closes`, or `Fixes` references. |
+| Pull requests | `PULL_REQUEST` nodes, review signals (`[KB_GAP]`, `[TOOLING_GAP]`, `[RETROSPECTIVE]`) and `RESOLVES` edges from the author's closing declarations. |
+
+A reviewer can quote a closing line to ask the author to remove it. The quote
+stays searchable even after the author makes that correction. The syncer records
+the author's targets in `declaredIssueNumbers` before appending the discussion.
+On the next projection an empty list retires links this feed created for the PR.
+Older links without an ownership marker stay in place. To find out whether the
+issue actually closed, check its close event.
 
 Issue and discussion vectors live in the graph collection. The structural graph
 still decides blocker topology, open state, and edge weight.

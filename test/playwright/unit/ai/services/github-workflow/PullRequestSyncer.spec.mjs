@@ -233,6 +233,131 @@ test.describe('Neo.ai.services.github-workflow.sync.PullRequestSyncer', () => {
         expect(parsed.content).toContain('https://github.com/neomjs/neo');
     });
 
+    test('bulk sync and refetch retain only root issue declarations, independent of review-shaped text', async () => {
+        const pr       = buildPullRequest(93001),
+              metadata = {pulls: {}},
+              read     = async () => matter(await fs.readFile(path.join(tmpRoot, metadata.pulls[pr.number].path), 'utf8'));
+
+        pr.title = 'Example: Resolves #90001';
+        pr.body  = [
+            'Resolves #91001 · leaf of epic #90002', 'Closes #91002.', 'Fixes #91003', 'Resolves #91001',
+            'Refs #90003', 'Resolves other/repo#90004', '> Resolves #90005', '    Closes #90006',
+            '~~~md', 'Resolves #90007', '~~~', '`Fixes #90008`', '<!--', 'Resolves #90011', '-->',
+            '## Comments', 'Resolves #91004'
+        ].join('\n');
+        pr.comments.nodes.push({author: pr.author, createdAt: pr.createdAt, body: 'Fixes #90009'});
+        pr.reviews.nodes.push({author: pr.author, createdAt: pr.createdAt, body: 'Resolves #90010', state: 'COMMENTED'});
+        GraphqlService.query = async (_, {prNumber}) => ({repository: prNumber
+            ? {pullRequest: pr}
+            : {pullRequests: {nodes: [pr], pageInfo: {hasNextPage: false, endCursor: null}}}
+        });
+
+        await PullRequestSyncer.syncPullRequests(metadata);
+        const first = await read();
+
+        expect(first.data.declaredIssueNumbers).toEqual([91001, 91002, 91003, 91004]);
+        expect(first.content).toContain('Fixes #90009');
+        expect(first.content).toContain('Resolves #90010');
+        await PullRequestSyncer.refetchPullsByNumber([pr.number], metadata);
+        expect((await read()).data.declaredIssueNumbers).toEqual(first.data.declaredIssueNumbers);
+
+        pr.body = 'Refs #91001';
+        await PullRequestSyncer.refetchPullsByNumber([pr.number], metadata);
+        expect((await read()).data.declaredIssueNumbers).toEqual([]);
+    });
+
+    test('PR retargeting retires only owned resolution links while preserving review tags', async () => {
+        const {default: ingestor}       = await import('../../../../../../ai/services/ingestion/IssueIngestor.mjs'),
+              {default: graph}          = await import('../../../../../../ai/services/memory-core/GraphService.mjs'),
+              {CORPUS_PROJECTION_OWNER} = await import('../../../../../../ai/services/graph/corpusProjectionContract.mjs');
+
+        await graph.ready();
+        const pr          = buildPullRequest(93002),
+              prId        = 'pr-93002',
+              metadata    = {pulls: {}},
+              contentRoot = aiConfig.issueSync.originRoot,
+              file        = path.join(aiConfig.issueSync.pullsDir, 'chunk-1', 'pr-93002.md'),
+              sql         = graph.db.storage.db,
+              issues      = [91011, 91012, 91013, 91014, 91015, 91016].map(n => 'issue-' + n),
+              rows        = () => sql.prepare("SELECT id, target, data FROM Edges WHERE source = ? AND type = 'RESOLVES' ORDER BY target").all(prId),
+              project     = async () => ingestor.ingestPullRequestFeedback({
+                  contentRoot, strict: true, reconcile: true,
+                  changes          : {addedOrChanged: [path.relative(contentRoot, file)], deleted: []},
+                  projectionContext: {
+                      owner: CORPUS_PROJECTION_OWNER, sourceRepository: 'fixture', sourceRef: 'dev', sourceRevision: 'a'.repeat(40)
+                  }
+              });
+
+        expect(sql.memory).toBe(true);
+        pr.body = 'Resolves #91011';
+        pr.reviews.nodes.push({author: pr.author, createdAt: pr.createdAt, state: 'COMMENTED',
+            body: 'Resolves #91016\n[RETROSPECTIVE] The review stays searchable.'});
+        GraphqlService.query = async () => ({repository: {pullRequest: pr}});
+        const refresh = async () => {
+            await PullRequestSyncer.refetchPullsByNumber([pr.number], metadata);
+            await project();
+        };
+
+        try {
+            for (const id of issues) graph.upsertNode({id, type: 'ISSUE', name: id});
+            await refresh();
+            const first = rows();
+            expect(first.map(r => r.target)).toEqual([issues[0]]);
+            expect(sql.prepare("SELECT target FROM Edges WHERE source = ? AND type = 'EVALUATED_BY'").get(prId).target)
+                .toMatch(/^GAP:RETROSPECTIVE-/);
+
+            graph.linkNodes(prId, issues[0], 'RESOLVES', 2);
+            const reinforced = rows();
+            await project();
+            expect(rows()).toEqual(reinforced);
+
+            const marker = JSON.parse(first[0].data).properties;
+            expect(marker.projectionSource).toBeTruthy();
+            graph.ensureStructuralEdge(prId, issues[2], 'RESOLVES');
+            graph.ensureStructuralEdge(prId, issues[3], 'RESOLVES', 1, {...marker, sourceRef: 'other'});
+            graph.ensureStructuralEdge(prId, issues[4], 'RESOLVES', 1, {...marker, userId: 'private-test'});
+            const others = rows().slice(1);
+
+            // Evict the old link from the cache while leaving the stored row intact.
+            const {db} = graph, saved = db.autoSave;
+            try {
+                db.autoSave = false;
+                db.edges.remove(first[0].id);
+                db.vicinityLoadedNodes.delete(prId);
+            } finally {
+                db.autoSave = saved;
+            }
+            expect(rows()[0]).toEqual(reinforced[0]);
+
+            pr.body = 'Resolves #91012';
+            await refresh();
+            expect(rows().map(r => r.target)).toEqual(issues.slice(1, 5));
+
+            const doc = matter(await fs.readFile(file, 'utf8'));
+
+            for (const invalid of [undefined, ['bad']]) {
+                const data = {...doc.data};
+                if (invalid === undefined) delete data.declaredIssueNumbers;
+                else data.declaredIssueNumbers = invalid;
+                await fs.writeFile(file, matter.stringify('Refs #91012\n\n## Reviews\n\nResolves #91016', data));
+                await project();
+                expect(rows().map(r => r.target)).toEqual(issues.slice(1, 5));
+            }
+
+            pr.body = 'Refs #91012';
+            await refresh();
+            expect(rows()).toEqual(others);
+
+            delete doc.data.declaredIssueNumbers;
+            await fs.writeFile(file, matter.stringify('Fixes #91011\n\n## Comments\n\nCloses #91016', doc.data));
+            await project();
+            expect(rows().map(r => r.target)).toEqual([issues[0], ...issues.slice(2, 5)]);
+        } finally {
+            const gaps = sql.prepare("SELECT target FROM Edges WHERE source = ? AND type = 'EVALUATED_BY'").all(prId);
+            graph.removeNodes([prId, ...issues, ...gaps.map(row => row.target)]);
+        }
+    });
+
     test('routeByMilestone=true only routes semver milestones into already-cut archive buckets', async () => {
         const missingBucketPr = buildPullRequest(3289);
         missingBucketPr.milestone = {title: 'v99.0.0'};
