@@ -491,6 +491,10 @@ class FleetRegistryService extends Base {
             throw new Error("FleetRegistryService.defineAgent: a seat's operator is never named by the caller; it is the admitted principal.")
         }
 
+        if (Object.hasOwn(options || {}, 'legacyHarnessType')) {
+            throw new Error("FleetRegistryService.defineAgent: 'legacyHarnessType' is not caller-definable; only legacy registry migration sets it.")
+        }
+
         const {
             acpAgent,
             acpVersion,
@@ -503,15 +507,12 @@ class FleetRegistryService extends Base {
             gitName,
             id,
             launchOwner='external',
-            legacyHarnessType,
             memoryImport,
             metadata={},
             modelProvider,
             mcpServers,
             mcpTarget
         } = options || {};
-
-        if (legacyHarnessType != null) assertSeatSegment(legacyHarnessType, 'legacyHarnessType', 'FleetRegistryService.defineAgent');
 
         if (!githubUsername) throw new Error("FleetRegistryService.defineAgent: 'githubUsername' is required.");
 
@@ -634,7 +635,6 @@ class FleetRegistryService extends Base {
                 ...(consent ? {memoryImport: consent} : {}),
                 ...(acpFields.acpAgent ? {acpAgent: acpFields.acpAgent} : {}),
                 ...(acpFields.acpVersion ? {acpVersion: acpFields.acpVersion} : {}),
-                ...(legacyHarnessType ? {legacyHarnessType} : {}),
                 ...declaration,
                 createdAt: now,
                 updatedAt: now

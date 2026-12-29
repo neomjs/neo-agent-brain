@@ -5,23 +5,26 @@ setup({
     appConfig: {name: 'LegacyHarnessMigrationTest'}
 });
 
-import {test, expect}              from '@playwright/test';
-import fs                          from 'node:fs';
-import os                          from 'node:os';
-import path                        from 'node:path';
-import {fileURLToPath}             from 'node:url';
-import Neo                         from 'neo.mjs/src/Neo.mjs';
-import * as core                   from 'neo.mjs/src/core/_export.mjs';
-import FleetLifecycleService       from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
-import FleetRegistryService        from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
-import {deriveAgentInstanceHome}   from '../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
-import {LEGACY_HARNESS_MIGRATIONS} from '../../../../../../ai/services/fleet/acp/legacyDefinitions.mjs';
-import SeatOperatorRegistryService from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
-import InstallService              from '../../../../../../ai/services/fleet/acp/InstallService.mjs';
-import LoginService                from '../../../../../../ai/services/fleet/acp/LoginService.mjs';
-import PermissionService           from '../../../../../../ai/services/fleet/acp/PermissionService.mjs';
-import SeatStreamHub               from '../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
-import WakeService                 from '../../../../../../ai/services/fleet/acp/WakeService.mjs';
+import {test, expect}                 from '@playwright/test';
+import fs                             from 'node:fs';
+import os                             from 'node:os';
+import path                           from 'node:path';
+import {fileURLToPath}                from 'node:url';
+import Neo                            from 'neo.mjs/src/Neo.mjs';
+import * as core                      from 'neo.mjs/src/core/_export.mjs';
+import FleetLifecycleService          from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import {SEAT_LEASE_FILE}              from '../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import FleetRegistryService           from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import {deriveAgentInstanceHome}      from '../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
+import {leaseEvidence, moveSeatHomes} from '../../../../../../ai/services/fleet/moveSeatHomes.mjs';
+import {renameSeat}                   from '../../../../../../ai/services/fleet/renameSeat.mjs';
+import {LEGACY_HARNESS_MIGRATIONS}    from '../../../../../../ai/services/fleet/acp/legacyDefinitions.mjs';
+import SeatOperatorRegistryService    from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
+import InstallService                 from '../../../../../../ai/services/fleet/acp/InstallService.mjs';
+import LoginService                   from '../../../../../../ai/services/fleet/acp/LoginService.mjs';
+import PermissionService              from '../../../../../../ai/services/fleet/acp/PermissionService.mjs';
+import SeatStreamHub                  from '../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
+import WakeService                    from '../../../../../../ai/services/fleet/acp/WakeService.mjs';
 
 const AGENT_FIXTURE = fileURLToPath(new URL('./fixtures/acpAgent.mjs', import.meta.url));
 
@@ -468,5 +471,96 @@ test.describe.serial('Legacy harness migration to ACP (#2856)', () => {
         await FleetLifecycleService.stop('neo-migrated-cli', {forceTimeoutMs: 500});
         await FleetLifecycleService.stop('neo-migrated-desk', {forceTimeoutMs: 500});
         await FleetLifecycleService.stop('neo-fresh-acp', {forceTimeoutMs: 500});
+    });
+
+    test('live legacy opencode-desktop lease blocks Start, moveSeatHomes, and renameSeat until cleared', async () => {
+        installFakeAgentVersion('opencode', '1.4.12');
+
+        const
+            seatId       = 'neo-legacy-desk-live',
+            seatRoot     = path.join(agentsRoot, seatId),
+            legacyHome   = path.join(seatRoot, 'harness', 'opencode-desktop'),
+            leasePath    = path.join(legacyHome, SEAT_LEASE_FILE),
+            movedRoot    = path.join(tmpRoot, 'agents-moved'),
+            liveEvidence = `its lease names live pid ${process.pid}`;
+
+        fs.mkdirSync(legacyHome, {recursive: true});
+        fs.writeFileSync(leasePath, JSON.stringify({
+            version     : 1,
+            agentId     : seatId,
+            harnessType : 'opencode-desktop',
+            pid         : process.pid,
+            pidStartedAt: 'Tue Dec 29 10:00:00 2026',
+            startedAt   : '2026-12-29T10:00:00.000Z',
+            cwd         : workDir
+        }, null, 2), 'utf8');
+
+        writeRawRegistry({
+            [seatId]: {
+                id            : seatId,
+                name          : 'Legacy Desktop Live',
+                githubUsername: seatId,
+                harnessType   : 'opencode-desktop',
+                seatHome      : seatRoot
+            }
+        });
+        FleetRegistryService.storeCredential(seatId, 'ghp_test_token_1234567890');
+        SeatOperatorRegistryService.claim({principal: 'owner:github-primary:1001', seatId});
+
+        const migrated = FleetRegistryService.getAgent(seatId);
+        expect(migrated).toMatchObject({
+            harnessType      : 'acp',
+            acpAgent         : 'opencode',
+            legacyHarnessType: 'opencode-desktop'
+        });
+
+        // leaseEvidence detects the living legacy opencode-desktop lease in harness/opencode-desktop.
+        expect(await leaseEvidence({agent: migrated, source: agentsRoot})).toBe(liveEvidence);
+
+        // Start, moveSeatHomes, and renameSeat all refuse with the live-pid sentence while the app runs.
+        await expect(FleetLifecycleService.start(seatId, {cwd: workDir})).rejects.toThrow(liveEvidence);
+
+        const refusedMove = await moveSeatHomes({registry: FleetRegistryService, from: agentsRoot, to: movedRoot});
+        expect(refusedMove.state).toBe('refused');
+        expect(refusedMove.reason).toContain(liveEvidence);
+
+        const refusedRename = await renameSeat({registry: FleetRegistryService, id: seatId, to: 'neo-legacy-desk-renamed'});
+        expect(refusedRename.state).toBe('refused');
+        expect(refusedRename.reason).toContain(liveEvidence);
+
+        // Once the legacy lease clears, leaseEvidence returns null and Start, move, and rename succeed.
+        fs.rmSync(leasePath);
+        expect(await leaseEvidence({agent: migrated, source: agentsRoot})).toBeNull();
+
+        const started = await FleetLifecycleService.start(seatId, {cwd: workDir});
+        expect(started.running).toBe(true);
+        expect(started.instanceHome).toBe(legacyHome);
+        await FleetLifecycleService.stop(seatId, {forceTimeoutMs: 500});
+
+        const moved = await moveSeatHomes({registry: FleetRegistryService, from: agentsRoot, to: movedRoot});
+        expect(moved.state).toBe('moved');
+
+        const renamed = await renameSeat({registry: FleetRegistryService, id: seatId, to: 'neo-legacy-desk-renamed'});
+        expect(renamed.state).toBe('renamed');
+        expect(FleetRegistryService.getDefinition('neo-legacy-desk-renamed')).toMatchObject({
+            harnessType      : 'acp',
+            acpAgent         : 'opencode',
+            legacyHarnessType: 'opencode-desktop'
+        });
+    });
+
+    test('defineAgent rejects caller-supplied legacyHarnessType so new seats cannot target another harness home', () => {
+        expect(() => FleetRegistryService.defineAgent({
+            id               : 'neo-forged-legacy',
+            name             : 'Forged',
+            githubUsername   : 'neo-forged-legacy',
+            harnessType      : 'acp',
+            acpAgent         : 'opencode',
+            legacyHarnessType: 'claude-desktop',
+            credential       : 'ghp_test_token_1234567890',
+            launchOwner      : 'fleet'
+        }, {ownerPrincipal: 'owner:github-primary:1001'})).toThrow(/legacyHarnessType/);
+
+        expect(FleetRegistryService.getDefinition('neo-forged-legacy')).toBeNull();
     });
 });

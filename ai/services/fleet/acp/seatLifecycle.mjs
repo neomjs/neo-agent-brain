@@ -6,6 +6,7 @@ import {assertSeatSegment}                                                      
 import {AGENT_IDENTITY_ENV_VAR, AGENT_IDENTITY_PATTERN, normalizeAgentIdentity} from '../deriveHarnessLaunchSpec.mjs';
 import FleetRegistryService                                                     from '../FleetRegistryService.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                 from '../mcpServers.mjs';
+import {leaseEvidence}                                                          from '../moveSeatHomes.mjs';
 import {gitIdentityEnv}                                                         from '../seatGitIdentity.mjs';
 import {BASE_PROCESS_RECORD, gitlabProjectOf}                                   from '../seatRuntimeRecord.mjs';
 import InstallService                                                           from './InstallService.mjs';
@@ -415,10 +416,21 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     }
 
     const
-        startSignal = opts.startSignal ?? null,
-        services    = resolveAcpHostServices(lifecycle);
+        startSignal  = opts.startSignal ?? null,
+        services     = resolveAcpHostServices(lifecycle),
+        instanceRoot = lifecycle.getInstanceRoot();
 
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
+
+    if (agent.legacyHarnessType) {
+        const legacyRunning = await leaseEvidence({agent, source: instanceRoot});
+
+        if (startSignal?.aborted) return lifecycle.canceledStart(id);
+
+        if (legacyRunning) {
+            fail(`seat '${id}' may still be running under '${agent.legacyHarnessType}': ${legacyRunning}. Quit it, or remove a lease you know is stale, then start again.`)
+        }
+    }
 
     let launch;
 
@@ -432,7 +444,6 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
     const
-        instanceRoot     = lifecycle.getInstanceRoot(),
         instanceHome     = resolveAcpInstanceHome({instanceRoot, agentId: id, agent}),
         seatRoot         = agent.seatHome || path.resolve(instanceRoot, id),
         transcriptDir    = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),

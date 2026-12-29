@@ -147,7 +147,7 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         const report = renderReport([seat]);
 
         expect(report).toContain('Ledger coverage: readers exist for antigravity, claude-code, kimi-code');
-        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): claude-desktop, codex.');
+        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): acp, claude-desktop, codex.');
     });
 
     test('the LEDGER_READERS roster is a conscious-update pin — a wrong value goes red', () => {
@@ -158,6 +158,7 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         // `claude-code` now has a verified 1h warm-window reading (Ada 2026-08-09, Grace
         // 2026-12-06); `claude-desktop` remains reader-less and unmeasured.
         expect(LEDGER_READERS).toEqual({
+            'acp'           : false,
             'antigravity'   : true,
             'claude-code'   : true,
             'claude-desktop': false,

@@ -72,8 +72,10 @@ before live updates and before the RPC response. An agent that can do neither ge
 
 ### 4. A foreign program
 
-- **Environment:** the ambient list (`AMBIENT_ENV_ALLOWLIST`) and what the seat was given. No token, no address and no path of
-  ours reaches an agent by accident.
+- **Environment:** the ambient list (`AMBIENT_ENV_ALLOWLIST`) and what the seat was given. Every ACP agent gets its own
+  `XDG_*` folders under its seat home, not only OpenCode, so a person logged into such an agent on the machine logs in once per
+  seat so two seats of one agent never share a session database. No token, no address and no path of ours reaches an agent by
+  accident.
 - **Permission:** without someone who decides, the answer is no. An answer that is none of the offered options is no as well.
 - **What we don't offer:** no file access and no terminal through us. The agent has its own tools in its own folder, and its
   request for ours gets "Method not found". Servers of ours reach it over the Model Context Protocol.

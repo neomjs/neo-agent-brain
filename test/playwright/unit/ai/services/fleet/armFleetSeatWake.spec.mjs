@@ -2,7 +2,7 @@ import {test, expect} from '@playwright/test';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 
-import {armFleetSeatWake, GUI_WAKE_DISPATCH}               from '../../../../../../ai/services/fleet/armFleetSeatWake.mjs';
+import {armFleetSeatWake}                                  from '../../../../../../ai/services/fleet/armFleetSeatWake.mjs';
 import {deriveHarnessLaunchSpec, deriveHarnessWakeAddress} from '../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
 
 /**
@@ -249,7 +249,6 @@ test.describe('armFleetSeatWake — the address is the launch profile', () => {
         expect(second.subscribeCalls()).toEqual(first.subscribeCalls());
 
         // Without native admission, Antigravity and Codex stay unarmed on primary-session and never fall back to osascript.
-        expect(GUI_WAKE_DISPATCH).toEqual({});
         for (const [family, home] of [['antigravity', antigravityHome], ['codex-desktop', HOME]]) {
             const unready = arm({agent: {...antigravityAgent, harnessType: family}, instanceHome: home, primarySession: null});
             expect(await unready.result).toMatchObject({state: 'unarmed', adapter: 'primary-session', reason: 'primary-session host admission is unavailable'});
@@ -454,7 +453,6 @@ test.describe('armFleetSeatWake — a Claude Desktop seat arms its own pull rout
         expect(await result).toBeNull();
         expect(plane.calls.created).toBeNull();
         expect(armCalls).toHaveLength(0);
-        expect(GUI_WAKE_DISPATCH).not.toHaveProperty('claude-desktop')
     });
 });
 

@@ -472,7 +472,7 @@ an MCP read surface to maintain a second wake deliverer.
 
 - **Active replacement:** final-mile host wake delivery belongs solely to the separately supervised
   graphless Shape-B receiver (`ai/daemons/wake/receiver.mjs` / `com.neomjs.agent-os-wake`), paired
-  with `ai/daemons/wake/localWakeAdapters.mjs` (including `opencode-server`, `primary-session`,
+  with `ai/daemons/wake/localWakeAdapters.mjs` (including `acp-session`, `primary-session`,
   `codex-app-server`, `kimi`, `tmux`, and loopback `webhook` routes) and container Memory Core's
   `WakeSubscriptionService`.
 - **Fail-loud boot contract:** `bridgeDaemonEnabled` is removed from `ai/configBase.mjs` and

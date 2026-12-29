@@ -6,9 +6,27 @@
  */
 
 /**
- * @summary Merges `permission.edit = 'ask'` into `OPENCODE_CONFIG_CONTENT` when the caller has not
- * already specified an explicit edit-permission policy, so OpenCode routes file writes through the
- * ACP `session/request_permission` callback instead of silently auto-allowing edits.
+ * Legacy Fleet-owned MCP server keys written into checkout `opencode.jsonc` files before the ACP
+ * migration. Disabling them in `OPENCODE_CONFIG_CONTENT` prevents stale checkout rows from booting
+ * alongside or overriding the ACP-supplied `mcpServers` list (and keeps switched-off servers off).
+ * @type {ReadonlyArray<String>}
+ */
+export const OPENCODE_LEGACY_MCP_SERVERS = Object.freeze([
+    'neo-mjs-memory-core',
+    'neo-mjs-knowledge-base',
+    'neo-mjs-github-workflow',
+    'neo-mjs-neural-link'
+]);
+
+const OPENCODE_DISABLED_LEGACY_MCP = Object.freeze(
+    Object.fromEntries(OPENCODE_LEGACY_MCP_SERVERS.map(name => [name, Object.freeze({enabled: false})]))
+);
+
+/**
+ * @summary Merges `permission.edit = 'ask'` and disabled entries (`{enabled: false}`) for the four
+ * retired Fleet `opencode.jsonc` MCP server keys into `OPENCODE_CONFIG_CONTENT` without overriding
+ * explicit caller-provided keys, so OpenCode routes file writes through ACP permissions and never
+ * boots stale checkout MCP rows behind the ACP session's `mcpServers` list.
  * @param {Object} env Shallow-cloned process environment for the ACP child.
  * @returns {Object} Updated environment map.
  * @private
@@ -19,7 +37,10 @@ function applyOpenCodeQuirks(env) {
     if (raw == null || String(raw).trim() === '') {
         return {
             ...env,
-            OPENCODE_CONFIG_CONTENT: JSON.stringify({permission: {edit: 'ask'}})
+            OPENCODE_CONFIG_CONTENT: JSON.stringify({
+                permission: {edit: 'ask'},
+                mcp       : OPENCODE_DISABLED_LEGACY_MCP
+            })
         }
     }
 
@@ -35,34 +56,31 @@ function applyOpenCodeQuirks(env) {
         return env
     }
 
-    if (parsed.permission && typeof parsed.permission === 'object' && !Array.isArray(parsed.permission)) {
-        if (Object.hasOwn(parsed.permission, 'edit')) {
-            return env
+    const next    = {...parsed};
+    let   changed = false;
+
+    if (!Object.hasOwn(parsed, 'permission')) {
+        next.permission = {edit: 'ask'};
+        changed = true
+    } else if (parsed.permission && typeof parsed.permission === 'object' && !Array.isArray(parsed.permission) &&
+        !Object.hasOwn(parsed.permission, 'edit')) {
+        next.permission = {...parsed.permission, edit: 'ask'};
+        changed = true
+    }
+
+    if (!Object.hasOwn(parsed, 'mcp')) {
+        next.mcp = {...OPENCODE_DISABLED_LEGACY_MCP};
+        changed = true
+    } else if (parsed.mcp && typeof parsed.mcp === 'object' && !Array.isArray(parsed.mcp)) {
+        const missing = OPENCODE_LEGACY_MCP_SERVERS.some(name => !Object.hasOwn(parsed.mcp, name));
+
+        if (missing) {
+            next.mcp = {...OPENCODE_DISABLED_LEGACY_MCP, ...parsed.mcp};
+            changed = true
         }
-
-        return {
-            ...env,
-            OPENCODE_CONFIG_CONTENT: JSON.stringify({
-                ...parsed,
-                permission: {
-                    ...parsed.permission,
-                    edit: 'ask'
-                }
-            })
-        }
     }
 
-    if (Object.hasOwn(parsed, 'permission')) {
-        return env
-    }
-
-    return {
-        ...env,
-        OPENCODE_CONFIG_CONTENT: JSON.stringify({
-            ...parsed,
-            permission: {edit: 'ask'}
-        })
-    }
+    return changed ? {...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(next)} : env
 }
 
 /**

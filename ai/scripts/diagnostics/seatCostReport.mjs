@@ -99,6 +99,7 @@ export const WARM_WINDOWS = {
  * @type {Object<String,Boolean>}
  */
 export const LEDGER_READERS = {
+    'acp'           : false,
     'antigravity'   : true,
     'claude-code'   : true,
     'claude-desktop': false,

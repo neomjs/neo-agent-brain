@@ -37,13 +37,6 @@ import {resolveSeatPlaneTarget}     from './resolveSeatPlaneTarget.mjs';
  */
 
 /**
- * The legacy `osascript` wake dispatch table (retired — all GUI families use native
- * `primary-session` wake delivery, ACP `acp-session`, or a SessionStart pull route).
- * @type {Object}
- */
-export const GUI_WAKE_DISPATCH = Object.freeze({});
-
-/**
  * Families whose `SENT_TO_ME` wake route runs exclusively over native `primary-session` transport,
  * never falling back to `osascript` GUI typing when unready.
  * @type {ReadonlyArray<String>}
@@ -67,11 +60,12 @@ export const GUI_ROTATION_DISPATCH = Object.freeze({
 export const PRIMARY_SESSION_ROTATION_FAMILIES = Object.freeze(['antigravity']);
 
 /**
- * The route classes this path arms: the dispatch table each reads and the trigger each subscribes.
+ * The route classes this path arms: the trigger each subscribes and (for rotation) its fallback
+ * `osascript` dispatch table.
  * @type {Object}
  */
 export const FLEET_ROUTE_CLASSES = Object.freeze({
-    wake    : Object.freeze({dispatchTable: GUI_WAKE_DISPATCH,     trigger: 'SENT_TO_ME'}),
+    wake    : Object.freeze({trigger: 'SENT_TO_ME'}),
     rotation: Object.freeze({dispatchTable: GUI_ROTATION_DISPATCH, trigger: SESSION_ROTATE_TRIGGER})
 });
 
@@ -158,7 +152,7 @@ export async function armFleetSeatWake({
         ? {adapter: 'acp-session', seatId: agent.id, ...(resolvedAcpHostUrl ? {hostUrl: resolvedAcpHostUrl} : {})}
         : supportsPrimary && (routeClass === 'wake' || primarySession)
             ? {adapter: 'primary-session'}
-            : routeSpec.dispatchTable[agent?.harnessType];
+            : routeClass === 'rotation' ? routeSpec.dispatchTable[agent?.harnessType] : null;
 
     if (!dispatch) return null;
 
