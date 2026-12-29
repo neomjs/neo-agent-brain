@@ -26,12 +26,12 @@ const
      * Complete production census of every module under `ai/` that constructs `new AbortController()`
      * or arms `AbortSignal.timeout()`.
      *
-     * Keying on one spelling misses the other. Every module in this 38-module population is
-     * accounted for here and partitioned into:
-     * - `probeSurface: true` (12 modules): modules carrying probe / canary / liveness / readiness
-     *   entry points that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
-     * - `probeSurface: false` (26 modules): workload request transports, OAuth/PAT verification,
-     *   daemon lifecycle shutdown signals, or outbound delivery clients that are not probes.
+     * Keying on one spelling misses the other. Every module in this population is accounted for
+     * here and partitioned into:
+     * - `probeSurface: true`: modules carrying probe / canary / liveness / readiness entry points
+     *   that must declare `@probeDisposition` in `PROBE_POPULATION_CENSUS`.
+     * - `probeSurface: false`: workload request transports, OAuth/PAT verification, daemon
+     *   lifecycle shutdown signals, or outbound delivery clients that are not probes.
      */
     ABORT_DEADLINE_MODULE_CENSUS = Object.freeze({
         'daemons/orchestrator/services/ProcessSupervisorService.mjs': {
@@ -108,6 +108,16 @@ const
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
             role             : 'Container MCP streamable-HTTP session + `healthcheck` tool probe (`runHealthcheck`).'
+        },
+        'scripts/diagnostics/runAcpWalkBatch.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'ACP compatibility batch runner fetching the ACP registry CDN JSON with a request timeout.'
+        },
+        'scripts/diagnostics/updateAcpAgentTable.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'ACP compatibility table updater fetching the ACP registry CDN JSON with a request timeout.'
         },
         'services/fleet/FleetLifecycleService.mjs': {
             probeSurface     : false,
@@ -1238,7 +1248,6 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(40);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

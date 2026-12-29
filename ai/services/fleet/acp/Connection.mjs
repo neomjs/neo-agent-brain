@@ -373,7 +373,14 @@ class Connection extends Base {
      * @protected
      */
     onEnd(error) {
-        this.close(error ?? new Error('the agent closed its output'))
+        let me = this;
+
+        if (!error && me.rest.trim() && readMessage(me.rest).kind === 'foreign') {
+            me.foreignLines++
+        }
+
+        me.rest = '';
+        me.close(error ?? new Error('the agent closed its output'))
     }
 
     /**

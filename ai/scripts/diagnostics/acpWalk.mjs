@@ -41,6 +41,7 @@ const
         loginFn        : waitForLogin,
         only           : options.only ?? null,
         protocolVersion: options.protocol,
+        registryFile   : options.registryFile ?? null,
         turnTimeoutMs  : options.turn * 60000
     });
 
@@ -96,6 +97,7 @@ function parse(argv) {
         })
         .option('--out <file>', 'where the report goes, as JSON')
         .option('--protocol <version>', 'ACP protocol version to offer (1 or 2)', protocol, 1)
+        .option('--registry-file <file>', 'local ACP registry JSON file to read instead of fetching the public URL')
         .option('--turn <minutes>', 'how long one turn may take; a model on your own machine may need more', minutes, 3)
         .parse(argv);
 
