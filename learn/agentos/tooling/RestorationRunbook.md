@@ -55,7 +55,7 @@ Each `$BUNDLE_ROOT/backup-<timestamp>/` contains the following atomic directorie
 
 ## Prerequisites
 The timeline above runs while services are up. The remaining npm commands belong to the
-Cloud package. Run the remaining shell examples from that package’s directory. Confirm
+Cloud package. Run its npm examples from that package’s directory. Confirm
 that its installed Brain revision and configured storage match the target you intend to
 recover. Use absolute bundle paths.
 
@@ -190,15 +190,14 @@ meaning goes on new fields, never on this one.
 ## Restoration Procedures
 
 ### 1. Knowledge Base (KB)
-The Knowledge Base is the `neo-knowledge-base` collection inside the one flat `unified` ChromaDB store ([ADR 0017](https://github.com/neomjs/neo-agent-brain/blob/dev/learn/agentos/decisions/0017-chroma-single-flat-unified-store.md)) — **a cache, not a store**. Recover it by deterministic rebuild from source, at collection scope. Never delete the store folder: `chroma/unified` also holds the irreplaceable Memory Core collections.
+The `neo-knowledge-base` collection shares the `unified` ChromaDB store with Memory Core ([ADR 0017](https://github.com/neomjs/neo-agent-brain/blob/dev/learn/agentos/decisions/0017-chroma-single-flat-unified-store.md)). Recover the KB at collection scope. Never delete the shared store directory.
 
-**Procedure:**
-1. Re-synchronize the KB from the source files (deterministic rebuild — clears and repopulates only the `neo-knowledge-base` collection):
-   ```bash
-   npm run ai:sync-kb
-   ```
-   For a bundle containing KB data, the [restore driver](../../../ai/scripts/maintenance/restore.mjs)
-   also accepts `--only-substrate=kb`. Never delete the shared store directory.
+For the shared corpus, follow [bulk sync](./KnowledgeBaseMcpApi.md#sync-local-changes)
+from the matching Brain checkout or stamped image. This updates changed content
+without clearing the collection. Confirm that the run completed before checking
+the results. For a bundle containing KB data, the
+[restore driver](../../../ai/scripts/maintenance/restore.mjs) also accepts
+`--only-substrate=kb`. Return to the Cloud package for the remaining npm commands.
 
 ### 2. Memory Core (MC) - Memories & Summaries
 Memory Core memories and session summaries live as the `neo-agent-memory` and `neo-agent-sessions` collections inside the same flat `unified` ChromaDB store ([ADR 0017](https://github.com/neomjs/neo-agent-brain/blob/dev/learn/agentos/decisions/0017-chroma-single-flat-unified-store.md)). Unlike the KB, MC is the **irreplaceable store** — recover it from the backup bundle, at collection scope via the SDK. The pre-unification `chroma/memory-core/` folder is retired.
@@ -248,8 +247,7 @@ as a substitute for SQLite FTS5 repair.
 **Boundaries:**
 - `ai/scripts/maintenance/defragChromaDB.mjs` compacts collection storage; it is
   not an FTS5 integrity repair tool.
-- KB rebuild (`npm run ai:sync-kb`) repairs the cache collection, not the shared
-  SQLite full-text index.
+- Re-indexing the KB leaves the shared SQLite full-text index unchanged.
 - MC backup import restores collection rows, but it is not required when the
   copied FTS5 rebuild validates cleanly.
 - API embedding-export failures such as `Error finding id` are a separate

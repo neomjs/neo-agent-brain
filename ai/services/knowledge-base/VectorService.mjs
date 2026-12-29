@@ -27,6 +27,7 @@ import logger                                                          from '../
 import path                                                            from 'path';
 import {closeBundlePayload, openBundlePayload}                         from '../shared/bundlePayload.mjs';
 import DestructiveOperationGuard                                       from '../../mcp/server/shared/services/DestructiveOperationGuard.mjs';
+import {KB_BULK_SYNC_HINT}                                             from './helpers/deploymentMode.mjs';
 import {computeCorpusFingerprint, decideResume, selectResumableChunks} from './helpers/resumableEmbedding.mjs';
 import {clearResumeState, readResumeState, writeResumeState}           from './helpers/kbEmbeddingResumeStore.mjs';
 import {
@@ -2073,7 +2074,7 @@ class VectorService extends Base {
      * synchronous execution if embeddings plus renewals, or deletions, exceed `aiConfig.mcpSyncMaxChunks`
      * (default 50, aligned with `batchSize`). Returns a structured `{error, code, ...}`
      * payload that the MCP server's `Server.mjs` converts to `isError: true` per its
-     * existing `'error' in result` contract. CLI invocations (via `npm run ai:sync-kb`)
+     * existing `'error' in result` contract. CLI invocations (via `syncKnowledgeBase.mjs`)
      * pass `viaMcp: false` and bypass the gate — explicit opt-in to long-running work.
      *
      * @param {String}  knowledgeBasePath          The path to the JSONL source file.
@@ -2253,8 +2254,7 @@ class VectorService extends Base {
                 error  : `KB sync work volume exceeds MCP-callable threshold`,
                 message: `${workVolume} chunks need re-embedding, ${idsToRefresh.length} need a config refresh ` +
                          `and ${idsToDelete.length + idsToReplace.length} need deleting (threshold: ${mcpThreshold}). ` +
-                         `Synchronous work at this volume risks agent freeze. ` +
-                         `Run via CLI: \`npm run ai:sync-kb\`. ` +
+                         `${KB_BULK_SYNC_HINT} ` +
                          `Tail progress: \`tail -f ${aiConfig.logPath}/kb-server-$(date +%Y-%m-%d).log\`.`,
                 code           : 'KB_SYNC_VOLUME_EXCEEDED',
                 chunksToProcess: workVolume + idsToRefresh.length,

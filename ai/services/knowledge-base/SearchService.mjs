@@ -11,11 +11,11 @@ import {assembleAskContext}                                                     
 import {prioritizeOversizedDocument, splitMarkdownSections}                          from './helpers/prioritizeOversizedDocument.mjs';
 import InteractiveBatchQueue                                                         from '../../provider/InteractiveBatchQueue.mjs';
 import {checkAskRateLimit}                                                           from './helpers/askRateLimit.mjs';
-import {isRemoteKnowledgeBaseDeployment}                                             from './helpers/deploymentMode.mjs';
+import {isRemoteKnowledgeBaseDeployment, KB_BULK_SYNC_HINT}                          from './helpers/deploymentMode.mjs';
 import {getMissingAskSynthesisLeaves}                                                from './helpers/askSynthesisGuard.mjs';
 import GraphService                                                                  from '../memory-core/GraphService.mjs';
 import {CONCEPT_EXPANSION_EDGE_TYPES, KB_TERMINAL_EDGE_TYPES, enrichWithConceptWalk} from '../graph/conceptAnchoredRetrieval.mjs';
-import {hasFormerLoginMentionCandidate, resolveGraphFormerLoginMentions}         from '../graph/graphIdentityAliases.mjs';
+import {hasFormerLoginMentionCandidate, resolveGraphFormerLoginMentions}             from '../graph/graphIdentityAliases.mjs';
 import {buildKbFileResolveCandidate}                                                 from './conceptWalkKbFileGate.mjs';
 import KBRecorderService                                                             from './KBRecorderService.mjs';
 
@@ -140,7 +140,7 @@ export function buildAskChatModelOptions(config, {openAiCompatibleConfig, ollama
     }
 }
 
-const LOCAL_EMPTY_COLLECTION_ANSWER  = "The knowledge base collection is empty. Populate it with the release artifact via 'npm run ai:download-kb' (or build locally with 'npm run ai:sync-kb').";
+const LOCAL_EMPTY_COLLECTION_ANSWER  = `The knowledge base collection is empty. With a prepared Cloud package, run 'npm --prefix cloud run ai:download-kb' at the Brain checkout root to load the release artifact. ${KB_BULK_SYNC_HINT}`;
 const REMOTE_EMPTY_COLLECTION_ANSWER = "The knowledge base collection is empty. In a cloud or remote tenant-ingestion deployment, inspect ingestion state first: call get_ingestion_progress(), then inspect_deployment or get_deployment_state_snapshot for tenantRepoSync / deployment-state details. For push-mode tenants, run the configured ingest_source_files or bulk tenant-ingest path before retrying the query.";
 
 /**

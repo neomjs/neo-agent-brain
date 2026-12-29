@@ -77,7 +77,7 @@ receive no Docker socket, shell, restart, or arbitrary container enumeration.
 
 `manage_knowledge_base(action: "sync")` runs the local create + embed path. It
 has a synchronous volume gate: when the post-delta diff is larger than
-`mcpSyncMaxChunks`, use `npm run ai:sync-kb` for bulk re-embedding.
+`mcpSyncMaxChunks`, see [bulk sync](#sync-local-changes).
 
 `ingest_source_files` is the cloud-facing push route. It validates tenant and
 repo context, accepts parsed chunks or raw source, applies server-owned tenant
@@ -161,7 +161,7 @@ Call `query_documents` when the next step is reading the returned files directly
 
 ### Sync Local Changes
 
-For small deltas:
+For a small change, call `manage_knowledge_base` with the following input.
 
 ```json
 {
@@ -169,11 +169,19 @@ For small deltas:
 }
 ```
 
-For large deltas, use the bulk script named by the volume gate:
+If the tool returns `KB_SYNC_VOLUME_EXCEEDED`, an operator can run the bulk sync.
+Choose the tree whose files you want to index. Start at the root of a configured,
+clean Brain checkout with dependencies installed, or in `/app` in the matching
+stamped Brain image. Verify the target data directory and provider before writing.
 
-```bash readonly
-npm run ai:sync-kb
+```bash
+node ai/scripts/maintenance/syncKnowledgeBase.mjs
 ```
+
+A dependency under `cloud/node_modules` can contain different files from its parent
+checkout. It cannot use the parent’s commit to identify them. If the result says
+`deferred: true`, the sync has not finished. Wait for the maintenance window to end
+or the next pass to resume the work.
 
 ## Related Guides
 

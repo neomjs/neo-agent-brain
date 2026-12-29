@@ -76,7 +76,8 @@ For a deployment that *was* manually patching the hardcoded source array or per-
 
 ## Deprecation timeline
 
-No deprecations in Phase 0/1. The legacy single-`source`-string chunk metadata is superseded by the path-identity tuple, but `tenantId: 'neo-shared'` / `repoSlug: 'neo'` is the deterministic default — no migration window, no dual-read shim. A KB re-sync (`npm run ai:sync-kb`) re-stamps all chunks under the tuple on the next run.
+Phase 0 and 1 deprecated no commands. The path identity tuple supersedes the earlier single `source` string.
+For the shared corpus, [bulk sync](../tooling/KnowledgeBaseMcpApi.md#sync-local-changes) reads Engine and Brain under separate repository identities. Re-indexing changed content leaves retirement of legacy rows to a separate operation.
 
 ## Related
 

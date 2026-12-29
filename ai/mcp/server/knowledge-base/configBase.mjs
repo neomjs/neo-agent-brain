@@ -716,7 +716,7 @@ class ConfigBase extends ConfigProvider {
              * the post-delta `chunksToProcess.length` exceeds this value AND the call originates
              * via MCP tool dispatch, `VectorService.embed` refuses synchronous execution and
              * returns a `KB_SYNC_VOLUME_EXCEEDED` error pointing the operator at the CLI path
-             * (`npm run ai:sync-kb`). CLI invocations bypass the gate.
+             * (`syncKnowledgeBase.mjs`). CLI invocations bypass the gate.
              *
              * Default `50` aligns with `batchSize` — one batch is the floor for "small enough
              * to run synchronously". Real latency depends on provider/tier/retry-state; the

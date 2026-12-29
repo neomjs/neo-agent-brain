@@ -523,6 +523,7 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
 
     test('download soft-fails (no throw) on a 404 artifact for empty consumer collection', async () => {
         const databaseService = makeDatabaseServiceSeam({});
+        const messages        = [];
 
         const result = await downloadKnowledgeBase({
             tagName         : '99.0.0',
@@ -532,10 +533,11 @@ test.describe('Knowledge Base release artifact — collection-scoped contract (#
             embeddingConfig : {embeddingProvider: 'openAiCompatible', vectorDimension: 4096},
             fetchImpl       : async () => ({ok: false, status: 404}),
             workRoot        : path.join(workRoot, 'dl-404'),
-            logger          : silentLogger
+            logger          : {...silentLogger, log: message => messages.push(message)}
         });
 
         expect(result.status).toBe('absent');
+        expect(messages.join(' ')).toContain('node ai/scripts/maintenance/syncKnowledgeBase.mjs');
         expect(databaseService.calls.length).toBe(0);
     });
 

@@ -946,7 +946,8 @@ test.describe('VectorService.embed — work-volume branching (#10572)', () => {
         expect(result.code).toBe('KB_SYNC_VOLUME_EXCEEDED');
         expect(result.chunksToProcess).toBe(10);
         expect(result.threshold).toBe(5);
-        expect(result.message).toContain('npm run ai:sync-kb');
+        expect(result.message).toContain('node ai/scripts/maintenance/syncKnowledgeBase.mjs');
+        expect(result.message).toContain('clean Brain checkout');
         expect(spy.calls.upsert).toBe(0); // no embedding work attempted under the gate
 
         // Rendered tail-progress guidance must use the provider-owned logPath
