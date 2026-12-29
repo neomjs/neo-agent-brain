@@ -1,12 +1,14 @@
-import RequestContextService                                            from '../../mcp/server/shared/services/RequestContextService.mjs';
-import GraphService                                                     from './GraphService.mjs';
-import MailboxService, {isHumanOperatorIdentity, resolvePrincipalClass} from './MailboxService.mjs';
-import WakeSubscriptionService                                          from './WakeSubscriptionService.mjs';
-import {SYSTEM_SENDER}                                                  from '../../graph/mailboxRoots.mjs';
-import {normalizeAgentIdentityNodeId}                                   from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {composeOpenWorkWake, validateOpenWorkObservation}               from '../fleet/openWorkWakeMessage.mjs';
-import {ownOpenWorkOf, writeOpenWorkCopy}                               from './openWorkCopyStore.mjs';
-import {writeHostAxes}                                                  from './hostAxesStore.mjs';
+import {createHash}                                                                                from 'node:crypto';
+import {withFileMutex}                                                                             from '../shared/fileMutex.mjs';
+import RequestContextService                                                                       from '../../mcp/server/shared/services/RequestContextService.mjs';
+import GraphService                                                                                from './GraphService.mjs';
+import MailboxService, {acceptedMessageProperties, isHumanOperatorIdentity, resolvePrincipalClass} from './MailboxService.mjs';
+import WakeSubscriptionService                                                                     from './WakeSubscriptionService.mjs';
+import {SYSTEM_SENDER}                                                                             from '../../graph/mailboxRoots.mjs';
+import {normalizeAgentIdentityNodeId}                                                              from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {composeOpenWorkWake, validateOpenWorkObservation}                                          from '../fleet/openWorkWakeMessage.mjs';
+import {ownOpenWorkOf, writeOpenWorkCopy}                                                          from './openWorkCopyStore.mjs';
+import {writeHostAxes}                                                                             from './hostAxesStore.mjs';
 
 /**
  * @module ai/services/memory-core/openWorkWakeIntake
@@ -20,8 +22,8 @@ import {writeHostAxes}                                                  from './
  * reads its own entry ({@link readOwnOpenWork}); the store is `openWorkCopyStore.mjs`.
  *
  * One wake is one task, so a repeated admission answers the first receipt instead of writing again. The Fleet retries
- * a submission whose answer it lost, and that write may already have landed. The record lives in this process: a
- * plane restart between a lost answer and its retry can still write a wake twice.
+ * a submission whose answer it lost. Deployment reminders also check their durable receipt on a cache miss.
+ * Other kinds retain their process-local guarantee.
  */
 
 const
@@ -32,7 +34,7 @@ const
     admissions      = new Map();
 
 /**
- * @summary Forget every admission, so the next one of the same wake writes again.
+ * @summary Clear the process-local admission cache.
  */
 export function resetOpenWorkWakeAdmissions() {
     admissions.clear()
@@ -66,6 +68,24 @@ function operatorOf(surface, action, admitted = 'open-work wakes are') {
 }
 
 /**
+ * @summary A lost answer can outlive both processes. Bind the planned id to the original, verified envelope.
+ * @param {Object} message The plane-composed deployment reminder.
+ * @returns {Promise<Object>} The admission receipt, without redelivery on replay.
+ */
+async function admitDeploymentUpdate(message) {
+    const {to, task} = message,
+          messageId  = 'MESSAGE:' + createHash('sha256').update(task.id).digest('hex'),
+          previous   = await acceptedMessageProperties(messageId);
+
+    if (!previous) return MailboxService.addMessage(message, {deferProjection: true, messageId});
+    if (previous.from !== SYSTEM_SENDER.id || previous.to !== to || previous.task?.id !== task.id ||
+        previous.task.observedBy !== task.observedBy || !previous.sentAt) {
+        throw new Error('Refused deployment wake with conflicting receipt')
+    }
+    return {messageId, sentAt: previous.sentAt, priority: 'normal', status: 'sent'}
+}
+
+/**
  * @summary Admits one open-work observation from the Fleet's human operator, composes its wake and sends it as
  * `@system`. The caller, the observation and the recipient are all checked before anything is written. The caller
  * is recorded as `task.observedBy`, read from the verified request identity, never from the arguments. A repeat of
@@ -82,6 +102,10 @@ export async function admitOpenWorkWake(args) {
         throw new Error(`Refused open-work observation: ${errors.join('; ')}.`)
     }
 
+    const deployment = observation.kind === 'deployment-update';
+    if (deployment && resolvePrincipalClass(db, observation.to) !== 'agent') {
+        throw new Error('Refused deployment wake without a registered agent')
+    }
     if (observation.kind !== 'host-disk-pressure-summary' &&
         (!['agent', 'human'].includes(resolvePrincipalClass(db, observation.to)) || !MailboxService.isReachableTarget(observation.to))) {
         throw new Error(`Refused open-work observation: ${observation.to} is not a registered agent or human identity.`)
@@ -96,9 +120,12 @@ export async function admitOpenWorkWake(args) {
     // A repeat answers the first receipt, even while that write is in flight; a failed write keeps nothing
     if (admissions.has(admissionKey)) return admissions.get(admissionKey);
 
+    const payload   = task ? {...message, task: {...task, observedBy}} : message;
     const admission = RequestContextService.run(
         {agentIdentityNodeId: SYSTEM_SENDER.id, principalClass: 'system', sessionId: 'open-work-wakes'},
-        () => MailboxService.addMessage(task ? {...message, task: {...task, observedBy}} : message, {deferProjection: true})
+        () => deployment
+            ? withFileMutex(db.storage.db.name + '.deployment-update', () => admitDeploymentUpdate(payload)).then(({result}) => result)
+            : MailboxService.addMessage(payload, {deferProjection: true})
     );
 
     admissions.set(admissionKey, admission);

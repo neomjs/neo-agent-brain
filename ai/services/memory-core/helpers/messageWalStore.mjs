@@ -606,6 +606,22 @@ export function readPendingMessageWalRecords(options) {
 }
 
 /**
+ * @summary Resolve a planned id before retrying a lost answer. Recheck the indexed row when projection
+ * may have retired the pending write during the asynchronous WAL read.
+ * @param {Object} options Verified graph connection, WAL directory and planned message id.
+ * @returns {Promise<Object|undefined>} Accepted envelope properties or no prior send.
+ */
+export async function readAcceptedMessage({messageId, db, dir}) {
+    const query = db.prepare('SELECT data FROM Nodes WHERE id = ?'),
+          row   = query.get(messageId);
+    if (row) return JSON.parse(row.data).properties;
+    const [pending] = await readPendingMessageWalRecords({dir, ids: [messageId], limit: 1});
+    if (pending) return getCanonicalMessageWalRouting(pending).messageProperties;
+    const settled = query.get(messageId);
+    return settled && JSON.parse(settled.data).properties
+}
+
+/**
  * @summary Reads accepted message WAL records that carry no embed marker yet, in the embed drain's
  * record shape.
  *

@@ -1753,15 +1753,13 @@ async function writeExpiryNotice(asks, value) {
 }
 
 /**
- * @summary Whether a message with this id was accepted: the graph holds its node, or the message WAL
- * holds it while its projection is pending.
+ * @summary Read one planned send without projecting it, including a write still pending in the message WAL.
  * @param {String} messageId
- * @returns {Promise<Boolean>}
- * @private
+ * @returns {Promise<Object|undefined>} Accepted envelope properties, independent of read and archive state.
  */
-async function isMessageAccepted(messageId) {
-    return Boolean(GraphService.db.storage.db.prepare('SELECT 1 FROM Nodes WHERE id = ?').get(messageId))
-        || (await messageWalStore.readPendingMessageWalRecords({dir: aiConfig.messageWal.dir, ids: [messageId], limit: 1})).length > 0
+export async function acceptedMessageProperties(messageId) {
+    const db = GraphService.db.storage.db;
+    return messageWalStore.readAcceptedMessage({messageId, db, dir: aiConfig.messageWal.dir})
 }
 
 /**
@@ -4882,7 +4880,7 @@ class MailboxService extends Base {
             const noticeId = mark.slice(taskContract.EXPIRY_NOTICE_SENDING.length);
 
             try {
-                await writeExpiryNotice(sending.filter(ask => ask.mark === mark), await isMessageAccepted(noticeId) ? noticeId : taskContract.EXPIRY_NOTICE_OWED)
+                await writeExpiryNotice(sending.filter(ask => ask.mark === mark), await acceptedMessageProperties(noticeId) ? noticeId : taskContract.EXPIRY_NOTICE_OWED)
             } catch (error) {
                 logger.error(`[MailboxService] expiry notice ${noticeId} could not be settled; the next sweep tries again:`, error)
             }
