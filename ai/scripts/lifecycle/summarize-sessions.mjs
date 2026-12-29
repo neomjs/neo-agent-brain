@@ -21,8 +21,29 @@ import * as core       from 'neo.mjs/src/core/_export.mjs';
 import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';
 
 import { Memory_SessionService } from '../../services.mjs';
+import {isEntryModule}           from '../../services/shared/isEntryModule.mjs';
 
 const logInfo = message => console.error(`[INFO] ${message}`);
+
+/**
+ * @summary Tells the supervisor what one run achieved. A run that leaves sessions without a summary and wrote none has
+ * failed. That holds as well when all of them still wait out an earlier failure: with a model that answers nobody, most
+ * runs look like that, and counting them as a success hid an outage of four days.
+ * @param {Object} data
+ * @param {Object} data.drift   The result of the sweep, with the sessions it left open.
+ * @param {Object} data.pending The result of the marked sessions.
+ * @returns {Object}
+ */
+export function buildSweepOutcome({drift: {backoff, failed, processed}, pending}) {
+    const written = pending.processed + processed;
+
+    return {
+        backoff,
+        failed,
+        processed: written,
+        ...(written || !(backoff + failed) ? {success: true} : {success: false, reason: 'no-session-summarized'})
+    }
+}
 
 async function summarize() {
     logInfo('[summarize-sessions] Initializing SessionService...');
@@ -49,6 +70,8 @@ async function summarize() {
         }
 
         logInfo(`[summarize-sessions] Summarization complete. Processed: ${result?.processed || 0}`);
+        // Exit 0 also without a summary: a sunset handover is acknowledged only after such a run.
+        console.log(JSON.stringify(buildSweepOutcome({drift: result, pending: pendingResult})));
         process.exit(0);
     } catch (err) {
         console.error('[summarize-sessions] Error:', err);
@@ -56,4 +79,6 @@ async function summarize() {
     }
 }
 
-summarize();
+if (isEntryModule(import.meta.url)) {
+    summarize()
+}

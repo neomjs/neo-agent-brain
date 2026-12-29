@@ -598,9 +598,8 @@ test.describe('Tier 1 Config Immutability', () => {
             timeoutMs        : Number(process.env.NEO_ORCHESTRATOR_PROVIDER_READY_TIMEOUT_MS)           || 3000,
             routineCacheTtlMs: Number(process.env.NEO_ORCHESTRATOR_PROVIDER_READY_ROUTINE_CACHE_TTL_MS) || 1000,
             stuckRunner      : {
-                enabled            : stuckRunnerEnabledEnv === undefined ? true : !stuckRunnerDisabled,
-                consecutiveFailures: Number(process.env.NEO_ORCHESTRATOR_STUCK_RUNNER_CONSECUTIVE_FAILURES) || 3,
-                canaryTimeoutMs    : Number(process.env.NEO_ORCHESTRATOR_STUCK_RUNNER_CANARY_TIMEOUT_MS)    || 10000
+                enabled        : stuckRunnerEnabledEnv === undefined ? true : !stuckRunnerDisabled,
+                stalledPromptMs: Number(process.env.NEO_ORCHESTRATOR_STUCK_RUNNER_STALLED_PROMPT_MS) || 1800000
             }
         });
         const ollamaEnabledEnv = process.env.NEO_ORCHESTRATOR_OLLAMA_ENABLED?.trim().toLowerCase();

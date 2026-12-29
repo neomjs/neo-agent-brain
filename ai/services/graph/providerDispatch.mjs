@@ -708,7 +708,7 @@ const
     LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS = 1000,
     LMS_CONTEXT_LENGTH_KEYS            = ['contextLength', 'context_length', 'context', 'contextWindow', 'context_window', 'n_ctx', 'num_ctx'],
     LMS_PARALLEL_KEYS                  = ['parallel', 'parallelism', 'slots', 'numParallel', 'num_parallel'],
-    LMS_PASSTHROUGH_KEYS               = ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs'],
+    LMS_PASSTHROUGH_KEYS               = ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs', 'status', 'lastUsedTime'],
     /**
      * Default LM Studio CLI bin directory. `lms bootstrap` installs the CLI here; an interactive shell
      * has it on PATH, but a daemon / MCP-server launch env often does not — so a bare `execFile('lms', …)`
@@ -1260,23 +1260,29 @@ function readNumericField(row, keys, {strict = false, fieldName = 'numeric metad
  * `missing` is positive non-residency evidence and permits an additive load. `unknown` is never
  * mutation authority. LM Studio legitimately reports `parallel:null` for embedding residents, so
  * an unobservable parallel remains readiness-compatible while numeric mismatches stay report-only.
+ * A resident of the right shape that hangs in its prompt is a mismatch too, and says for how long in `stalledMs`.
  *
  * @param {Object} options
  * @param {Object[]} options.loadedModels Normalized loaded-model rows.
  * @param {String} options.model Exact configured LM Studio identifier.
  * @param {Object} [options.contextLengths] Required context map.
  * @param {Object} [options.parallels] Required parallel map.
+ * @param {Object|null} [options.stallClock=null] See {@link createLmsStallClock}.
  * @returns {Object} Classified observation.
  */
 export function classifyLmsLoadedModelObservation({
     loadedModels,
     model,
     contextLengths = {},
-    parallels      = {}
+    parallels      = {},
+    stallClock     = null
 }) {
     const exactRows = (Array.isArray(loadedModels) ? loadedModels : []).filter(item => item?.id === model);
 
-    if (exactRows.length === 0) return {status: 'missing', model};
+    if (exactRows.length === 0) {
+        stallClock?.forget(model);
+        return {status: 'missing', model}
+    }
     if (exactRows.length !== 1) return {status: 'unknown', model, reason: 'conflicting-exact-rows'};
 
     const observed         = exactRows[0],
@@ -1290,9 +1296,10 @@ export function classifyLmsLoadedModelObservation({
     }
 
     const contextGap  = hasContextGate && observed.contextLength < requiredContext,
-          parallelGap = hasParallelGate && Neo.isNumber(observed.parallel) && observed.parallel !== requiredParallel;
+          parallelGap = hasParallelGate && Neo.isNumber(observed.parallel) && observed.parallel !== requiredParallel,
+          stalledMs   = stallClock?.observe(observed) || undefined;
 
-    if (contextGap || parallelGap) {
+    if (contextGap || parallelGap || stalledMs) {
         return {
             status               : 'mismatch',
             model,
@@ -1300,7 +1307,8 @@ export function classifyLmsLoadedModelObservation({
             contextLength        : observed.contextLength,
             requiredContextLength: hasContextGate ? requiredContext : undefined,
             parallel             : observed.parallel,
-            requiredParallel     : hasParallelGate ? requiredParallel : undefined
+            requiredParallel     : hasParallelGate ? requiredParallel : undefined,
+            stalledMs
         };
     }
 
@@ -1312,7 +1320,7 @@ export function classifyLmsLoadedModelObservation({
  *
  * LM Studio CLI output has evolved across versions, so this normalizer accepts
  * common array/object envelopes and field aliases while preserving only the
- * readiness facts Neo needs: model id, loaded context length, and parallel slots.
+ * readiness facts Neo needs: model id, loaded context length, parallel slots and what the model does right now.
  *
  * @param {Object[]|Object} payload Parsed JSON payload from `lms ps --json`.
  * @param {Object} [options]
@@ -1447,6 +1455,41 @@ export function getLmsSelectedRuntimeRows(output) {
 }
 
 /**
+ * @summary Creates a lazy singleton accessor that rebuilds its instance whenever resolved policy arguments change.
+ */
+export function createKeyedSingleton(resolveArgs, factory) {
+    let instance = null,
+        lastKey  = null;
+
+    return (...args) => {
+        const resolved = resolveArgs(...args),
+              key      = JSON.stringify(resolved);
+
+        if (!instance || lastKey !== key) {
+            instance = factory(resolved);
+            lastKey  = key;
+        }
+
+        return instance;
+    };
+}
+
+/**
+ * @summary Creates a process-wide FIFO promise serializer so concurrent operations never overlap.
+ * @returns {Function}
+ */
+export function createSerialQueue() {
+    let tail = Promise.resolve();
+
+    return task => {
+        const next = tail.catch(() => {}).then(task);
+
+        tail = next.catch(() => {});
+        return next;
+    };
+}
+
+/**
  * @summary Builds a canonical JSON key over model/context/parallel shape fields plus optional coordinates.
  * @param {Object} [shape={}] Shape fields (`host`, `model`, `identifier`, `contextLength`, `parallel`).
  * @returns {String}
@@ -1472,6 +1515,54 @@ export function sanitizeLmsReplacementMessage(message) {
         fallback         : 'unknown LM Studio replacement failure',
         redactImperatives: true
     });
+}
+
+/**
+ * What one observation can add to a stall. A host that slept between two passes adds this much, and not the night.
+ * @type {Number}
+ */
+const LMS_STALL_STEP_MS = 60_000;
+
+/**
+ * @summary Tells a resident that hangs from a busy one, by what `lms ps` says about it on every readiness pass.
+ *
+ * Two facts have to hold on every pass: the model reads a prompt (`processingPrompt`), and it has finished nothing since
+ * the pass before (`lastUsedTime`). The first alone isn't enough, because a pass every few seconds misses a short answer
+ * between two long prompts. A hung engine keeps its name, its shape and its slot, so nothing else sets it apart without
+ * a request of our own. With one slot, that request would fail on a busy model just the same, and cutting it off would
+ * leave work behind.
+ *
+ * @param {Object} options
+ * @param {Boolean} options.enabled False never calls a resident stalled.
+ * @param {Number} options.stalledPromptMs Observed time in one prompt after which a resident counts as hung.
+ * @param {Function} [options.now=Date.now] Clock seam.
+ * @returns {{forget: Function, observe: Function}} `observe(row)` answers the observed time once it has reached the
+ *     limit, else 0. `forget(id)` starts a resident's count again.
+ */
+export function createLmsStallClock({enabled, stalledPromptMs, now = Date.now}) {
+    const prompts = new Map();
+
+    return {
+        forget(id) {
+            prompts.delete(id)
+        },
+
+        observe({id, lastUsedTime, status}) {
+            if (!enabled || status !== 'processingPrompt') {
+                prompts.delete(id);
+                return 0
+            }
+
+            const at    = now(),
+                  prior = prompts.get(id),
+                  same  = prior && prior.lastUsedTime === lastUsedTime,
+                  ms    = same ? prior.ms + Math.min(at - prior.at, LMS_STALL_STEP_MS) : 0;
+
+            prompts.set(id, {at, lastUsedTime, ms});
+
+            return ms >= stalledPromptMs ? ms : 0
+        }
+    }
 }
 
 /**
@@ -1661,9 +1752,11 @@ export function formatLmsReplacementSummary(kind, entries = []) {
         }
 
         const shape = formatLmsShape(entry.contextLength, entry.parallel),
-              was   = Neo.isNumber(entry.observedContextLength) || Neo.isNumber(entry.observedParallel)
-                  ? ` (was ${formatLmsShape(entry.observedContextLength, entry.observedParallel, {contextFallback: 'unknown'})})`
-                  : '';
+              was   = entry.stalledMs
+                  ? ` (${Math.round(entry.stalledMs / 60_000)} min in one prompt)`
+                  : Neo.isNumber(entry.observedContextLength) || Neo.isNumber(entry.observedParallel)
+                      ? ` (was ${formatLmsShape(entry.observedContextLength, entry.observedParallel, {contextFallback: 'unknown'})})`
+                      : '';
 
         return `LM Studio healed role '${entry.role}': unloaded '${entry.unloadedModel}'${was} and loaded '${entry.loadedModel}'${shape ? ` (${shape})` : ''}`;
     }).join('; ');

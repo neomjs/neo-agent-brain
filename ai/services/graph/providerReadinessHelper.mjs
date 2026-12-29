@@ -21,6 +21,7 @@ export {
     buildOllamaReadinessConfig,
     clearProviderDiscoveryProbeCache,
     createLmsReplacementFailureStore,
+    createLmsStallClock,
     createParallelModelCapacityWarning,
     createProviderFailureDiagnostic,
     getGraphProviderReadinessTarget,
@@ -42,27 +43,6 @@ export {
 const logger = createLazyLogger(() => import('../../mcp/server/memory-core/logger.mjs').then(mod => mod.default));
 
 /**
- * @summary Creates a lazy singleton accessor that rebuilds its instance whenever resolved policy arguments change.
- * @private
- */
-function createKeyedSingleton(resolveArgs, factory) {
-    let instance = null,
-        lastKey  = null;
-
-    return (...args) => {
-        const resolved = resolveArgs(...args),
-              key      = JSON.stringify(resolved);
-
-        if (!instance || lastKey !== key) {
-            instance = factory(resolved);
-            lastKey  = key;
-        }
-
-        return instance;
-    };
-}
-
-/**
  * @summary Indexes model-row arrays by `item.id` using the given projection function.
  * @private
  */
@@ -78,24 +58,9 @@ function logHelper(log, message, level = 'warn') {
     log[level]?.(`[ProviderReadinessHelper] ${message}`);
 }
 
-/**
- * @summary Creates a process-wide FIFO promise serializer so concurrent operations never overlap.
- * @returns {Function}
- */
-function createSerialQueue() {
-    let tail = Promise.resolve();
-
-    return task => {
-        const next = tail.catch(() => {}).then(task);
-
-        tail = next.catch(() => {});
-        return next;
-    };
-}
-
 const
-    enqueueEmbeddingServingProbe = createSerialQueue(),
-    enqueueLmsResidencyMutation  = createSerialQueue(),
+    enqueueEmbeddingServingProbe = providerDispatch.createSerialQueue(),
+    enqueueLmsResidencyMutation  = providerDispatch.createSerialQueue(),
     ollamaWarmInflight           = new Map();
 
 /**
@@ -726,10 +691,20 @@ export function createLmsLoadFailureGuard({
  * @returns {Object}
  * @private
  */
-const getDefaultLmsLoadFailureGuard = createKeyedSingleton(() => ({
+const getDefaultLmsLoadFailureGuard = providerDispatch.createKeyedSingleton(() => ({
     maxEquivalentFailures: aiConfig.orchestrator.lms.loadFailureCircuit.maxEquivalentFailures,
     halfOpenAfterMs      : aiConfig.orchestrator.lms.loadFailureCircuit.halfOpenAfterMs
 }), createLmsLoadFailureGuard);
+
+/**
+ * @summary Returns the process-shared clock that tells a hung resident from a busy one.
+ * @returns {Object}
+ * @private
+ */
+const getDefaultLmsStallClock = providerDispatch.createKeyedSingleton(() => ({
+    enabled        : aiConfig.orchestrator.providerReadiness.stuckRunner.enabled,
+    stalledPromptMs: aiConfig.orchestrator.providerReadiness.stuckRunner.stalledPromptMs
+}), providerDispatch.createLmsStallClock);
 
 /**
  * @summary Resolves the per-role consecutive replacement-failure cap from an explicit override or live AiConfig.
@@ -748,7 +723,7 @@ function resolveMaxReplacementFailures(override) {
  * @returns {Object}
  * @private
  */
-const getDefaultLmsReplacementFailureStore = createKeyedSingleton(maxFailuresOverride => ({
+const getDefaultLmsReplacementFailureStore = providerDispatch.createKeyedSingleton(maxFailuresOverride => ({
     statePath  : aiConfig.orchestrator.recoveryActuator.lmsReplacementFailuresPath,
     maxFailures: resolveMaxReplacementFailures(maxFailuresOverride)
 }), providerDispatch.createLmsReplacementFailureStore);
@@ -795,8 +770,8 @@ export function createLmsReadinessHelper({
  *
  * The orchestrator-owned `lms server start` task gets the server process running;
  * this helper adds the model-residency half by probing `/v1/models` and `lms ps --json`,
- * replacing any pinned role resident at the wrong shape (or a diagnosed foreign resident answering a
- * missing role's requests)
+ * replacing any pinned role resident at the wrong shape, one that hangs in its prompt, or a diagnosed foreign
+ * resident answering a missing role's requests,
  * via `unloadLmsModel` + `loadLmsModel`, additively loading missing roles, and re-probing until the
  * endpoint enumerates the configured shape.
  *
@@ -825,6 +800,7 @@ export function createLmsReadinessHelper({
  * @param {Function} [options.loadModel] Injectable model-load function.
  * @param {Function} [options.unloadModel] Injectable model-unload function.
  * @param {Object|null} [options.loadFailureGuard] Stateful LMS load-failure admission guard.
+ * @param {Object|null} [options.stallClock] Tells a hung resident from a busy one, see `createLmsStallClock`. `null` never does.
  * @param {Object|null} [options.replacementFailureStore] Persisted per-role replacement-failure store.
  * @param {String|null} [options.replacementStatePath] Optional JSON file path for persisted replacement failures (`null` keeps state in memory).
  * @param {Number} [options.maxReplacementFailures] Consecutive per-role replacement failure cap before `heal-exhausted`.
@@ -865,6 +841,7 @@ async function ensureLmsModelsLoadedOnce({
     loadModel         = null,
     unloadModel       = null,
     loadFailureGuard,
+    stallClock,
     replacementFailureStore,
     replacementStatePath,
     maxReplacementFailures,
@@ -886,6 +863,9 @@ async function ensureLmsModelsLoadedOnce({
           effectiveLoadFailureGuard = loadFailureGuard === undefined
               ? (loadModel || execFileFn) ? null : getDefaultLmsLoadFailureGuard()
               : loadFailureGuard,
+          effectiveStallClock       = stallClock === undefined
+              ? (loadModel || execFileFn) ? null : getDefaultLmsStallClock()
+              : stallClock,
           effectiveMaxReplacementFailures = resolveMaxReplacementFailures(maxReplacementFailures),
           effectiveReplacementStore       = replacementFailureStore || (
               replacementStatePath !== undefined
@@ -937,6 +917,7 @@ async function ensureLmsModelsLoadedOnce({
               if (unloadId) {
                   await invokeUnloadModel(unloadId);
                   unloadedModels.push(unloadId);
+                  effectiveStallClock?.forget(unloadId);
                   assertMutationAdmitted(model);
               }
               await invokeLoadModel(model, loadOptions);
@@ -948,7 +929,7 @@ async function ensureLmsModelsLoadedOnce({
                     insufficient = [];
 
               for (const model of requiredModels) {
-                  const obs = providerDispatch.classifyLmsLoadedModelObservation({loadedModels: rows, model, contextLengths, parallels});
+                  const obs = providerDispatch.classifyLmsLoadedModelObservation({loadedModels: rows, model, contextLengths, parallels, stallClock: effectiveStallClock});
 
                   if (obs.status === 'sufficient') {
                       clearLoadCircuit(model);
@@ -1135,7 +1116,7 @@ async function ensureLmsModelsLoadedOnce({
     }
 
     // Build bounded per-role replacement plan (at most one replacement per role per pass):
-    // 1. Pinned identifier resident at the wrong contextLength or parallel shape.
+    // 1. Pinned identifier resident at the wrong contextLength or parallel shape, or hung in its prompt.
     // 2. Diagnosed foreign resident proven to answer a missing role's requests.
     const replacementPlans    = [],
           seenRoles           = new Set(),
@@ -1159,7 +1140,7 @@ async function ensureLmsModelsLoadedOnce({
           };
 
     for (const mismatch of assessment.insufficient) {
-        scheduleReplacement(resolveRoleKey(mismatch.model), mismatch.model, mismatch.model, mismatch);
+        scheduleReplacement(resolveRoleKey(mismatch.model), mismatch.model, mismatch.model, mismatch, {stalledMs: mismatch.stalledMs});
     }
 
     for (const missingModel of diagnosedForeignByModel.size ? assessment.missing : []) {
@@ -1328,8 +1309,8 @@ async function ensureLmsModelsLoadedOnce({
                 );
             } else if (!missingModels.includes(plan.loadModelId) && !mismatch) {
                 effectiveReplacementStore.recordReplaced(plan.role);
-                const {role, unloadId: unloadedModel, loadModelId: loadedModel, contextLength, parallel, observedContextLength, observedParallel} = plan;
-                completedByRole.set(role, {role, unloadedModel, loadedModel, contextLength, parallel, observedContextLength, observedParallel});
+                const {role, unloadId: unloadedModel, loadModelId: loadedModel, contextLength, parallel, observedContextLength, observedParallel, stalledMs} = plan;
+                completedByRole.set(role, {role, unloadedModel, loadedModel, contextLength, parallel, observedContextLength, observedParallel, stalledMs});
             }
         }
     };

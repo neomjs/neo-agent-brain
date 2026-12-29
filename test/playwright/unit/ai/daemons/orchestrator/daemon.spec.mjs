@@ -109,6 +109,7 @@ test.describe('ai/daemons/orchestrator/daemon.mjs (#11006/#11009)', () => {
         expect(tasks.summary.command).toBe('/test/node');
         expect(tasks.summary.args).toEqual([path.join(scriptDir, 'lifecycle', 'summarize-sessions.mjs')]);
         expect(tasks.summary.expectedCommand).toBe('summarize-sessions.mjs');
+        expect(tasks.summary.captureStdoutJson).toBe(true);
 
         expect(tasks['memory-summary-backfill'].command).toBe('/test/node');
         expect(tasks['memory-summary-backfill'].args).toEqual([path.join(scriptDir, 'lifecycle', 'backfill-memory-summaries.mjs')]);
