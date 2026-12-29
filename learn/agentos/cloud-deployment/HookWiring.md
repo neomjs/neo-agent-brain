@@ -108,7 +108,7 @@ This client is the current #11743 MCP-over-StreamableHTTP answer. A non-MCP HTTP
 
 ## The bulk facade — `npm run ai:ingest-tenant`
 
-One raw file and a second file with 50 parsed chunks count as 51 units. At the default limit of 50, the hook can split the push into two calls. For a backfill, the cloud operator can instead run the following command from the [cloud package](../../../cloud/package.json) on the deployment host.
+One raw file and a second file with 50 parsed chunks count as 51 units. At the default limit of 50, the hook can split the push into two calls. For a backfill, the cloud operator can instead run the following command from the [cloud package](https://github.com/neomjs/neo-agent-brain/blob/dev/cloud/package.json) on the deployment host.
 
 ```bash
 npm run ai:ingest-tenant -- <tenantId> --from-file <path.jsonl> [--batch-size <n>]
