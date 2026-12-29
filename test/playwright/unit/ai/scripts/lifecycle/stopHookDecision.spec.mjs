@@ -785,3 +785,27 @@ test.describe('decideStopHookAction — the material-artifact key (the autonomou
         expect(out).toEqual({action: 'allow', reason: 'live operator dialogue — yielding for the human turn'})
     })
 });
+
+test.describe('decideDeferenceStopHookAction — completed headed-run stop confirmation', () => {
+    const
+        done       = '**All my headed runs are stopped.** I’ll use headless testing exclusively unless you explicitly request otherwise.',
+        doneScreen = done.replace('headed runs', 'headed runs on your screen'),
+        onceFuture = 'Once all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.',
+        afterCond  = 'After I have stopped my headed runs, I’ll use headless testing exclusively unless you explicitly request otherwise.',
+        question   = 'Have I stopped all my headed runs? I’ll use headless testing exclusively unless you explicitly request otherwise.',
+        pending    = 'The fix is authorized. I’ll stop here unless you tell me to apply it.';
+
+    test('allows completed headed-run stop variants in both modes while blocking conditionals, questions, pending work, and mixed turns', () => {
+        for (const operatorInLoop of [true, false]) {
+            expect(decideDeferenceStopHookAction(done, {enforcing: true, operatorInLoop}), `done (${operatorInLoop})`).toBeNull();
+            expect(decideDeferenceStopHookAction(doneScreen, {enforcing: true, operatorInLoop}), `doneScreen (${operatorInLoop})`).toBeNull();
+            expect(decideDeferenceStopHookAction(onceFuture, {enforcing: true, operatorInLoop})?.phrase, `onceFuture (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(afterCond, {enforcing: true, operatorInLoop})?.phrase, `afterCond (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(question, {enforcing: true, operatorInLoop})?.phrase, `question (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(pending, {enforcing: true, operatorInLoop})?.phrase, `pending (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(`${done} ${pending}`, {enforcing: true, operatorInLoop})?.phrase, `mixed same paragraph (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(`${done}\n\n${pending}`, {enforcing: true, operatorInLoop})?.phrase, `mixed next paragraph (${operatorInLoop})`).toBe('unless you');
+            expect(decideDeferenceStopHookAction(`${done} Want me to apply it?`, {enforcing: true, operatorInLoop})?.phrase, `distinct later phrase (${operatorInLoop})`).toBe('want me to');
+        }
+    });
+});

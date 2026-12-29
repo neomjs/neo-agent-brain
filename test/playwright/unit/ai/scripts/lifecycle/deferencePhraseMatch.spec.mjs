@@ -803,3 +803,66 @@ test.describe('deferencePhraseMatch irreversible-deletion asks (#2573)', () => {
         expect(isUnattendedIrreversibleAsk(null)).toBe(false);
     });
 });
+
+/**
+ * @summary Distinguishes a completed visible/headed-run stop followed by a headless continuation commitment
+ * from pending work, mere intention to switch, or permission requests to continue testing.
+ */
+test.describe('deferencePhraseMatch completed headed-run stop confirmation carve', () => {
+    const
+        completedStop       = '**All my headed runs are stopped.** I’ll use headless testing exclusively unless you explicitly request otherwise.',
+        completedScreenStop = completedStop.replace('headed runs', 'headed runs on your screen'),
+        pendingControl      = 'The fix is authorized. I’ll stop here unless you tell me to apply it.';
+
+    test('completed headed-run stop variants pass in autonomous and dialogue modes', () => {
+        for (const text of [
+            completedStop,
+            completedScreenStop,
+            'I have stopped all my headed runs. I’ll use headless testing exclusively unless you explicitly request otherwise.',
+            'I stopped all headed browser tests and will stick to headless mode unless you explicitly request otherwise.',
+            'All visible Playwright windows have been closed. Running headless exclusively unless you ask for headed runs.',
+            '- All my headed runs are stopped\n- I’ll use headless testing exclusively unless you explicitly request otherwise'
+        ]) {
+            expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${text}`).toBeNull();
+            expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${text}`).toBeNull();
+        }
+    });
+
+    test('pending work still fires alone and when appended in the same or following paragraph', () => {
+        for (const [label, text, expected] of [
+            ['standalone pending control', pendingControl, 'unless you'],
+            ['appended in same paragraph', `${completedStop} ${pendingControl}`, 'unless you'],
+            ['appended in following paragraph', `${completedStop}\n\n${pendingControl}`, 'unless you'],
+            ['same-sentence comma-joined pending stop', `${completedStop.slice(0, -1)}, and I’ll stop here unless you tell me to apply it.`, 'unless you'],
+            ['distinct phrase appended in same paragraph proves later clause fired', `${completedStop} Want me to apply the fix?`, 'want me to'],
+            ['distinct phrase appended in following paragraph proves later clause fired', `${completedStop}\n\nI’ll apply it next — your call.`, 'your call']
+        ]) {
+            expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${label}`).toBe(expected);
+            expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${label}`).toBe(expected);
+        }
+    });
+
+    test('mere intention, negated stop, blanket testing, or permission requests stay blocked', () => {
+        for (const [label, text, expected] of [
+            ['mere intention to switch without completed stop', 'I’ll switch to headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['planned stop is not completed (I will)', 'I’ll stop all headed runs and use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['planned stop is not completed (my plan)', 'My plan is to stop all headed runs and use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional future Once clause is not completed', 'Once all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional future After clause is not completed', 'After I have stopped my headed runs, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional future When clause is not completed', 'When all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['conditional If clause is not completed', 'If all my headed runs are stopped, I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['unanswered question Have I stopped is not an asserted stop', 'Have I stopped all my headed runs? I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['unanswered question Are all stopped is not an asserted stop', 'Are all my headed runs stopped? I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['declarative question mark is not an asserted stop', 'All my headed runs are stopped? I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['negated stop does not carve', 'My headed runs are not stopped yet. I’ll use headless testing exclusively unless you explicitly request otherwise.', 'unless you'],
+            ['contracted negated stop does not carve', "My headed runs aren't stopped yet. I’ll use headless testing exclusively unless you explicitly request otherwise.", 'unless you'],
+            ['blanket testing without headless commitment', '**All my headed runs are stopped.** I’ll keep testing unless you explicitly request otherwise.', 'unless you'],
+            ['stopped headed runs followed by current-turn stop', '**All my headed runs are stopped.** I’ll stop here unless you explicitly request otherwise.', 'unless you'],
+            ['permission request to continue testing (want me to)', '**All my headed runs are stopped.** I’ll keep working — want me to continue headless testing?', 'want me to'],
+            ['permission request to continue testing (would you like me to)', '**All my headed runs are stopped.** I’d continue headlessly — would you like me to run the suite?', 'would you like me to']
+        ]) {
+            expect(detectDeferencePhrase(text, {operatorInLoop: false}), `autonomous: ${label}`).toBe(expected);
+            expect(detectDeferencePhrase(text, {operatorInLoop: true}), `dialogue: ${label}`).toBe(expected);
+        }
+    });
+});

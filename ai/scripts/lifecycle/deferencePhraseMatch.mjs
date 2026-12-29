@@ -316,6 +316,10 @@ const
     SAVED_PREFERENCE_CONFIRMATION = /\b(?:saved|recorded|stored|updated|noted|persisted|remembered|logged)\s+(?:your|the|that|this)\s+(?:[a-z-]+\s+){0,2}(?:preference|default|setting)\b|\b(?:your|the|that|this)\s+(?:[a-z-]+\s+){0,2}(?:preference|default|setting)\s+(?:is|has\s+been)\s+(?:saved|recorded|stored|updated|noted|persisted)\b/i,
     NEGATED_PREFERENCE_SAVE       = /\b(?:not|never|\w+n['’]t)\s+(?:yet\s+)?(?:have\s+)?(?:been\s+)?(?:saved|recorded|stored|updated|noted|persisted|remembered|logged)\b/i,
     STANDING_POLICY_SCOPE         = /\b(?:going\s+forward|from\s+now\s+on|by\s+default|hereafter)\b|\b(?:preference|default|setting)\s+to\b|^\s*(?:all\s+|any\s+)?(?:future|subsequent|upcoming)\s+(?!reviewers?\b|readers?\b|maintainers?\b|contributors?\b|users?\b|authors?\b|reference\b)[a-z]|\b(?:open|create|file|submit|start|mark|format|write|post|send|handle|run|use|apply|follow|treat|make)\s+(?:all\s+|any\s+)?(?:future|subsequent|upcoming)\s+(?!reviewers?\b|readers?\b|maintainers?\b|contributors?\b|users?\b|authors?\b|reference\b)[a-z]/i,
+    COMPLETED_HEADED_STOP         = /\b(?:(?:(?:all(?:\s+of)?\s+)?(?:my|the)\s+|all\s+)?(?:headed|visible|windowed|foreground|desktop)\s+(?:(?:browser|playwright|test)\s+)?(?:runs?|tests?|windows?|browsers?|sessions?)(?:\s+on\s+(?:your|the)\s+(?:screen|display|desktop))?\s+(?:are|have\s+been|were)\s+(?:now\s+)?(?:stopped|halted|closed|killed|ended|terminated)|(?:stopped|halted|closed|killed|ended|terminated)\s+(?:(?:all(?:\s+of)?\s+)?(?:my|the)\s+|all\s+)?(?:headed|visible|windowed|foreground|desktop)\s+(?:(?:browser|playwright|test)\s+)?(?:runs?|tests?|windows?|browsers?|sessions?))\b/i,
+    NEGATED_OR_UNFINISHED_STOP    = /\b(?:not|never|\w+n['’]t|will|would|can|could|should|plan(?:ning)?\s+to|going\s+to|intend(?:ing)?\s+to|about\s+to)\s+(?:yet\s+)?(?:have\s+)?(?:been\s+)?(?:stop(?:ped)?|halt(?:ed)?|clos(?:e|ed)|kill(?:ed)?|end(?:ed)?|terminat(?:e|ed))\b/i,
+    CONDITIONAL_OR_QUESTION_STOP  = /\b(?:once|after|when|whenever|if|until|till|before|as\s+soon\s+as|provided(?:\s+that)?|assuming(?:\s+that)?|whether)\b|^\s*[*_`>\-\s]*(?:have|has|had|did|do|does|are|were|is|was|can|could|should|will|would)\s+(?:i|we|you|all|my|the|any|every|headed|visible|windowed|foreground|desktop)\b/i,
+    HEADLESS_CONTINUATION_SCOPE   = /\b(?:(?:i(?:\s+will|['’]ll)|will)\s+(?:use|run|stay|stick\s+(?:to|with)|keep\s+(?:running|using|to)|continue(?:\s+(?:running|using|with|in))?|switch\s+to)|using|running|staying|sticking\s+(?:to|with)|continuing(?:\s+(?:with|in))?)\b[^.!?\n]{0,60}\b(?:headless(?:ly)?|non[-\s]?visible|off[-\s]?screen|background(?:\s+(?:only|mode|runs?|tests?|testing))?)\b/i,
     CURRENT_TURN_STOP_OR_DEFER    = /\b(?:stop(?:ping)?|paus(?:e|ing)|wait(?:ing)?|hold(?:ing)?|defer(?:ring)?|park(?:ing)?|leav(?:e|ing)\s+(?:it|this|that|the)\b|keep(?:ing)?\s+(?:it|this|that|the\s+(?:[a-z-]+\s+){0,2}(?:pr|pull\s+request|fix|patch|change|branch|issue|ticket|work|task|lane))\b|stay(?:ing)?\s+here|that['’]s\s+next|next\s+(?:is|up)|my\s+next\s+lane|(?:this|that|the\s+(?:approved|current|existing|open|pending))\s+(?:pr|pull\s+request|fix|patch|change|branch|issue|ticket))\b/i,
     EXPLICIT_OVERRIDE_SUFFIX      = /^\s+(?:(?:explicitly|specifically)\s+)?(?:request(?!\s+(?:me|that\s+i)\b)|ask\s+for\b|specify\b|opt\s+for\b|(?:ask|say|tell\s+me|note)\s+otherwise\b|override\b)/i;
 
@@ -352,7 +356,8 @@ function splitParagraphClauses(text, paragraphStart, paragraphEnd) {
 }
 
 /**
- * @summary Checks whether a local `unless you` describes a future override of a just-confirmed saved preference.
+ * @summary Checks whether a local `unless you` describes a future override of a just-confirmed standing policy:
+ * either a saved preference or a completed stop of visible/headed runs paired with a headless continuation commitment.
  * @param {String} phrase Matched deference phrase.
  * @param {String} text Searchable assistant final-turn text.
  * @param {Number} startIndex Match start index.
@@ -360,7 +365,7 @@ function splitParagraphClauses(text, paragraphStart, paragraphEnd) {
  * @returns {Boolean}
  * @private
  */
-function isSavedPreferencePolicyContext(phrase, text, startIndex, endIndex) {
+function isStandingPolicyOverrideContext(phrase, text, startIndex, endIndex) {
     if (phrase.toLowerCase() !== 'unless you') {
         return false;
     }
@@ -389,19 +394,45 @@ function isSavedPreferencePolicyContext(phrase, text, startIndex, endIndex) {
         currentClause = clauses[clauseIndex],
         currentBefore = text.slice(currentClause.start, startIndex),
         currentAfter  = text.slice(endIndex, currentClause.end),
-        prevClause    = clauseIndex > 0 ? clauses[clauseIndex - 1].text : '',
-        hasAnchor     = clause => SAVED_PREFERENCE_CONFIRMATION.test(clause) && !NEGATED_PREFERENCE_SAVE.test(clause),
-        inlineMatch   = hasAnchor(currentBefore) ? SAVED_PREFERENCE_CONFIRMATION.exec(currentBefore) : null;
+        prevClause    = clauseIndex > 0 ? clauses[clauseIndex - 1].text : '';
 
-    if (!inlineMatch && !hasAnchor(prevClause)) {
+    if (!EXPLICIT_OVERRIDE_SUFFIX.test(currentAfter)) {
         return false;
     }
 
-    const policyBefore = inlineMatch ? currentBefore.slice(inlineMatch.index) : currentBefore;
+    const matchesCarve = (matchAnchor, scopeRe, sliceAfterAnchor = false) => {
+        const inlineMatch = matchAnchor(currentBefore);
 
-    return STANDING_POLICY_SCOPE.test(policyBefore) &&
-           !CURRENT_TURN_STOP_OR_DEFER.test(policyBefore) &&
-           EXPLICIT_OVERRIDE_SUFFIX.test(currentAfter);
+        if (!inlineMatch && !matchAnchor(prevClause)) {
+            return false;
+        }
+
+        const policyBefore = inlineMatch
+            ? currentBefore.slice(sliceAfterAnchor ? inlineMatch.index + inlineMatch[0].length : inlineMatch.index)
+            : currentBefore;
+
+        return scopeRe.test(policyBefore) && !CURRENT_TURN_STOP_OR_DEFER.test(policyBefore);
+    };
+
+    const matchSavedPreference = clause =>
+        clause && !NEGATED_PREFERENCE_SAVE.test(clause) ? SAVED_PREFERENCE_CONFIRMATION.exec(clause) : null;
+
+    const matchCompletedStop = clause => {
+        if (!clause || /\?\s*$/.test(clause) || NEGATED_OR_UNFINISHED_STOP.test(clause)) {
+            return null;
+        }
+
+        const match = COMPLETED_HEADED_STOP.exec(clause);
+        if (!match) {
+            return null;
+        }
+
+        const lead = clause.slice(0, match.index).split(',').at(-1);
+        return CONDITIONAL_OR_QUESTION_STOP.test(lead) ? null : match;
+    };
+
+    return matchesCarve(matchSavedPreference, STANDING_POLICY_SCOPE) ||
+           matchesCarve(matchCompletedStop, HEADLESS_CONTINUATION_SCOPE, true);
 }
 
 /**
@@ -445,7 +476,7 @@ export function matchDeferencePhrase(text = '', phrases = DEFERENCE_PHRASES, {fr
                 !isAttributiveCitationContext(phrase, searchableText, startIndex) &&
                 !isNegatedOrContrastedContext(searchableText, startIndex) &&
                 !isFirstPersonAttributionContext(phrase, searchableText, startIndex) &&
-                !isSavedPreferencePolicyContext(phrase, searchableText, startIndex, endIndex)) {
+                !isStandingPolicyOverrideContext(phrase, searchableText, startIndex, endIndex)) {
                 return true;
             }
         }
