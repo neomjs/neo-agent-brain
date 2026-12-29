@@ -831,7 +831,7 @@ paths:
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
-      description: "Use for handoffs and review routing. Activity is a container-side proxy, never a process or availability verdict. Participation gates first, then a fresh turn beacon, then add_memory recency. Terse buckets use the returned windows. Route around sleeping or unreachable seats and respect operatorPresence. The Fleet open-work copy counts each non-draft PR once per reviewer across requests and standing changes. Zero is measured. Missing load means unknown. Pass verbose:true for per-identity activity, review obligations, wake evidence, capacity, sleep and managed seats. A missing host observation cannot establish readiness."
+      description: "Use for handoffs and review routing. Activity is a container-side proxy, never a process or availability verdict. Participation gates first, then a fresh turn beacon, then add_memory recency. Terse buckets use the returned windows. Route around sleeping or unreachable seats and respect operatorPresence. The Fleet open-work copy counts each non-draft PR once per reviewer across requests and standing changes. Zero is measured. Missing load means unknown. Pass verbose:true for per-identity activity, review obligations, wake evidence, capacity, throttle evidence, sleep and managed seats. In mixed rosters axes.unobservedThrottle names seats without a binding reading. A missing observation cannot establish readiness."
       tags: [Health]
       requestBody:
         required: false
@@ -890,10 +890,11 @@ paths:
                       receiver's dispatch records, degraded when unreadable), the seats envelope
                       (host-published managed-seat harness metadata via publish_host_axes;
                       wired/observed when fresh within whoIsOnline.hostAxesTtlMs, stale/none when
-                      expired, degraded/none when absent or after restart), plus an unobserved
-                      marker naming the remaining host-originated axes (throttle, lifecycle,
-                      liveness). Verbose: each host axis as its full envelope. An unknown axis
-                      never ranks a seat top and never renders as fine.
+                      expired, degraded/none when absent or after restart). The terse unobserved
+                      list always names lifecycle and liveness and adds throttle if no seat has a
+                      current binding window. With partial coverage, unobservedThrottle names
+                      seats missing a verdict. Verbose throttle confidence is none, partial or
+                      observed. Its capturedAt is the oldest contributing window time or null.
                   reviewLoad:
                     type: object
                     additionalProperties: {type: integer}
@@ -1005,9 +1006,22 @@ paths:
                         axes:
                           type: object
                           description: >
-                            Per-row composed axes: every host-originated axis the tool cannot
-                            observe (throttle, lifecycle, liveness) is unknown until the fleet
-                            publishes — never a verdict fabricated from the recency primitive.
+                            Throttle uses Fleet's binding capacity windows after pooling. No current
+                            window means unknown. Lifecycle and liveness stay unknown independently.
+                        throttleEvidence:
+                          type: array
+                          description: >
+                            Verbose measured rows only. Full windows establish a limit. Otherwise all
+                            binding windows contribute. Each entry identifies the source of the
+                            measurement and its time, including samples supplied by a pool peer.
+                          items:
+                            type: object
+                            required: [kind, observedAt, source]
+                            properties:
+                              kind: {type: string}
+                              model: {type: string}
+                              observedAt: {type: string, format: date-time}
+                              source: {type: string, nullable: true, description: Null for legacy samples with no attributable source.}
                         seats:
                           type: array
                           nullable: true
@@ -1050,7 +1064,7 @@ paths:
                           description: >
                             The seat's plan-capacity reading: observed, stale past its bound, or
                             unobserved when the seat never reported one. Each window carries kind,
-                            model, percentUsed, resetsAt, observedAt and its own stale flag.
+                            model, percentUsed, resetsAt, observedAt, source and its own stale flag.
                           properties:
                             state: {type: string, enum: [observed, stale, unobserved]}
                             observedAt: {type: string}

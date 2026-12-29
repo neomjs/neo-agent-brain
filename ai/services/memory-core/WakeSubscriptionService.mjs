@@ -31,11 +31,10 @@ import {
 import {readWakeDelivery}              from './wakeDeliveryReader.mjs';
 import {ownOpenWorkOf, readReviewLoad} from './openWorkCopyStore.mjs';
 import {
-    COMPOSED_HOST_AXES,
     buildComposedAxesEnvelope,
     hostSeatsForIdentity,
     readHostSeatsAxes,
-    unobservedComposedAxes
+    seatAxesOf
 } from './hostAxesStore.mjs';
 import {
     MAX_SETTLEMENT_IDS, SETTLEMENT_RETRY_MS, WAKE_SETTLE_EVENT_TYPE, groupWakeEventsByBucket,
@@ -668,11 +667,10 @@ class WakeSubscriptionService extends Base {
      * indistinguishable from absence on this signal, and a fresh write says a turn ENDED recently,
      * not that the seat is free. The payload says so itself: every return carries an `axes`
      * surface. Terse holds the `presence` envelope (wired/observed, proxy declared), the `load`
-     * envelope (fresh Fleet review requests and standing changes), plus a compact `unobserved`
-     * marker naming the host-originated axes (`throttle`, `lifecycle`, `liveness`);
-     * verbose serves each host axis as its full `degraded/none` envelope until the fleet publishes
-     * its observations into the plane, and each verbose row carries those axes as `unknown`. The
-     * envelope shape is a declared superset of the Fleet Manager's capability-envelope grammar —
+     * envelope (fresh Fleet review requests and standing changes), and the list of unobserved
+     * axes. A mixed roster names the seats without current throttle evidence. Verbose rows
+     * carry the same pooled verdict Fleet uses, with the contributing capacity readings.
+     * The envelope shape is a declared superset of the Fleet Manager's capability-envelope grammar —
      * see {@link buildComposedAxesEnvelope} for the two added fields. An
      * `unknown` axis never ranks a seat top and never renders as fine. The presence state
      * vocabulary itself is imported from the Fleet's taxonomy (`PRESENCE_STATES`, whose one
@@ -700,18 +698,17 @@ class WakeSubscriptionService extends Base {
      *   Terse `axes` carries ONLY what the default answer needs (the tool is terse-by-default —
      *   diagnostics live behind `verbose`, never bloat the context window): the full `presence`,
      *   `load`, `wake`, and host-published `seats` capability envelopes with their plane
-     *   declarations, plus a compact `unobserved` marker naming the remaining host-originated axes
-     *   (`throttle`, `lifecycle`, `liveness`) — declared, never fabricated.
-     *   Verbose: `{generatedAt, operatorPresence, axes, signalStatus, pools, agents}` — `axes` serves
-     *   `seats` from the in-memory host-axes copy (`wired/observed` while fresh, `stale/none` past
-     *   `whoIsOnline.hostAxesTtlMs`, `degraded/none` when absent/restarted) and the remaining
-     *   host-originated axes as `degraded/none` envelopes, `pools` groups the seats' plan-capacity
-     *   readings ({@link projectCapacityRoster}), and each agent row is
-     *   `{identity, name, family, participationStatus, online, state, reason, signals, seats, axes, reviewLoad, wake, capacity}` —
+     *   declarations. `unobserved` always includes lifecycle and liveness. It includes throttle
+     *   when no seat has a reading. Partial coverage names the missing seats in `unobservedThrottle`.
+     *   Verbose: `{generatedAt, operatorPresence, axes, signalStatus, pools, agents}`. The
+     *   `seats` envelope grades the host copy against `whoIsOnline.hostAxesTtlMs`. The
+     *   `throttle` envelope reports the oldest contributing window time across measured seats.
+     *   Each row carries `axes.throttle` and, when measured, `throttleEvidence` with the
+     *   source and actual observation time of each contributing window.
      *   per-row `seats` is `Array<{seatId, harnessType}>` sorted by `seatId` (including `[]` when a
      *   fresh snapshot positively reports zero seats) or `null` when `axes.seats` is degraded/stale
-     *   (omitted in terse mode), per-row `axes` holds the remaining host-originated axes as `unknown`
-     *   until the fleet publishes. Per-row `reviewLoad` is null without a complete current read,
+     *   (omitted in terse mode). Lifecycle and liveness remain unknown.
+     *   Per-row `reviewLoad` is null without a complete current read,
      *   otherwise `{observedAt, open, returned, loops[]}`. A row whose GitHub identity is
      *   currently admitted from the validation cache additionally carries
      *   `{validationState: 'stale-validated', since}`; both fields disappear on the first projection
@@ -730,19 +727,18 @@ class WakeSubscriptionService extends Base {
                   [...getAuthValidationStaleness().values()].map(entry => [normalizeGithubLogin(entry?.user), entry]).filter(([login]) => login)
               );
 
-        const nodes                    = this._listAgentIdentityNodes(family, familyResolver),
-              projected                = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver)),
-              load                     = readReviewLoad(projected.map(row => row.identity), nowMs),
-              axes                     = buildComposedAxesEnvelope(generatedAt, load, wake, seatsAxes),
-              capacityByIdentity       = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
-              {pools, quotaProjection} = projectCapacityRoster(capacityByIdentity, nowMs),
-              baseHeader               = {generatedAt, operatorPresence, asleep, ...quotaProjection};
+        const nodes              = this._listAgentIdentityNodes(family, familyResolver),
+              projected          = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver)),
+              load               = readReviewLoad(projected.map(row => row.identity), nowMs),
+              capacityByIdentity = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
+              capacity           = projectCapacityRoster(capacityByIdentity, nowMs),
+              axes               = buildComposedAxesEnvelope(generatedAt, load, wake, seatsAxes, {throttle: capacity.throttle, verbose}),
+              baseHeader         = {generatedAt, operatorPresence, asleep, axes, ...capacity.quotaProjection};
 
         if (verbose) {
             return {
                 ...baseHeader,
-                axes,
-                pools,
+                pools       : capacity.pools,
                 signalStatus: 'Precedence: (1) participationStatus hard gate; (2) a fresh turn-presence beacon, ' +
                               'which decides online before any absence verdict — add_memory lands at turn ' +
                               'boundaries, so a first or long turn is present without a recent write; (3) ' +
@@ -755,7 +751,7 @@ class WakeSubscriptionService extends Base {
                         ...row,
                         ...identityLoginFieldsOf(nodes[index]),
                         trustTier : trustTierOf(nodes[index]),
-                        axes      : unobservedComposedAxes(),
+                        ...seatAxesOf(capacity.throttle, row.identity),
                         seats     : hostSeatsForIdentity(seatsAxes, row.identity),
                         reviewLoad: load.byReviewer.get(row.identity) ?? null,
                         wake      : wake.available ? (wakeSeat ?? {state: 'unsubscribed'})
@@ -773,7 +769,6 @@ class WakeSubscriptionService extends Base {
 
         return {
             ...baseHeader,
-            axes   : {presence: axes.presence, load: axes.load, wake: axes.wake, seats: axes.seats, unobserved: [...COMPOSED_HOST_AXES]},
             summary: `${PRESENCE_STATES.map(state => `${buckets[state].length} ${state === 'neverConnected' ? 'never-connected' : state}`).join(' · ')} (online ≤ ${formatWindow(windows.activityFreshMs)}, idle ≤ ${formatWindow(windows.idleCutoffMs)})`,
             windows,
             ...(load.byReviewer.size ? {reviewLoad: projectSparseIdentityMap(load.byReviewer, entry => entry.open)} : {}),

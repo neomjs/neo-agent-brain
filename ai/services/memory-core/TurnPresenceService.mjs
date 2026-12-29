@@ -264,8 +264,10 @@ class TurnPresenceService extends Base {
      * instant it was observed. The whole reading is `stale` once its newest observation is older than
      * `turnPresence.capacityStaleMs`, and each window carries its own `stale` flag, because a window the
      * seat reported once (a model window from its usage tool) ages while hook samples keep the rest
-     * fresh. Like {@link #getFreshTurnPresence}, this is the finder's own row: the node is private to
-     * its writer, and the roster read serves every reader.
+     * fresh. Each window keeps its source. For older records only an exactly matching reading time
+     * can supply a missing source. A later context report cannot speak for an earlier window.
+     * Like {@link #getFreshTurnPresence}, the node is private to its writer and the roster
+     * serves every reader.
      *
      * @param {String} agentIdentity AgentIdentity node id.
      * @param {String|Date|Number} [now=new Date()] Clock source.
@@ -285,7 +287,8 @@ class TurnPresenceService extends Base {
                   window.kind !== 'seat-quota' || !window.resetsAt || Date.parse(window.resetsAt) > nowMs
               ).map(window => ({
                   ...window,
-                  stale: !(window.kind === 'seat-quota' && window.resetsAt && Date.parse(window.resetsAt) > nowMs) &&
+                  source: window.source ?? (window.observedAt === props.observedAt ? props.source : null),
+                  stale : !(window.kind === 'seat-quota' && window.resetsAt && Date.parse(window.resetsAt) > nowMs) &&
                       isStale(window.observedAt)
               })),
               context = props.context
@@ -332,7 +335,8 @@ class TurnPresenceService extends Base {
             throw new Error('Invalid capacity: must be an object.');
         }
 
-        const {context: rawContext, model, poolKey = null, source = 'unknown', windows: rawWindows} = capacity,
+        const {context: rawContext, model, poolKey = null, source: rawSource = 'unknown', windows: rawWindows} = capacity,
+              source     = String(rawSource).slice(0, 64),
               observedAt = this._coerceDate(capacity.observedAt ?? nowDate).toISOString();
 
         if (poolKey !== null && !this.capacityPoolKeyPattern.test(String(poolKey))) {
@@ -381,7 +385,7 @@ class TurnPresenceService extends Base {
 
         return {
             observedAt,
-            source : String(source).slice(0, 64),
+            source,
             model  : typeof model === 'string' && model.trim() ? model.trim() : null,
             poolKey,
             ...(context ? {context} : {}),
@@ -407,7 +411,8 @@ class TurnPresenceService extends Base {
                     model      : window.kind === 'weekly-model' ? window.model.trim() : null,
                     percentUsed: Math.min(100, percentUsed),
                     resetsAt   : window.resetsAt === undefined || window.resetsAt === null ? null : this._coerceDate(window.resetsAt).toISOString(),
-                    observedAt
+                    observedAt,
+                    source
                 };
             })
         };

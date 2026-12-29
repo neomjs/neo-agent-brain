@@ -355,8 +355,8 @@ test.describe('Neo.ai.services.memory-core.TurnPresenceService', () => {
 
         expect(observed).toMatchObject({state: 'observed', observedAt: '2026-06-19T05:00:00.000Z', source: 'spec', poolKey, model: null});
         expect(observed.windows).toEqual([
-            {kind: 'five-hour', model: null, percentUsed: 19, resetsAt: null, observedAt: '2026-06-19T05:00:00.000Z', stale: false},
-            {kind: 'weekly',    model: null, percentUsed: 90, resetsAt: null, observedAt: '2026-06-19T05:00:00.000Z', stale: false}
+            {kind: 'five-hour', model: null, percentUsed: 19, resetsAt: null, observedAt: '2026-06-19T05:00:00.000Z', source: 'spec', stale: false},
+            {kind: 'weekly',    model: null, percentUsed: 90, resetsAt: null, observedAt: '2026-06-19T05:00:00.000Z', source: 'spec', stale: false}
         ]);
 
         // The default bound is six hours: one millisecond past it, the reading stops routing anything.

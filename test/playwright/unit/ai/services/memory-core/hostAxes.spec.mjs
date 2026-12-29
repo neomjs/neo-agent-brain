@@ -236,6 +236,7 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
         const terse = await WakeSubscriptionService.whoIsOnline({verbose: false, now: new Date(receivedMs + 1000)});
         expect(terse.axes.seats.capability).toMatchObject({state: 'wired', confidence: 'observed'});
         expect(terse.axes.unobserved).toEqual(['throttle', 'lifecycle', 'liveness']);
+        expect(terse.axes.unobservedThrottle).toBeUndefined();
         expect(terse.agents).toBeUndefined();
         expect(terse.seats).toBeUndefined();
 
