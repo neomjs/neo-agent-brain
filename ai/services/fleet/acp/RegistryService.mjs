@@ -835,17 +835,19 @@ class RegistryService extends Base {
 
     /**
      * @summary Returns one caller-owned agent record by `id` (with runnability and provenance),
-     * or `null` when absent. Starts an unawaited background `refresh()` when the kept list is stale
-     * or came from another `registryUrl`.
-     * @param {String} id
-     * @param {Object} [options]
-     * @param {String} [options.platform=process.platform]
-     * @param {String} [options.arch=process.arch]
+     * or `null` when absent. Starts an unawaited background `refresh()` when `refresh` is `true`
+     * (default) and the kept list is stale or came from another `registryUrl`.
+     * @param {String}  id
+     * @param {Object}  [options]
+     * @param {String}  [options.arch=process.arch]
+     * @param {String}  [options.platform=process.platform]
+     * @param {Boolean} [options.refresh=true] Trigger a background refresh when the kept list is stale.
      * @returns {Object|null}
      */
     getAgent(id, {
         arch     = process.arch,
-        platform = process.platform
+        platform = process.platform,
+        refresh  = true
     } = {}) {
         if (typeof id !== 'string' || !id.trim()) {
             return null
@@ -860,7 +862,10 @@ class RegistryService extends Base {
                 ? this.projectAgentRecord(entry, {arch, commandProbe: this.createCommandProbe(platform), platform})
                 : null;
 
-        this.maybeTriggerRefresh();
+        if (refresh) {
+            this.maybeTriggerRefresh()
+        }
+
         return record
     }
 }

@@ -549,6 +549,7 @@ export function validateRegistryEntry(rawEntry) {
         version
     };
 
+    if (typeof rawEntry.freeToStart === 'boolean') entry.freeToStart = rawEntry.freeToStart;
     if (licenseUrl) entry.licenseUrl = licenseUrl;
     if (repository) entry.repository = repository;
     if (website)    entry.website    = website;

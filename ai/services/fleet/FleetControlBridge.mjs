@@ -1,6 +1,7 @@
 import crypto                                                    from 'node:crypto';
 import Base                                                      from 'neo.mjs/src/core/Base.mjs';
 import AiConfig                                                  from '../../config.mjs';
+import GalleryService                                            from './acp/GalleryService.mjs';
 import LoginService                                              from './acp/LoginService.mjs';
 import OptionService                                             from './acp/OptionService.mjs';
 import PermissionService                                         from './acp/PermissionService.mjs';
@@ -17,31 +18,16 @@ import {managedMemorySource, seatHoldsMemory}                    from './seatMem
 import {LAUNCHABLE_HARNESS_TYPES, getHarnessAuthMode} from './deriveHarnessLaunchSpec.mjs';
 import {launchRefusalOf}                              from '../../../src/fleet/contract/launchAuthority.mjs';
 
-import {
-    createFleetMailboxMirrorRow,
-    createFleetMailboxMirrorSnapshot,
-    DEFAULT_FLEET_MAILBOX_MIRROR_LIMIT,
-    MAX_FLEET_MAILBOX_MIRROR_LIMIT
-} from './fleetMailboxMirrorAdapter.mjs';
-import {normalizeMailboxObserver} from '../memory-core/helpers/mailboxObservation.mjs';
+import {createFleetMailboxMirrorRow, createFleetMailboxMirrorSnapshot, DEFAULT_FLEET_MAILBOX_MIRROR_LIMIT, MAX_FLEET_MAILBOX_MIRROR_LIMIT} from './fleetMailboxMirrorAdapter.mjs';
+import {normalizeMailboxObserver}                                                                                                          from '../memory-core/helpers/mailboxObservation.mjs';
 
-import {
-    createFleetCockpitStatus,
-    createFleetRosterCapabilities,
-    createNotWiredCapability
-} from './fleetCockpitStatus.mjs';
-import {sameOperatorPresence, writeOperatorPresenceRecord} from './operatorPresenceRecord.mjs';
-import {invokeSeatSleep}                                   from './seatSleepControl.mjs';
-import {
-    createAdmittedPublishFamilyResolver,
-    createPublishExecutor,
-    createPublishSwitchStore
-} from './publishExecutor.mjs';
-import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery,
-        relayManualFamilyAct, seatFamilyDetailUnavailable,
-        unwiredManualFamilyActResponse}                                    from './familyManualAct.mjs';
-import {FLEET_COCKPIT_SOURCES}                                    from '../../../src/fleet/contract/cockpit.mjs';
-import {parseRestartAgentWireRequest, parseStartAgentWireRequest} from '../../../src/fleet/contract/wire.mjs';
+import {createFleetCockpitStatus, createFleetRosterCapabilities, createNotWiredCapability}                                                     from './fleetCockpitStatus.mjs';
+import {sameOperatorPresence, writeOperatorPresenceRecord}                                                                                     from './operatorPresenceRecord.mjs';
+import {invokeSeatSleep}                                                                                                                       from './seatSleepControl.mjs';
+import {createAdmittedPublishFamilyResolver, createPublishExecutor, createPublishSwitchStore}                                                  from './publishExecutor.mjs';
+import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery, relayManualFamilyAct, seatFamilyDetailUnavailable, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
+import {FLEET_COCKPIT_SOURCES}                                                                                                                 from '../../../src/fleet/contract/cockpit.mjs';
+import {parseRestartAgentWireRequest, parseStartAgentWireRequest}                                                                              from '../../../src/fleet/contract/wire.mjs';
 
 /**
  * The callers whose refusals a start or restart answers as data: the manager's start gate, the
@@ -2438,6 +2424,30 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     setSeatOption(params = {}, admission = null) { return (this.optionService ?? OptionService).setSeatOption(params, admission, {registry: this.getRegistry()}) }
+
+    /**
+     * @summary READ-OBSERVE: lists the ACP registry gallery catalog enriched with offline install
+     * state, deterministic `installed | free | other` grouping, and icon proxy paths.
+     * @param {Object} [params={}]
+     * @returns {Promise<Object>}
+     */
+    listAcpRegistryAgents(params = {}) { return (this.galleryService ?? GalleryService).listGalleryAgents(params) }
+
+    /**
+     * @summary READ-OBSERVE: returns combined ACP registry and pre-download installation inspection
+     * details for one agent, or `{found: false, agentId}` when unknown.
+     * @param {Object} [params={}]
+     * @returns {Promise<Object>}
+     */
+    inspectAcpRegistryAgent(params = {}) { return (this.galleryService ?? GalleryService).inspectGalleryAgent(params) }
+
+    /**
+     * @summary READ-OBSERVE: fetches/serves and sanitizes one ACP registry agent SVG icon via the
+     * SSRF-hardened on-disk cache proxy.
+     * @param {Object|String} [params={}]
+     * @returns {Promise<Object>}
+     */
+    getAcpRegistryIcon(params = {}) { return (this.galleryService ?? GalleryService).getCleanedIcon(params) }
 }
 
 export default Neo.setupClass(FleetControlBridge);

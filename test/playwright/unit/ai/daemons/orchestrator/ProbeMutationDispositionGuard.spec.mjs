@@ -119,6 +119,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'Tells the handler of an agent\'s question that the agent withdrew it or the connection closed.'
         },
+        'services/fleet/acp/GalleryService.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Bounds outbound HTTPS fetches and oversized body reads for sanitized ACP registry SVG icons.'
+        },
         'services/fleet/acp/InstallService.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['AbortSignal.timeout()'],
@@ -1233,7 +1238,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(39);
+        expect(liveModules.length).toBe(40);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];
