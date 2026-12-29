@@ -274,10 +274,7 @@ export async function inspectDefragStore({dbPath, client, collectionNames, embed
     await fs.access(dbPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
     await fs.access(snapshotPath, fs.constants.R_OK | fs.constants.W_OK);
 
-    const rows = await readCollectionSegmentRows({
-              snapshotPath,
-              execFn: (command, args, options) => execFileAsync(command, ['-readonly', ...args], options)
-          }),
+    const rows    = await readCollectionSegmentRows({snapshotPath}),
           targets = new Set();
 
     for (const name of collectionNames) {
@@ -307,7 +304,7 @@ export async function inspectDefragStore({dbPath, client, collectionNames, embed
 }
 
 /**
- * @summary Reads configured collection rows and their metadata/vector segment ids from a SQLite snapshot.
+ * @summary Reads collection and segment IDs without creating a missing SQLite registry.
  * @param {Object} options
  * @param {String} options.snapshotPath
  * @param {String[]} [options.collectionNames=[]]
@@ -337,7 +334,7 @@ export async function readCollectionSegmentRows({
         order by c.name, c.id
     `;
 
-    const {stdout} = await execFn('sqlite3', ['-json', snapshotPath, sql], {
+    const {stdout} = await execFn('sqlite3', ['-readonly', '-json', snapshotPath, sql], {
         maxBuffer: 64 * 1024 * 1024
     });
 
