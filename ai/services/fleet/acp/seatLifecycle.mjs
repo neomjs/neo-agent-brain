@@ -23,9 +23,10 @@ import WakeService                                                              
  */
 
 const
-    activePinGeneration = new Map(),
-    inFlightStarts      = new WeakMap(),
-    RUNNING_SEAT_STATES = new Set(['asks', 'busy', 'idle', 'login', 'starting']);
+    activePinGeneration    = new Map(),
+    inFlightStarts         = new WeakMap(),
+    pendingAttemptPromises = new WeakMap(),
+    RUNNING_SEAT_STATES    = new Set(['asks', 'busy', 'idle', 'login', 'starting']);
 
 let nextGeneration = 0;
 
@@ -129,7 +130,7 @@ export function pruneUnusedAcpAgentVersions({
  * @returns {Promise<{args: String[], command: String, env: Object, installDir: String|null, version: String|null}>}
  * @private
  */
-async function resolveAcpAgentLaunch({agent, services}) {
+async function resolveAcpAgentLaunch({agent, services, signal = null}) {
     const
         acpAgent         = typeof agent.acpAgent === 'string' ? agent.acpAgent.trim() : '',
         requestedVersion = typeof agent.acpVersion === 'string' && agent.acpVersion.trim() ? agent.acpVersion.trim() : null;
@@ -144,7 +145,8 @@ async function resolveAcpAgentLaunch({agent, services}) {
             acpVersion     : requestedVersion,
             agent,
             installService : services.installService,
-            registryService: services.registryService
+            registryService: services.registryService,
+            signal
         });
 
         if (!custom || typeof custom.command !== 'string' || !custom.command.trim()) {
@@ -271,24 +273,52 @@ function buildAcpServerPlan({agent, agentIdentity, bridgeToken, bridgeTokenEnvVa
  * @returns {Promise<Object>}
  */
 export function startSelfOwningSeat(lifecycle, {id, agent, opts = {}}) {
-    let bySeat = inFlightStarts.get(lifecycle);
+    let bySeat   = inFlightStarts.get(lifecycle),
+        attempts = pendingAttemptPromises.get(lifecycle);
 
     if (!bySeat) {
         bySeat = new Map();
         inFlightStarts.set(lifecycle, bySeat)
     }
 
+    if (!attempts) {
+        attempts = new Set();
+        pendingAttemptPromises.set(lifecycle, attempts)
+    }
+
     const existingStart = bySeat.get(id);
 
-    if (existingStart) return existingStart;
+    if (existingStart && !existingStart.signal.aborted) {
+        return existingStart.promise
+    }
 
-    const promise = startSelfOwningSeatOnce(lifecycle, {id, agent, opts}).finally(() => {
-        if (bySeat.get(id) === promise) {
+    const
+        ownAttempt  = !opts.startSignal,
+        startSignal = opts.startSignal ?? lifecycle.beginStart(id),
+        entry       = {promise: null, signal: startSignal};
+
+    const onAbort = () => {
+        if (bySeat.get(id) === entry) {
             bySeat.delete(id)
+        }
+    };
+
+    startSignal.addEventListener?.('abort', onAbort, {once: true});
+
+    const promise = startSelfOwningSeatOnce(lifecycle, {id, agent, opts: {...opts, startSignal}}).finally(() => {
+        startSignal.removeEventListener?.('abort', onAbort);
+        attempts.delete(promise);
+        if (bySeat.get(id) === entry) {
+            bySeat.delete(id)
+        }
+        if (ownAttempt) {
+            lifecycle.finishStart(id, startSignal)
         }
     });
 
-    bySeat.set(id, promise);
+    entry.promise = promise;
+    bySeat.set(id, entry);
+    attempts.add(promise);
     return promise
 }
 
@@ -321,10 +351,21 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     }
 
     const
-        services = resolveAcpHostServices(lifecycle),
-        launch   = await resolveAcpAgentLaunch({agent, services});
+        startSignal = opts.startSignal ?? null,
+        services    = resolveAcpHostServices(lifecycle);
 
-    if (opts.startSignal?.aborted) return lifecycle.canceledStart(id);
+    if (startSignal?.aborted) return lifecycle.canceledStart(id);
+
+    let launch;
+
+    try {
+        launch = await resolveAcpAgentLaunch({agent, services, signal: startSignal})
+    } catch (error) {
+        if (startSignal?.aborted) return lifecycle.canceledStart(id);
+        throw error
+    }
+
+    if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
     const
         instanceRoot  = lifecycle.getInstanceRoot(),
@@ -466,8 +507,14 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         const trimmed = value.trim();
         if (!trimmed || lifecycle.processes.get(id) !== record) return;
 
+        const current = registry.getDefinition?.(id) ?? registry.getAgent?.(id) ?? null;
+
+        if (current && (!isSelfOwningHarness(current.harnessType) || current.acpAgent !== record.acpAgent)) {
+            return
+        }
+
         try {
-            registry.setSessionId?.(id, trimmed)
+            registry.setSessionId?.(id, trimmed, {expectedAcpAgent: record.acpAgent})
         } catch (error) {
             console.warn(`[FleetLifecycleService] failed to persist ACP sessionId for '${id}': ${error?.message ?? error}`)
         }
@@ -480,7 +527,10 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         seat.observeConfig(seat, 'state', value => {
             if (lifecycle.processes.get(id) !== record) return;
 
+            const canceled = Boolean(record.stopRequested || startSignal?.aborted);
+
             if (RUNNING_SEAT_STATES.has(value)) {
+                if (canceled) return;
                 record.state = 'running';
                 if (seat.child?.pid != null) record.pid = seat.child.pid;
                 if (value === 'login') {
@@ -495,54 +545,97 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             if (value === 'failed') {
                 Object.assign(record, {
                     acpAuthRequired: null,
-                    exitedAt       : new Date().toISOString(),
-                    failureReason  : seat.exitReason || 'the ACP agent process ended unexpectedly',
+                    exitedAt       : record.exitedAt ?? new Date().toISOString(),
+                    failureReason  : canceled ? null : (seat.exitReason || 'the ACP agent process ended unexpectedly'),
                     pid            : null,
-                    state          : 'failed'
+                    state          : canceled ? 'stopped' : 'failed'
                 });
-                cleanup();
+                cleanup({terminalState: canceled ? 'stopped' : 'failed'});
                 return
             }
 
             if (value === 'stopped') {
                 // Terminal login reconnects the same Seat instance; keep host registrations intact.
-                if (seat.preservingForReconnect) {
+                if (seat.preservingForReconnect && !canceled) {
                     record.pid = null;
                     return
                 }
 
                 Object.assign(record, {
                     acpAuthRequired: null,
-                    exitedAt       : new Date().toISOString(),
+                    exitedAt       : record.exitedAt ?? new Date().toISOString(),
+                    failureReason  : canceled ? null : record.failureReason,
                     pid            : null,
                     state          : 'stopped'
                 });
-                cleanup()
+                cleanup({terminalState: 'stopped'})
             }
         })
     );
 
     lifecycle.processes.set(id, record);
 
+    const settleCanceledStart = async () => {
+        record.stopRequested = true;
+
+        if (record.acpStopPromise) {
+            try { await record.acpStopPromise } catch {}
+        } else if (!seat.isDestroyed) {
+            try { await seat.stop() } catch {}
+        }
+
+        cleanup({destroySeat: true, terminalState: 'stopped'});
+
+        if (lifecycle.processes.get(id) === record) {
+            Object.assign(record, {
+                acpAuthRequired: null,
+                exitedAt       : record.exitedAt ?? new Date().toISOString(),
+                failureReason  : null,
+                pid            : null,
+                state          : 'stopped'
+            })
+        }
+
+        return lifecycle.canceledStart(id)
+    };
+
+    const abortDuringHandshake = () => {
+        record.stopRequested = true;
+        if (!seat.isDestroyed) {
+            seat.stop().catch(() => {})
+        }
+    };
+
+    if (startSignal?.aborted) {
+        return settleCanceledStart()
+    }
+
+    startSignal?.addEventListener?.('abort', abortDuringHandshake, {once: true});
+
     try {
         await seat.start()
     } catch (error) {
-        Object.assign(record, {
-            acpAuthRequired: null,
-            exitedAt       : new Date().toISOString(),
-            failureReason  : seat.exitReason || error?.message || 'the ACP agent failed to start',
-            pid            : null,
-            state          : 'failed'
-        });
-        cleanup({destroySeat: true});
+        if (startSignal?.aborted || record.stopRequested) {
+            return settleCanceledStart()
+        }
+
+        if (lifecycle.processes.get(id) === record) {
+            Object.assign(record, {
+                acpAuthRequired: null,
+                exitedAt       : new Date().toISOString(),
+                failureReason  : seat.exitReason || error?.message || 'the ACP agent failed to start',
+                pid            : null,
+                state          : 'failed'
+            })
+        }
+        cleanup({destroySeat: true, terminalState: 'failed'});
         throw error
+    } finally {
+        startSignal?.removeEventListener?.('abort', abortDuringHandshake)
     }
 
-    if (opts.startSignal?.aborted) {
-        try { await seat.stop() } catch {}
-        cleanup({destroySeat: true});
-        Object.assign(record, {acpAuthRequired: null, exitedAt: new Date().toISOString(), pid: null, state: 'stopped'});
-        return lifecycle.canceledStart(id)
+    if (startSignal?.aborted || record.stopRequested) {
+        return settleCanceledStart()
     }
 
     record.pid             = seat.child?.pid ?? null;
@@ -594,6 +687,7 @@ export function stopSelfOwningSeat(record, {canceledStarts = 0, id}) {
             record.cleanupAcpSeat?.({destroySeat: true, terminalState: 'stopped'});
             record.acpAuthRequired = null;
             record.exitedAt      ??= new Date().toISOString();
+            record.failureReason   = null;
             record.pid             = null;
             record.state           = 'stopped';
             record.acpStopPromise  = null
@@ -612,20 +706,41 @@ export function stopSelfOwningSeat(record, {canceledStarts = 0, id}) {
 }
 
 /**
- * @summary Stops every live self-owning ACP seat tracked by `lifecycle` (used on Fleet shutdown).
+ * @summary Stops every live and pending self-owning ACP seat tracked by `lifecycle` (used on Fleet
+ * shutdown), including starts still inside binary resolution or handshake.
  * @param {Object} lifecycle `FleetLifecycleService` instance.
  * @returns {Promise<void>}
  */
 export async function stopAllSelfOwningSeats(lifecycle) {
-    const stops = [];
+    const
+        seatIds  = new Set(),
+        attempts = [...(pendingAttemptPromises.get(lifecycle) ?? [])],
+        registry = lifecycle.getRegistry?.();
 
     for (const record of lifecycle.processes.values()) {
         if (record?.acpSeat && (record.state === 'running' || record.state === 'stopping')) {
-            stops.push(lifecycle.stop(record.id))
+            seatIds.add(record.id)
         }
     }
 
-    if (stops.length) {
-        await Promise.allSettled(stops)
+    for (const seatId of inFlightStarts.get(lifecycle)?.keys() ?? []) {
+        seatIds.add(seatId)
+    }
+
+    for (const seatId of lifecycle.pendingStarts?.keys() ?? []) {
+        const def = registry?.getDefinition?.(seatId) ?? registry?.getAgent?.(seatId) ?? null;
+
+        if (isSelfOwningHarness(def?.harnessType)) {
+            seatIds.add(seatId)
+        }
+    }
+
+    const settles = [
+        ...[...seatIds].map(seatId => lifecycle.stop(seatId)),
+        ...attempts
+    ];
+
+    if (settles.length) {
+        await Promise.allSettled(settles)
     }
 }

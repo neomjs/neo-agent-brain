@@ -15,6 +15,7 @@ import Neo                                           from 'neo.mjs/src/Neo.mjs';
 import * as core                                     from 'neo.mjs/src/core/_export.mjs';
 import {HARNESS_TYPES, isSelfOwningHarness}          from '../../../../../../../src/fleet/contract/harnessTypes.mjs';
 import {armFleetSeatWake}                            from '../../../../../../../ai/services/fleet/armFleetSeatWake.mjs';
+import {startAgentProvisioned}                       from '../../../../../../../ai/services/fleet/startAgentProvisioned.mjs';
 import {startFleetBridgeServer}                      from '../../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
 import FleetControlBridge                            from '../../../../../../../ai/services/fleet/FleetControlBridge.mjs';
 import FleetLifecycleService                         from '../../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
@@ -677,5 +678,235 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         expect(second.binaryVersion).toBe('1.10.0');
         expect(installService.isVersionInUse('fake-acp', '1.10.0')).toBe(true);
         expect(installService.isVersionInUse('fake-acp', '1.9.0')).toBe(false)
+    });
+
+    test('switching acpAgent during login or while stopped clears omitted version pins and blocks cross-agent session writes', async () => {
+        installFakeAgentVersion('fake-acp',   '1.0.0', ['--login']);
+        installFakeAgentVersion('second-acp', '2.0.0');
+
+        FleetControlBridge.registry = FleetRegistryService;
+
+        FleetRegistryService.defineAgent({
+            acpAgent      : 'fake-acp',
+            acpVersion    : '1.0.0',
+            credential    : 'ghp_switch_pat',
+            githubUsername: 'neo-acp-switch',
+            harnessType   : 'acp',
+            id            : 'neo-acp-switch',
+            launchOwner   : 'fleet'
+        }, {ownerPrincipal: operatorPrincipal});
+
+        // 1. Login-wait switch: A starts in login state, operator switches seat to B@2.0.0 before A opens a session.
+        const firstStatus = await FleetLifecycleService.start('neo-acp-switch', {cwd: workDir});
+        const firstSeat   = FleetLifecycleService.getSeat('neo-acp-switch');
+
+        expect(firstStatus.authRequired).toBe(true);
+        expect(firstSeat.state).toBe('login');
+
+        const configured = await FleetControlBridge.configureAgent({
+            acpAgent  : 'second-acp',
+            acpVersion: '2.0.0',
+            id        : 'neo-acp-switch'
+        });
+
+        expect(configured.status).toBe('accepted');
+        expect(FleetRegistryService.getAgent('neo-acp-switch')).toMatchObject({
+            acpAgent  : 'second-acp',
+            acpVersion: '2.0.0'
+        });
+
+        // Complete login on the still-live A seat and give it memory "amber".
+        fs.writeFileSync(path.join(workDir, 'login'), 'ok');
+        await firstSeat.openSession();
+        await until(() => firstSeat.state === 'idle');
+        expect(await firstSeat.prompt('remember amber')).toEqual({stopReason: 'end_turn'});
+
+        // A's session MUST NOT have been written onto B's definition.
+        expect(firstSeat.sessionId).toBe('session-1');
+        expect(FleetRegistryService.getAgent('neo-acp-switch').sessionId).toBeUndefined();
+
+        await FleetLifecycleService.stop('neo-acp-switch');
+
+        // Starting B must start cleanly on 2.0.0 with its own fresh session and no leaked memory from A.
+        const secondStatus = await FleetLifecycleService.start('neo-acp-switch', {cwd: workDir});
+        const secondSeat   = FleetLifecycleService.getSeat('neo-acp-switch');
+
+        expect(secondStatus.binaryVersion).toBe('2.0.0');
+        expect(secondSeat.state).toBe('idle');
+
+        const replies = [];
+        secondSeat.on('update', ({replay, update}) => {
+            if (!replay && update?.sessionUpdate === 'agent_message_chunk') {
+                replies.push(update.content.text)
+            }
+        });
+        expect(await secondSeat.prompt('recall')).toEqual({stopReason: 'end_turn'});
+        expect(replies.join('')).not.toContain('amber');
+
+        // 2. Stopped switch omitting acpVersion: pin from B (2.0.0) clears so A (1.0.0) starts cleanly without looking for A@2.0.0.
+        await FleetLifecycleService.stop('neo-acp-switch');
+        FleetRegistryService.configureAgent({
+            acpAgent: 'fake-acp',
+            id      : 'neo-acp-switch'
+        });
+
+        const switchedDef = FleetRegistryService.getAgent('neo-acp-switch');
+        expect(switchedDef.acpAgent).toBe('fake-acp');
+        expect(switchedDef.acpVersion).toBeUndefined();
+        expect(switchedDef.sessionId).toBeUndefined();
+
+        const thirdStatus = await FleetLifecycleService.start('neo-acp-switch', {cwd: workDir});
+        expect(thirdStatus.binaryVersion).toBe('1.0.0');
+        expect(thirdStatus.state).toBe('running')
+    });
+
+    test('Stop during starting on provisioned and direct starts and Fleet shutdown keep seat stopped without late spawn or pin leak', async () => {
+        // Wrapper that pauses before exec'ing the fake agent so Stop reliably hits the active `starting` handshake.
+        const slowDir = path.join(installRoot, 'fake-acp', '1.0.0');
+        const slowBin = path.join(slowDir, 'run-agent.mjs');
+        fs.mkdirSync(slowDir, {recursive: true});
+        fs.writeFileSync(slowBin, [
+            `#!${process.execPath}`,
+            `import {spawn} from 'node:child_process';`,
+            `let child = null;`,
+            `process.on('SIGTERM', () => { if (child) child.kill('SIGTERM'); else process.exit(0); });`,
+            `const timer = setTimeout(() => {`,
+            `  child = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(AGENT_FIXTURE)}], {stdio: 'inherit'});`,
+            `  child.on('exit', (code, signal) => { if (signal) process.kill(process.pid, signal); else process.exit(code ?? 0); });`,
+            `}, 600);`,
+            `timer.ref();`,
+            ''
+        ].join('\n'), {mode: 0o755});
+        fs.writeFileSync(path.join(slowDir, 'install.json'), JSON.stringify({
+            args            : [],
+            checksumAgreed  : false,
+            checksumProvided: false,
+            cmdRelative     : 'run-agent.mjs',
+            env             : {},
+            id              : 'fake-acp',
+            installedAt     : '2026-12-28T00:00:00.000Z',
+            method          : 'binary',
+            schemaVersion   : 1,
+            scriptsAllowed  : false,
+            sha256          : null,
+            skippedScripts  : [],
+            source          : 'https://example.test/fake-acp-1.0.0.tar.gz',
+            target          : null,
+            version         : '1.0.0'
+        }, null, 2));
+
+        FleetRegistryService.defineAgent({
+            acpAgent      : 'fake-acp',
+            acpVersion    : '1.0.0',
+            credential    : 'ghp_cancel_pat',
+            githubUsername: 'neo-acp-cancel',
+            harnessType   : 'acp',
+            id            : 'neo-acp-cancel',
+            launchOwner   : 'fleet',
+            mcpServers    : {'knowledge-base': false, 'memory-core': false, 'neural-link': false, 'github-workflow': false}
+        }, {ownerPrincipal: operatorPrincipal});
+
+        // 1. Provisioned Start canceled during active `starting` handshake stays `stopped` after both settle.
+        const provisionedStart = startAgentProvisioned({
+            agentId         : 'neo-acp-cancel',
+            lifecycleService: FleetLifecycleService,
+            managedRoot     : agentsRoot
+        });
+
+        await until(() => FleetLifecycleService.getSeat('neo-acp-cancel')?.state === 'starting');
+
+        const stopOutcome  = await FleetLifecycleService.stop('neo-acp-cancel');
+        const startOutcome = await provisionedStart;
+
+        expect(stopOutcome.state).toBe('stopped');
+        expect(startOutcome).toMatchObject({canceled: true, id: 'neo-acp-cancel', state: 'stopped'});
+        expect(FleetLifecycleService.status('neo-acp-cancel')).toMatchObject({
+            failureReason: null,
+            pid          : null,
+            running      : false,
+            state        : 'stopped'
+        });
+        expect(seatStreamHub.getStats().attachedSeats).toBe(0);
+        expect(installService.isVersionInUse('fake-acp', '1.0.0')).toBe(false);
+        expect(wakeService.getSeat('neo-acp-cancel')).toBeNull();
+
+        // 2. Direct Start + immediate Stop during launch resolution prevents spawn, stream, and pin.
+        let releaseFirstResolve;
+        const firstResolve = new Promise(resolve => { releaseFirstResolve = resolve });
+
+        FleetLifecycleService.acpHostServices = {
+            ...FleetLifecycleService.acpHostServices,
+            resolveLaunch: async () => {
+                await firstResolve;
+                return {args: [AGENT_FIXTURE], command: process.execPath, env: {}, installDir: slowDir, version: '1.0.0'}
+            }
+        };
+
+        const directStart = FleetLifecycleService.start('neo-acp-cancel', {cwd: workDir});
+        const directStop  = await FleetLifecycleService.stop('neo-acp-cancel');
+
+        releaseFirstResolve();
+        const directResult = await directStart;
+
+        expect(directStop.state).toBe('stopped');
+        expect(directResult).toMatchObject({canceled: true, id: 'neo-acp-cancel', state: 'stopped'});
+        expect(FleetLifecycleService.status('neo-acp-cancel')).toMatchObject({
+            failureReason: null,
+            pid          : null,
+            running      : false,
+            state        : 'stopped'
+        });
+        expect(seatStreamHub.getStats().attachedSeats).toBe(0);
+        expect(installService.isVersionInUse('fake-acp', '1.0.0')).toBe(false);
+
+        // 3. Fleet shutdown (stopSelfOwningSeats) during launch resolution cancels the pending start cleanly.
+        let releaseSecondResolve;
+        const secondResolve = new Promise(resolve => { releaseSecondResolve = resolve });
+
+        FleetLifecycleService.acpHostServices = {
+            ...FleetLifecycleService.acpHostServices,
+            resolveLaunch: async () => {
+                await secondResolve;
+                return {args: [AGENT_FIXTURE], command: process.execPath, env: {}, installDir: slowDir, version: '1.0.0'}
+            }
+        };
+
+        const shutdownStart = FleetLifecycleService.start('neo-acp-cancel', {cwd: workDir});
+        const shutdownDone  = FleetLifecycleService.stopSelfOwningSeats();
+
+        releaseSecondResolve();
+        const [shutdownStartResult] = await Promise.all([shutdownStart, shutdownDone]);
+
+        expect(shutdownStartResult).toMatchObject({canceled: true, id: 'neo-acp-cancel', state: 'stopped'});
+        expect(FleetLifecycleService.status('neo-acp-cancel')).toMatchObject({
+            failureReason: null,
+            pid          : null,
+            running      : false,
+            state        : 'stopped'
+        });
+        expect(seatStreamHub.getStats().attachedSeats).toBe(0);
+        expect(installService.isVersionInUse('fake-acp', '1.0.0')).toBe(false);
+
+        // 4. Genuine startup failure (agent exits before hello without Stop) still transitions to `failed`.
+        installFakeAgentVersion('second-acp', '2.0.0', ['--exit']);
+        FleetLifecycleService.acpHostServices = {
+            installService,
+            loginService,
+            permissionService,
+            registryService: fakeAcpRegistry,
+            seatStreamHub,
+            wakeService
+        };
+        FleetRegistryService.configureAgent({acpAgent: 'second-acp', acpVersion: '2.0.0', id: 'neo-acp-cancel'});
+
+        await expect(FleetLifecycleService.start('neo-acp-cancel', {cwd: workDir})).rejects.toThrow();
+        expect(FleetLifecycleService.status('neo-acp-cancel')).toMatchObject({
+            pid    : null,
+            running: false,
+            state  : 'failed'
+        });
+        expect(FleetLifecycleService.status('neo-acp-cancel').failureReason).toBeTruthy();
+        expect(seatStreamHub.getStats().attachedSeats).toBe(0);
+        expect(installService.isVersionInUse('second-acp', '2.0.0')).toBe(false)
     })
 });

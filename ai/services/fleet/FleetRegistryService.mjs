@@ -868,10 +868,15 @@ class FleetRegistryService extends Base {
             delete def.acpVersion;
             delete def.sessionId
         } else {
-            if (existing.acpAgent && existing.acpAgent !== acpFields.acpAgent) {
-                delete def.sessionId
+            const agentChanged = Boolean(existing.acpAgent && existing.acpAgent !== acpFields.acpAgent);
+
+            if (agentChanged) {
+                delete def.sessionId;
+                delete def.acpVersion
             }
+
             def.acpAgent = acpFields.acpAgent;
+
             if (Object.hasOwn(acpFields, 'acpVersion')) {
                 acpFields.acpVersion === null ? delete def.acpVersion : def.acpVersion = acpFields.acpVersion
             }
@@ -889,11 +894,15 @@ class FleetRegistryService extends Base {
     /**
      * @summary Persists the live session identifier of a self-owning seat onto its registry row so
      * the next Start continues the conversation. Passing `null` clears the saved session identifier.
+     * When `expectedAcpAgent` is supplied, the write is ignored if the seat has since switched to a
+     * different harness or ACP agent so a superseded process cannot overwrite its replacement.
      * @param {String}      id
      * @param {String|null} sessionId
+     * @param {Object}     [options={}]
+     * @param {String|null}[options.expectedAcpAgent=null]
      * @returns {Object|null} The updated public definition, or `null` when `id` is unknown.
      */
-    setSessionId(id, sessionId) {
+    setSessionId(id, sessionId, {expectedAcpAgent = null} = {}) {
         if (typeof id !== 'string' || !id.trim()) {
             throw new TypeError("FleetRegistryService.setSessionId: 'id' must be a non-empty string.")
         }
@@ -902,10 +911,20 @@ class FleetRegistryService extends Base {
             throw new TypeError("FleetRegistryService.setSessionId: 'sessionId' must be a non-empty string or null.")
         }
 
+        if (expectedAcpAgent !== null && (typeof expectedAcpAgent !== 'string' || !expectedAcpAgent.trim())) {
+            throw new TypeError("FleetRegistryService.setSessionId: 'expectedAcpAgent' must be a non-empty string or null.")
+        }
+
         using mutation = this.acquireRegistryMutation('setSessionId');
 
         const existing = this.agents.get(id);
         if (!existing) return null;
+
+        if (expectedAcpAgent !== null) {
+            if (!isSelfOwningHarness(existing.harnessType) || existing.acpAgent !== expectedAcpAgent.trim()) {
+                return this.toPublic(existing)
+            }
+        }
 
         const normalized = sessionId === null ? null : sessionId.trim();
 
