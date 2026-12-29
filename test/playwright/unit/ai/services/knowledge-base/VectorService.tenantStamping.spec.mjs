@@ -442,6 +442,64 @@ test.describe('VectorService.embed — tenant stamping (#11631)', () => {
         expect(calls.update).toBe(1);
     });
 
+    test('scopes ownedRootKind in buildOwnedScopeFilter, stamps rootKind authoritatively, and isolates empty-JSONL deleteStale (#3017)', async () => {
+        expect(KB_VectorService.buildOwnedScopeFilter({tenantId: 'tenant-a', repoSlug: 'repo-a'})).toEqual({
+            $and: [
+                {tenantId: {$eq: 'tenant-a'}},
+                {repoSlug: {$eq: 'repo-a'}}
+            ]
+        });
+        expect(KB_VectorService.buildOwnedScopeFilter({
+            tenantId: 'tenant-a',
+            repoSlug: 'plane:concepts',
+            rootKind: 'plane-concept-store'
+        })).toEqual({
+            $and: [
+                {tenantId: {$eq: 'tenant-a'}},
+                {repoSlug: {$eq: 'plane:concepts'}},
+                {rootKind: {$eq: 'plane-concept-store'}}
+            ]
+        });
+
+        // Upsert an ordinary guide row alongside a concept-projection row under the same tenant.
+        writeFixtureJsonl(fixturePath, [{...chunk, name: 'GuideRow', source: 'docs/guide.md', rootKind: 'external-source'}]);
+        await KB_VectorService.embed(fixturePath, {
+            deleteStale  : false,
+            tenantContext: {tenantId: 'tenant-a', repoSlug: 'plane:concepts'}
+        });
+
+        writeFixtureJsonl(fixturePath, [{
+            ...chunk,
+            type    : 'concept',
+            name    : 'ProjectedConcept',
+            source  : 'plane-concepts/tenant-a/concept:tenant-a::c1',
+            rootKind: 'spoofed-root'
+        }]);
+        await KB_VectorService.embed(fixturePath, {
+            deleteStale  : true,
+            tenantContext: {tenantId: 'tenant-a', repoSlug: 'plane:concepts', ownedRootKind: 'plane-concept-store'}
+        });
+
+        const afterEmbed = await store.get({include: ['metadatas']});
+        expect(afterEmbed.ids).toHaveLength(2);
+        const conceptMeta = afterEmbed.metadatas.find(m => m.type === 'concept');
+        expect(conceptMeta.rootKind).toBe('plane-concept-store');
+        expect(warnCalls.map(([, details]) => details.field)).toContain('rootKind');
+
+        // Empty JSONL with deleteStale:true deletes ONLY the ownedRootKind concept row and preserves the guide row.
+        fs.writeFileSync(fixturePath, '', 'utf8');
+        const emptyResult = await KB_VectorService.embed(fixturePath, {
+            deleteStale  : true,
+            tenantContext: {tenantId: 'tenant-a', repoSlug: 'plane:concepts', ownedRootKind: 'plane-concept-store'}
+        });
+        expect(emptyResult.deleted).toBe(1);
+        expect(emptyResult.embedded).toBe(0);
+
+        const afterWithdrawal = await store.get({include: ['metadatas']});
+        expect(afterWithdrawal.ids).toHaveLength(1);
+        expect(afterWithdrawal.metadatas[0].name).toBe('GuideRow');
+    });
+
     test('zero shared-config mutations (#1091)', () => {
         expect(findSharedConfigMutations(fs.readFileSync(__filename, 'utf8'))).toEqual([]);
     });

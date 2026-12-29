@@ -153,6 +153,18 @@ test.describe('KbReconciliationEngine — diffTenantChunks (#11640)', () => {
 
         expect(diffTenantChunks({rows, currentVersion: 9, orphanVersionGap: 2}).staleCount).toBe(0);
     });
+
+    test('skips plane concept projection rows even when tenantConfigVersion lags behind currentVersion (#3017)', () => {
+        const rows = [
+            row('concept-by-root', 0, {rootKind: 'plane-concept-store', repoSlug: 'plane:concepts'}),
+            row('concept-by-slug', 0, {repoSlug: 'plane:concepts'}),
+            row('ordinary-stale', 0, {repoSlug: 'repo-x'})
+        ];
+        const diff = diffTenantChunks({rows, currentVersion: 5, orphanVersionGap: 2});
+
+        expect(diff.staleOrphans.map(o => o.id)).toEqual(['ordinary-stale']);
+        expect(diff.actionableIds).toEqual(['ordinary-stale']);
+    });
 });
 
 test.describe('KbReconciliationEngine — diffTenantManifest (#11711)', () => {
@@ -238,6 +250,21 @@ test.describe('KbReconciliationEngine — diffTenantManifest (#11711)', () => {
             rows           : [row('a', 1)],
             manifestsByRepo: {'repo-x': {pathsAfterPush: [], updatedAt: undefined}}
         }).orphanCount).toBe(0);
+    });
+
+    test('skips plane concept projection rows in manifest diffing (#3017)', () => {
+        const diff = diffTenantManifest({
+            rows: [
+                row('concept-row', 0, {repoSlug: 'plane:concepts', rootKind: 'plane-concept-store', sourcePath: 'plane-concepts/t1/c1'}),
+                row('ordinary-orphan', 5, {repoSlug: 'repo-x', sourcePath: 'src/old.js'})
+            ],
+            manifestsByRepo: {
+                'plane:concepts': {pathsAfterPush: [], updatedAt: 2000},
+                'repo-x'        : {pathsAfterPush: ['src/live.js'], updatedAt: 2000}
+            }
+        });
+
+        expect(diff.actionableIds).toEqual(['ordinary-orphan']);
     });
 });
 

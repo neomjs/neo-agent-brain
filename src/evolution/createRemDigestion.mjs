@@ -16,6 +16,27 @@ import {appendRemRunState}           from '../../ai/services/memory-core/helpers
 import {readCorpusProjectionReceipt} from '../../ai/services/graph/corpusProjectionReceiptStore.mjs';
 
 /**
+ * @summary Lazily projects admitted plane concepts into the Knowledge Base without top-level Chroma imports.
+ * @returns {Promise<Object>}
+ */
+async function projectAdmittedPlaneConcepts() {
+    const [
+        {default: AiConfig},
+        {default: kbConfig},
+        {projectConceptsToKnowledgeBase}
+    ] = await Promise.all([
+        import('../../ai/config.mjs'),
+        import('../../ai/mcp/server/knowledge-base/config.mjs'),
+        import('../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs')
+    ]);
+
+    return projectConceptsToKnowledgeBase({
+        conceptsDir    : AiConfig.conceptsDir,
+        defaultTenantId: kbConfig.defaultTenantId
+    });
+}
+
+/**
  * @summary Constructs the Evolution-owned REM-digestion use case from one execution profile.
  *
  * Host and Cloud entrypoints share this source and may replace individual effectful collaborators
@@ -37,6 +58,7 @@ export function createRemDigestion(overrides = {}) {
         logger,
         adrIngestor                  : AdrIngestor,
         conceptIngestor              : ConceptIngestor,
+        conceptKbProjector           : projectAdmittedPlaneConcepts,
         fileSystemIngestor           : FileSystemIngestor,
         gapInferenceEngine           : GapInferenceEngine,
         graphMaintenanceService      : GraphMaintenanceService,

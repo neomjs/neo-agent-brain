@@ -451,9 +451,8 @@ class VectorService extends Base {
             ingestedAt         : Date.now()
         };
 
-        if (tenantContext.originAgentIdentity) {
-            stamp.originAgentIdentity = tenantContext.originAgentIdentity;
-        }
+        if (tenantContext.originAgentIdentity) stamp.originAgentIdentity = tenantContext.originAgentIdentity;
+        if (typeof tenantContext.ownedRootKind === 'string' && tenantContext.ownedRootKind) stamp.rootKind = tenantContext.ownedRootKind;
 
         return stamp;
     }
@@ -462,8 +461,8 @@ class VectorService extends Base {
      * Creates the tenant-aware storage ID for a parsed chunk.
      *
      * `chunk.hash` remains the content fingerprint, while the Chroma ID binds that
-     * fingerprint to the authoritative `{tenantId, repoSlug}` tuple so two tenants can
-     * ingest byte-identical files without colliding.
+     * fingerprint to the authoritative `{tenantId, repoSlug}` (and optional `rootKind`)
+     * tuple so tenants and disjoint write scopes cannot collide.
      *
      * @param {Object} chunk Parsed knowledge chunk.
      * @param {Object} stamp Authoritative tenant stamp.
@@ -473,10 +472,11 @@ class VectorService extends Base {
         const identityString = JSON.stringify({
             tenantId: stamp.tenantId,
             repoSlug: stamp.repoSlug,
-            hash    : chunk.hash,
-            type    : chunk.type,
-            name    : chunk.name,
-            source  : chunk.source
+            ...(stamp.rootKind ? {rootKind: stamp.rootKind} : {}),
+            hash  : chunk.hash,
+            type  : chunk.type,
+            name  : chunk.name,
+            source: chunk.source
         });
 
         return crypto.createHash('sha256').update(identityString).digest('hex');
@@ -486,26 +486,22 @@ class VectorService extends Base {
      * @summary Builds the metadata filter naming the corpus one embed call owns.
      *
      * Every chunk a single `embed()` call writes carries the same `{tenantId, repoSlug}`
-     * stamp, so this tuple is the exact boundary of that call's authority. Stale-id
-     * gathering filters on it: without the filter, a lane embedding one corpus treats
-     * every other tenant's and repo's rows as stale and deletes them.
-     *
-     * The `$and` form is required, not stylistic. Chroma rejects a multi-key `where`
-     * with "Expected 'where' to have exactly one operator, but got 2", so the intuitive
-     * `{tenantId, repoSlug}` shape throws at query time rather than filtering.
+     * (and optional `rootKind`) stamp, so this tuple is the exact boundary of that call's
+     * authority. Stale-id gathering filters on it so an embed cannot delete another tenant,
+     * repository, or disjoint internal projection scope.
      *
      * @param {Object} stamp Resolved tenant stamp.
      * @param {String} stamp.tenantId Authoritative tenant id.
      * @param {String} stamp.repoSlug Authoritative repo slug.
+     * @param {String} [stamp.rootKind] Optional authoritative rootKind scoping internal projections.
      * @returns {Object} Chroma `where` filter selecting only this corpus.
      */
-    buildOwnedScopeFilter({tenantId, repoSlug} = {}) {
-        return {
-            $and: [
-                {tenantId: {$eq: tenantId}},
-                {repoSlug: {$eq: repoSlug}}
-            ]
-        };
+    buildOwnedScopeFilter({tenantId, repoSlug, rootKind} = {}) {
+        return {$and: [
+            {tenantId: {$eq: tenantId}},
+            {repoSlug: {$eq: repoSlug}},
+            ...(typeof rootKind === 'string' && rootKind ? [{rootKind: {$eq: rootKind}}] : [])
+        ]};
     }
 
     /**
@@ -519,7 +515,7 @@ class VectorService extends Base {
     validateTenantStamp(chunk, stamp, chunkId) {
         const mode = this.getTenantIsolationConfig().spoofRejectionMode ?? 'overwrite';
 
-        for (const field of TENANT_GUARDED_FIELDS) {
+        for (const field of stamp.rootKind ? [...TENANT_GUARDED_FIELDS, 'rootKind'] : TENANT_GUARDED_FIELDS) {
             if (!Object.prototype.hasOwnProperty.call(chunk, field) || chunk[field] === stamp[field]) {
                 continue;
             }

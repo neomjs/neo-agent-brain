@@ -934,4 +934,81 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
         });
         expect(guideRescues.find(item => item.source === identityAdrRel)).toBeUndefined();
     });
+
+    test('excludes validated:false concept rows while keeping legacy omitted-validated and distinct projected concept sources (#3017)', async () => {
+        const capture = {};
+        const rows    = [
+            {
+                source          : 'learn/concepts/off-main-thread.md',
+                type            : 'concept',
+                name            : 'Off-Main-Thread',
+                content         : 'Legacy #419 seed without validated flag.',
+                tenantId        : 'neo-shared',
+                repoSlug        : 'neo',
+                inheritanceChain: '[]'
+            },
+            {
+                source          : 'plane-concepts/neo-shared/concept:neo-shared::off-main-thread',
+                type            : 'concept',
+                name            : 'Off-Main-Thread',
+                content         : 'Shared plane concept projection.',
+                validated       : true,
+                tenantId        : 'neo-shared',
+                repoSlug        : 'plane:concepts',
+                rootKind        : 'plane-concept-store',
+                inheritanceChain: '[]'
+            },
+            {
+                source          : 'plane-concepts/tenant-a/concept:tenant-a::unvalidated',
+                type            : 'concept',
+                name            : 'Unvalidated Candidate',
+                content         : 'Must be filtered out.',
+                validated       : false,
+                tenantId        : 'tenant-a',
+                repoSlug        : 'plane:concepts',
+                rootKind        : 'plane-concept-store',
+                inheritanceChain: '[]'
+            },
+            {
+                source          : 'plane-concepts/tenant-a/concept:tenant-a::unvalidated-str',
+                type            : 'concept',
+                name            : 'Unvalidated String Candidate',
+                content         : 'Must also be filtered out.',
+                validated       : 'false',
+                tenantId        : 'tenant-a',
+                repoSlug        : 'plane:concepts',
+                rootKind        : 'plane-concept-store',
+                inheritanceChain: '[]'
+            }
+        ];
+
+        installQueryStub(rows, capture);
+
+        const result = await QueryService.queryDocuments({
+            query          : 'off main thread',
+            type           : 'concept',
+            limit          : 10,
+            includeMetadata: true
+        });
+
+        expect(result.results.map(item => item.source).sort()).toEqual([
+            'learn/concepts/off-main-thread.md',
+            'plane-concepts/neo-shared/concept:neo-shared::off-main-thread'
+        ]);
+
+        // findDocBySource also blocks validated:false concept rows while allowing omitted validated.
+        ChromaManager.getKnowledgeBaseCollection = async () => ({
+            get: async ({where}) => {
+                const target = JSON.stringify(where);
+                if (target.includes('unvalidated')) {
+                    return {metadatas: [{source: 'plane-concepts/tenant-a/concept:tenant-a::unvalidated', type: 'concept', validated: false}]};
+                }
+                return {metadatas: [{source: 'learn/concepts/off-main-thread.md', type: 'concept'}]};
+            }
+        });
+
+        expect(await QueryService.findDocBySource('plane-concepts/tenant-a/concept:tenant-a::unvalidated', 'concept')).toBeNull();
+        expect((await QueryService.findDocBySource('learn/concepts/off-main-thread.md', 'concept'))?.source)
+            .toBe('learn/concepts/off-main-thread.md');
+    });
 });

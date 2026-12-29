@@ -1,3 +1,5 @@
+import {isConceptProjectionRow} from './conceptKbProjection.mjs';
+
 /**
  * @summary Pure config-invalidation reconciliation engine for the Phase 4B KB reconciliation daemon.
  *
@@ -97,6 +99,10 @@ export function diffTenantChunks({rows, currentVersion, orphanVersionGap} = {}) 
     const gapThreshold = resolveOrphanVersionGap(orphanVersionGap);
 
     for (const row of rows) {
+        if (isConceptProjectionRow(row?.metadata)) {
+            continue;
+        }
+
         const stampedVersion = row?.metadata?.tenantConfigVersion;
 
         // Fail-safe: a missing / non-numeric stamp is unclassifiable — skip it.
@@ -171,6 +177,10 @@ export function diffTenantManifest({rows, manifestsByRepo} = {}) {
     }
 
     for (const row of rows) {
+        if (isConceptProjectionRow(row?.metadata)) {
+            continue;
+        }
+
         const repoSlug   = row?.metadata?.repoSlug,
               sourcePath = row?.metadata?.sourcePath,
               ingestedAt = row?.metadata?.ingestedAt,
@@ -228,7 +238,7 @@ export function diffTenantExtractionIdentity({rows, tenantId, declaredByRepo, ex
     function tenantMetadata(row) {
         const meta = row?.metadata;
 
-        return meta?.tenantId === tenantId && isKey(row.id) && isKey(meta.repoSlug) && isKey(meta.sourcePath) ? meta : null;
+        return meta?.tenantId === tenantId && !isConceptProjectionRow(meta) && isKey(row.id) && isKey(meta.repoSlug) && isKey(meta.sourcePath) ? meta : null;
     }
 
     for (const row of rows) {

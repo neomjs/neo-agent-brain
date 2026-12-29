@@ -184,6 +184,7 @@ class QueryService extends Base {
 
         metadatas.forEach((metadata, index) => {
             if (!metadata.source || metadata.source === 'unknown') return;
+            if (metadata.type === 'concept' && (metadata.validated === false || metadata.validated === 'false')) return;
 
             let   score           = (metadatas.length - index) * queryScoreWeights.baseIncrement;
             const sourcePath      = metadata.source;
@@ -642,7 +643,7 @@ class QueryService extends Base {
             const clauses  = [...filter, ...pathFilter],
                   where    = clauses.length === 1 ? clauses[0] : {$and: clauses},
                   result   = await collection.get({where, limit: 1, include: ['metadatas']}),
-                  metadata = result?.metadatas?.[0];
+                  metadata = result?.metadatas?.find(item => item && !(item.type === 'concept' && (item.validated === false || item.validated === 'false')));
 
             if (metadata) {
                 return {
