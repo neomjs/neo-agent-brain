@@ -23,6 +23,21 @@ const canonicalDataRoot = resolvePlaneDataRoot({
 });
 
 /**
+ * @summary Keep the HTTP audience and server ceiling when a request or instruction
+ * catalog narrows the visible set. Only an absent hint selects the whole session.
+ * @param {Object} [session] Fixed HTTP projection. Absent for stdio.
+ * @param {Object|String|null} requested Server hook's projection.
+ * @returns {Object|String|null}
+ */
+function bindSessionProjection(session, requested) {
+    if (!session) return requested;
+    if (session.mode != null || requested == null) return session;
+
+    const hint = typeof requested === 'string' ? {mode: requested} : requested;
+    return {...hint, door: session.door, mode: hint.mode ?? ''};
+}
+
+/**
  * @summary Common base class for all Neo MCP servers.
  *
  * Standardizes the per-server bootstrap pattern across Neo MCP servers by
@@ -248,9 +263,9 @@ class BaseServer extends Base {
             return handbookLine;
         }
 
-        const projections = toolProjection !== undefined
-            ? [toolProjection]
-            : this.getAcceptedInstructionProjections();
+        const projections = toolProjection === undefined || toolProjection?.door
+            ? this.getAcceptedInstructionProjections().map(hint => bindSessionProjection(toolProjection, hint))
+            : [toolProjection];
 
         let listedToolNames = null;
 
@@ -461,16 +476,8 @@ class BaseServer extends Base {
         const healthService = this.getHealthService();
         const exemptTools   = this.getHealthExemptTools();
 
-        // Stdio retains the server's request-specific hook. HTTP can narrow an unforced view,
-        // but a request cannot replace its session's audience or widen a pinned profile.
-        const projectionFor = async context => {
-            if (sessionProjection?.mode != null) return sessionProjection;
-
-            const projection = await this.buildToolProjectionContext(context);
-            if (!sessionProjection || !projection) return sessionProjection ?? projection;
-
-            return {...(typeof projection === 'string' ? {mode: projection} : projection), door: sessionProjection.door};
-        };
+        const projectionFor = async context =>
+            bindSessionProjection(sessionProjection, await this.buildToolProjectionContext(context));
 
         // ListTools handler
         mcpServer.server.setRequestHandler(ListToolsRequestSchema, async (request) => {

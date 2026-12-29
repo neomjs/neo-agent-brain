@@ -47,7 +47,7 @@ tags:
 # Harness tool-projection policy (mirrors neural-link / knowledge-base / github-workflow). A maintainer
 # harness spawned with `--tool-projection-mode harness-embedded` loads the read + write (core-maintainer)
 # tiers; the `extended` (on-demand diagnostics / session-lifecycle / frontier / wake) + `admin` (destructive /
-# permission) tiers are withheld, reachable on demand via `get_mcp_tool_handbook`. mc's visible set includes
+# permission) tiers are withheld. HTTP handbook lookups share the session's ceiling. MC includes
 # `write` because a maintainer's core writes (A2A add_message/mark_read, add_memory, record_turn_presence) are
 # constant — like gh, unlike kb. Operations marked `x-neo-tool-catalog: true` expand their `summary` in `initialize` instructions.
 # During program migration, service operations keep their former embedded visibility via

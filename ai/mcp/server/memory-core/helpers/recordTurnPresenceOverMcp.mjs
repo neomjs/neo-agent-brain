@@ -1,5 +1,6 @@
-import {Client}                        from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {Client}                                                 from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport}                          from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {createProgramTransportFactory, isExpiredProgramSession} from '../../../../services/shared/programMcpTransport.mjs';
 
 /**
  * @module ai/mcp/server/memory-core/helpers/recordTurnPresenceOverMcp
@@ -60,7 +61,7 @@ export function readToolJson(result) {
  * header to have been honoured.
  *
  * @param {Object} options
- * @param {String} options.baseUrl Fully-resolved MCP endpoint, injected by the entrypoint.
+ * @param {String} options.baseUrl MCP resource whose program route shares the hook’s single deadline.
  * @param {String} options.identity Seat identity naming WHICH agent this beacon belongs to. Required.
  * @param {'start'|'progress'|'terminal'|'capacity'} [options.action='start'] Event kind.
  * @param {String} [options.credential=''] Bearer credential; empty means a tokenless plane, which
@@ -109,14 +110,8 @@ export async function recordTurnPresenceOverMcp({
 
     const abortController = new AbortController();
 
-    const transport = new TransportClass(new URL(baseUrl), {
-        requestInit: {
-            headers,
-            signal: abortController.signal
-        }
-    });
-
-    const client = new ClientClass({name: 'neo-turn-presence', version: '1.0.0'}, {capabilities: {}});
+    const programTransport = createProgramTransportFactory(baseUrl);
+    let client, transport;
 
     // One deadline for the whole exchange: each stage gets whatever is LEFT, so connect + call can never
     // exceed the caller's budget between them. Takes a THUNK, not a promise — passing an already-evaluated
@@ -143,8 +138,14 @@ export async function recordTurnPresenceOverMcp({
               })
           };
 
-    try {
+    const connect = async () => {
+        transport = programTransport(TransportClass, {requestInit: {headers, signal: abortController.signal}});
+        client    = new ClientClass({name: 'neo-turn-presence', version: '1.0.0'}, {capabilities: {}});
         await bound(() => client.connect(transport), 'turn-presence MCP connect');
+    };
+
+    try {
+        await connect();
 
         // Only send what the caller actually specified. Passing `undefined` through would override the
         // tool's own documented defaults with an explicit absence, which is a different contract.
@@ -157,10 +158,20 @@ export async function recordTurnPresenceOverMcp({
         if (writerKey     !== undefined) args.writerKey     = writerKey;
         if (capacity      !== undefined) args.capacity      = capacity;
 
-        const result = await bound(
+        const sessionId = transport.sessionId;
+        const record    = () => bound(
             () => client.callTool({name: 'record_turn_presence', arguments: args}),
             `turn-presence record_turn_presence ${action}`
         );
+        let result;
+        try {
+            result = await record();
+        } catch (error) {
+            if (!isExpiredProgramSession(error, sessionId)) throw error;
+            await bound(() => client.close(), 'turn-presence MCP close');
+            await connect();
+            result = await record();
+        }
 
         if (result?.isError) {
             throw new Error(`record_turn_presence ${action} returned isError=true`)
@@ -180,7 +191,7 @@ export async function recordTurnPresenceOverMcp({
 
         return payload
     } finally {
-        await client.close().catch(() => {});
+        await client?.close().catch(() => {});
     }
 }
 

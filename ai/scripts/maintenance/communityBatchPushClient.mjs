@@ -8,6 +8,7 @@ import fs                       from 'fs';
 import Client                   from '../../mcp/client/Client.mjs';
 import {validateHostedEnvelope} from '../../services/memory-core/communityBatchContract.mjs';
 import {isEntryModule}          from '../../services/shared/isEntryModule.mjs';
+import {programMcpUrl}          from '../../services/shared/programMcpTransport.mjs';
 
 /**
  * @module ai/scripts/maintenance/communityBatchPushClient
@@ -90,7 +91,7 @@ async function readJsonPayload(input) {
 }
 
 /**
- * @summary Builds transient remote MCP configuration without persisting the bearer token.
+ * @summary Selects the program endpoint for this batch client without modifying shared client configuration.
  * @param {Object} args
  * @returns {Object}
  */
@@ -98,8 +99,9 @@ function buildServerConfig(args) {
     const headers = args.token ? {Authorization: `Bearer ${args.token}`} : {};
 
     return {
+        program         : true,
         transportType   : args.transport,
-        url             : args.url,
+        url             : programMcpUrl(args.url).href,
         transportOptions: Object.keys(headers).length ? {requestInit: {headers}} : {}
     }
 }
@@ -174,7 +176,7 @@ async function runPush({args, input, clientFactory}) {
                 return decodeToolResult(await client.callTool('admit_community_batch', envelope))
             } catch (error) {
                 lastError = error;
-                if (attempt === args.maxAttempts) throw error
+                if (error?.code === 404 || attempt === args.maxAttempts) throw error
             }
         }
 

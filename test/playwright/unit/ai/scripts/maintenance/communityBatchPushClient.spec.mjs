@@ -62,6 +62,7 @@ test.describe('communityBatchPushClient — hosted connector push (#15156)', () 
 
         expect(validateArgs(args)).toEqual([]);
         expect(args.maxAttempts).toBe(3);
+        expect(buildServerConfig(args)).toMatchObject({program: true, url: 'https://memory.example.com/service'});
         expect(buildServerConfig(args).transportOptions.requestInit.headers.Authorization).toBe('Bearer secret-token');
         expect(envelope()).not.toHaveProperty('token');
     });
@@ -102,6 +103,23 @@ test.describe('communityBatchPushClient — hosted connector push (#15156)', () 
         expect(calls[0]).toEqual(calls[1]);
         expect(calls[0].name).toBe('admit_community_batch');
         expect(closed).toBe(true);
+    });
+
+    test('a second session expiry cannot consume an unknown-outcome retry', async () => {
+        const args  = parseArgs(['--url', 'https://memory.example.com/mcp', '--from-stdin'], {});
+        let   calls = 0;
+
+        await expect(runPush({
+            args,
+            input        : Readable.from(JSON.stringify(envelope())),
+            clientFactory: () => ({
+                async callTool() {
+                    calls++;
+                    throw Object.assign(new Error('session lost'), {code: 404});
+                }
+            })
+        })).rejects.toThrow('session lost');
+        expect(calls).toBe(1);
     });
 
     test('credential-shaped payloads fail client-side without constructing a remote client', async () => {

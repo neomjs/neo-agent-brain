@@ -1,4 +1,5 @@
 import {test, expect}             from '@playwright/test';
+import {StreamableHTTPError}      from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import {createPlaneMailboxClient} from '../../../../../../ai/services/fleet/planeMailboxClient.mjs';
 
 const identity = '@reader', target = {planeId: 'protected-plane', dataRoot: '/declared/root'};
@@ -24,7 +25,7 @@ function fixture({identities = [identity], targets = [target], respond, probe} =
                         return {structuredContent: await respond?.({name, ordinal}) ?? {read: true}};
                     }
                 },
-                transport: {async terminateSession() {session.terminated++;}}
+                transport: {sessionId: 'fixture-' + ordinal, async terminateSession() {session.terminated++;}}
             };
             sessions.push(session);
             return session;
@@ -75,7 +76,7 @@ test('refuses malformed target declarations before any session is created', asyn
 
 test('a reconnect re-proves the original root before any replay', async () => {
     const {client, calls} = fixture({targets: [target, {...target, dataRoot: '/rebound'}], respond: () => {
-        throw Object.assign(new Error('expired session'), {code: 404});
+        throw new StreamableHTTPError(404, 'expired session');
     }});
     try {
         expect(await client.init({expectedIdentity: identity, expectedTarget: target})).toMatchObject({ok: true});

@@ -74,3 +74,32 @@ test('program counts follow the recorded route, preserve legacy rows and expose 
         await fs.rm(dir, {recursive: true, force: true});
     }
 });
+
+test('the MCP metrics handler classifies prefixed and refused program calls from the serving catalog', async () => {
+    const {default: recorder} = await import('../../../../../../ai/services/memory-core/MemoryCoreRecorderService.mjs'),
+          {callTool}          = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs'),
+          db                  = new Database(':memory:'),
+          saved               = {db: recorder.db, dbPath: recorder.dbPath},
+          metrics             = () => RequestContextService.run({door: 'agent'}, () =>
+              callTool('get_memory_core_tool_metrics', {sinceMs: 8 * day})),
+          refused             = door => RequestContextService.run({door}, () =>
+              callTool('mc__save_nl_transaction', {}, {toolProjection: {door, mode: 'harness-embedded'}}));
+
+    try {
+        Object.assign(recorder, {db, dbPath: ':memory:'});
+        recorder.ensureSchema();
+        await expect(refused('service')).rejects.toMatchObject({code: 'POLICY_REFUSED'});
+        expect((await metrics()).programToolDays.at(-1)).toMatchObject({
+            coverage: 'partial', programCallsAtMcp: 0, programCallsAtService: 1
+        });
+        await expect(refused('agent')).rejects.toMatchObject({code: 'POLICY_REFUSED'});
+        expect((await metrics()).programToolDays.at(-1)).toMatchObject({
+            coverage: 'partial', programCallsAtMcp: 1, programCallsAtService: 1
+        });
+        recorder.db = null;
+        expect(await metrics()).toMatchObject({status: 'unavailable', programToolDays: []});
+    } finally {
+        Object.assign(recorder, saved);
+        db.close();
+    }
+});
