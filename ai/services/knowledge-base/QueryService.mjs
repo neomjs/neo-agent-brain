@@ -5,6 +5,7 @@ import aiConfig                      from '../../mcp/server/knowledge-base/confi
 import Base                          from 'neo.mjs/src/core/Base.mjs';
 import ChromaManager                 from './ChromaManager.mjs';
 import {describeRetrievalProvenance} from './retrievalProvenance.mjs';
+import {coreRepoForFileRoot}         from './helpers/coreCorpusProfilePlan.mjs';
 import RequestContextService         from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {normalizeTenantId}           from '../shared/conceptIdentity.mjs';
 import {withQueryInstruction}        from '../shared/vector/embeddingQueryInstruction.mjs';
@@ -598,85 +599,62 @@ class QueryService extends Base {
     }
 
     /**
-     * @summary Resolves a single authorized KB document by its `metadata.source` path — the
-     * concept-anchored walk's KB analog of a direct memory `get`. Reuses {@link createWhereClause}'s
-     * read-side tenant filter (own tenant + `neo-shared`) AND-combined with `{source}` (and optional
-     * `{repoSlug}` / exact `{tenantId}` when the walked `FILE` node carries a tenant/repository
-     * scope), so a walk-reached tenant `FILE` node never falls back to a core document of the same
-     * relative path and can only resolve to a document the requester is already authorized to
-     * retrieve. Reapplies the caller's `type` predicate via {@link resolveTypeFilter}. Returns null
-     * when nothing matches or authorization fails; a Chroma lookup error propagates to
+     * @summary Resolves a walk-reached file under the caller's type and tenant permissions.
+     * A qualified FILE pins its own scope. A curated shared file pins the repository named by the
+     * projection. Older edges without a root retain the regular read filter. A lookup error reaches
      * {@link buildKbFileResolveCandidate}, which fails closed.
-     * @param {String} source The `metadata.source` path (e.g. `src/vdom/Helper.mjs`).
+     * @param {String} source Repository-relative graph path (e.g. `src/vdom/Helper.mjs`).
      * @param {String} [type='all'] The caller's content-type filter.
-     * @param {Object} [options] Optional target scope `{tenantId, repoSlug}`.
+     * @param {Object} [options] Tenant FILE scope `{tenantId, repoSlug}` or a curated core file's `{targetRoot}`.
      * @returns {Promise<{name: String, source: String, score: null, metadata: Object}|null>}
      */
-    async findDocBySource(source, type = 'all', {repoSlug = null, tenantId = null} = {}) {
-        if (!source) {
+    async findDocBySource(source, type = 'all', {repoSlug = null, tenantId = null, targetRoot = null} = {}) {
+        if (!source) return null;
+
+        const
+            requesterTenantId = this.resolveRequesterTenantScope(),
+            coreRepo          = tenantId || repoSlug ? null : coreRepoForFileRoot(targetRoot),
+            targetTenantId    = coreRepo ? aiConfig.defaultTenantId : normalizeTenantId(tenantId),
+            targetRepo        = coreRepo || repoSlug,
+            typeFilter        = this.resolveTypeFilter(type);
+
+        if (targetRoot && !tenantId && !repoSlug && !coreRepo) return null;
+
+        if (targetTenantId && requesterTenantId && targetTenantId !== requesterTenantId && targetTenantId !== aiConfig.defaultTenantId) {
             return null
         }
 
         const
-            requesterTenantId = this.resolveRequesterTenantScope(),
-            targetTenantId    = normalizeTenantId(tenantId),
-            defaultTenantId   = aiConfig.defaultTenantId,
-            typeFilter        = this.resolveTypeFilter(type);
+            readFilter = this.createWhereClause({requesterTenantId: targetTenantId ? null : requesterTenantId, typeFilter}),
+            filter     = readFilter ? [readFilter] : [],
+            collection = await ChromaManager.getKnowledgeBaseCollection();
 
-        // When the walked FILE node names a specific tenant, verify the requester is authorized
-        // for that exact tenant and pin the Chroma lookup strictly to it so a core `neo-shared`
-        // document of the same relative path can never stand in for a tenant's missing file.
-        if (targetTenantId) {
-            if (requesterTenantId && targetTenantId !== requesterTenantId && targetTenantId !== defaultTenantId) {
-                return null
-            }
+        if (targetTenantId) filter.push({tenantId: targetTenantId});
+        if (targetRepo)     filter.push({repoSlug: targetRepo});
 
-            const clauses = [
-                ...(typeFilter ? [Array.isArray(typeFilter) ? {type: {$in: typeFilter}} : {type: typeFilter}] : []),
-                {tenantId: targetTenantId},
-                {source},
-                ...(repoSlug ? [{repoSlug}] : [])
-            ];
+        // Prefer the Engine profile's relative sourcePath. Older rows have only a bare source.
+        // Both lookups use the same tenant, repository and type constraints.
+        const paths = coreRepo && targetRoot === 'neo.mjs'
+            ? [[{sourcePath: source}, {rootKind: 'neo-workspace'}], [{source}]]
+            : [[{source}]];
 
-            const
-                where      = clauses.length === 1 ? clauses[0] : {$and: clauses},
-                collection = await ChromaManager.getKnowledgeBaseCollection(),
-                result     = await collection.get({where, limit: 1, include: ['metadatas']}),
-                metadata   = result?.metadatas?.[0];
+        for (const pathFilter of paths) {
+            const clauses  = [...filter, ...pathFilter],
+                  where    = clauses.length === 1 ? clauses[0] : {$and: clauses},
+                  result   = await collection.get({where, limit: 1, include: ['metadatas']}),
+                  metadata = result?.metadatas?.[0];
 
-            if (!metadata) {
-                return null
-            }
-
-            return {
-                name : source.split('/').pop(),
-                source,
-                score: null,
-                metadata
+            if (metadata) {
+                return {
+                    name  : source.split('/').pop(),
+                    source: metadata.source || source,
+                    score : null,
+                    metadata
+                }
             }
         }
 
-        const tenantWhere = this.createWhereClause({requesterTenantId, typeFilter}),
-              clauses     = [
-                  ...(tenantWhere ? [tenantWhere] : []),
-                  {source},
-                  ...(repoSlug ? [{repoSlug}] : [])
-              ],
-              where       = clauses.length === 1 ? clauses[0] : {$and: clauses},
-              collection  = await ChromaManager.getKnowledgeBaseCollection(),
-              result      = await collection.get({where, limit: 1, include: ['metadatas']}),
-              metadata    = result?.metadatas?.[0];
-
-        if (!metadata) {
-            return null // not found, or filtered out by the read-side tenant where-clause
-        }
-
-        return {
-            name : source.split('/').pop(),
-            source,
-            score: null, // walk-surfaced: no embedding similarity score — the `via` marker distinguishes it
-            metadata
-        }
+        return null
     }
 
     /**

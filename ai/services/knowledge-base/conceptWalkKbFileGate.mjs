@@ -3,11 +3,8 @@
  * @summary The KB-side FILE resolver for concept-anchored retrieval's second surface — the
  * `ask_knowledge_base` analog of the memory-core `buildMemoryResolveCandidate` gate.
  *
- * Why FILE (not the no-op / federation I first, wrongly, proposed): the Native Edge Graph already
- * carries `CONCEPT → FILE` guide/source edges, and every KB document records the file it was
- * ingested from as `metadata.source`. So a concept walk that reaches a `FILE` neighbor resolves to
- * the KB doc whose `metadata.source` matches that file — a per-store enrichment, NOT MC↔KB
- * candidate federation (KB + MC share one Chroma deployment but separate collections).
+ * A graph FILE is repository-relative. Keep the KB's returned source for deduplication
+ * with flat hits, including Engine guides indexed under their installed package path.
  *
  * Security + purity: like the memory gate, this is pure and fully injectable so the authorization
  * (the KB's existing tenant filtering) lives in the injected `findKbDocBySource` — the resolver owns
@@ -58,10 +55,10 @@ export function parseKbFileNodeTarget(nodeId) {
  *     caller's KB lookup that returns the doc for a source path ONLY when it passes the KB's existing
  *     tenant filtering (authorization stays caller-owned, exactly as the memory gate delegates to its
  *     collection). Absent → every FILE node resolves to null (fail-closed).
- * @returns {Function} `async (nodeId, {neighborLabel}) => kbDocCandidate | null`.
+ * @returns {Function} `async (nodeId, {neighborLabel, targetRoot?}) => kbDocCandidate | null`.
  */
 export function buildKbFileResolveCandidate({findKbDocBySource}) {
-    return async function resolveWalkKbDoc(nodeId, {neighborLabel} = {}) {
+    return async function resolveWalkKbDoc(nodeId, {neighborLabel, targetRoot} = {}) {
         // Only FILE neighbors map to KB documents — reject anything else with no lookup.
         if (neighborLabel !== FILE_LABEL) {
             return null
@@ -73,12 +70,13 @@ export function buildKbFileResolveCandidate({findKbDocBySource}) {
             return null
         }
 
+        // A tenant-qualified ID owns its scope even when an edge carries a similarly named root.
         const scope = (tenant || repoSlug)
             ? {
                 ...(tenant   ? {tenantId: tenant} : {}),
                 ...(repoSlug ? {repoSlug}         : {})
             }
-            : null;
+            : targetRoot ? {targetRoot} : null;
 
         let doc = null;
 
@@ -94,6 +92,6 @@ export function buildKbFileResolveCandidate({findKbDocBySource}) {
             return null // not found, or filtered out by the KB's tenant authorization
         }
 
-        return {...doc, source}
+        return {...doc, source: doc.source || source}
     }
 }

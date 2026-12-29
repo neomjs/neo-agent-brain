@@ -274,6 +274,85 @@ test.describe('Neo.ai.services.knowledge-base.SearchService model guard', () => 
             expect(denied.conceptWalk.filteredOut).toBe(1);
         });
 
+        test.describe('core file identity', () => {
+            const relative = 'learn/agentos/NeuralLink.md',
+                  source   = 'node_modules/neo.mjs/' + relative,
+                  legacy   = {tenantId: 'neo-shared', repoSlug: 'neo', type: 'guide', source: relative},
+                  current  = {...legacy, source, sourcePath: relative, rootKind: 'neo-workspace'},
+                  brain    = {...legacy, repoSlug: 'neo-agent-brain'};
+
+            let rows;
+
+            test.beforeEach(() => {
+                rows = [];
+                QueryService.findDocBySource             = originalLookup;
+                ChromaManager.getKnowledgeBaseCollection = async () => ({
+                    count: async () => rows.length,
+                    get  : async ({where, limit}) => ({
+                        metadatas: rows.filter(row => (where.$and || [where]).every(clause =>
+                            Object.entries(clause).every(([key, value]) => value.$in ? value.$in.includes(row[key]) : row[key] === value)
+                        )).slice(0, limit)
+                    })
+                });
+                SearchService.model = null;
+                db.addNode({id: 'file-' + relative, label: 'FILE'});
+                for (const [name, targetRoot] of [['aurora', 'neo.mjs'], ['cobalt', 'neo-agent-brain'], ['nebula', 'unrecognized']]) {
+                    db.addNode({id: name, label: 'CONCEPT'});
+                    db.addEdge({
+                        source: name, target: 'file-' + relative, type: 'EXPLAINED_BY',
+                        properties: {targetRoot, tenantId: 'neo-shared', projectionSource: 'concept-ontology-jsonl'}
+                    });
+                }
+            });
+
+            test('a projected Engine guide survives retirement of the bare row and deduplicates with flat results', async () => {
+                const probe = walkConceptNeighborhood({graphService: GraphService, conceptId: 'aurora'});
+                expect(probe.hops[0]).not.toHaveProperty('targetRoot');
+
+                for (const available of [[current], [legacy, current], [current, legacy]]) {
+                    rows = available;
+                    const result = await ask('aurora');
+                    expect(result.references).toMatchObject([{source, conceptPath: {rootConcept: 'aurora', depth: 1}}]);
+                    expect(result.references[0].conceptPath.hops[0]).not.toHaveProperty('targetRoot');
+                }
+                QueryService.queryDocuments = async () => ({results: [doc(source)]});
+                const flat = await ask('aurora');
+                expect(flat.references.map(ref => ref.source)).toEqual([source]);
+                expect(flat.conceptWalk.candidatesAdded).toBe(0);
+            });
+
+            test('scope and caller type hold for current, legacy and same-path Brain guides', async () => {
+                rows = [brain, {...current, tenantId: 'other'}, {...current, repoSlug: 'elsewhere'}];
+                expect((await ask('aurora')).references).toEqual([]);
+                expect((await ask('nebula')).references).toEqual([]);
+                expect((await ask('cobalt')).references.map(ref => ref.source)).toEqual([relative]);
+                rows = [legacy];
+                expect((await ask('aurora')).references.map(ref => ref.source)).toEqual([relative]);
+                expect((await ask('cobalt')).references).toEqual([]);
+                rows.push(current);
+                const filtered = await SearchService.ask({query: 'aurora', conceptWalk: true, type: 'example'});
+                expect(filtered.references).toEqual([]);
+            });
+
+            test('a qualified tenant FILE takes precedence over a root hint', async () => {
+                const {default: RequestContextService} = await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs');
+                const target = 'file:tenant-a:group/project::' + relative,
+                      read   = tenantId => RequestContextService.run({tenantId, userId: tenantId}, () => ask('tundra'));
+
+                db.addNode({id: 'tundra', label: 'CONCEPT'});
+                db.addNode({id: target, label: 'FILE'});
+                db.addEdge({
+                    source: 'tundra', target, type: 'EXPLAINED_BY',
+                    properties: {targetRoot: 'neo.mjs', projectionSource: 'concept-ontology-jsonl'}
+                });
+                rows = [current, legacy, {...legacy, tenantId: 'tenant-a', repoSlug: 'other'}];
+                expect((await read('tenant-a')).references).toEqual([]);
+                rows.push({...legacy, tenantId: 'tenant-a', repoSlug: 'group/project'});
+                expect((await read('tenant-a')).references.map(ref => ref.source)).toEqual([relative]);
+                expect((await read('tenant-b')).references).toEqual([]);
+            });
+        });
+
         test('the default graph still sees discovery rows and a rejected hop spends no budget', () => {
             const options      = {graphService: GraphService, conceptId: 'CONCEPT:purplecone', maxHops: 1},
                   admitConcept = properties => properties?.validated !== false;
