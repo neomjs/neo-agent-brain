@@ -46,6 +46,10 @@ import {normalizeAgentIdentityNodeId}   from '../../../graph/normalizeAgentIdent
 import ConfigBase, {PLANE_MEMBER_PATHS} from './configBase.mjs';
 import {readBackgroundDeliveryState}    from '../../../services/memory-core/MailboxService.mjs';
 import {ownOpenWorkOf}                  from '../../../services/memory-core/openWorkCopyStore.mjs';
+import {
+    participationByIdentity,
+    readAgentIdentityNodes
+} from '../../../graph/agentIdentityParticipation.mjs';
 
 // Security invariant, not deployment policy: graph ids must remain namespace/path/control safe.
 const AUTH_IDENTITY_USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
@@ -352,6 +356,7 @@ class Server extends BaseServer {
         CoalescingEngineService.configure(wakeDispatch, {
             resolveDeliveryReadState: readBackgroundDeliveryState,
             resolveDeliveryHold     : identity => WakeSubscriptionService.holdsWakesForRotation(identity),
+            resolveParticipation    : identity => participationByIdentity(readAgentIdentityNodes(GraphService.db.storage.db)).get(identity),
             resolveOpenWork         : (identity, opts) => ownOpenWorkOf(identity, opts),
             trackJob                : this.getBackgroundJobTracker()
         });

@@ -83,12 +83,15 @@ class WebhookDeliveryService extends Base {
     }
 
     /**
-     * Delivers an event to a webhook with exponential backoff and HMAC-SHA256 signing.
+     * @summary Delivers an event to a webhook with exponential backoff and HMAC-SHA256 signing.
+     * The coalescer admits the first attempt. A later bench cancels retries, while an unavailable
+     * participation read returns custody to the queue. Neither outcome counts as a route failure.
      * @param {Object} subscription The WAKE_SUBSCRIPTION object
      * @param {Object} eventData The payload matching the MCP notification `data` field schema
-     * @returns {Promise<'delivered'|'skipped'|'failed'>}
+     * @param {Function} [retryBlockReason] Recheck wake permission after backoff, omitted for session rotation.
+     * @returns {Promise<'delivered'|'skipped'|'deferred'|'failed'>}
      */
-    async deliver(subscription, eventData) {
+    async deliver(subscription, eventData, retryBlockReason) {
         const properties = subscription.properties || {};
         const url        = properties.harnessTargetMetadata?.url;
         const signingKey = properties.harnessTargetMetadata?.signingKey;
@@ -143,6 +146,11 @@ class WebhookDeliveryService extends Base {
         let   backoff    = 1000; // 1s -> 2s -> 4s
 
         while (attempt <= maxRetries) {
+            if (attempt > 0) {
+                const block = retryBlockReason?.();
+                if (block) return block === 'operator_benched' ? 'skipped' : 'deferred';
+            }
+
             try {
                 const response = await fetch(url, {
                     method: 'POST',

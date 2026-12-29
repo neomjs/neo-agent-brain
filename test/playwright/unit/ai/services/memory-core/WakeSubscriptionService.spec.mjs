@@ -1625,6 +1625,45 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
     });
 
+    test('poll-digest preserves unread work and both digest clocks across a bench or an unavailable participation read', async () => {
+        const {participationByIdentity, readAgentIdentityNodes} = await import('../../../../../../ai/graph/agentIdentityParticipation.mjs');
+
+        const owner     = '@participation', sqlite = GraphService.db.storage.db,
+              setStatus = status => sqlite.prepare("UPDATE Nodes SET data = json_set(data, '$.properties.participationStatus', ?) WHERE id = ?").run(status, owner);
+        GraphService.upsertGlobalNode({id: owner, type: 'AgentIdentity', properties: {accountType: 'agent', participationStatus: 'active'}});
+        let readable = true;
+        CoalescingEngineService.configure(AiConfig.orchestrator.wakeDispatch, {
+            resolveParticipation: identity => participationByIdentity(readAgentIdentityNodes(readable ? sqlite : null)).get(identity)
+        });
+        await RequestContextService.run({agentIdentityNodeId: owner}, async () => {
+            const {subscriptionId} = insertDurableSubscription({owner, harnessTarget: 'none'}),
+                  sinceLogId       = sqlite.prepare('SELECT MAX(log_id) FROM GraphLog').pluck().get(),
+                  poll             = () => WakeSubscriptionService.pollDigest({subscriptionId, sinceLogId}),
+                  stamps           = () => GraphService.getNodeRecord({id: subscriptionId}).properties;
+            const id = 'MESSAGE:bench-control';
+            GraphService.upsertNode({id, type: 'MESSAGE', properties: {
+                subject: 'bench control', from: '@bob', priority: 'high', sentAt: new Date(Date.now() - 660000).toISOString()
+            }});
+            GraphService.linkNodes(id, owner, 'SENT_TO', 1);
+            setStatus('operator_benched');
+            for (const reason of ['operator_benched', 'participation_unavailable']) {
+                const held = await poll();
+                expect(held).toMatchObject({pending: 0, watermark: sinceLogId, reason});
+                expect(held.digest).toBeUndefined();
+                expect(stamps().lastDigestAt).toBeUndefined();
+                expect(stamps().lastUrgentDigestAt).toBeUndefined();
+                readable = false;
+            }
+            setStatus('active');
+            readable = true;
+            const due = await poll();
+            expect(due.pending).toBe(1);
+            expect(due.digest).toContain('bench control');
+            expect(stamps().lastDigestAt).toBeTruthy();
+            expect(GraphService.getNodeRecord({id}).properties.readAt).toBeFalsy()
+        })
+    });
+
     test('poll-digest empty answer is a closed state carrying its reason — never a verdict', async () => {
         await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
             const {subscriptionId} = await WakeSubscriptionService.subscribe({
