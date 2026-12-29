@@ -1793,26 +1793,22 @@ export async function runDefragChromaDBCli({
     let   outcome;
 
     try {
-        outcome = await withLease(
-            () => runDefrag(options),
-            {
-                leasePath   : resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir}),
-                owner       : 'defrag',
-                reason      : 'manual-cli',
-                staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs,
-                metadata    : {script: 'ai/scripts/maintenance/defragChromaDB.mjs'}
-            }
-        );
+        outcome = await withLease(() => runDefrag(options), {
+            leasePath   : resolveHeavyMaintenanceLeasePath({dataDir: AiConfig.orchestrator.dataDir}),
+            owner       : 'defrag',
+            reason      : 'manual-cli',
+            staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs,
+            metadata    : {script: 'ai/scripts/maintenance/defragChromaDB.mjs'}
+        });
     } catch (error) {
         output.error('❌ Defrag lease acquisition failed:', error);
         return exit(1)
     }
 
+    const deferred = outcome?.status === 'held';
     if (options?.json) {
-        output.log(JSON.stringify(outcome.status === 'held'
-            ? {deferred: true, reason: 'heavy-maintenance-lease-held'}
-            : {status: 'completed'}));
-    } else if (outcome?.status === 'held') {
+        output.log(JSON.stringify(deferred ? {deferred, reason: 'heavy-maintenance-lease-held'} : {status: 'completed'}));
+    } else if (deferred) {
         const held = outcome.lease;
         output.log(held
             ? `⏸️  Deferred: heavy-maintenance lease held by '${held.owner}' (reason='${held.reason}', pid=${held.pid}, acquiredAt=${held.acquiredAt}).`
