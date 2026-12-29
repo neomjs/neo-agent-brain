@@ -8,7 +8,7 @@ const
     claimWorkflowPath    = path.join(repoRoot, '.github/workflows/claim-responder.yml'),
     mergeWorkflowPath    = path.join(repoRoot, '.github/workflows/merge-comment.yml'),
     contributingPath     = path.join(repoRoot, 'CONTRIBUTING.md'),
-    CANONICAL_ENGINE_SHA = 'e148d02139d389844896389746debe921e3516e4',
+    CANONICAL_ENGINE_SHA = '69856d6214bbd3b18a7498c2948164d815630814',
     LEGACY_ENGINE_SHA    = '049850eda36e203580f8f00bbce6943e86419311',
     PERMISSION_RANK      = Object.freeze({none: 0, read: 1, write: 2}),
     CALLED_CLAIM_PERMS   = Object.freeze({
@@ -182,6 +182,12 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
 
     test('CONTRIBUTING.md publishes the canonical 24-hour claim contract with grandfathering and zero stale 3-day rhetoric', () => {
         const guide = fs.readFileSync(contributingPath, 'utf8');
+
+        const flow = guide.replace(/\s+/g, ' ');
+        expect(flow).toMatch(/comment `\/claim` on the issue.*?wait for the bot to accept/i);
+        expect(flow).toMatch(/held.*?reserves nothing.*?time alone/i);
+        expect(flow).toMatch(/claim the issue.*?once the bot accepts.*?`\/claim` on the same pull request/i);
+        expect(flow).not.toMatch(/pull request can claim a free ticket|assigns the author of a qualifying pull request/i);
 
         // Positive contract anchors
         expect(guide).toContain('2026-12-26T10:00:00Z');
