@@ -664,5 +664,33 @@ test.describe('Neo.ai.services.fleet.acp.RegistryService', () => {
         expect(typeof RegistryService.getAgent).toBe('function');
         expect(typeof RegistryService.refresh).toBe('function');
         expect(RegistryService.reset).toBeUndefined()
+    });
+
+    test('getAgent({refresh: false}) skips background refresh while default getAgent() preserves catalogue refresh', async () => {
+        const dataDir   = makeTempDataDir();
+        let   fetchHits = 0;
+
+        const service = createService({
+            dataDir,
+            fetchImpl: async () => {
+                fetchHits++;
+                throw new Error('offline')
+            }
+        });
+
+        try {
+            const quiet = service.getAgent('amp-acp', {arch: 'arm64', platform: 'darwin', refresh: false});
+            await new Promise(resolve => setTimeout(resolve, 25));
+
+            expect(quiet?.id).toBe('amp-acp');
+            expect(fetchHits).toBe(0);
+
+            const normal = service.getAgent('amp-acp', {arch: 'arm64', platform: 'darwin'});
+            expect(normal?.id).toBe('amp-acp');
+            await expect.poll(() => fetchHits).toBe(1)
+        } finally {
+            service.destroy();
+            fs.rmSync(dataDir, {force: true, recursive: true})
+        }
     })
 });

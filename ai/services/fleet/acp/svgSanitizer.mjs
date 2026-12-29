@@ -98,12 +98,32 @@ const
     ]),
 
     /**
-     * Drawable leaf elements: at least one must survive inside `<svg>` for an icon to be usable.
+     * Direct rendered graphic elements that paint visible geometry or text when placed inside a
+     * rendered subtree (not solely inside `<defs>`, `<clipPath>`, `<mask>`, `<symbol>`, etc.).
      * @type {ReadonlySet<String>}
      */
-    DRAWABLE_ELEMENTS = new Set([
+    DIRECT_DRAWABLE_ELEMENTS = new Set([
         'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon',
-        'text', 'tspan', 'textPath', 'use'
+        'text', 'tspan', 'textPath'
+    ]),
+
+    /**
+     * Non-rendered definition/template containers whose descendants do not paint directly in place.
+     * `<symbol>` can still paint when instantiated by a visible local `<use href="#id">`.
+     * @type {ReadonlySet<String>}
+     */
+    NON_RENDERED_CONTAINERS = new Set([
+        'defs', 'clipPath', 'mask', 'symbol', 'pattern', 'marker'
+    ]),
+
+    /**
+     * Elements that produce zero painted geometry even if targeted by a visible `<use href="#id">`.
+     * @type {ReadonlySet<String>}
+     */
+    NON_INSTANTIABLE_USE_TARGETS = new Set([
+        'defs', 'clipPath', 'mask', 'pattern', 'marker',
+        'linearGradient', 'radialGradient', 'stop', 'filter',
+        'style', 'title', 'desc'
     ]),
 
     /**
@@ -696,25 +716,188 @@ function serializeNode(node) {
 }
 
 /**
- * @summary Counts surviving drawable elements and detects whether any descendant uses `xlink:href`.
+ * @summary Returns the value of canonical attribute `name` on an AST element, or `null` if absent.
  * @param {Object} node
- * @returns {{drawableCount: Number, usesXlink: Boolean}}
+ * @param {String} name
+ * @returns {String|null}
  * @private
  */
-function inspectSanitizedTree(node) {
-    let drawableCount = DRAWABLE_ELEMENTS.has(node.tag) ? 1 : 0,
-        usesXlink     = node.attrs.some(([k]) => k === 'xlink:href');
+function getNodeAttr(node, name) {
+    for (const [key, value] of node.attrs) {
+        if (key === name) return value
+    }
 
-    for (const child of node.children) {
-        if (child.type === 'element') {
-            const sub = inspectSanitizedTree(child);
+    return null
+}
 
-            drawableCount += sub.drawableCount;
-            if (sub.usesXlink) usesXlink = true
+/**
+ * @summary Reports whether a sanitized element suppresses rendering via `display="none"` or an
+ * inline `style` declaration setting `display:none`.
+ * @param {Object} node
+ * @returns {Boolean}
+ * @private
+ */
+function isNodeHidden(node) {
+    const styleAttr     = getNodeAttr(node, 'style');
+    let   inlineDisplay = null;
+
+    if (styleAttr) {
+        for (const decl of styleAttr.split(';')) {
+            const colon = decl.indexOf(':');
+
+            if (colon === -1) continue;
+            if (decl.slice(0, colon).trim().toLowerCase() === 'display') {
+                inlineDisplay = decl.slice(colon + 1).trim().toLowerCase()
+            }
         }
     }
 
-    return {drawableCount, usesXlink}
+    if (inlineDisplay !== null) {
+        return inlineDisplay === 'none'
+    }
+
+    const displayAttr = getNodeAttr(node, 'display');
+
+    return typeof displayAttr === 'string' && displayAttr.trim().toLowerCase() === 'none'
+}
+
+/**
+ * @summary Extracts the local fragment target ID from a `<use>` element's `href` or `xlink:href`.
+ * @param {Object} node
+ * @returns {String|null}
+ * @private
+ */
+function getUseTargetId(node) {
+    const ref = getNodeAttr(node, 'href') ?? getNodeAttr(node, 'xlink:href');
+
+    return typeof ref === 'string' && ref.startsWith('#') && ref.length > 1
+        ? ref.slice(1)
+        : null
+}
+
+/**
+ * @summary Indexes sanitized elements by `id` (first occurrence wins, matching `getElementById`)
+ * and detects whether any element in the tree uses `xlink:href`.
+ * @param {Object}              node
+ * @param {Map<String, Object>} elementsById
+ * @returns {Boolean}
+ * @private
+ */
+function indexSanitizedTree(node, elementsById) {
+    let usesXlink = false;
+
+    for (const [key, value] of node.attrs) {
+        if (key === 'id' && value && !elementsById.has(value)) {
+            elementsById.set(value, node)
+        } else if (key === 'xlink:href') {
+            usesXlink = true
+        }
+    }
+
+    for (const child of node.children) {
+        if (child.type === 'element' && indexSanitizedTree(child, elementsById)) {
+            usesXlink = true
+        }
+    }
+
+    return usesXlink
+}
+
+/**
+ * @summary Determines whether a sanitized subtree produces at least one visible painted element,
+ * ignoring unreferenced definition containers (`<defs>`, `<clipPath>`, `<mask>`, `<symbol>`,
+ * `<pattern>`, `<marker>`) and `display="none"` nodes, while resolving visible local `<use>`
+ * references (including `<symbol>` instantiation) with cycle detection and memoization.
+ * @param {Object}              node
+ * @param {Map<String, Object>} elementsById
+ * @param {Object}              state
+ * @param {Map<String, Boolean>} state.memo
+ * @param {Set<String>}         state.visiting
+ * @param {Boolean}             [allowSymbolRoot=false]
+ * @returns {{hitCycle: Boolean, visible: Boolean}}
+ * @private
+ */
+function checkVisibleDrawable(node, elementsById, state, allowSymbolRoot = false) {
+    if (isNodeHidden(node)) {
+        return {hitCycle: false, visible: false}
+    }
+
+    if (NON_RENDERED_CONTAINERS.has(node.tag) && !(allowSymbolRoot && node.tag === 'symbol')) {
+        return {hitCycle: false, visible: false}
+    }
+
+    if (DIRECT_DRAWABLE_ELEMENTS.has(node.tag)) {
+        return {hitCycle: false, visible: true}
+    }
+
+    if (node.tag === 'use') {
+        const targetId = getUseTargetId(node);
+
+        if (!targetId) {
+            return {hitCycle: false, visible: false}
+        }
+
+        if (state.memo.has(targetId)) {
+            return {hitCycle: false, visible: state.memo.get(targetId)}
+        }
+
+        if (state.visiting.has(targetId)) {
+            return {hitCycle: true, visible: false}
+        }
+
+        const target = elementsById.get(targetId);
+
+        if (!target || NON_INSTANTIABLE_USE_TARGETS.has(target.tag)) {
+            state.memo.set(targetId, false);
+            return {hitCycle: false, visible: false}
+        }
+
+        state.visiting.add(targetId);
+        const result = checkVisibleDrawable(target, elementsById, state, true);
+        state.visiting.delete(targetId);
+
+        if (result.visible || !result.hitCycle) {
+            state.memo.set(targetId, result.visible)
+        }
+
+        return result
+    }
+
+    let hitCycle = false;
+
+    for (const child of node.children) {
+        if (child.type !== 'element') continue;
+
+        const result = checkVisibleDrawable(child, elementsById, state, false);
+
+        if (result.visible) {
+            return {hitCycle: false, visible: true}
+        }
+
+        if (result.hitCycle) {
+            hitCycle = true
+        }
+    }
+
+    return {hitCycle, visible: false}
+}
+
+/**
+ * @summary Checks whether the sanitized `<svg>` tree paints at least one visible drawable element
+ * and detects whether any element uses `xlink:href`.
+ * @param {Object} rootSvg
+ * @returns {{hasVisibleDrawable: Boolean, usesXlink: Boolean}}
+ * @private
+ */
+function inspectSanitizedTree(rootSvg) {
+    const elementsById = new Map();
+    const usesXlink    = indexSanitizedTree(rootSvg, elementsById);
+    const {visible}    = checkVisibleDrawable(rootSvg, elementsById, {
+        memo    : new Map(),
+        visiting: new Set()
+    });
+
+    return {hasVisibleDrawable: visible, usesXlink}
 }
 
 /**
@@ -892,9 +1075,9 @@ export function sanitizeSvg(rawInput, {maxBytes = MAX_SVG_BYTES} = {}) {
         return {ok: false, reason: 'missing-svg-root'}
     }
 
-    const {drawableCount, usesXlink} = inspectSanitizedTree(rootSvg);
+    const {hasVisibleDrawable, usesXlink} = inspectSanitizedTree(rootSvg);
 
-    if (drawableCount === 0) {
+    if (!hasVisibleDrawable) {
         return {ok: false, reason: 'empty-svg'}
     }
 

@@ -191,5 +191,42 @@ test.describe('ai/services/fleet/acp/svgSanitizer', () => {
 
         expect(sanitizeSvg(oversized)).toEqual({ok: false, reason: 'exceeds-max-bytes'});
         expect(sanitizeSvg('<svg><rect width="1" height="1"/></svg>', {maxBytes: 10})).toEqual({ok: false, reason: 'exceeds-max-bytes'})
+    });
+
+    test('rejects definitions-only SVGs with zero painted pixels while preserving visible local <use> references', () => {
+        // Definitions-only, unreferenced symbol, clipPath/mask-only, hidden, dangling, and cyclic <use> must fail as empty-svg
+        for (const emptySvg of [
+            '<svg viewBox="0 0 16 16"><defs><circle id="c" cx="8" cy="8" r="6"/></defs></svg>',
+            '<svg viewBox="0 0 16 16"><defs><symbol id="sym"><path d="M0 0L10 10"/></symbol></defs></svg>',
+            '<svg viewBox="0 0 16 16"><symbol id="sym"><path d="M0 0L10 10"/></symbol></svg>',
+            '<svg viewBox="0 0 16 16"><use href="#missing"/></svg>',
+            '<svg><defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/></svg>',
+            '<svg><clipPath id="cp"><rect width="10" height="10"/></clipPath></svg>',
+            '<svg><defs><clipPath id="cp"><rect width="10" height="10"/></clipPath></defs><use href="#cp"/></svg>',
+            '<svg><mask id="m"><circle cx="8" cy="8" r="6"/></mask></svg>',
+            '<svg><g display="none"><circle cx="8" cy="8" r="6"/></g></svg>',
+            '<svg><g style="display:none"><rect width="10" height="10"/></g></svg>',
+            '<svg><defs><circle id="c" cx="8" cy="8" r="6"/></defs><use href="#c" display="none"/></svg>'
+        ]) {
+            expect(sanitizeSvg(emptySvg), `expected empty-svg for ${emptySvg}`).toEqual({ok: false, reason: 'empty-svg'})
+        }
+
+        // Visible local <use href="#c"> referencing a definition in <defs> is preserved
+        const localUse = sanitizeSvg('<svg viewBox="0 0 16 16"><defs><circle id="c" cx="8" cy="8" r="6"/></defs><use href="#c"/></svg>');
+        expect(localUse.ok).toBe(true);
+        expect(localUse.svg).toContain('<defs><circle id="c" cx="8" cy="8" r="6"/></defs>');
+        expect(localUse.svg).toContain('<use href="#c"/>');
+
+        // Visible local <use xlink:href="#c"> is preserved with xmlns:xlink
+        const xlinkUse = sanitizeSvg('<svg viewBox="0 0 16 16"><defs><circle id="c" cx="8" cy="8" r="6"/></defs><use xlink:href="#c"/></svg>');
+        expect(xlinkUse.ok).toBe(true);
+        expect(xlinkUse.svg).toContain('xmlns:xlink="http://www.w3.org/1999/xlink"');
+        expect(xlinkUse.svg).toContain('<use xlink:href="#c"/>');
+
+        // Visible local <use href="#sym"> instantiating a <symbol> is preserved
+        const symbolUse = sanitizeSvg('<svg viewBox="0 0 16 16"><defs><symbol id="sym"><path d="M0 0L10 10"/></symbol></defs><use href="#sym"/></svg>');
+        expect(symbolUse.ok).toBe(true);
+        expect(symbolUse.svg).toContain('<symbol id="sym"><path d="M0 0L10 10"/></symbol>');
+        expect(symbolUse.svg).toContain('<use href="#sym"/>')
     })
 });

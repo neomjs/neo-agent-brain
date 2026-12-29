@@ -27,34 +27,22 @@ export const SAFE_AGENT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
  */
 export const ACP_ICON_ROUTE_PREFIX = '/fleet/acp/registry/icons';
 
+/**
+ * Registry agent IDs backed by verified evidence of a no-cost start without a paid key or
+ * subscription. Open-source license metadata alone is never treated as free-to-start evidence.
+ * @type {Readonly<Record<String, String>>}
+ */
+export const VERIFIED_FREE_TO_START_EVIDENCE = Object.freeze({
+    opencode: 'ADR 0044 (2026-12-27 empty-home run with free model)'
+});
+
 const
     ICON_CACHE_DIR        = 'acp-icons',
     ICON_FILE_MODE        = 0o600,
     ICON_DIR_MODE         = 0o700,
     MAX_ICON_REDIRECTS    = 3,
-    DEFAULT_TIMEOUT_MS    = 10_000,
     GROUP_ORDER           = Object.freeze({installed: 0, free: 1, other: 2}),
-    BLOCKED_HOST_SUFFIXES = Object.freeze(['.localhost', '.local', '.internal', '.arpa']),
-    BLOCKED_LICENSE_TERMS = Object.freeze([
-        'proprietary', 'commercial', 'closed', 'source-available', 'busl', 'sspl', 'elastic', 'unknown', 'none'
-    ]),
-
-    /**
-     * Recognized open-source SPDX / common license identifiers (normalized lowercase with spaces
-     * collapsed to hyphens) eligible for the Gallery's `free` (`freeToStart`) group when runnable.
-     * @type {ReadonlySet<String>}
-     */
-    OPEN_SOURCE_LICENSES = new Set([
-        '0bsd', 'agpl-3.0', 'agpl-3.0-only', 'agpl-3.0-or-later',
-        'apache-2', 'apache-2.0', 'artistic-2.0',
-        'bsd-0-clause', 'bsd-2-clause', 'bsd-3-clause', 'bsl-1.0',
-        'cc0-1.0', 'cddl-1.0', 'epl-2.0', 'eupl-1.2',
-        'gpl-2.0', 'gpl-2.0-only', 'gpl-2.0-or-later',
-        'gpl-3.0', 'gpl-3.0-only', 'gpl-3.0-or-later',
-        'isc', 'lgpl-2.1', 'lgpl-2.1-only', 'lgpl-2.1-or-later',
-        'lgpl-3.0', 'lgpl-3.0-only', 'lgpl-3.0-or-later',
-        'mit', 'mit-0', 'mpl-2.0', 'unlicense', 'wtfpl', 'zlib'
-    ]);
+    BLOCKED_HOST_SUFFIXES = Object.freeze(['.localhost', '.local', '.internal', '.arpa']);
 
 /**
  * @summary Validates an ACP agent identifier for wire lookups and on-disk icon cache filenames,
@@ -67,50 +55,91 @@ export function isSafeAgentId(agentId) {
 }
 
 /**
- * @summary Classifies whether a registry `license` string names a recognized open-source license
- * rather than a proprietary/commercial or missing license. Supports compound SPDX expressions
- * (`MIT OR Apache-2.0`, `MIT AND Apache-2.0`) when every component token is recognized open-source.
- * @param {*} license
+ * @summary Reports whether a registry agent carries verified no-cost-start evidence, either via
+ * an explicit boolean `freeToStart` override on the entry or via {@link VERIFIED_FREE_TO_START_EVIDENCE}.
+ * @param {Object|null|undefined} agent
  * @returns {Boolean}
  */
-export function isOpenSourceLicense(license) {
-    if (typeof license !== 'string') return false;
-
-    const trimmed = license.trim();
-
-    if (!trimmed) return false;
-
-    const lower = trimmed.toLowerCase();
-
-    if (BLOCKED_LICENSE_TERMS.some(term => lower.includes(term))) {
-        return false
+export function hasFreeToStartEvidence(agent) {
+    if (typeof agent?.freeToStart === 'boolean') {
+        return agent.freeToStart
     }
 
-    const parts = lower
-        .replace(/[()]/g, ' ')
-        .split(/\s+(?:or|and)\s+/i)
-        .map(part => part.trim().replace(/\s+/g, '-'))
-        .filter(Boolean);
+    return typeof agent?.id === 'string' && Object.hasOwn(VERIFIED_FREE_TO_START_EVIDENCE, agent.id)
+}
 
-    return parts.length > 0 && parts.every(part => OPEN_SOURCE_LICENSES.has(part))
+/**
+ * @summary Normalizes locally installed receipt versions and distinguishes any local install
+ * (`alreadyInstalled`) from whether the registry's advertised version is present (`currentVersionInstalled`).
+ * @param {String|null|undefined} advertisedVersion
+ * @param {Iterable<String>}      [installedVersions=[]]
+ * @returns {{alreadyInstalled: Boolean, currentVersionInstalled: Boolean, installedVersions: String[]}}
+ */
+export function summarizeInstalledState(advertisedVersion, installedVersions = []) {
+    const unique = new Set();
+
+    if (installedVersions && typeof installedVersions[Symbol.iterator] === 'function') {
+        for (const version of installedVersions) {
+            if (typeof version === 'string' && version.trim()) {
+                unique.add(version.trim())
+            }
+        }
+    }
+
+    const sorted = [...unique].sort();
+
+    return {
+        alreadyInstalled       : sorted.length > 0,
+        currentVersionInstalled: Boolean(
+            typeof advertisedVersion === 'string' && advertisedVersion && sorted.includes(advertisedVersion)
+        ),
+        installedVersions      : sorted
+    }
 }
 
 /**
  * @summary Computes deterministic Gallery classification (`freeToStart` and `group`) for one agent:
  * - `'installed'` when `alreadyInstalled === true`
- * - `'free'` when `!alreadyInstalled && runnable` and `license` is a recognized open-source license
+ * - `'free'` when `!alreadyInstalled && runnable` and verified no-cost-start evidence exists
  * - `'other'` otherwise
- * @param {Object}  options
- * @param {Boolean} options.alreadyInstalled
- * @param {String}  options.license
- * @param {Boolean} options.runnable
+ * @param {Object}       options
+ * @param {Boolean}      options.alreadyInstalled
+ * @param {Object|null}  [options.agent=null]
+ * @param {Boolean|null} [options.freeToStart=null]
+ * @param {Boolean}      options.runnable
  * @returns {{freeToStart: Boolean, group: 'installed'|'free'|'other'}}
  */
-export function classifyGalleryGroup({alreadyInstalled, license, runnable}) {
-    const freeToStart = Boolean(runnable && isOpenSourceLicense(license));
-    const group       = alreadyInstalled ? 'installed' : (freeToStart ? 'free' : 'other');
+export function classifyGalleryGroup({alreadyInstalled, agent = null, freeToStart = null, runnable}) {
+    const hasEvidence  = typeof freeToStart === 'boolean' ? freeToStart : hasFreeToStartEvidence(agent);
+    const canStartFree = Boolean(runnable && hasEvidence);
+    const group        = alreadyInstalled ? 'installed' : (canStartFree ? 'free' : 'other');
 
-    return {freeToStart, group}
+    return {freeToStart: canStartFree, group}
+}
+
+/**
+ * @summary Shared install-state and Gallery group projection used by both `listGalleryAgents` and
+ * `inspectGalleryAgent` so list and detail views always agree on `installedVersions`,
+ * `alreadyInstalled`, `currentVersionInstalled`, `freeToStart`, and `group`.
+ * @param {Object}                agent
+ * @param {Iterable<String>}      [installedVersions=[]]
+ * @param {String|null|undefined} [advertisedVersion=agent?.version]
+ * @returns {{alreadyInstalled: Boolean, currentVersionInstalled: Boolean, freeToStart: Boolean, group: 'installed'|'free'|'other', installedVersions: String[]}}
+ * @private
+ */
+function projectGalleryInstallAndGroup(agent, installedVersions = [], advertisedVersion = agent?.version) {
+    const installState         = summarizeInstalledState(advertisedVersion, installedVersions);
+    const {freeToStart, group} = classifyGalleryGroup({
+        alreadyInstalled: installState.alreadyInstalled,
+        agent,
+        runnable        : Boolean(agent?.runnable)
+    });
+
+    return {
+        ...installState,
+        freeToStart,
+        group
+    }
 }
 
 /**
@@ -342,8 +371,8 @@ async function readBoundedResponseBuffer(response, maxBytes, controller) {
  * Security and offline invariants:
  * - **Offline catalog projection:** `listGalleryAgents` joins the registry snapshot with local
  *   `InstallService.listInstalled()` without touching the network unless `refresh: true` is passed.
- * - **Deterministic grouping:** agents sort by `installed` -> `free` (runnable + recognized
- *   open-source license) -> `other`, then case-insensitive `name`, then `id`.
+ * - **Deterministic grouping:** agents sort by `installed` -> `free` (runnable + verified
+ *   no-cost-start evidence) -> `other`, then case-insensitive `name`, then `id`.
  * - **Strict icon proxy:** `getCleanedIcon` validates `agentId`, enforces public HTTPS URLs
  *   (including across redirects), checks mode-`0600` on-disk cache first, bounds fetch size and
  *   timeout, sanitizes via {@link sanitizeSvg}, and returns `{available: false, agentId, reason}`
@@ -493,23 +522,14 @@ class GalleryService extends Base {
 
         const agents = (catalog.agents ?? []).map(agent => {
             const
-                installedVersions    = installedByAgent.get(agent.id) ?? [],
-                alreadyInstalled     = installedVersions.length > 0,
-                {freeToStart, group} = classifyGalleryGroup({
-                    alreadyInstalled,
-                    license : agent.license,
-                    runnable: agent.runnable
-                }),
+                projection          = projectGalleryInstallAndGroup(agent, installedByAgent.get(agent.id) ?? [], agent.version),
                 {hasIcon, iconPath} = projectIconFields(agent);
 
             return {
                 ...agent,
-                alreadyInstalled,
-                freeToStart,
-                group,
+                ...projection,
                 hasIcon,
-                iconPath,
-                installedVersions
+                iconPath
             }
         });
 
@@ -566,63 +586,61 @@ class GalleryService extends Base {
             return {agentId, found: false}
         }
 
-        let inspected = null;
+        const [inspected, installedList] = await Promise.all([
+            typeof installs.inspect === 'function'
+                ? installs.inspect({arch, entry: agent, id: agentId, platform, probeSize}).catch(() => null)
+                : Promise.resolve(null),
+            typeof installs.listInstalled === 'function'
+                ? installs.listInstalled({id: agentId}).catch(() => [])
+                : Promise.resolve([])
+        ]);
 
-        if (typeof installs.inspect === 'function') {
-            try {
-                inspected = await installs.inspect({arch, entry: agent, id: agentId, platform, probeSize})
-            } catch {
-                // Unsupported platform/method falls back to registry metadata + local install check.
-            }
-        }
+        const
+            advertisedVersion = inspected?.version ?? agent.version,
+            observedVersions  = installedList.filter(item => item?.version).map(item => item.version);
 
-        let installedList = [];
-
-        if (!inspected && typeof installs.listInstalled === 'function') {
-            installedList = await installs.listInstalled({id: agentId}).catch(() => [])
+        if (inspected?.alreadyInstalled && inspected.version) {
+            observedVersions.push(inspected.version)
         }
 
         const
-            alreadyInstalled = inspected ? Boolean(inspected.alreadyInstalled) : installedList.length > 0,
-            method           = inspected?.method ?? agent.method ?? null,
-            target           = inspected?.target ?? agent.target ?? null,
-            packageName      = method === 'npx'
+            projection  = projectGalleryInstallAndGroup(agent, observedVersions, advertisedVersion),
+            method      = inspected?.method ?? agent.method ?? null,
+            target      = inspected?.target ?? agent.target ?? null,
+            packageName = method === 'npx'
                 ? (agent.distribution?.npx?.package ?? null)
                 : (method === 'uvx' ? (agent.distribution?.uvx?.package ?? null) : null),
-            sourceUrl            = inspected?.source ?? null,
-            {freeToStart, group} = classifyGalleryGroup({
-                alreadyInstalled,
-                license : agent.license,
-                runnable: agent.runnable
-            }),
-            {hasIcon, iconPath}  = projectIconFields(agent);
+            sourceUrl           = inspected?.source ?? null,
+            {hasIcon, iconPath} = projectIconFields(agent);
 
         return {
-            agentId    : agent.id,
-            alreadyInstalled,
-            authors    : [...(agent.authors ?? [])],
-            description: agent.description ?? '',
-            found      : true,
-            freeToStart,
-            group,
-            hasChecksum: Boolean(inspected?.hasChecksum),
+            agentId                : agent.id,
+            alreadyInstalled       : projection.alreadyInstalled,
+            authors                : [...(agent.authors ?? [])],
+            currentVersionInstalled: projection.currentVersionInstalled,
+            description            : agent.description ?? '',
+            found                  : true,
+            freeToStart            : projection.freeToStart,
+            group                  : projection.group,
+            hasChecksum            : Boolean(inspected?.hasChecksum),
             hasIcon,
             iconPath,
-            license    : inspected?.license ?? agent.license ?? null,
-            licenseUrl : inspected?.licenseUrl ?? agent.licenseUrl ?? null,
+            installedVersions      : projection.installedVersions,
+            license                : inspected?.license ?? agent.license ?? null,
+            licenseUrl             : inspected?.licenseUrl ?? agent.licenseUrl ?? null,
             method,
-            name       : agent.name,
+            name                   : agent.name,
             packageName,
-            reason     : agent.reason ?? null,
-            repository : agent.repository ?? null,
-            runnable   : Boolean(agent.runnable),
-            sha256     : inspected?.sha256 ?? null,
-            sizeBytes  : inspected?.sizeBytes ?? null,
-            sizeKnown  : Boolean(inspected?.sizeKnown),
+            reason                 : agent.reason ?? null,
+            repository             : agent.repository ?? null,
+            runnable               : Boolean(agent.runnable),
+            sha256                 : inspected?.sha256 ?? null,
+            sizeBytes              : inspected?.sizeBytes ?? null,
+            sizeKnown              : Boolean(inspected?.sizeKnown),
             sourceUrl,
             target,
-            version    : inspected?.version ?? agent.version,
-            website    : agent.website ?? null
+            version                : advertisedVersion,
+            website                : agent.website ?? null
         }
     }
 
@@ -646,7 +664,7 @@ class GalleryService extends Base {
             return {agentId, available: false, reason: 'invalid-agent-id'}
         }
 
-        const agent = this.getRegistry().getAgent(agentId);
+        const agent = this.getRegistry().getAgent(agentId, {refresh: false});
 
         if (!agent) {
             return {agentId, available: false, reason: 'unknown-agent'}
@@ -698,12 +716,8 @@ class GalleryService extends Base {
         }
 
         const
-            configuredTimeout = AiConfig.fleet.acp.registryTimeoutMs,
-            timeoutMs         = Number.isFinite(configuredTimeout) && configuredTimeout > 0
-                ? configuredTimeout
-                : DEFAULT_TIMEOUT_MS,
-            controller        = new AbortController(),
-            timer             = setTimeout(() => controller.abort(), timeoutMs);
+            controller = new AbortController(),
+            timer      = setTimeout(() => controller.abort(), AiConfig.fleet.acp.registryTimeoutMs);
 
         let currentUrl = urlCheck.url,
             response;

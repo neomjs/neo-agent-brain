@@ -13,9 +13,11 @@ import process        from 'node:process';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 import GalleryService, {
+    VERIFIED_FREE_TO_START_EVIDENCE,
     classifyGalleryGroup,
-    isOpenSourceLicense,
+    hasFreeToStartEvidence,
     isSafeAgentId,
+    summarizeInstalledState,
     validateSafeIconUrl
 }                              from '../../../../../../../ai/services/fleet/acp/GalleryService.mjs';
 import InstallService  from '../../../../../../../ai/services/fleet/acp/InstallService.mjs';
@@ -108,25 +110,42 @@ function seedInstalledAgent(installRoot, id, version) {
 }
 
 test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
-    test('pure helpers classify licenses, groups, agent IDs, and SSRF-safe icon URLs deterministically', () => {
-        expect(isOpenSourceLicense('Apache-2.0')).toBe(true);
-        expect(isOpenSourceLicense('Apache 2.0')).toBe(true);
-        expect(isOpenSourceLicense('MIT')).toBe(true);
-        expect(isOpenSourceLicense('GPL-3.0-or-later')).toBe(true);
-        expect(isOpenSourceLicense('AGPL-3.0')).toBe(true);
-        expect(isOpenSourceLicense('MIT OR Apache-2.0')).toBe(true);
-        expect(isOpenSourceLicense('proprietary')).toBe(false);
-        expect(isOpenSourceLicense('Proprietary')).toBe(false);
-        expect(isOpenSourceLicense('commercial')).toBe(false);
-        expect(isOpenSourceLicense('')).toBe(false);
+    test('pure helpers classify free-start evidence, install state, groups, agent IDs, and SSRF-safe icon URLs deterministically', () => {
+        expect(VERIFIED_FREE_TO_START_EVIDENCE.opencode).toContain('ADR 0044');
 
-        expect(classifyGalleryGroup({alreadyInstalled: true, license: 'proprietary', runnable: true}))
+        expect(hasFreeToStartEvidence({id: 'opencode', license: 'MIT'})).toBe(true);
+        expect(hasFreeToStartEvidence({id: 'amp-acp', license: 'Apache-2.0'})).toBe(false);
+        expect(hasFreeToStartEvidence({id: 'custom-free', freeToStart: true, license: 'proprietary'})).toBe(true);
+        expect(hasFreeToStartEvidence({id: 'opencode', freeToStart: false, license: 'MIT'})).toBe(false);
+        expect(hasFreeToStartEvidence(null)).toBe(false);
+
+        expect(summarizeInstalledState('1.3.1', [])).toEqual({
+            alreadyInstalled       : false,
+            currentVersionInstalled: false,
+            installedVersions      : []
+        });
+        expect(summarizeInstalledState('1.3.1', ['0.8.8'])).toEqual({
+            alreadyInstalled       : true,
+            currentVersionInstalled: false,
+            installedVersions      : ['0.8.8']
+        });
+        expect(summarizeInstalledState('1.3.1', ['1.3.1', '0.8.8', '1.3.1'])).toEqual({
+            alreadyInstalled       : true,
+            currentVersionInstalled: true,
+            installedVersions      : ['0.8.8', '1.3.1']
+        });
+
+        expect(classifyGalleryGroup({alreadyInstalled: true, agent: {id: 'auggie', license: 'proprietary'}, runnable: true}))
             .toEqual({freeToStart: false, group: 'installed'});
-        expect(classifyGalleryGroup({alreadyInstalled: false, license: 'MIT', runnable: true}))
+        expect(classifyGalleryGroup({alreadyInstalled: false, agent: {id: 'opencode', license: 'MIT'}, runnable: true}))
             .toEqual({freeToStart: true, group: 'free'});
-        expect(classifyGalleryGroup({alreadyInstalled: false, license: 'MIT', runnable: false}))
+        expect(classifyGalleryGroup({alreadyInstalled: false, agent: {id: 'opencode', license: 'MIT'}, runnable: false}))
             .toEqual({freeToStart: false, group: 'other'});
-        expect(classifyGalleryGroup({alreadyInstalled: false, license: 'proprietary', runnable: true}))
+        expect(classifyGalleryGroup({alreadyInstalled: false, agent: {id: 'amp-acp', license: 'Apache-2.0'}, runnable: true}))
+            .toEqual({freeToStart: false, group: 'other'});
+        expect(classifyGalleryGroup({alreadyInstalled: false, agent: {id: 'custom', freeToStart: true}, runnable: true}))
+            .toEqual({freeToStart: true, group: 'free'});
+        expect(classifyGalleryGroup({alreadyInstalled: false, agent: {id: 'opencode', freeToStart: false}, runnable: true}))
             .toEqual({freeToStart: false, group: 'other'});
 
         expect(isSafeAgentId('amp-acp')).toBe(true);
@@ -206,6 +225,8 @@ test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
 
             expect(auggie).toBeTruthy();
             expect(auggie.alreadyInstalled).toBe(true);
+            expect(auggie.currentVersionInstalled).toBe(true);
+            expect(auggie.installedVersions).toEqual(['1.3.1']);
             expect(auggie.group).toBe('installed');
             expect(auggie.hasIcon).toBe(true);
             expect(auggie.iconPath).toBe('/fleet/acp/registry/icons/auggie.svg');
@@ -225,11 +246,19 @@ test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
                 }
             }
 
-            // Open-source runnable agent (amp-acp, Apache-2.0) lands in 'free'
+            // Evidence-backed runnable agent (opencode) lands in 'free'
+            const opencode = list.agents.find(a => a.id === 'opencode');
+            expect(opencode.alreadyInstalled).toBe(false);
+            expect(opencode.currentVersionInstalled).toBe(false);
+            expect(opencode.freeToStart).toBe(true);
+            expect(opencode.group).toBe('free');
+
+            // Open-source runnable adapter without no-cost-start evidence (amp-acp, Apache-2.0) lands in 'other'
             const amp = list.agents.find(a => a.id === 'amp-acp');
             expect(amp.alreadyInstalled).toBe(false);
-            expect(amp.freeToStart).toBe(true);
-            expect(amp.group).toBe('free');
+            expect(amp.currentVersionInstalled).toBe(false);
+            expect(amp.freeToStart).toBe(false);
+            expect(amp.group).toBe('other');
 
             // Proprietary un-installed agent (antigravity-acp) lands in 'other'
             const agy = list.agents.find(a => a.id === 'antigravity-acp');
@@ -284,22 +313,24 @@ test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
             });
 
             expect(offlineInspect).toMatchObject({
-                agentId         : 'amp-acp',
-                alreadyInstalled: false,
-                found           : true,
-                freeToStart     : true,
-                group           : 'free',
-                hasChecksum     : true,
-                hasIcon         : true,
-                iconPath        : '/fleet/acp/registry/icons/amp-acp.svg',
-                license         : 'Apache-2.0',
-                method          : 'binary',
-                name            : 'Amp',
-                packageName     : null,
-                runnable        : true,
-                sizeBytes       : null,
-                sizeKnown       : false,
-                target          : 'darwin-aarch64'
+                agentId                : 'amp-acp',
+                alreadyInstalled       : false,
+                currentVersionInstalled: false,
+                found                  : true,
+                freeToStart            : false,
+                group                  : 'other',
+                hasChecksum            : true,
+                hasIcon                : true,
+                iconPath               : '/fleet/acp/registry/icons/amp-acp.svg',
+                installedVersions      : [],
+                license                : 'Apache-2.0',
+                method                 : 'binary',
+                name                   : 'Amp',
+                packageName            : null,
+                runnable               : true,
+                sizeBytes              : null,
+                sizeKnown              : false,
+                target                 : 'darwin-aarch64'
             });
             expect(offlineInspect.sourceUrl).toMatch(/^https:\/\//);
             expect(offlineInspect.sha256).toMatch(/^[0-9a-f]{64}$/);
@@ -401,7 +432,7 @@ test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
             expect(second.svg).toBe(first.svg);
             expect(second.sha256).toBe(first.sha256);
 
-            // 3. Script-only SVG returns {available: false} and never writes cache
+            // 3. Script-only and definitions-only SVGs return {available: false} and never write cache
             const scriptOnly = await gallery.getCleanedIcon('auggie', {
                 fetchImpl: async () => mockResponse({
                     body  : '<svg><script>alert(1)</script></svg>',
@@ -410,6 +441,20 @@ test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
             });
 
             expect(scriptOnly).toEqual({
+                agentId  : 'auggie',
+                available: false,
+                reason   : 'empty-svg'
+            });
+            expect(fs.existsSync(path.join(dataDir, 'acp-icons', 'auggie.svg'))).toBe(false);
+
+            const defsOnly = await gallery.getCleanedIcon('auggie', {
+                fetchImpl: async () => mockResponse({
+                    body  : '<svg viewBox="0 0 16 16"><defs><circle id="c" cx="8" cy="8" r="6"/></defs></svg>',
+                    status: 200
+                })
+            });
+
+            expect(defsOnly).toEqual({
                 agentId  : 'auggie',
                 available: false,
                 reason   : 'empty-svg'
@@ -468,6 +513,287 @@ test.describe('Neo.ai.services.fleet.acp.GalleryService', () => {
         } finally {
             gallery.destroy();
             registry.destroy();
+            fs.rmSync(tmpDir, {force: true, recursive: true})
+        }
+    });
+
+    test('listGalleryAgents and inspectGalleryAgent agree on installedVersions, alreadyInstalled, currentVersionInstalled, and group for absent, older-only, and current receipts', async () => {
+        const tmpDir      = makeTempDir();
+        const dataDir     = path.join(tmpDir, 'data');
+        const installRoot = path.join(tmpDir, 'installs');
+
+        fs.mkdirSync(dataDir, {recursive: true});
+        fs.mkdirSync(installRoot, {recursive: true});
+
+        const registry = Neo.create(IsolatedRegistryService, {
+            commandChecker: () => true,
+            dataDir,
+            fetchImpl     : async () => { throw new Error('offline') }
+        });
+        const installs = Neo.create(IsolatedInstallService, {
+            fetchImpl      : async () => { throw new Error('offline') },
+            installRoot,
+            registryService: registry
+        });
+        const gallery = Neo.create(IsolatedGalleryService, {
+            dataDir,
+            installService : installs,
+            registryService: registry
+        });
+
+        const readBoth = async () => {
+            const [list, detail] = await Promise.all([
+                gallery.listGalleryAgents({arch: 'arm64', platform: 'darwin'}),
+                gallery.inspectGalleryAgent({agentId: 'auggie', arch: 'arm64', platform: 'darwin', probeSize: false})
+            ]);
+
+            return {
+                detail,
+                listed: list.agents.find(a => a.id === 'auggie')
+            }
+        };
+
+        try {
+            // 1. Absent receipt
+            const absent = await readBoth();
+
+            for (const view of [absent.listed, absent.detail]) {
+                expect(view.alreadyInstalled).toBe(false);
+                expect(view.currentVersionInstalled).toBe(false);
+                expect(view.installedVersions).toEqual([]);
+                expect(view.group).toBe('other')
+            }
+
+            // 2. Older-only receipt (0.8.8 while registry advertises 1.3.1)
+            seedInstalledAgent(installRoot, 'auggie', '0.8.8');
+            const olderOnly = await readBoth();
+
+            for (const view of [olderOnly.listed, olderOnly.detail]) {
+                expect(view.alreadyInstalled).toBe(true);
+                expect(view.currentVersionInstalled).toBe(false);
+                expect(view.installedVersions).toEqual(['0.8.8']);
+                expect(view.group).toBe('installed')
+            }
+
+            // 3. Both older and current receipts (0.8.8 + 1.3.1)
+            seedInstalledAgent(installRoot, 'auggie', '1.3.1');
+            const olderAndCurrent = await readBoth();
+
+            for (const view of [olderAndCurrent.listed, olderAndCurrent.detail]) {
+                expect(view.alreadyInstalled).toBe(true);
+                expect(view.currentVersionInstalled).toBe(true);
+                expect(view.installedVersions).toEqual(['0.8.8', '1.3.1']);
+                expect(view.group).toBe('installed')
+            }
+
+            // 4. Current-only receipt (1.3.1)
+            fs.rmSync(path.join(installRoot, 'auggie', '0.8.8'), {force: true, recursive: true});
+            const currentOnly = await readBoth();
+
+            for (const view of [currentOnly.listed, currentOnly.detail]) {
+                expect(view.alreadyInstalled).toBe(true);
+                expect(view.currentVersionInstalled).toBe(true);
+                expect(view.installedVersions).toEqual(['1.3.1']);
+                expect(view.group).toBe('installed')
+            }
+        } finally {
+            gallery.destroy();
+            installs.destroy();
+            registry.destroy();
+            fs.rmSync(tmpDir, {force: true, recursive: true})
+        }
+    });
+
+    test('evidence-backed freeToStart keeps unverified open-source adapters out of free and honors explicit private overrides in both list and detail', async () => {
+        const tmpDir      = makeTempDir();
+        const dataDir     = path.join(tmpDir, 'data');
+        const installRoot = path.join(tmpDir, 'installs');
+
+        fs.mkdirSync(dataDir, {recursive: true});
+        fs.mkdirSync(installRoot, {recursive: true});
+
+        const registry = Neo.create(IsolatedRegistryService, {
+            commandChecker: () => true,
+            dataDir,
+            fetchImpl     : async () => { throw new Error('offline') }
+        });
+        const installs = Neo.create(IsolatedInstallService, {
+            fetchImpl      : async () => { throw new Error('offline') },
+            installRoot,
+            registryService: registry
+        });
+        const gallery = Neo.create(IsolatedGalleryService, {
+            dataDir,
+            installService : installs,
+            registryService: registry
+        });
+
+        try {
+            const [list, ampDetail, openCodeDetail, unrunnableList, unrunnableDetail] = await Promise.all([
+                gallery.listGalleryAgents({arch: 'arm64', platform: 'darwin'}),
+                gallery.inspectGalleryAgent({agentId: 'amp-acp', arch: 'arm64', platform: 'darwin', probeSize: false}),
+                gallery.inspectGalleryAgent({agentId: 'opencode', arch: 'arm64', platform: 'darwin', probeSize: false}),
+                gallery.listGalleryAgents({arch: 'sparc', platform: 'freebsd'}),
+                gallery.inspectGalleryAgent({agentId: 'opencode', arch: 'sparc', platform: 'freebsd', probeSize: false})
+            ]);
+
+            // Runnable Apache-2.0 adapter without no-cost-start evidence stays out of 'free'
+            const ampListed = list.agents.find(a => a.id === 'amp-acp');
+
+            for (const view of [ampListed, ampDetail]) {
+                expect(view.runnable).toBe(true);
+                expect(view.license).toBe('Apache-2.0');
+                expect(view.freeToStart).toBe(false);
+                expect(view.group).toBe('other')
+            }
+
+            // Runnable opencode (verified no-cost-start evidence) lands in 'free'
+            const openCodeListed = list.agents.find(a => a.id === 'opencode');
+
+            for (const view of [openCodeListed, openCodeDetail]) {
+                expect(view.runnable).toBe(true);
+                expect(view.freeToStart).toBe(true);
+                expect(view.group).toBe('free')
+            }
+
+            // Non-runnable opencode drops to 'other'
+            const unrunnableListed = unrunnableList.agents.find(a => a.id === 'opencode');
+
+            for (const view of [unrunnableListed, unrunnableDetail]) {
+                expect(view.runnable).toBe(false);
+                expect(view.freeToStart).toBe(false);
+                expect(view.group).toBe('other')
+            }
+
+            // Private overrides can explicitly grant or revoke freeToStart evidence
+            fs.writeFileSync(path.join(dataDir, 'acp-registry-private.json'), JSON.stringify([
+                {
+                    description : 'Local free test agent',
+                    distribution: {npx: {package: '@local/free-agent@1.0.0'}},
+                    freeToStart : true,
+                    id          : 'local-free-agent',
+                    license     : 'proprietary',
+                    name        : 'Local Free Agent',
+                    version     : '1.0.0'
+                },
+                {
+                    description : 'OpenCode override requiring paid proxy',
+                    distribution: {npx: {package: '@local/opencode-paid@2.6.7'}},
+                    freeToStart : false,
+                    id          : 'opencode',
+                    license     : 'MIT',
+                    name        : 'OpenCode',
+                    version     : '2.6.7'
+                }
+            ], null, 2));
+
+            const [overrideList, customDetail, overriddenOpenCodeDetail] = await Promise.all([
+                gallery.listGalleryAgents({arch: 'arm64', platform: 'darwin'}),
+                gallery.inspectGalleryAgent({agentId: 'local-free-agent', arch: 'arm64', platform: 'darwin', probeSize: false}),
+                gallery.inspectGalleryAgent({agentId: 'opencode', arch: 'arm64', platform: 'darwin', probeSize: false})
+            ]);
+
+            const customListed           = overrideList.agents.find(a => a.id === 'local-free-agent');
+            const overriddenOpenCodeList = overrideList.agents.find(a => a.id === 'opencode');
+
+            for (const view of [customListed, customDetail]) {
+                expect(view.freeToStart).toBe(true);
+                expect(view.group).toBe('free')
+            }
+
+            for (const view of [overriddenOpenCodeList, overriddenOpenCodeDetail]) {
+                expect(view.freeToStart).toBe(false);
+                expect(view.group).toBe('other')
+            }
+        } finally {
+            gallery.destroy();
+            installs.destroy();
+            registry.destroy();
+            fs.rmSync(tmpDir, {force: true, recursive: true})
+        }
+    });
+
+    test('getCleanedIcon serves a valid cached icon after recreating both services with zero calls to both fetchers while preserving catalogue refresh', async () => {
+        const tmpDir            = makeTempDir();
+        const dataDir           = path.join(tmpDir, 'data');
+        let   warmRegistryCalls = 0;
+        let   warmIconCalls     = 0;
+
+        fs.mkdirSync(dataDir, {recursive: true});
+
+        const warmRegistry = Neo.create(IsolatedRegistryService, {
+            commandChecker: () => true,
+            dataDir,
+            fetchImpl     : async () => {
+                warmRegistryCalls++;
+                throw new Error('registry refresh must not fire during icon fetch')
+            }
+        });
+        const warmGallery = Neo.create(IsolatedGalleryService, {
+            dataDir,
+            fetchImpl      : async () => {
+                warmIconCalls++;
+                return mockResponse({
+                    body  : '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#09f"/></svg>',
+                    status: 200
+                })
+            },
+            registryService: warmRegistry
+        });
+
+        let seededIcon;
+
+        try {
+            seededIcon = await warmGallery.getCleanedIcon('amp-acp');
+            await new Promise(resolve => setTimeout(resolve, 25));
+
+            expect(seededIcon.available).toBe(true);
+            expect(seededIcon.cached).toBe(false);
+            expect(warmIconCalls).toBe(1);
+            expect(warmRegistryCalls).toBe(0)
+        } finally {
+            warmGallery.destroy();
+            warmRegistry.destroy()
+        }
+
+        // Recreate both services cold on the exact same cache directory with fresh counting fetchers
+        let coldRegistryCalls = 0;
+        let coldIconCalls     = 0;
+
+        const coldRegistry = Neo.create(IsolatedRegistryService, {
+            commandChecker: () => true,
+            dataDir,
+            fetchImpl     : async () => {
+                coldRegistryCalls++;
+                throw new Error('offline registry')
+            }
+        });
+        const coldGallery = Neo.create(IsolatedGalleryService, {
+            dataDir,
+            fetchImpl      : async () => {
+                coldIconCalls++;
+                throw new Error('must not fetch icon on cache hit')
+            },
+            registryService: coldRegistry
+        });
+
+        try {
+            const coldIcon = await coldGallery.getCleanedIcon('amp-acp');
+            await new Promise(resolve => setTimeout(resolve, 25));
+
+            expect(coldIcon.available).toBe(true);
+            expect(coldIcon.cached).toBe(true);
+            expect(coldIcon.sha256).toBe(seededIcon.sha256);
+            expect(coldIcon.svg).toBe(seededIcon.svg);
+            expect(coldRegistryCalls).toBe(0);
+            expect(coldIconCalls).toBe(0);
+
+            // Normal catalogue read (default refresh: true) still triggers background registry refresh
+            await coldGallery.listGalleryAgents({arch: 'arm64', platform: 'darwin'});
+            await expect.poll(() => coldRegistryCalls).toBe(1)
+        } finally {
+            coldGallery.destroy();
+            coldRegistry.destroy();
             fs.rmSync(tmpDir, {force: true, recursive: true})
         }
     })
