@@ -1,8 +1,8 @@
 import {isEligibleOutsidePullRequest} from './openWorkHolder.mjs';
 
 /**
- * @summary Translate GitHub observations for the Engine's contributor policy. Only public outside
- * rows use it. A missing decision or an unreadable list leaves the ordinary human route open.
+ * @summary Translate public GitHub observations for the Engine's contributor policy. An outside
+ * author or speaker can be paused. Unreadable evidence leaves the ordinary human route open.
  * Keep raw comments, list entries and the reader local to this pulse.
  */
 export default class OpenWorkAdmission {
@@ -68,17 +68,19 @@ export default class OpenWorkAdmission {
      */
     static async apply(entries, reader, at, engine) {
         const eligible = entries.filter(({node, row}) => node.repository?.visibility === 'PUBLIC' &&
-            /^neomjs\/[\w.-]+$/i.test(row.repo) && isEligibleOutsidePullRequest(row));
+            /^neomjs\/[\w.-]+$/i.test(row.repo) && !row.draft && !row.bot &&
+            (isEligibleOutsidePullRequest(row) || row.turns.some(turn => !turn.member && !turn.bot && turn.speakerId)));
         if (!eligible.length) return;
         const active = await this.read(reader, at, engine);
         if (!active) return;
 
         await Promise.all(eligible.map(async ({node, row, readComments}) => {
-            const decision = await this.decision(node, row, active, readComments),
+            const outside  = isEligibleOutsidePullRequest(row),
+                  decision = outside && await this.decision(node, row, active, readComments),
                   speakers = new Set(row.turns.map(turn => turn.speakerId).filter(id => active.ids.has(id)));
 
             row.contribution = {
-                ...(active.ids.has(row.authorId) ? {paused: true} : {}),
+                ...(outside && active.ids.has(row.authorId) ? {paused: true} : {}),
                 ...(speakers.size ? {pausedSpeakers: [...speakers]} : {}),
                 ...(decision?.outcome === 'held' ? {held: true, reviewAfter: decision.reviewAfter} : {}),
                 ...(decision?.admissionId ? {admissionId: decision.admissionId} : {}),

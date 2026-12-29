@@ -15,7 +15,7 @@ import {OPEN_WORK_FAILED_CHECKS}                                             fro
 import {absentOf, familiesOf, fileStore, rotationPresenceOf, seatReaders}    from './wireFleetOpenWorkSource.mjs';
 import {HOLDER_SILENT_MS, planOpenWorkWakes, ROTATION_SILENT_MS, wakeGateOf} from './openWorkWakes.mjs';
 import {REVIEW_ADMISSION_CONTEXT}                                            from './openWorkReducer.mjs';
-import {ciRepairEvidenceOf, mergeLineOf, replyTurns}                         from './openWorkHolder.mjs';
+import {ciRepairEvidenceOf, isEligibleOutsidePullRequest, mergeLineOf, replyTurns} from './openWorkHolder.mjs';
 import {isOpenWorkCiRepair, isOpenWorkFailedChecks, OPEN_WORK_HOLDER_KINDS, OPEN_WORK_REQUEST_REVIEWER_KINDS} from './openWorkWakeMessage.mjs';
 import OpenWorkAdmission                                                      from './openWorkAdmission.mjs';
 import {openWorkFreshness}                                                   from './openWorkFreshness.mjs';
@@ -355,10 +355,12 @@ export function createOpenWorkWakeRound({store, admitWake, readPaused = null, re
 
     /** @summary Only current public evidence can stop a reserved send. Never forward account IDs to the plane. */
     const pausedAtSend = async (wake, row) => {
-        if (!readPaused || !row?.contribution || !['approve-runs', 'triage-outside', 'respond-comment'].includes(wake.kind)) return false;
+        if (!readPaused || !row?.contribution) return false;
+        const outside = isEligibleOutsidePullRequest(row);
+        if (!outside && wake.kind !== 'respond-comment') return false;
         try {
             const ids = await readPaused(wake);
-            if (ids?.has(row.authorId)) return true;
+            if (outside && ids?.has(row.authorId)) return true;
             if (wake.kind !== 'respond-comment' || !ids?.size) return false;
             const speaker = replyTurns(row).find(turn => !turn.member && turn.by && Date.parse(turn.at) >= Date.parse(wake.episode));
             return ids.has(speaker?.speakerId)

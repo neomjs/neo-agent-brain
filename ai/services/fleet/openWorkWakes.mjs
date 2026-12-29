@@ -913,8 +913,7 @@ export function planOpenWorkWakes({state, ledger, now, routeOf = () => 'unknown'
         if (row.contribution?.paused || row.contribution?.pausedSpeakers?.length) {
             for (const [slot, {wake}] of Object.entries(holding)) {
                 if (wake.pr !== row.key) continue;
-                if (wake.kind === 'respond-comment' || row.contribution.paused && wake.head === row.head &&
-                    (wake.kind === 'approve-runs' || wake.kind === 'triage-outside')) current.add(slot)
+                if (wake.kind === 'respond-comment' || row.contribution.paused && wake.head === row.head) current.add(slot)
             }
         }
         if (!incomplete) respond(row, rowBaseline)

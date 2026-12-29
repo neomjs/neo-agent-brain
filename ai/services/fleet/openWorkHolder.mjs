@@ -242,7 +242,7 @@ export function decidableRow(row, now) {
 }
 
 /** @summary The holders whose PR is not on its way to a merge, so it holds no place for the rows behind it. */
-const releasesLine = holder => holder.role === 'unknown' || holder.kind === 'address-changes' || holder.kind === 'await-prerequisite';
+const releasesLine = holder => holder.waiting || holder.role === 'unknown' || holder.kind === 'address-changes' || holder.kind === 'await-prerequisite';
 
 /**
  * @summary The merge line: per repository and base branch, the open, non-draft rows a seat approved, oldest standing
@@ -378,19 +378,23 @@ export function activeCiRepairClassification(row) {
  *     GitHub-routed reviewer seats whose known model families merge beneath `seatFamilies` for cross-family checks.
  * @returns {{role: 'rotation'|'author'|'reviewer'|'operator'|'none'|'unknown',
  *     kind: 'approve-runs'|'triage-outside'|'repair-ci'|'address-changes'|'rebase'|'await-merge-turn'|'review'|'route-review'|'await-prerequisite'|'merge'|null,
- *     ids: String[], targets?: String[], ahead?: String}} `targets` names the still-blocked issues an `await-prerequisite`
+ *     ids: String[], targets?: String[], ahead?: String, waiting?: Boolean, reviewAfter?: String|null}} `targets` names the still-blocked issues an `await-prerequisite`
  *     PR closes; `ahead`, the PR an `await-merge-turn` PR waits for.
  */
 export function holderOf({ci, contribution, reviewAdmission = null, mergeable, mergeState = null, draft, owner, authorAssociation = null, bot = false, authorType = null, runApproval = null, partial = false, requested = [], reviews = [], opinions, reviewRecords = null, disclosedFamilies = [], outsideRepair = null, blockedTargets = [], targetsComplete = false,
     repo, number, head, headDisputed = false, ciRepairEvidence = null, ciRepairClassification = null, ciRepairRead = null}, {seatFamilies = null, line = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     if (headDisputed) return {role: 'unknown', kind: null, ids: []};
 
+    const eligible = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation});
+    if (eligible && (contribution?.held || contribution?.paused)) {
+        return {role: 'none', kind: null, ids: [], waiting: true, reviewAfter: contribution.reviewAfter ?? null}
+    }
+
     const baseIncomplete = partial || !Array.isArray(requested) || !Array.isArray(reviews) || !Array.isArray(opinions);
     requested = Array.isArray(requested) ? requested : [];
     reviews = Array.isArray(reviews) ? reviews : [];
     opinions = Array.isArray(opinions) ? opinions : [];
     const
-        eligible           = isEligibleOutsidePullRequest({owner, draft, bot, authorType, authorAssociation}),
         effectiveRequested = eligible
             ? requested.filter(seat => !isSelfRequestedRoutineFable(seat, {reviews, opinions, reviewRecords}, reservedSeats))
             : requested,
@@ -428,15 +432,13 @@ export function holderOf({ci, contribution, reviewAdmission = null, mergeable, m
         counts                = outsideEligibility.counts,
         approvesHead          = opinion => opinion.onHead && opinion.state === 'APPROVED' && counts(opinion),
         approved              = outsideEligibility.approved,
-        waiting               = eligible && (contribution?.held || contribution?.paused)
-            ? {role: 'none', kind: null, ids: [], waiting: true, reviewAfter: contribution.reviewAfter ?? null} : null,
         // A close target with an open blocker holds the merge for the author; an unread target cannot certify it
         merge                 = blockedTargets.length ? {role: 'author', kind: 'await-prerequisite', ids: owner?.seat ? [owner.seat] : [], targets: [...blockedTargets]}
             : targetsComplete ? {role: 'operator', kind: 'merge', ids: []} : {role: 'unknown', kind: null, ids: []};
 
     // "untouched" and run-approval completeness require a complete read before handing an outside PR to the rotation
     if (eligible && !incomplete && (runApproval === 'action_required' || finished && untouched)) {
-        return waiting ?? {role: 'rotation', kind: runApproval === 'action_required' ? 'approve-runs' : 'triage-outside', ids: []}
+        return {role: 'rotation', kind: runApproval === 'action_required' ? 'approve-runs' : 'triage-outside', ids: []}
     }
 
     // Preserve the author's established action packet (including early formal RC during pending CI); this does not classify CI failure itself.
@@ -529,7 +531,7 @@ export function holderOf({ci, contribution, reviewAdmission = null, mergeable, m
         return merge
     }
 
-    return waiting ?? {role: 'none', kind: null, ids: []}
+    return {role: 'none', kind: null, ids: []}
 }
 
 /**
@@ -547,6 +549,8 @@ export function holderOf({ci, contribution, reviewAdmission = null, mergeable, m
  */
 export function operatorMergeVisibility(row, {holder = null, seatFamilies = null, unclassifiedSeats = null, reservedSeats = null, githubRoutedSeats = DEFAULT_GITHUB_ROUTED_REVIEW_SEATS} = {}) {
     const decided = holder ?? holderOf(row, {seatFamilies, reservedSeats, githubRoutedSeats});
+
+    if (decided.waiting) return {visible: false, familyVerification: null};
 
     if (decided.role === 'operator') {
         return {visible: true, familyVerification: 'verified'}

@@ -362,7 +362,6 @@ function classifySeatReadFailure(error, reason) {
  * @param {Number} [options.intervalMs] The existing producer cadence, recorded for gap assessment.
  * @param {Number}   [options.overlapMs]
  * @param {Number}   [options.concurrency] Maximum distinct seat-reader lanes executing concurrently per pulse.
- * @param {Object} [options.contributorPolicy] Engine module for isolated policy replays.
  * @param {Function|null} [options.readRunway] Optional read-only hook `({slugs, reader, at, previous}) => Promise<Object|undefined>`
  *     evaluating the canonical Engine cold-ready contributor runway within the existing pulse.
  * @returns {{pulse: Function, getState: Function}}
@@ -379,8 +378,7 @@ export function createOpenWorkProducer({
     intervalMs       = 60000,
     overlapMs        = OVERLAP_MS,
     concurrency      = SEAT_CONCURRENCY,
-    readRunway       = null,
-    contributorPolicy
+    readRunway       = null
 }) {
     let state = FRESH, loadFailure = null, running = null;
 
@@ -677,7 +675,7 @@ export function createOpenWorkProducer({
 
         await OpenWorkAdmission.apply([...openByKey.values()]
             .filter(({row, apiBase}) => !searches.disputedHeads?.[row.key] && apiBase === outsideReader?.apiBase)
-            .map(({node, row}) => ({node, row, readComments: commentsFor(node)})), outsideReader, at, contributorPolicy);
+            .map(({node, row}) => ({node, row, readComments: commentsFor(node)})), outsideReader, at);
 
         for (const {login, mark, window, ended} of answered) {
             const reached = window && shift(window.until, -overlapMs);

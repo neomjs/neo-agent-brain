@@ -3,12 +3,13 @@ import {setup} from '../../../../setup.mjs';
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'OpenWorkAdmissionTest'}});
 
 import {expect, test}             from '@playwright/test';
+import {prAdmissionMarker}        from 'neo.mjs/buildScripts/util/contributorPolicy.mjs';
 import Neo                        from 'neo.mjs/src/Neo.mjs';
 import * as core                  from 'neo.mjs/src/core/_export.mjs';
 import {completeOutsideRepair}    from '../../helpers/outsideRepairFixtures.mjs';
 import OpenWorkAdmission          from '../../../../../../ai/services/fleet/openWorkAdmission.mjs';
 import {projectOpenWork}          from '../../../../../../ai/services/fleet/fleetOpenWorkSource.mjs';
-import {holderOf, responderOf}     from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
+import {holderOf, mergeLineOf, responderOf} from '../../../../../../ai/services/fleet/openWorkHolder.mjs';
 import {planOpenWorkWakes}         from '../../../../../../ai/services/fleet/openWorkWakes.mjs';
 import {createOpenWorkWakeRound}   from '../../../../../../ai/services/fleet/wireFleetOpenWorkWakes.mjs';
 
@@ -58,6 +59,66 @@ for (const [label, decision] of [['held', held], ['paused', paused]]) {
         }
     });
 }
+
+test('a held decision outranks stale review and CI actions until the bot explicitly releases it', async () => {
+    const policy = {schemaVersion: 1, since: at(0), maxTicketsPerDay: 3, maxOpenTickets: 3, maxReleasedPushesPerDay: 3,
+              heldPrAutoCloseDays: 7, maxRefusalsPerDay: 2, goodFirstIssueMaxMerges: 5, offeredLabels: ['a'], protectedFiles: ['b']},
+          reader = {apiBase: 'https://api.github.com', rest: async path => ({
+              content: Buffer.from(JSON.stringify(path.includes('/policy.json') ? policy : [])).toString('base64'), encoding: 'base64'
+          })},
+          item = row(undefined, [command], {ci: 'green', runApproval: null, requested: [rotationSeats[0]]}),
+          node = {repository: {visibility: 'PUBLIC'}, createdAt: at(1), comments: {pageInfo: {hasPreviousPage: false}, nodes: []}};
+
+    for (const outcome of ['held', 'admitted']) {
+        node.comments.nodes.push({
+            author: {__typename: 'Bot', login: 'github-actions'}, createdAt: at(4 + node.comments.nodes.length),
+            fullDatabaseId: String(8151183733 + node.comments.nodes.length),
+            body: prAdmissionMarker({actorId: item.authorId, repo: item.repo, pr: item.number, outcome, handledCommandId: command.commentId})
+        });
+        await OpenWorkAdmission.apply([{node, row: item}], reader, at(10));
+        if (outcome === 'held') {
+            for (const ci of ['red', 'green']) {
+                expect(holderOf({...item, ci})).toMatchObject({waiting: true, kind: null});
+                expect(kinds(plan({...item, ci}, 10, start))).toEqual([])
+            }
+        } else {
+            expect(item.contribution).toEqual(admitted);
+            expect(kinds(plan(item, 11, start))).toEqual(['review'])
+        }
+    }
+});
+
+test('a pause neither reserves a merge position nor repeats a delivered review on lift', () => {
+    const request = {ci: 'green', runApproval: null, requested: [rotationSeats[0]]},
+          active  = row(admitted, [], request),
+          first   = plan(active, 10, start),
+          silent  = plan(row(paused, [], request), 11, first.ledger);
+    expect(kinds(first)).toEqual(['review']);
+    expect(kinds(silent)).toEqual([]);
+    expect(kinds(plan(active, 12, silent.ledger))).toEqual([]);
+
+    const approved = (decision, number) => row(decision, [], {
+        ci: 'green', runApproval: null, targetsComplete: true, number, key: 'neomjs/neo#' + number, observedAt: at(10),
+        opinions: [{onHead: true, reviewer: rotationSeats[0], state: 'APPROVED', at: at(number)}]
+    });
+    const next = approved(admitted, 2), ahead = decision => mergeLineOf([approved(decision, 1), next], {now: Date.parse(at(10))});
+    expect(ahead(admitted).get(next.key)).toBe('neomjs/neo#1');
+    expect(ahead(paused).has(next.key)).toBe(false);
+    expect(ahead(held).has(next.key)).toBe(false)
+});
+
+test('an outside speaker on a seat PR is checked independently of its author', async () => {
+    const item = row(undefined, [other], {owner: {kind: 'seat', seat: rotationSeats[0]}, authorAssociation: 'MEMBER'}),
+          reader = {apiBase: 'https://api.github.com', rest: async () => {}},
+          engine = {
+              loadContributorPolicyState: async () => ({complete: true, policy: {}, paused: [{id: other.speakerId}]}),
+              isPolicyEffective: () => true, isPausedAccount: () => true
+          };
+    expect(responderOf(item)?.ids).toEqual([rotationSeats[0]]);
+    await OpenWorkAdmission.apply([{node: {repository: {visibility: 'PUBLIC'}}, row: item}], reader, at(10), engine);
+    expect(responderOf(item)).toBeNull();
+    expect(responderOf({...item, turns: [other, question]})?.ids).toEqual([rotationSeats[0]])
+});
 
 test('the bot releases waiting runs once and consumes only the exact command', () => {
     const waiting  = plan(row(held, [command]), 10, start);
