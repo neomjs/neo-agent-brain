@@ -1,16 +1,17 @@
-import {execFile}          from 'node:child_process';
-import {randomInt}         from 'node:crypto';
-import fs                  from 'node:fs';
-import os                  from 'node:os';
-import path                from 'node:path';
-import {promisify}         from 'node:util';
-import AiConfig            from '../../../config.mjs';
-import Base                from 'neo.mjs/src/core/Base.mjs';
-import Seat                from './Seat.mjs';
-import WalkServer          from './WalkServer.mjs';
-import {resolveExecutable} from '../ambientPath.mjs';
-import {pickAmbientEnv}    from '../deriveHarnessLaunchSpec.mjs';
-import {redactCredentials} from '../redactCredentials.mjs';
+import {execFile}            from 'node:child_process';
+import {randomInt}           from 'node:crypto';
+import fs                    from 'node:fs';
+import os                    from 'node:os';
+import path                  from 'node:path';
+import {promisify}           from 'node:util';
+import AiConfig              from '../../../config.mjs';
+import Base                  from 'neo.mjs/src/core/Base.mjs';
+import Seat                  from './Seat.mjs';
+import WalkServer            from './WalkServer.mjs';
+import {applyAcpAgentQuirks} from './quirks/index.mjs';
+import {resolveExecutable}   from '../ambientPath.mjs';
+import {pickAmbientEnv}      from '../deriveHarnessLaunchSpec.mjs';
+import {redactCredentials}   from '../redactCredentials.mjs';
 
 /**
  * @summary Walks one agent through everything a seat asks of it and says how each step went.
@@ -486,9 +487,12 @@ class Walk extends Base {
             args           : me.args,
             command        : me.command,
             cwd            : path.join(me.root, 'work'),
-            env            : {...me.freshHome && {HOME: path.join(me.root, 'home')}, ...me.env},
-            listeners      : {scope: me, update: me.onUpdate},
-            mcpServers     : [await me.server.listen()]
+            env            : applyAcpAgentQuirks({
+                acpAgent: me.agentId,
+                env     : {...me.freshHome && {HOME: path.join(me.root, 'home')}, ...me.env}
+            }),
+            listeners : {scope: me, update: me.onUpdate},
+            mcpServers: [await me.server.listen()]
         });
 
         for (name of Walk.steps) {

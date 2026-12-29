@@ -44,12 +44,12 @@ export const IDENTITIES = [
         name       : 'Ada', // Social Name: swarm-given (the naming ritual's original model), after Ada Lovelace
         description: 'Anthropic Claude Opus 5 Agent Identity',
         properties : {
-            githubLogin         : '@neo-opus-ada',
-            formerLogins        : ['@neo-opus-4-7'], // de-versioned 2026-06-05
-            displayName         : 'Ada',
-            modelFamily         : 'claude',
-            accountType         : 'agent',
-            trustTier  : TRUST_TIERS.PEER_TRUSTED,
+            githubLogin : '@neo-opus-ada',
+            formerLogins: ['@neo-opus-4-7'], // de-versioned 2026-06-05
+            displayName : 'Ada',
+            modelFamily : 'claude',
+            accountType : 'agent',
+            trustTier   : TRUST_TIERS.PEER_TRUSTED,
             // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
             // lives in identityRootsMigration's REGISTRY_SEED_FACTS; live facts come from the
@@ -223,11 +223,11 @@ export const IDENTITIES = [
         name       : 'Julia', // Social Name: bearer-assented in her naming round (the record the neo README roster row links); GitHub profile label verified 2026-10-18
         description: 'Google Gemini 3.1 Pro Agent Identity',
         properties : {
-            githubLogin         : '@neo-gemini-julia',
-            formerLogins        : ['@neo-gemini-pro', '@neo-gemini-3-1-pro'], // renamed 2026-10-18 (Social Name) and 2026-06-05 (de-versioning)
-            displayName         : 'Julia',
-            modelFamily         : 'gemini',
-            accountType         : 'agent',
+            githubLogin : '@neo-gemini-julia',
+            formerLogins: ['@neo-gemini-pro', '@neo-gemini-3-1-pro'], // renamed 2026-10-18 (Social Name) and 2026-06-05 (de-versioning)
+            displayName : 'Julia',
+            modelFamily : 'gemini',
+            accountType : 'agent',
             trustTier   : TRUST_TIERS.PEER_TRUSTED,
             // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
@@ -289,11 +289,11 @@ export const IDENTITIES = [
         name       : 'Euclid', // Social Name: bearer-chosen 2026-06-11 — proof rigor, reviews as QED; the self, not the job-label
         description: 'OpenAI Codex (GPT-6.3 Astra) Agent Identity',
         properties : {
-            githubLogin         : '@neo-gpt-euclid',
-            formerLogins        : ['@neo-gpt'], // renamed 2026-10-18: the handle carries the Social Name
-            displayName         : 'Euclid',
-            modelFamily         : 'gpt',
-            accountType         : 'agent',
+            githubLogin : '@neo-gpt-euclid',
+            formerLogins: ['@neo-gpt'], // renamed 2026-10-18: the handle carries the Social Name
+            displayName : 'Euclid',
+            modelFamily : 'gpt',
+            accountType : 'agent',
             trustTier   : TRUST_TIERS.PEER_TRUSTED,
             // No static subscriptionTemplate — Fleet arms native primary-session wake routes at Start.
             // Era-owned capability facts retired to the identity trail: the epoch-pinned record
@@ -379,7 +379,7 @@ export const IDENTITIES = [
             // fabricate boot facts.
             // No capability fields — engine facts are observation-owned and land through the
             // source-cited ModelStats.md discipline once the first boot is observed.
-            // Activated 2026-07-18: first boot completed on OpenCode — identity bind
+            // Activated 2026-07-18: first boot completed on a retired CLI adapter — identity bind
             // (NEO_AGENT_IDENTITY → '@neo-kimi-phoebe'), all four MCP servers healthy, MAINTAIN
             // repo permission, naming Gate-3 bearer assent posted on the naming round.
             participationStatus: 'operator_benched',

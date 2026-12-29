@@ -982,19 +982,17 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 trigger              : 'SENT_TO_ME',
                 harnessTarget        : 'bridge-daemon',
                 harnessTargetMetadata: {appName: 'antigravity'}
-            })).rejects.toThrow("Invalid appName 'antigravity'. Must be one of: Antigravity, Claude, Codex, OpenCode");
+            })).rejects.toThrow("Invalid appName 'antigravity'. Must be one of: Antigravity, Claude, Codex");
         });
     });
 
-    test('subscribe accepts OpenCode as a canonical appName (#16279)', async () => {
+    test('subscribe rejects retired OpenCode appName (#2856)', async () => {
         await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
-            const result = await WakeSubscriptionService.subscribe({
+            await expect(WakeSubscriptionService.subscribe({
                 trigger              : 'SENT_TO_ME',
                 harnessTarget        : 'bridge-daemon',
                 harnessTargetMetadata: {appName: 'OpenCode'}
-            });
-
-            expect(result.subscriptionId ?? result.id ?? result.subscription?.id).toBeTruthy();
+            })).rejects.toThrow("Invalid appName 'OpenCode'. Must be one of: Antigravity, Claude, Codex");
         });
     });
 
@@ -1039,38 +1037,13 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
     });
 
-    test('subscribe with the opencode-server adapter succeeds WITHOUT appName (#15394 — the route is publicly registerable)', async () => {
+    test('subscribe rejects retired opencode-server adapter (#2856)', async () => {
         await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
-            const res = await WakeSubscriptionService.subscribe({
-                trigger              : 'SENT_TO_ME',
-                harnessTarget        : 'bridge-daemon',
-                harnessTargetMetadata: {
-                    adapter     : 'opencode-server',
-                    envelopePath: '/tmp/test-opencode-wake-envelope.json'
-                }
-            });
-
-            expect(res.subscriptionId).toMatch(/^WAKE_SUB:[0-9a-f-]{36}$/);
-
-            const node = GraphService.db.nodes.get(res.subscriptionId);
-            expect(node.properties.harnessTarget).toBe('bridge-daemon');
-            expect(node.properties.harnessTargetMetadata.adapter).toBe('opencode-server');
-            expect(node.properties.harnessTargetMetadata.envelopePath).toBe('/tmp/test-opencode-wake-envelope.json');
-            expect(node.properties.harnessTargetMetadata.appName).toBeUndefined();
-        });
-    });
-
-    test('subscribe with the opencode-server adapter defaults envelopePath (daemon-side default applies)', async () => {
-        await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
-            const res = await WakeSubscriptionService.subscribe({
+            await expect(WakeSubscriptionService.subscribe({
                 trigger              : 'SENT_TO_ME',
                 harnessTarget        : 'bridge-daemon',
                 harnessTargetMetadata: {adapter: 'opencode-server'}
-            });
-
-            const node = GraphService.db.nodes.get(res.subscriptionId);
-            expect(node.properties.harnessTargetMetadata.adapter).toBe('opencode-server');
-            expect(node.properties.harnessTargetMetadata.envelopePath).toBeUndefined();
+            })).rejects.toThrow("Invalid adapter 'opencode-server'. Must be one of: osascript, tmux, claude-courier, codex-app-server, kimi-server, kimi-pull-bridge, primary-session, acp-session");
         });
     });
 
@@ -1080,7 +1053,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 trigger              : 'SENT_TO_ME',
                 harnessTarget        : 'bridge-daemon',
                 harnessTargetMetadata: {adapter: 'opencode-serve'}
-            })).rejects.toThrow("Invalid adapter 'opencode-serve'. Must be one of: osascript, tmux, claude-courier, codex-app-server, opencode-server");
+            })).rejects.toThrow("Invalid adapter 'opencode-serve'. Must be one of: osascript, tmux, claude-courier, codex-app-server, kimi-server, kimi-pull-bridge, primary-session, acp-session");
         });
     });
 
@@ -1110,7 +1083,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
     });
 
-    test('subscribe with bridge-daemon + a non-opencode adapter still requires appName', async () => {
+    test('subscribe with bridge-daemon + tmux adapter still requires appName', async () => {
         await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
             await expect(WakeSubscriptionService.subscribe({
                 trigger              : 'SENT_TO_ME',
@@ -4544,19 +4517,19 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
 
         test('the roster counts standing changes and requests once, while the digest stays request-only', async () => {
-            const {openWorkPublicationOf} = await import('../../../../../../ai/services/fleet/wireFleetOpenWorkCopy.mjs'),
+            const {openWorkPublicationOf}                               = await import('../../../../../../ai/services/fleet/wireFleetOpenWorkCopy.mjs'),
                   {ownOpenWorkOf, resetOpenWorkCopy, writeOpenWorkCopy} = await import('../../../../../../ai/services/memory-core/openWorkCopyStore.mjs'),
-                  reviewer = '@neo-reviewer',
-                  quiet    = '@neo-quiet',
-                  outside  = '@neo-untracked',
-                  now      = () => T0ms,
-                  read     = (verbose = true, elapsed = 0) => WakeSubscriptionService.whoIsOnline({verbose, now: new Date(T0ms + elapsed)}),
-                  load     = async (id = reviewer, elapsed = 0) => (await read(true, elapsed)).agents.find(row => row.identity === id).reviewLoad,
-                  pr       = (repo, fields = {}) => ({
+                  reviewer                                              = '@neo-reviewer',
+                  quiet                                                 = '@neo-quiet',
+                  outside                                               = '@neo-untracked',
+                  now                                                   = () => T0ms,
+                  read                                                  = (verbose = true, elapsed = 0) => WakeSubscriptionService.whoIsOnline({verbose, now: new Date(T0ms + elapsed)}),
+                  load                                                  = async (id = reviewer, elapsed = 0) => (await read(true, elapsed)).agents.find(row => row.identity === id).reviewLoad,
+                  pr                                                    = (repo, fields = {}) => ({
                       repo, key: repo + '#7', number: 7, head: 'a1', ci: 'green', mergeable: 'MERGEABLE', draft: false,
-                      owner: {kind: 'seat', seat: '@neo-author'}, requested: [], requestsComplete: true, opinionsComplete: true,
+                      owner     : {kind: 'seat', seat: '@neo-author'}, requested: [], requestsComplete: true, opinionsComplete: true,
                       observedAt: T0, partial: false, targetsComplete: true, blockedTargets: [], reviews: [],
-                      opinions: [{reviewer, state: 'CHANGES_REQUESTED', onHead: true, at: iso(T0ms - 60000)}],
+                      opinions  : [{reviewer, state: 'CHANGES_REQUESTED', onHead: true, at: iso(T0ms - 60000)}],
                       ...fields
                   }),
                   publish = (rows, overrides = {}) => {
@@ -4625,7 +4598,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             expect(sqlite.prepare("SELECT name FROM sqlite_master WHERE name='idx_nodes_label'").get()).toBeTruthy();
             seedAgent('@neo-ac4-reviewer');
             GraphService.upsertNode({
-                id: 'MESSAGE:old-ping', type: 'MESSAGE', name: 'review',
+                id        : 'MESSAGE:old-ping', type: 'MESSAGE', name: 'review',
                 properties: {from: '@neo-ac4-reviewer', to: 'AGENT:*', subject: '[review-posted] PR #101 CHANGES_REQUESTED', sentAt: T0}
             });
             const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});

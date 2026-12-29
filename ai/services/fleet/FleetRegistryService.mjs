@@ -17,7 +17,10 @@ import {normalizeMcpTarget}                                                     
 import {normalizeMemoryImport}                                                                                           from './seatMemoryImport.mjs';
 import {normalizeGitIdentityDeclaration, readSeatForgeSubject}                                                           from './seatGitIdentity.mjs';
 import {SEAT_DECLARATION_FIELDS, applyAcpSeatConfigureFields, normalizeSeatModelDeclaration, validateAcpSeatDeclaration} from './seatModelDeclaration.mjs';
+import {LEGACY_HARNESS_MIGRATIONS, normalizeLegacySeatEntries, persistMigratedRegistryTable}                             from './acp/legacyDefinitions.mjs';
 import SeatOperatorRegistryService, {isOwnerPrincipal}                                                                   from './SeatOperatorRegistryService.mjs';
+
+export {LEGACY_HARNESS_MIGRATIONS};
 
 const
     REGISTRY_STAMP_FIELDS   = Object.freeze(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']),
@@ -486,6 +489,10 @@ class FleetRegistryService extends Base {
 
         if (OPERATOR_FIELDS.some(field => Object.hasOwn(options || {}, field))) {
             throw new Error("FleetRegistryService.defineAgent: a seat's operator is never named by the caller; it is the admitted principal.")
+        }
+
+        if (Object.hasOwn(options || {}, 'legacyHarnessType')) {
+            throw new Error("FleetRegistryService.defineAgent: 'legacyHarnessType' is not caller-definable; only legacy registry migration sets it.")
         }
 
         const {
@@ -1260,7 +1267,7 @@ class FleetRegistryService extends Base {
         let agent, credential, account;
         {
             using lease = this.acquireRegistryLease();
-            const definitions = this.readRegistry(true);
+            const definitions = this.readRegistry(true, {lease});
             if (this.registryUnreadable) return {state: 'unavailable', code: 'registry-unavailable'};
             agent = definitions.get(id);
             if (!agent) return {state: 'unavailable', code: 'unknown-seat'};
@@ -1430,12 +1437,17 @@ class FleetRegistryService extends Base {
     }
 
     /**
+     * @summary Reads `registry.json`, normalizing any retired legacy harness definitions through
+     * {@link LEGACY_HARNESS_MIGRATIONS} and persisting the migrated table back in its new form.
+     * A corrupt or malformed read (no `agents` table) is remembered in {@link registryUnreadable},
+     * so a lookup can say the seats are unknowable rather than absent.
+     * @param {Boolean}     [requireTable=false]
+     * @param {Object}      [options={}]
+     * @param {Object|null} [options.lease=null] Active registry mutation lease when already held.
      * @returns {Map<String,Object>} Agent definitions read from `registry.json` (empty on miss/corrupt).
-     *     A corrupt or malformed read (no `agents` table) is remembered in {@link registryUnreadable}, so a
-     *     lookup can say the seats are unknowable rather than absent.
      * @private
      */
-    readRegistry(requireTable = false) {
+    readRegistry(requireTable = false, {lease = null} = {}) {
         const file = this.registryPath();
 
         this.registryUnreadable = null;
@@ -1463,7 +1475,8 @@ class FleetRegistryService extends Base {
             return new Map();
         }
 
-        return new Map(Object.entries(data.agents || {}))
+        const {agents, migrated} = normalizeLegacySeatEntries(data.agents || {}, LEGACY_HARNESS_MIGRATIONS);
+        return migrated ? persistMigratedRegistryTable({registry: this, agents, migrations: LEGACY_HARNESS_MIGRATIONS, lease}) : agents
     }
 
     /**
@@ -1493,7 +1506,7 @@ class FleetRegistryService extends Base {
         try {
             const dir      = this.getDataDir(), stamp = this.registryFileStamp();
             const existing = stamp.some(Boolean) || (this.loadedDir === dir && this.agents.size > 0);
-            this.agents = this.readRegistry(existing);
+            this.agents = this.readRegistry(existing, {lease});
             this.loadedDir = dir;
             // Creation diagnoses credential custody first, before it records the operator or PAT.
             if (this.registryUnreadable && operation !== 'defineAgent') throw this.registryMutationRefusal(operation);

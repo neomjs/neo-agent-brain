@@ -255,7 +255,7 @@ export function buildWakeReceiverManifest({
     // to routes that happened to be rebuilt.
     const isMissingAdapter       = meta => typeof meta?.adapter !== 'string' || meta.adapter.length === 0;
     const isRetiredOsascriptWake = (meta, admits) =>
-        meta?.adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE && meta.appName !== 'OpenCode';
+        meta?.adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE;
 
     const routes         = {},
           routeSummaries = [],

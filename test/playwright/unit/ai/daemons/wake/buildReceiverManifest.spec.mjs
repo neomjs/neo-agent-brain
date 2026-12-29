@@ -31,11 +31,11 @@ const webhookSubscription = {
     id                   : 'WAKE_SUB:84dfc4da-0000-4000-8000-000000000001',
     status               : 'active',
     agentIdentity        : '@neo-opus-ada',
-    trigger              : 'SENT_TO_ME',
+    trigger              : 'SESSION_ROTATE',
     harnessTarget        : 'a2a-webhook',
     harnessTargetMetadata: {
         adapter        : 'osascript',
-        appName        : 'OpenCode',
+        appName        : 'Claude',
         addressType    : 'webhookUrl',
         instanceAddress: 'http://127.0.0.1:45999/wake',
         userDataDir    : '/legacy/path',
@@ -59,7 +59,7 @@ async function tempDir() {
 
 test.describe('buildWakeReceiverManifest — key authority', () => {
     test('native route takes host config only for the exact owner and subscription', () => {
-        const sub = {...webhookSubscription, harnessTargetMetadata: {...webhookSubscription.harnessTargetMetadata,
+        const sub = {...webhookSubscription, trigger: 'SENT_TO_ME', harnessTargetMetadata: {...webhookSubscription.harnessTargetMetadata,
             adapter: 'primary-session', instanceAddress: '/untrusted/path'}},
               config = {instanceHome: '/agents/seat-a/harness/codex-desktop', appBundle: '/Applications/Codex.app', agentId: 'seat-a', family: 'codex-desktop'},
               options = {subscriptions: [sub], callerIdentity: sub.agentIdentity, instance: {type: 'userDataDir', address: '/agents/seat-a/harness/codex-desktop/electron-profile'},
@@ -274,6 +274,7 @@ test.describe('runManifestBuilder — per-peer composition', () => {
                     ...webhookSubscription,
                     id                   : 'WAKE_SUB:84dfc4da-0000-4000-8000-00000000000a',
                     agentIdentity        : '@neo-kimi-iris',
+                    trigger              : 'SENT_TO_ME',
                     harnessTargetMetadata: {
                         ...webhookSubscription.harnessTargetMetadata,
                         adapter   : 'kimi-server',
@@ -390,8 +391,9 @@ test.describe('runManifestBuilder — per-peer composition', () => {
                     [peerId]: {
                         agentIdentity        : '@neo-opus-grace',
                         signingKey           : PEER_KEY,
-                        harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                        adapterConfig        : {attemptTimeoutMs: 10000}
+                        admits               : 'session/rotate',
+                        harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/grace'},
+                        adapterConfig        : {attemptTimeoutMs: 30000}
                     }
                 }
             });
@@ -419,9 +421,10 @@ test.describe('runManifestBuilder — per-peer composition', () => {
                 [legacyId]: {
                     agentIdentity: '@neo-gpt-emmy',
                     signingKey   : PEER_KEY,
+                    admits       : 'session/rotate',
                     // An older build left the sender-only pair inside the metadata.
-                    harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode', signingKey: PEER_KEY, url: 'http://x/'},
-                    adapterConfig        : {attemptTimeoutMs: 10000}
+                    harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', signingKey: PEER_KEY, url: 'http://x/'},
+                    adapterConfig        : {attemptTimeoutMs: 30000}
                 }
             }
         });
@@ -437,6 +440,7 @@ test.describe('runManifestBuilder — per-peer composition', () => {
     test('makes Codex adapter config reachable from a supported input', () => {
         const codexSubscription = {
             ...webhookSubscription,
+            trigger              : 'SENT_TO_ME',
             harnessTargetMetadata: {
                 ...webhookSubscription.harnessTargetMetadata,
                 adapter     : 'codex-app-server',
@@ -465,7 +469,7 @@ test.describe('runManifestBuilder — per-peer composition', () => {
             status               : 'active',
             agentIdentity        : '@neo-kimi-phoebe',
             harnessTarget        : 'a2a-webhook',
-            harnessTargetMetadata: {adapter: 'opencode-server', signingKey: 'c'.repeat(64)}
+            harnessTargetMetadata: {adapter: 'kimi-server', signingKey: 'c'.repeat(64)}
         };
         const tuned = {
             id                   : 'WAKE_SUB:tuned',
@@ -543,14 +547,16 @@ test.describe('buildWakeReceiverManifest — owner-set reconciliation', () => {
                 [ownId]: {
                     agentIdentity        : '@neo-opus-ada',
                     signingKey           : SERVER_KEY,
-                    harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                    adapterConfig        : {attemptTimeoutMs: 10000}
+                    admits               : 'session/rotate',
+                    harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                    adapterConfig        : {attemptTimeoutMs: 30000}
                 },
                 [peerId]: {
                     agentIdentity        : '@neo-opus-grace',
                     signingKey           : PEER_KEY,
-                    harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                    adapterConfig        : {attemptTimeoutMs: 10000}
+                    admits               : 'session/rotate',
+                    harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                    adapterConfig        : {attemptTimeoutMs: 30000}
                 }
             }
         });
@@ -627,8 +633,9 @@ test.describe('buildWakeReceiverManifest — owner-set reconciliation', () => {
                     [peerId]: {
                         agentIdentity        : '@neo-opus-grace',
                         signingKey           : PEER_KEY,
-                        harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                        adapterConfig        : {attemptTimeoutMs: 10000}
+                        admits               : 'session/rotate',
+                        harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seat/grace'},
+                        adapterConfig        : {attemptTimeoutMs: 30000}
                     }
                 }
             });
@@ -657,13 +664,14 @@ test.describe('buildWakeReceiverManifest — owner-set reconciliation', () => {
             [webhookSubscription.id]: {
                 agentIdentity        : '@neo-opus-ada',
                 signingKey           : SERVER_KEY,
+                admits               : 'session/rotate',
                 harnessTargetMetadata: {
                     adapter        : 'osascript',
-                    appName        : 'OpenCode',
+                    appName        : 'Claude',
                     addressType    : 'webhookUrl', // passes the loader, never delivers
                     instanceAddress: 'http://127.0.0.1:45999/wake'
                 },
-                adapterConfig        : {attemptTimeoutMs: 10000}
+                adapterConfig        : {attemptTimeoutMs: 30000}
             }
         };
 
@@ -679,8 +687,9 @@ test.describe('buildWakeReceiverManifest — owner-set reconciliation', () => {
                       [peerId]: {
                           agentIdentity        : '@neo-opus-grace',
                           signingKey           : PEER_KEY,
-                          harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                          adapterConfig        : {attemptTimeoutMs: 10000}
+                          admits               : 'session/rotate',
+                          harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude'},
+                          adapterConfig        : {attemptTimeoutMs: 30000}
                       }
                   }
               });
@@ -796,6 +805,7 @@ test.describe('runManifestBuilder — strict-lock + boot truths', () => {
             const codexSubscription = {
                 ...webhookSubscription,
                 id                   : 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000dd',
+                trigger              : 'SENT_TO_ME',
                 harnessTargetMetadata: {
                     ...webhookSubscription.harnessTargetMetadata,
                     adapter: 'codex-app-server',
@@ -805,6 +815,7 @@ test.describe('runManifestBuilder — strict-lock + boot truths', () => {
             const retiredCodexSub = {
                 ...webhookSubscription,
                 id                   : 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000de',
+                trigger              : 'SENT_TO_ME',
                 harnessTargetMetadata: {
                     ...webhookSubscription.harnessTargetMetadata,
                     adapter     : 'osascript',
@@ -1005,6 +1016,14 @@ test.describe('runManifestBuilder — the unrouted-seat warning at the consumer 
 });
 
 test.describe('buildWakeReceiverManifest — session rotation routes', () => {
+    const wakeSubscription = {
+        ...webhookSubscription,
+        trigger              : 'SENT_TO_ME',
+        harnessTargetMetadata: {
+            ...webhookSubscription.harnessTargetMetadata,
+            adapter: 'kimi-pull-bridge'
+        }
+    };
     const rotation = {
         ...webhookSubscription,
         id                   : 'WAKE_SUB:84dfc4da-0000-4000-8000-0000000000c1',
@@ -1013,18 +1032,18 @@ test.describe('buildWakeReceiverManifest — session rotation routes', () => {
     };
 
     test('a SESSION_ROTATE record publishes a route that admits only session/rotate; a wake route carries no field', () => {
-        const {manifest} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE});
+        const {manifest} = buildWakeReceiverManifest({subscriptions: [wakeSubscription, rotation], instance: INSTANCE});
 
         expect(manifest.routes[rotation.id].admits).toBe('session/rotate');
         expect(manifest.routes[rotation.id].harnessTargetMetadata.instanceAddress).toBe(INSTANCE.address);
         // Every manifest published before rotation existed must read unchanged.
-        expect(manifest.routes[webhookSubscription.id]).not.toHaveProperty('admits')
+        expect(manifest.routes[wakeSubscription.id]).not.toHaveProperty('admits')
     });
 
     test('a rotation route defaults to 30 s, a wake route to 10 s, and a longer or a supplied budget wins (#2334)', () => {
         const budgets = config => {
-            const {routes} = buildWakeReceiverManifest({subscriptions: [webhookSubscription, rotation], instance: INSTANCE, ...config}).manifest;
-            return [webhookSubscription, rotation].map(({id}) => routes[id].adapterConfig.attemptTimeoutMs)
+            const {routes} = buildWakeReceiverManifest({subscriptions: [wakeSubscription, rotation], instance: INSTANCE, ...config}).manifest;
+            return [wakeSubscription, rotation].map(({id}) => routes[id].adapterConfig.attemptTimeoutMs)
         };
 
         expect(budgets()).toEqual([10_000, 30_000]);

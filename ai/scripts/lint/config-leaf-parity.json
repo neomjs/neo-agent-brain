@@ -244,8 +244,6 @@
         "fleet.harnessBinaries.codex",
         "fleet.harnessBinaries.codexDesktop",
         "fleet.harnessBinaries.kimiCode",
-        "fleet.harnessBinaries.openCode",
-        "fleet.harnessBinaries.openCodeDesktop",
         "fleet.harnessGenerations",
         "fleet.harnessGenerations.antigravity",
         "fleet.harnessGenerations.checkIntervalHours",

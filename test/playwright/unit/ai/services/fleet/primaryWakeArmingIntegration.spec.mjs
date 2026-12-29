@@ -48,17 +48,8 @@ test.describe('real primary wake arming publication', () => {
         expect((await run({family:'codex-desktop',rows:[row('WAKE_SUB:other','primary-session')]})).state).toBe('unarmed');
     });
 
-    test('opencode-desktop keeps its explicit osascript route untouched (#1735 out of scope)', async () => {
-        const ocRow = {
-            id:'WAKE_SUB:oc', status:'active', agentIdentity:`@${login}`, trigger:'SENT_TO_ME',
-            harnessTarget:'a2a-webhook', harnessTargetMetadata:{adapter:'osascript', appName:'OpenCode', url:`${receiver}/wake`, signingKey:'a'.repeat(64)}
-        };
-        const result = await run({family:'opencode-desktop', rows:[ocRow], returned:'WAKE_SUB:oc', native:false});
-        expect(result).toMatchObject({state:'ready', adapter:'osascript', subscriptionId:'WAKE_SUB:oc'});
-    });
-
     test('an unrelated non-native adapter cannot be hidden by a valid native target, while a stale adapterless row is withdrawn (#1735)', async () => {
-        const foreign = row('WAKE_SUB:other', 'opencode-server');
+        const foreign = row('WAKE_SUB:other', 'kimi-server');
         expect((await run({family:'codex-desktop',rows:[row(sub,'primary-session'),foreign]})).state).toBe('unarmed');
 
         const adapterless = row('WAKE_SUB:adapterless', undefined);

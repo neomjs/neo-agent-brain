@@ -225,9 +225,9 @@ test.describe('ai/daemons/wake/receiver', () => {
         expect((await state.list('pending'))[0].deferReason).toBe('primary-session-route-unavailable');
     });
 
-    test('cutover during an awaiting GUI context probe cannot type through its captured route', async () => {
+    test('cutover during an awaiting context probe cannot dispatch through its captured route', async () => {
         const envelope = buildEnvelope(), old = structuredClone(manifest), route = old.routes[subscriptionId];
-        route.harnessTargetMetadata = {adapter: 'osascript', appName: 'OpenCode'};
+        route.harnessTargetMetadata = {adapter: 'kimi-pull-bridge'};
         route.adapterConfig = {...route.adapterConfig, contextGate: {maxContextTokens: 100, warnContextTokens: 50}};
         receiver.setManifest(old);
         await state.accept({subscriptionId, eventId: envelope.eventId, sourceEventIds: envelope.payload.sourceEventIds,
@@ -530,20 +530,23 @@ test.describe('ai/daemons/wake/receiver', () => {
         await expect(loadWakeReceiverManifest(manifestPath)).rejects.toThrow('must be mode 0600');
     });
 
-    test('an OpenCode osascript route passes manifest validation (#16279)', async () => {
+    test('a retired OpenCode osascript route is skipped during manifest validation (#2856)', async () => {
         const manifestPath = path.join(stateDir, 'opencode-routes.json');
-        const valid        = structuredClone(manifest);
+        const retired      = structuredClone(manifest);
+        const warnings     = [];
 
-        valid.routes[subscriptionId].harnessTargetMetadata = {
+        retired.routes[subscriptionId].harnessTargetMetadata = {
             adapter        : 'osascript',
             appName        : 'OpenCode',
             addressType    : 'userDataDir',
             instanceAddress: '/seat/ai.opencode.desktop'
         };
 
-        await fs.writeFile(manifestPath, JSON.stringify(valid), {mode: 0o600});
+        await fs.writeFile(manifestPath, JSON.stringify(retired), {mode: 0o600});
 
-        expect(await loadWakeReceiverManifest(manifestPath)).toEqual(valid);
+        const loaded = await loadWakeReceiverManifest(manifestPath, {logger: {warn: line => warnings.push(line)}});
+        expect(loaded.routes).toEqual({});
+        expect(warnings.join('\n')).toMatch(/skipping retired route.*OpenCode/i);
     });
 
     test('rejects test adapters and incomplete production routes in a disk manifest', async () => {
@@ -1300,7 +1303,7 @@ test.describe('ai/daemons/wake/receiver — context gate (#16682)', () => {
         const route = overrides => ({
             signingKey,
             agentIdentity,
-            harnessTargetMetadata: {adapter: 'opencode-server'},
+            harnessTargetMetadata: {adapter: 'kimi-pull-bridge'},
             adapterConfig        : {attemptTimeoutMs: 100, ...overrides}
         });
         const load = contextGate => {
@@ -1457,7 +1460,7 @@ test.describe('ai/daemons/wake/receiver — a step that never settles', () => {
         const {drain, state, stuck} = await start({stepBoundsMs: {...bounds, drain: 300}}),
               readFile              = fs.readFile,
               add                   = eventId => state.accept({subscriptionId, eventId, envelope: {eventId}, route: {agentIdentity}});
-        let   wait                  = () => new Promise(resolve => setTimeout(resolve, 60));
+        let wait = () => new Promise(resolve => setTimeout(resolve, 60));
 
         for (let i = 0; i < 12; i++) {
             const {record} = await add(`finished-${i}`);

@@ -364,7 +364,7 @@ start on fresh ephemeral loopback ports with empty in-memory Streamable HTTP ses
   `initialize` handshake against the unchanged loopback URL and bearer token without closing
   `stdio` — the next call on the same running bridge process succeeds with no manual reconnect or
   seat restart.
-- **Direct Streamable HTTP harnesses (`claude-code`, `codex`, `codex-desktop`, `opencode`):**
+- **Direct Streamable HTTP harnesses (`claude-code`, `codex`, `codex-desktop`):**
   Their rendered `/mc/mcp` and `/kb/mcp` URLs and persistent seat bearer (`NEO_MCP_REMOTE_TOKEN`)
   remain valid across cockpit reopens — no manual token copy, rotation, or credential
   re-provisioning is needed. Clients that auto-reinitialize on MCP `404 Session not found` recover
@@ -377,17 +377,18 @@ start on fresh ephemeral loopback ports with empty in-memory Streamable HTTP ses
       `neo-mjs-knowledge-base`, and choose **Reconnect**.
     - **`codex-desktop`:** open **Settings → MCP servers** and restart or toggle
       `neo-mjs-memory-core` and `neo-mjs-knowledge-base` inside the running app.
-    - **`opencode`:** reconnect or toggle `neo-mjs-memory-core` and `neo-mjs-knowledge-base` in the
-      OpenCode MCP panel.
   - **Fresh process relaunch (requires the seat's managed launch / env-reinject path):**
     If an in-process reconnect is unavailable (`codex` CLI — `codex mcp` exposes only `list`,
     `get`, `add`, `remove`, `login`, `logout`, with no `reconnect` subcommand) or fails to clear
     `404 Session not found`, start a fresh harness process through the seat's normal managed launch
     path (or from a shell that already carries that seat's injected `NEO_MCP_REMOTE_TOKEN` env,
-    e.g., `codex` / `codex resume --last`, `claude`, reopened `codex-desktop`, or a fresh
-    `opencode` session). Launching a fresh process from a plain shell without `NEO_MCP_REMOTE_TOKEN`
-    fails bearer auth because the managed config references the environment variable rather than
-    persisting the secret on disk.
+    e.g., `codex` / `codex resume --last`, `claude`, or reopened `codex-desktop`). Launching a fresh
+    process from a plain shell without `NEO_MCP_REMOTE_TOKEN` fails bearer auth because the managed
+    config references the environment variable rather than persisting the secret on disk.
+- **Self-owning ACP seats (`acp`, including OpenCode):**
+  An ACP seat's child process ends when the Fleet host quits rather than outliving the cockpit, so
+  reopening the cockpit and starting the seat opens fresh MCP sessions automatically without any
+  detached-seat reconnect step.
   - **Automated proof boundary:** `ownModeMcpPlane.spec.mjs` proves that `loopbackPlaneIngress`
     rebinds the same origin and `seat-tokens/registry.json`, that running `stdioToStreamableHttp.mjs`
     child bridges auto-renew across rotated ephemeral backend ports, and that a fresh

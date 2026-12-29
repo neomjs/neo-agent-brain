@@ -252,7 +252,6 @@ const PRODUCTION_ADAPTERS      = new Set([
     'tmux',
     'claude-courier',
     'codex-app-server',
-    'opencode-server',
     'kimi-server',
     'kimi-pull-bridge',
     'primary-session',
@@ -330,7 +329,7 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
         ]);
 
         const admits = routeAdmits(route);
-        if (adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE && metadata.appName !== 'OpenCode') {
+        if (adapter === 'osascript' && admits !== SESSION_ROTATE_EVENT_TYPE) {
             skipRoute('skipping retired route', `cannot use osascript for ${admits} on app '${metadata.appName}'`);
             continue;
         }
@@ -685,7 +684,7 @@ export function createWakeReceiver({
                 if (isRot || !meta) return false;
                 if (meta.addressType === 'webhookUrl') return false;
                 if (!meta.adapter) return true;
-                return meta.adapter === 'osascript' && meta.appName !== 'OpenCode';
+                return meta.adapter === 'osascript';
             };
 
             for (const record of remaining) {

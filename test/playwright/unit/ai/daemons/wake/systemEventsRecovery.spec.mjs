@@ -44,10 +44,8 @@ const wakeRecord = (overrides = {}) => ({
     route: {
         agentIdentity        : '@neo-gemini-maryam',
         harnessTargetMetadata: {
-            adapter        : 'osascript',
-            appName        : 'OpenCode',
-            addressType    : 'userDataDir',
-            instanceAddress: '/seats/maryam/opencode'
+            adapter    : 'tmux',
+            tmuxSession: 'seat-maryam'
         },
         adapterConfig: {attemptTimeoutMs: 5_000}
     },
@@ -143,31 +141,35 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         expect(isPreSessionFailure(PRE_ACTIVATION_600)).toBe(true);
 
         const logs         = [];
-        const preActResult = await dispatchLocalWake(wakeRecord(), {
+        const preActResult = await dispatchLocalWake(rotationRecord(), {
             platform             : 'darwin',
             stateDir,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log() {}, warn: line => logs.push(line), error: line => logs.push(line)},
             spawnSyncFn          : hostProbeResponder({pids: [18289], states: {18289: 'S'}, lsappinfoStdout: '    pid = 18289 !cgsConnection\n'}),
             spawnAsync           : async () => { throw new Error(PRE_ACTIVATION_600); }
         });
 
-        expect(preActResult).toEqual({outcome: 'failed', outcomeReason: 'system-events-unavailable'});
+        expect(preActResult).toEqual({outcome: 'deferred', outcomeReason: 'system-events-unavailable'});
         expect(preActResult.outcomeReason).not.toContain('execution error');
         expect(logs.join('\n')).toContain('before activation');
 
         // Failure after activation keeps today's exact stderr reason unchanged.
-        const postActResult = await dispatchLocalWake(wakeRecord(), {
+        const postActResult = await dispatchLocalWake(rotationRecord(), {
             platform             : 'darwin',
             stateDir,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log() {}, warn() {}, error() {}},
-            spawnAsync           : async () => { throw new Error('Target app lost frontmost status before wake paste (-2700)'); }
+            spawnAsync           : async () => { throw new Error('osascript failed after Return (-2700)'); }
         });
 
         expect(postActResult).toEqual({
             outcome      : 'failed',
-            outcomeReason: 'Target app lost frontmost status before wake paste (-2700)'
+            outcomeReason: 'osascript failed after Return (-2700)'
         });
     });
 
@@ -175,13 +177,15 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         const probeCalls = [];
         const killed     = [];
         const logs       = [];
-        let   nowMs      = Date.parse('2026-12-04T01:44:00.000Z');
+        let   nowMs      = Date.now();
         let   spawnCount = 0;
 
         const baseDeps = () => ({
             platform             : 'darwin',
             stateDir,
             now                  : () => nowMs,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log: l => logs.push(l), warn: l => logs.push(l), error: l => logs.push(l)},
             killPid              : (pid, signal) => { killed.push({pid, signal}); },
@@ -198,7 +202,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         });
 
         // Arm 1: first diagnosis recycles stuck pid once, persists action & receipt, returns deferred.
-        const first = await dispatchLocalWake(wakeRecord(), baseDeps());
+        const first = await dispatchLocalWake(rotationRecord({acceptedAt: new Date(nowMs).toISOString()}), baseDeps());
 
         expect(first).toEqual({outcome: 'deferred', outcomeReason: 'system-events-recycled'});
         expect(killed).toEqual([{pid: 74305, signal: 'SIGKILL'}]);
@@ -215,7 +219,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
 
         // Arm 2: second diagnosis inside the cap window recycles nothing, updates receipt, and fails with system-events-unavailable.
         nowMs += 30_000;
-        const second = await dispatchLocalWake(wakeRecord(), baseDeps());
+        const second = await dispatchLocalWake(rotationRecord({acceptedAt: new Date(nowMs).toISOString()}), baseDeps());
 
         expect(second).toEqual({outcome: 'failed', outcomeReason: 'system-events-unavailable'});
         expect(killed).toHaveLength(1);
@@ -228,12 +232,14 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
 
     test('AC-2 receipt reconciliation: successful retry after recycle records relaunch-registered with the new pid', async () => {
         const killed = [];
-        let   nowMs  = Date.parse('2026-12-04T01:44:00.000Z');
+        let   nowMs  = Date.now();
 
-        const first = await dispatchLocalWake(wakeRecord(), {
+        const first = await dispatchLocalWake(rotationRecord({acceptedAt: new Date(nowMs).toISOString()}), {
             platform             : 'darwin',
             stateDir,
             now                  : () => nowMs,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log() {}, warn() {}, error() {}},
             killPid              : (pid, signal) => { killed.push({pid, signal}); },
@@ -246,10 +252,12 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
 
         // Retry succeeds after macOS relaunched System Events on pid 99942.
         nowMs += 2_000;
-        const retry = await dispatchLocalWake(wakeRecord(), {
+        const retry = await dispatchLocalWake(rotationRecord({acceptedAt: new Date(nowMs).toISOString()}), {
             platform             : 'darwin',
             stateDir,
             now                  : () => nowMs,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log() {}, warn() {}, error() {}},
             killPid              : (pid, signal) => { killed.push({pid, signal}); },
@@ -271,9 +279,11 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
 
     test('AC-3 (non-vacuity): with System Events registered and running, a -600 recycles nothing', async () => {
         const killed = [];
-        const result = await dispatchLocalWake(wakeRecord(), {
+        const result = await dispatchLocalWake(rotationRecord(), {
             platform             : 'darwin',
             stateDir,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log() {}, warn() {}, error() {}},
             killPid              : (pid, signal) => { killed.push({pid, signal}); },
@@ -285,7 +295,7 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
             spawnAsync           : async () => { throw new Error(PRE_ACTIVATION_600); }
         });
 
-        expect(result).toEqual({outcome: 'failed', outcomeReason: 'system-events-unavailable'});
+        expect(result).toEqual({outcome: 'deferred', outcomeReason: 'system-events-unavailable'});
         expect(killed).toEqual([]);
         await expect(fs.access(path.join(stateDir, 'system-events-recovery.json'))).rejects.toThrow();
     });
@@ -458,11 +468,16 @@ test.describe('ai/daemons/wake/systemEventsRecovery — #2036 stuck System Event
         expect(mixed.stuckPids).toEqual([74305]);
 
         const killed = [];
-        let   nowMs  = Date.parse('2026-12-04T01:44:00.000Z');
-        const run    = () => dispatchLocalWake(wakeRecord(), {
+        let   nowMs  = Date.now();
+        const run    = () => dispatchLocalWake(rotationRecord({
+            acceptedAt: new Date(nowMs).toISOString(),
+            envelope  : {payload: {...rotationEnvelope().payload, holdUntil: new Date(nowMs + 3 * 60 * 60 * 1000).toISOString()}}
+        }), {
             platform             : 'darwin',
             stateDir,
             now                  : () => nowMs,
+            readHumanIdleMs      : () => HUMAN_INPUT_QUIET_MS + 1_000,
+            readScreenLocked     : () => false,
             resolveGuiInstancePid: async () => 4242,
             log                  : {log() {}, warn() {}, error() {}},
             killPid              : (pid, signal) => { killed.push({pid, signal}); },

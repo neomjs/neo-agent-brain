@@ -523,11 +523,11 @@ async function provisionAgent({
     }
 
     // Non-Stop admission invalidations retain their mark; Stop is owned by the lifecycle signal. Codex Desktop
-    // and OpenCode Desktop seats start only Neural Link through the issuer, whose Bridge token renews at every
+    // seats start only Neural Link through the issuer, whose Bridge token renews at every
     // launch (and over parent IPC); their other rows keep the seat env the Fleet spawns them with.
     const
         desktopRows    = Boolean(repo) && ['claude-desktop', 'antigravity'].includes(agent.harnessType),
-        launchedRows   = Boolean(repo) && ['codex-desktop', 'opencode-desktop'].includes(agent.harnessType) ? ['neural-link'] : null,
+        launchedRows   = Boolean(repo) && agent.harnessType === 'codex-desktop' ? ['neural-link'] : null,
         admission      = desktopRows || launchedRows ? lifecycleService.getLaunchAdmission() : null,
         admissionSince = admission ? admissionMark ?? admission.revocationMark(agentId) : null;
 

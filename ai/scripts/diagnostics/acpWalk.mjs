@@ -12,7 +12,7 @@
  * because a free limit is used up for example, often says nothing: the step then fails with "no end of the turn".
  *
  *     npm run ai:acp-walk -- --agent qwen-code
- *     npm run ai:acp-walk -- --agent opencode --command "opencode acp" --fresh-home --out opencode.json
+ *     npm run ai:acp-walk -- --agent goose --command "goose acp" --fresh-home --out report.json
  *     npm run ai:acp-walk -- --agent cline --only install,hello
  *
  * The steps are the methods of {@link Neo.ai.services.fleet.acp.Walk}.

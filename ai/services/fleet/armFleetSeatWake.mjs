@@ -26,8 +26,8 @@ import {resolveSeatPlaneTarget}     from './resolveSeatPlaneTarget.mjs';
  *
  * **Never fails a start.** Every refusal is a returned `{state: 'unarmed', reason}`; the seat keeps
  * running and its status says why it cannot be woken. `null` means "no GUI wake applies to this
- * family" — the Fleet records nothing, and a family with its own route keeps it: OpenCode's, and the
- * pull route a Claude Desktop seat arms at its own SessionStart.
+ * family" — the Fleet records nothing, and a family with its own route keeps it (such as the pull
+ * route a Claude Desktop seat arms at its own SessionStart).
  *
  * **Two route classes, one path.** The `wake` class arms the `SENT_TO_ME` route that types a wake
  * digest. The `rotation` class arms the `SESSION_ROTATE` route that opens the seat's fresh session after
@@ -35,16 +35,6 @@ import {resolveSeatPlaneTarget}     from './resolveSeatPlaneTarget.mjs';
  * Desktop seat whose wakes are pulled still gets one, and its SessionStart arming leaves it alone,
  * because it retires only `SENT_TO_ME` routes that type.
  */
-
-/**
- * The legacy `osascript` wake dispatch table. Codex Desktop and Antigravity use native
- * `primary-session` wake delivery and never fall back to GUI typing; Claude Desktop uses its own
- * SessionStart pull route. Only `opencode-desktop` stays here until evaluated separately.
- * @type {Object}
- */
-export const GUI_WAKE_DISPATCH = Object.freeze({
-    'opencode-desktop': Object.freeze({adapter: 'osascript', appName: 'OpenCode'})
-});
 
 /**
  * Families whose `SENT_TO_ME` wake route runs exclusively over native `primary-session` transport,
@@ -70,11 +60,12 @@ export const GUI_ROTATION_DISPATCH = Object.freeze({
 export const PRIMARY_SESSION_ROTATION_FAMILIES = Object.freeze(['antigravity']);
 
 /**
- * The route classes this path arms: the dispatch table each reads and the trigger each subscribes.
+ * The route classes this path arms: the trigger each subscribes and (for rotation) its fallback
+ * `osascript` dispatch table.
  * @type {Object}
  */
 export const FLEET_ROUTE_CLASSES = Object.freeze({
-    wake    : Object.freeze({dispatchTable: GUI_WAKE_DISPATCH,     trigger: 'SENT_TO_ME'}),
+    wake    : Object.freeze({trigger: 'SENT_TO_ME'}),
     rotation: Object.freeze({dispatchTable: GUI_ROTATION_DISPATCH, trigger: SESSION_ROTATE_TRIGGER})
 });
 
@@ -161,7 +152,7 @@ export async function armFleetSeatWake({
         ? {adapter: 'acp-session', seatId: agent.id, ...(resolvedAcpHostUrl ? {hostUrl: resolvedAcpHostUrl} : {})}
         : supportsPrimary && (routeClass === 'wake' || primarySession)
             ? {adapter: 'primary-session'}
-            : routeSpec.dispatchTable[agent?.harnessType];
+            : routeClass === 'rotation' ? routeSpec.dispatchTable[agent?.harnessType] : null;
 
     if (!dispatch) return null;
 

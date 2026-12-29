@@ -45,13 +45,6 @@ const WIRE_DAYS = [
     {day: '2026-08-08', calls: 253,  freshInput: 814684,  cacheRead: 69824000,  output: 236271, gaps: 1, model: 'kimi-code/k3-256k'}
 ];
 
-const ROW_DAYS = [
-    {day: '2026-07-31', calls: 177, freshInput: 985210,  cacheRead: 29168640,  output: 155561, gaps: 3},
-    {day: '2026-08-01', calls: 603, freshInput: 11602266, cacheRead: 332071424, output: 366113, gaps: 9},
-    {day: '2026-08-02', calls: 934, freshInput: 8224871,  cacheRead: 353372928, output: 487086, gaps: 7},
-    {day: '2026-08-08', calls: 206, freshInput: 2818972,  cacheRead: 39663616,  output: 170364, gaps: 1}
-];
-
 const dayStart = day => Date.parse(`${day}T00:00:00.000Z`);
 
 /**
@@ -125,48 +118,14 @@ export function syntheticWireContent() {
 }
 
 /**
- * The synthetic opencode `message` rows (`{time_created, data}` shape, assistant role,
- * kimi-for-coding/k3 identity, reasoning 0 — the reasoning fold is covered by the
- * hand-authored parser unit in the spec).
- *
- * @returns {Array<{time_created:Number, data:String}>}
- */
-export function syntheticOpencodeRows() {
-    const rows = [];
-
-    for (const target of ROW_DAYS) {
-        const times  = dayTimes(target);
-        const fresh  = splitExact(target.freshInput, target.calls);
-        const cached = splitExact(target.cacheRead,  target.calls);
-        const output = splitExact(target.output,     target.calls);
-
-        for (let i = 0; i < target.calls; i++) {
-            rows.push({
-                time_created: times[i],
-                data        : JSON.stringify({
-                    role      : 'assistant',
-                    providerID: 'kimi-for-coding',
-                    modelID   : 'k3',
-                    time      : {created: times[i]},
-                    tokens    : {input: fresh[i], output: output[i], reasoning: 0, cache: {read: cached[i], write: 0}}
-                })
-            });
-        }
-    }
-
-    return rows
-}
-
-/**
- * Writes both fixtures (`kimi-wire.jsonl` + `opencode-rows.json`) into `dir`, the file
+ * Writes the synthetic kimi-wire fixture (`kimi-wire.jsonl`) into `dir`, the file
  * shape the CLI's `--fixtures` flag consumes. Callers own the directory (the spec uses a
  * fresh `os.tmpdir()` child and removes it in `afterAll`).
  *
  * @param {String} dir existing target directory
  */
 export function writeSyntheticFixtures(dir) {
-    fs.writeFileSync(path.join(dir, 'kimi-wire.jsonl'),   syntheticWireContent());
-    fs.writeFileSync(path.join(dir, 'opencode-rows.json'), JSON.stringify(syntheticOpencodeRows()));
+    fs.writeFileSync(path.join(dir, 'kimi-wire.jsonl'), syntheticWireContent());
 }
 
 /**

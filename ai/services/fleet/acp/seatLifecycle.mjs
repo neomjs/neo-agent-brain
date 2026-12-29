@@ -1,9 +1,12 @@
+import fs                                                                       from 'node:fs';
 import path                                                                     from 'node:path';
 import {isSelfOwningHarness}                                                    from '../../../../src/fleet/contract/harnessTypes.mjs';
 import {deriveAgentInstanceHome}                                                from '../deriveAgentInstanceHome.mjs';
+import {assertSeatSegment}                                                      from '../deriveAgentRepoPath.mjs';
 import {AGENT_IDENTITY_ENV_VAR, AGENT_IDENTITY_PATTERN, normalizeAgentIdentity} from '../deriveHarnessLaunchSpec.mjs';
 import FleetRegistryService                                                     from '../FleetRegistryService.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                 from '../mcpServers.mjs';
+import {leaseEvidence}                                                          from '../moveSeatHomes.mjs';
 import {gitIdentityEnv}                                                         from '../seatGitIdentity.mjs';
 import {BASE_PROCESS_RECORD, gitlabProjectOf}                                   from '../seatRuntimeRecord.mjs';
 import InstallService                                                           from './InstallService.mjs';
@@ -12,6 +15,7 @@ import PermissionService                                                        
 import AcpRegistryService                                                       from './RegistryService.mjs';
 import Seat                                                                     from './Seat.mjs';
 import WakeService                                                              from './WakeService.mjs';
+import {applyAcpAgentQuirks}                                                    from './quirks/index.mjs';
 
 /**
  * @module ai/services/fleet/acp/seatLifecycle
@@ -323,6 +327,67 @@ export function startSelfOwningSeat(lifecycle, {id, agent, opts = {}}) {
 }
 
 /**
+ * @summary Resolves an ACP seat's isolated harness home directory. Migrated seats carrying a
+ * validated `legacyHarnessType` segment keep their prior `<seatRoot>/harness/<legacyHarnessType>`
+ * directory so existing logins and session stores carry over unchanged; fresh ACP seats use
+ * `<seatRoot>/harness/acp`.
+ * @param {Object} options
+ * @param {String} options.instanceRoot Absolute Fleet agents root.
+ * @param {String} options.agentId      Seat identifier.
+ * @param {Object} options.agent        Seat definition from `FleetRegistryService`.
+ * @returns {String} Absolute contained harness home path.
+ * @private
+ */
+function resolveAcpInstanceHome({instanceRoot, agentId, agent}) {
+    return deriveAgentInstanceHome({
+        instanceRoot,
+        agentId,
+        harnessType      : agent.harnessType,
+        legacyHarnessType: agent.legacyHarnessType ?? null
+    })
+}
+
+/**
+ * @summary Reads a pre-migration session identifier once from a legacy seat's `wake-envelope.json`
+ * when `agent.sessionId` is not yet stored in `registry.json`. Checks
+ * `<instanceHome>/<acpAgent>/wake-envelope.json` first and falls back to
+ * `<instanceHome>/wake-envelope.json`. Fails closed to `null` on missing, unreadable, or malformed files.
+ * @param {Object} options
+ * @param {Object} options.agent        Seat definition carrying `acpAgent` and `legacyHarnessType`.
+ * @param {String} options.instanceHome Resolved isolated harness home for the seat.
+ * @returns {String|null}
+ * @private
+ */
+function readLegacyWakeEnvelopeSessionId({agent, instanceHome}) {
+    if (typeof agent.legacyHarnessType !== 'string' || !agent.legacyHarnessType.trim()) return null;
+
+    const
+        acpAgent   = typeof agent.acpAgent === 'string' ? agent.acpAgent.trim() : '',
+        candidates = [];
+
+    if (acpAgent) {
+        try {
+            assertSeatSegment(acpAgent, 'acpAgent', 'readLegacyWakeEnvelopeSessionId');
+            candidates.push(path.join(instanceHome, acpAgent, 'wake-envelope.json'))
+        } catch {}
+    }
+
+    candidates.push(path.join(instanceHome, 'wake-envelope.json'));
+
+    for (const filePath of candidates) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+
+            if (typeof parsed?.sessionId === 'string' && parsed.sessionId.trim()) {
+                return parsed.sessionId.trim()
+            }
+        } catch {}
+    }
+
+    return null
+}
+
+/**
  * @summary Internal single-flight implementation for {@link startSelfOwningSeat}.
  * @param {Object} lifecycle `FleetLifecycleService` instance.
  * @param {Object} params
@@ -351,10 +416,21 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     }
 
     const
-        startSignal = opts.startSignal ?? null,
-        services    = resolveAcpHostServices(lifecycle);
+        startSignal  = opts.startSignal ?? null,
+        services     = resolveAcpHostServices(lifecycle),
+        instanceRoot = lifecycle.getInstanceRoot();
 
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
+
+    if (agent.legacyHarnessType) {
+        const legacyRunning = await leaseEvidence({agent, source: instanceRoot});
+
+        if (startSignal?.aborted) return lifecycle.canceledStart(id);
+
+        if (legacyRunning) {
+            fail(`seat '${id}' may still be running under '${agent.legacyHarnessType}': ${legacyRunning}. Quit it, or remove a lease you know is stale, then start again.`)
+        }
+    }
 
     let launch;
 
@@ -368,15 +444,17 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
     const
-        instanceRoot  = lifecycle.getInstanceRoot(),
-        instanceHome  = deriveAgentInstanceHome({instanceRoot, agentId: id, harnessType: agent.harnessType}),
-        seatRoot      = agent.seatHome || path.resolve(instanceRoot, id),
-        transcriptDir = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),
-        usageDir      = opts.usageDir      ?? path.join(seatRoot, 'usage'),
-        cwd           = opts.cwd           ?? seatRoot,
-        needsBridge   = Array.isArray(opts.acpServerPlan) && opts.acpServerPlan.some(row => row.key === 'neural-link' && row.enabled),
-        bridgeToken   = needsBridge ? registry.mintBridgeToken(id)?.token ?? null : null,
-        serverPlan    = buildAcpServerPlan({
+        instanceHome     = resolveAcpInstanceHome({instanceRoot, agentId: id, agent}),
+        seatRoot         = agent.seatHome || path.resolve(instanceRoot, id),
+        transcriptDir    = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),
+        usageDir         = opts.usageDir      ?? path.join(seatRoot, 'usage'),
+        cwd              = opts.cwd           ?? seatRoot,
+        initialSessionId = typeof agent.sessionId === 'string' && agent.sessionId.trim()
+            ? agent.sessionId.trim()
+            : readLegacyWakeEnvelopeSessionId({agent, instanceHome}),
+        needsBridge      = Array.isArray(opts.acpServerPlan) && opts.acpServerPlan.some(row => row.key === 'neural-link' && row.enabled),
+        bridgeToken      = needsBridge ? registry.mintBridgeToken(id)?.token ?? null : null,
+        serverPlan       = buildAcpServerPlan({
             agent,
             agentIdentity,
             bridgeToken,
@@ -385,10 +463,17 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             opts,
             pat
         }),
-        seatEnv       = {
-            ...launch.env,
-            ...(opts.gitIdentity ? gitIdentityEnv(opts.gitIdentity) : {})
-        };
+        seatEnv          = applyAcpAgentQuirks({
+            acpAgent: agent.acpAgent,
+            env     : {
+                XDG_CONFIG_HOME: instanceHome,
+                XDG_DATA_HOME  : instanceHome,
+                XDG_CACHE_HOME : path.join(instanceHome, 'cache'),
+                XDG_STATE_HOME : path.join(instanceHome, 'state'),
+                ...launch.env,
+                ...(opts.gitIdentity ? gitIdentityEnv(opts.gitIdentity) : {})
+            }
+        });
 
     // Release and destroy any superseded ACP seat instance before registering the replacement generation.
     const prior = lifecycle.processes.get(id);
@@ -411,7 +496,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         recordPresence     : opts.recordPresence ?? null,
         serverPlan,
         serverToken        : opts.resolvedMcpCredential ?? null,
-        sessionId          : typeof agent.sessionId === 'string' && agent.sessionId.trim() ? agent.sessionId.trim() : null,
+        sessionId          : initialSessionId,
         transcriptDir,
         usageDir,
         workingRules       : opts.workingRules ?? null

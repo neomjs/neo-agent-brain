@@ -93,7 +93,15 @@ export async function renameSeat({registry, tenants = null, id, to, moveId = nul
             state       : 'done'
         };
 
-        await finishRename({registry, tenants, harnessType: renamed.harnessType, plan, homeDir, dryRun});
+        await finishRename({
+            registry,
+            tenants,
+            harnessType      : renamed.harnessType,
+            legacyHarnessType: renamed.legacyHarnessType ?? null,
+            plan,
+            homeDir,
+            dryRun
+        });
 
         return {state: dryRun ? 'planned' : 'renamed', plan}
     }
@@ -116,7 +124,15 @@ export async function renameSeat({registry, tenants = null, id, to, moveId = nul
         await publishCopy({plan, token: moveId ?? crypto.randomUUID()})
     }
 
-    await finishRename({registry, tenants, harnessType: agent.harnessType, plan, homeDir, dryRun});
+    await finishRename({
+        registry,
+        tenants,
+        harnessType      : agent.harnessType,
+        legacyHarnessType: agent.legacyHarnessType ?? null,
+        plan,
+        homeDir,
+        dryRun
+    });
 
     return {state: dryRun ? 'planned' : 'renamed', plan: publicPlan(plan)}
 }
@@ -144,7 +160,12 @@ async function planRename({agent, to, moveId}) {
     if (!home.isDirectory()) return {...plan, state: 'copy', refusal: `seat '${agent.id}' names '${plan.seatHome}', which is not a real folder`};
 
     // materialized means the Fleet provisioned it: a folder without the harness home it derives is not adopted
-    const harnessRoot = path.dirname(deriveAgentInstanceHome({instanceRoot: root, agentId: agent.id, harnessType: agent.harnessType}));
+    const harnessRoot = path.dirname(deriveAgentInstanceHome({
+        instanceRoot     : root,
+        agentId          : agent.id,
+        harnessType      : agent.harnessType,
+        legacyHarnessType: agent.legacyHarnessType ?? null
+    }));
 
     if (!(await lstatOrNull(harnessRoot))?.isDirectory()) {
         return {...plan, state: 'copy', refusal: `seat '${agent.id}' names '${plan.seatHome}', which holds no harness home the Fleet provisioned`}
@@ -219,16 +240,17 @@ async function publishCopy({plan, token}) {
  * the retirement of the old folder off the agents root. Each is a no-op once done, so a re-run completes whatever
  * an interruption left. On a dry run, each step reports what it would move and changes nothing.
  * @param {Object}  options
- * @param {Object}  options.registry
- * @param {Object}  [options.tenants]
- * @param {String}  options.harnessType
- * @param {Object}  options.plan
- * @param {String}  [options.homeDir]
- * @param {Boolean} [options.dryRun=false]
+ * @param {Object}      options.registry
+ * @param {Object}      [options.tenants]
+ * @param {String}      options.harnessType
+ * @param {String|null} [options.legacyHarnessType=null]
+ * @param {Object}      options.plan
+ * @param {String}      [options.homeDir]
+ * @param {Boolean}     [options.dryRun=false]
  * @returns {Promise<void>}
  * @private
  */
-async function finishRename({registry, tenants, harnessType, plan, homeDir, dryRun = false}) {
+async function finishRename({registry, tenants, harnessType, legacyHarnessType = null, plan, homeDir, dryRun = false}) {
     !dryRun && registry.renameAgent(plan.id, {to: plan.to, from: plan.seatHome, seatHome: plan.destination});
 
     plan.planeCredentials = tenants
@@ -242,7 +264,8 @@ async function finishRename({registry, tenants, harnessType, plan, homeDir, dryR
         instanceHome  = deriveAgentInstanceHome({
             instanceRoot: path.dirname(atDestination ? plan.destination : plan.seatHome),
             agentId     : atDestination ? plan.to : plan.id,
-            harnessType
+            harnessType,
+            legacyHarnessType
         });
 
     plan.windowRecord    = rekeyWindowRecord({instanceHome, to: plan.to, dryRun});

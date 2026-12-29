@@ -84,7 +84,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         // Codex reads its own from config.toml; Claude Desktop's effort travels in its environment, not flags.
         expect(args('codex')).toEqual(['app-server']);
         expect(args('claude-desktop').some(arg => arg.startsWith('--model') || arg.startsWith('--effort'))).toBe(false);
-        expect(['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'opencode'].map(resolveHarnessSeatSettings))
+        expect(['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'acp'].map(resolveHarnessSeatSettings))
             .toEqual(['args', null, 'codex-config', 'codex-config', null]);
     });
 
@@ -96,12 +96,12 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
             ['claude-code', resolve('claude-code', 'model'), resolve('claude-code', 'reasoningEffort')],
             ['claude-desktop', resolve('claude-desktop', 'model'), resolve('claude-desktop', 'reasoningEffort')],
             ['codex', resolve('codex', 'model'), resolve('codex', 'reasoningEffort')],
-            ['opencode', resolve('opencode', 'model'), resolve('opencode', 'reasoningEffort')]
+            ['acp', resolve('acp', 'model'), resolve('acp', 'reasoningEffort')]
         ]).toEqual([
             ['claude-code', 'args', 'args'],
             ['claude-desktop', null, 'claude-env'],
             ['codex', 'codex-config', 'codex-config'],
-            ['opencode', null, null]
+            ['acp', null, null]
         ]);
         expect(resolve('unknown-harness', 'reasoningEffort')).toBeNull();
         expect(resolve('claude-desktop', 'unknown-setting')).toBeNull();
@@ -210,7 +210,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
     });
 
     test('LAUNCHABLE_HARNESS_TYPES is the frozen alphabetical template subset AND every entry is a registered harness type', () => {
-        expect(LAUNCHABLE_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode', 'opencode-desktop']);
+        expect(LAUNCHABLE_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code']);
         expect(Object.isFrozen(LAUNCHABLE_HARNESS_TYPES)).toBe(true);
 
         // The lockstep invariant the module also guards at import: launch vocabulary ⊆ the shared
@@ -232,10 +232,10 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(getHarnessAuthMode('claude-code')).toBe('marker');
         expect(getHarnessAuthMode('claude-desktop')).toBe('in-app');
         expect(getHarnessAuthMode('antigravity')).toBe('in-app');
-        expect(getHarnessAuthMode('opencode')).toBe('env-key');
-        expect(getHarnessAuthMode('opencode-desktop')).toBe('env-key');
         expect(getHarnessAuthMode('kimi-code')).toBe('env-key');
         expect(getHarnessAuthMode('acp')).toBe('protocol');
+        expect(getHarnessAuthMode('opencode')).toBeNull();
+        expect(getHarnessAuthMode('opencode-desktop')).toBeNull();
         expect(getHarnessAuthMode('native-neo')).toBeNull();
         expect(getHarnessAuthMode(undefined)).toBeNull();
     });
@@ -249,52 +249,6 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(call).toThrow(/'codex-desktop'/);
         expect(call).toThrow(/'claude-desktop'/);
         expect(call).toThrow(/'antigravity'/);
-    });
-
-    test('opencode: the headless serve template with the unified XDG home (config, data, cache, and state under <instanceHome>)', () => {
-        const spec = deriveHarnessLaunchSpec({harnessType: 'opencode', instanceHome: '/srv/instances/p/oc', binaryPath: '/usr/local/bin/opencode'});
-
-        expect(spec).toEqual({
-            command: '/usr/local/bin/opencode',
-            args   : ['serve', '--hostname', '127.0.0.1', '--port', '0'],
-            env    : {
-                XDG_CONFIG_HOME: '/srv/instances/p/oc',
-                XDG_DATA_HOME  : '/srv/instances/p/oc',
-                XDG_CACHE_HOME : '/srv/instances/p/oc/cache',
-                XDG_STATE_HOME : '/srv/instances/p/oc/state'
-            },
-            versionProbeArgs: ['--version']
-        });
-
-        // fresh spec per call — a mutating caller never bleeds into the template
-        const other = deriveHarnessLaunchSpec({harnessType: 'opencode', instanceHome: '/srv/instances/p/oc', binaryPath: '/usr/local/bin/opencode'});
-        spec.args.push('--extra');
-        expect(other.args).toEqual(['serve', '--hostname', '127.0.0.1', '--port', '0']);
-        expect(spec.env).not.toBe(other.env);
-    });
-
-    test('opencode-desktop: native desktop app with isolated electron-profile and unified XDG home', () => {
-        const spec = deriveHarnessLaunchSpec({
-            harnessType : 'opencode-desktop',
-            instanceHome: '/srv/instances/p/ocd',
-            binaryPath  : '/Applications/OpenCode.app/Contents/MacOS/OpenCode'
-        });
-
-        expect(spec).toEqual({
-            command: '/Applications/OpenCode.app/Contents/MacOS/OpenCode',
-            args   : ['--user-data-dir=/srv/instances/p/ocd/electron-profile'],
-            env    : {
-                XDG_CONFIG_HOME: '/srv/instances/p/ocd',
-                XDG_DATA_HOME  : '/srv/instances/p/ocd',
-                XDG_CACHE_HOME : '/srv/instances/p/ocd/cache',
-                XDG_STATE_HOME : '/srv/instances/p/ocd/state'
-            },
-            versionProbeArgs: null
-        });
-        expect(deriveHarnessWakeAddress({harnessType: 'opencode-desktop', instanceHome: '/srv/instances/p/ocd'})).toEqual({
-            addressType    : 'userDataDir',
-            instanceAddress: '/srv/instances/p/ocd/electron-profile'
-        });
     });
 
     test('kimi-code: the resident web-server template with the single-var KIMI_CODE_HOME isolation (#15612)', () => {

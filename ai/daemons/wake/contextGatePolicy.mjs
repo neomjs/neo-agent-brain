@@ -34,7 +34,7 @@
  * transport under its own `github-notification.` pulse-id prefix — transport kind alone does not
  * say whether a wake carries content, the pulse sources do, and a producer that does not report
  * them, or a source this policy does not know, is delivered. The skip is live only where an
- * adapter has a probe (`opencode-server`, the Kimi wire ledger); for the adapters whose probe
+ * adapter has a probe (the Kimi wire ledger); for the adapters whose probe
  * returns `null`, the detector's own activity read (`lastKnownActivity.mjs`) is the guard that
  * keeps a working or fresh session from being nudged.
  *

@@ -26,12 +26,10 @@ import {deriveNodeRuntimeEnv} from './deriveNodeRuntimeEnv.mjs';
 import {PACKAGE_RECEIPT_PATH} from './runtimeGeneration.mjs';
 import {
     DESKTOP_PROFILE_RECEIPT,
-    OPENCODE_HOME_CONFIG,
     codexProfileProjection,
     createAntigravityLaunchBinding,
     createCodexLaunchBinding,
     createDesktopLaunchBinding,
-    createOpenCodeLaunchBinding,
     desktopProfileProjection as claudeJsonOwnedProjection,
     directJsonProperties,
     editJsonObjectProperties,
@@ -39,7 +37,6 @@ import {
     findJsonObjectRange,
     jsonPropertyRanges,
     normalizeJsonc,
-    opencodeProfileProjection,
     recoverLaunchProfileGrants
 } from './launchProfileCustody.mjs';
 import {
@@ -96,17 +93,9 @@ import {
     selectEnabledSeatServers,
     validateManagedAgentWorkspacePlan
 } from './managedAgentWorkspacePlan.mjs';
-import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, isLaunchIdentity}                                            from './mcpLaunchAdmission.mjs';
-import {
-    OPENCODE_SEAT_SERVERS,
-    WAKE_ENVELOPE_PLANT_FILE_NAME,
-    generateOpenCodeSeatConfig,
-    isUnmodifiedGeneration,
-    mergeOpenCodeHomeLaunchConfig,
-    renderOpenCodeLaunchRow
-} from './generateOpenCodeSeatConfig.mjs';
-import {SEAT_INSTRUCTION_STATES, projectSeatInstructions} from './projectSeatInstructions.mjs';
-import {ensureSeatEnvFile, seatEnvFilePath}               from './seatEnvFile.mjs';
+import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, isLaunchIdentity} from './mcpLaunchAdmission.mjs';
+import {SEAT_INSTRUCTION_STATES, projectSeatInstructions}              from './projectSeatInstructions.mjs';
+import {ensureSeatEnvFile, seatEnvFilePath}                            from './seatEnvFile.mjs';
 import {
     isAntigravityMemoryLoader,
     renderAboutThisLayerMd,
@@ -587,9 +576,6 @@ async function prepareHarnessArtifacts(params) {
             return prepareCodexArtifacts(params);
         case 'kimi-code':
             return {artifacts: await prepareKimiArtifacts(params)};
-        case 'opencode':
-        case 'opencode-desktop':
-            return prepareOpenCodeArtifacts(params);
         case 'claude-code':
             return {artifacts: await prepareClaudeJsonArtifact(params)};
         case 'claude-desktop':
@@ -708,7 +694,7 @@ async function convergeSeatInstructions({agent, targetRepoRoot, instanceRoot, in
 
 /**
  * @summary Creates the seat-owned memory folder and fills only missing Codex/Antigravity birth files. Claude's
- * `autoMemoryDirectory` pins the same folder; Kimi and OpenCode scaffold through their generators.
+ * `autoMemoryDirectory` pins the same folder; Kimi scaffolds through its generator.
  * Imported and bearer-authored files stay untouched. A relocated Claude pin follows the seat.
  * @param {Object}      options
  * @param {Object}      options.agent          Fleet registry agent definition.
@@ -720,7 +706,7 @@ async function convergeSeatInstructions({agent, targetRepoRoot, instanceRoot, in
  * @private
  */
 async function convergeSeatMemory({agent, targetRepoRoot, instanceRoot, previous, fileSystem}) {
-    if (agent.harnessType === 'kimi-code' || agent.harnessType === 'opencode' || agent.harnessType === 'opencode-desktop') {
+    if (agent.harnessType === 'kimi-code') {
         const legacyDir = path.join(deriveAgentInstanceHome({instanceRoot, agentId: agent.id, harnessType: agent.harnessType}), 'memory');
 
         await assertNoSymlinkSegments({rootPath: instanceRoot, targetPath: legacyDir, fileSystem, label: 'legacy seat memory'});
@@ -1536,7 +1522,7 @@ async function convergeClaudeRepositoryTrust({agent, instanceHome, claudeConfigR
 
 /**
  * @summary Render current, legacy-transport, runtime-legacy, prior-env-placement, and rehomed file sets
- * shared by Kimi and OpenCode seat preparation.
+ * for Kimi seat preparation.
  * @private
  */
 function renderSeatConfigSets({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, allPlan = plan, extraLegacyPlans = [], previous, catalog, generate, extraOptions}) {
@@ -1606,171 +1592,6 @@ async function prepareKimiArtifacts(params) {
             {match: /hooks\/identityAnchorHook\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated identity-anchor hook'}
         ]
     });
-}
-
-/**
- * Birth an OpenCode seat's full artifact set from `generateOpenCodeSeatConfig` — same split as
- * the Kimi branch: generator content, composer convergence, matrix-narrowed servers, create-only
- * bearer memory layer. The wake-envelope boot hook is emitted into the instance home (fully
- * Fleet-owned; divergence fails closed per the generated-artifact posture).
- * @private
- */
-async function prepareOpenCodeArtifacts(params) {
-    const
-        {agent, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, residentMcpEnv = {}, launchAdmission = null, fileSystem} = params,
-        {launched, projectPlan, formerPlan} = partitionLaunchedPlan(plan, launchAdmission),
-        sets        = renderSeatConfigSets({
-            ...params,
-            plan            : projectPlan,
-            allPlan         : plan,
-            extraLegacyPlans: [formerPlan],
-            catalog         : OPENCODE_SEAT_SERVERS,
-            generate        : generateOpenCodeSeatConfig,
-            extraOptions    : placement => ({
-                seatHome         : placement.instanceHome,
-                allowEmptyServers: launched.length > 0,
-                wakeHookPath     : path.join(placement.instanceHome, 'write-wake-envelope.mjs'),
-                // `deriveHarnessLaunchSpec` points `XDG_CONFIG_HOME` at `instanceHome`, so the plant lands
-                // where the seat's first OpenCode process loads plugins before the boot hook runs.
-                wakePlantPath    : path.join(placement.instanceHome, 'opencode', 'plugins', WAKE_ENVELOPE_PLANT_FILE_NAME)
-            })
-        });
-    const
-        plantFile  = sets.files.find(file => file.path === sets.options.wakePlantPath),
-        rest       = sets.files.filter(file => file.path !== sets.options.wakePlantPath),
-        legacyRest = sets.legacyFiles.filter(file => file.path !== sets.options.wakePlantPath),
-        artifacts  = [
-            ...await convergeSeatConfigFiles({
-                ...sets, files: rest, legacyFiles: legacyRest, repoPath: targetRepoRoot, instanceHome, memoryDir: sets.options.memoryDir, fileSystem,
-                policies: [
-                    {match: /opencode\.jsonc$/, ownedProjection: opencodeJsoncOwnedProjection, relocatableLines: opencodeJsoncRelocatableLines, ownedLabel: 'mcp."neo-mjs-*",instructions', transport: {adapter: 'opencode', containerName: 'mcp'}},
-                    {match: /write-wake-envelope\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated wake-envelope boot hook'}
-                ]
-            }),
-            ...await convergeWakeEnvelopePlant({plantFile, instanceHome, fileSystem})
-        ],
-        projectPath = path.join(targetRepoRoot, 'opencode.jsonc');
-
-    if (await refreshOpenCodePackagedPermission({filePath: projectPath, runtimeRoot: agentosRuntimeRoot, trustedRoot: targetRepoRoot, fileSystem})) {
-        markUpdatedIfMatched(artifacts.find(artifact => artifact.path === projectPath))
-    }
-
-    const
-        homePath      = path.join(instanceHome, OPENCODE_HOME_CONFIG),
-        rawLaunchRows = await prepareLaunchedRows({agent, launched, residentMcpEnv, launchAdmission, fileSystem}),
-        launchRows    = Object.fromEntries(Object.entries(rawLaunchRows).map(([name, row]) => [name, renderOpenCodeLaunchRow(row)])),
-        homeArtifact  = await convergeOpenCodeHomeLaunch({filePath: homePath, launchRows, trustedRoot: instanceHome, fileSystem});
-
-    homeArtifact && artifacts.push(homeArtifact);
-
-    return {
-        artifacts,
-        launchAdmissionBinding: await createHomeLaunchBinding({
-            launched, launchAdmission, homePath, workspaceRoot: targetRepoRoot,
-            createBinding: createOpenCodeLaunchBinding, extra: {opencodeConfigDir: path.dirname(homePath)}, fileSystem
-        })
-    }
-}
-
-/**
- * @summary Converge the `neo-mjs-*` launcher rows of an OpenCode home config (`<instanceHome>/opencode/opencode.jsonc`)
- * under a projection receipt, preserving resident home settings and non-`neo-mjs-*` servers.
- * @private
- */
-async function convergeOpenCodeHomeLaunch({filePath, launchRows, trustedRoot, fileSystem}) {
-    return convergeReceiptedProjection({
-        filePath, receiptPath: path.join(path.dirname(filePath), OPENCODE_LAUNCH_RECEIPT), receiptLabel: 'launch receipt',
-        ownedLabel    : 'mcp."neo-mjs-*"', trustedRoot, fileSystem,
-        skipWhenAbsent: !Object.keys(launchRows).length, skipEmptyMatch: true, chmodOnMatch: 0o600,
-        parseSource   : source => ({actual: source === null || source.trim() === '' ? {} : opencodeProfileProjection(source)}),
-        resolveDesired: ({source}) => {
-            const content = mergeOpenCodeHomeLaunchConfig(source, launchRows);
-            return {desired: opencodeProfileProjection(content), content}
-        },
-        invalidReason  : 'invalid OpenCode home config',
-        divergentReason: 'Fleet-owned OpenCode home rows differ from what Fleet last wrote'
-    })
-}
-
-/**
- * @summary Refresh stale packaged-runtime organism entries (`.../Contents/Resources/organism/**`) inside
- * `permission.external_directory` of a project `opencode.jsonc` without disturbing comments or operator grants.
- * @private
- */
-async function refreshOpenCodePackagedPermission({filePath, runtimeRoot, trustedRoot, fileSystem}) {
-    const
-        posixOrganism = PACKAGED_ORGANISM.replace(/\\/g, '/'),
-        normalized    = path.posix.normalize(runtimeRoot.replace(/\\/g, '/')).replace(/(.)\/+$/, '$1');
-
-    if (!normalized.endsWith('/' + posixOrganism)) return false;
-
-    const source = await readTrustedText({filePath, trustedRoot, fileSystem, label: 'permission.external_directory', optional: false});
-    const root   = findJsonObjectRange(source);
-    const perm   = root && findDirectJsonProperty(source, root, 'permission');
-    const ext    = perm && source[perm.valueStart] === '{'
-        ? findDirectJsonProperty(source, {start: perm.valueStart, end: perm.valueEnd}, 'external_directory')
-        : null;
-
-    if (!ext || source[ext.valueStart] !== '{') return false;
-
-    const
-        suffix     = `/${posixOrganism}/**`,
-        desiredKey = `${normalized}/**`,
-        extRange   = {start: ext.valueStart, end: ext.valueEnd},
-        props      = directJsonProperties(source, extRange),
-        stale      = props.filter(entry => entry.key.endsWith(suffix) && entry.key !== desiredKey),
-        hasDesired = props.some(entry => entry.key === desiredKey);
-
-    if (!stale.length) return false;
-
-    const
-        replaceKey = hasDesired ? null : stale[0],
-        removeKeys = new Set((hasDesired ? stale : stale.slice(1)).map(entry => entry.key)),
-        output     = editJsonObjectProperties(source, extRange, props, {
-            ...(replaceKey ? {rename: new Map([[replaceKey.key, JSON.stringify(desiredKey)]])} : {}),
-            remove: removeKeys
-        });
-
-    parseJsonLike(output);
-    await publishTextAtomically({filePath, content: output, fileSystem});
-    return true
-}
-
-/**
- * @summary Converge the wake-envelope plant under its OWN rule, because the general text-artifact rule
- * cannot express provenance.
- *
- * `convergeTextArtifact` is create-or-refuse: it replaces nothing. That is right for a config a person
- * edits and wrong for the plant, which the Fleet owns outright and rewrites whenever the Brain's copy
- * changes — so without this, the FIRST plant edit after provisioning is refused on every seat, because
- * the file on disk is an earlier generation and a bare byte-compare cannot tell an earlier generation
- * from a hand edit. Nothing is clobbered here either: a file that is not a pristine generation (see
- * `isUnmodifiedGeneration`) is refused exactly as any other divergent Fleet-owned content is, and the
- * refusal names the file. The two outcomes are distinguishable in the receipt, which is the point —
- * `UPDATED` says "the Fleet moved its own file forward", `DIVERGENT` says "a person did".
- * @private
- */
-async function convergeWakeEnvelopePlant({plantFile, instanceHome, fileSystem}) {
-    if (!plantFile) return [];
-
-    const label    = 'generated wake-envelope plant',
-          existing = await readTrustedText({filePath: plantFile.path, trustedRoot: instanceHome, fileSystem, label});
-
-    if (existing === plantFile.content) return [artifactRecord(plantFile.path, WORKSPACE_ARTIFACT_STATES.MATCH, label)];
-
-    if (existing !== null && !isUnmodifiedGeneration(existing)) {
-        throw divergentError(
-            `prepareManagedAgentWorkspace: refusing to overwrite a hand-edited wake-envelope plant at '${plantFile.path}'. ` +
-            'A plant carrying a generation marker that matches its own body is an earlier Fleet generation and is replaced; ' +
-            'one without is a person\'s, and reconciling it is theirs to do.',
-            {path: plantFile.path, ownedKeys: label, reason: 'hand-edited plant: no generation marker, or its marker does not match its body'}
-        )
-    }
-
-    await fileSystem.mkdir(path.dirname(plantFile.path), {recursive: true});
-    await publishTextAtomically({filePath: plantFile.path, content: plantFile.content, fileSystem});
-
-    return [artifactRecord(plantFile.path, writtenStatus(existing === null), label)]
 }
 
 /**
@@ -2009,56 +1830,6 @@ function scanKimiOwnedToml(source) {
 }
 
 /**
- * The Fleet-owned surface of a generated `opencode.jsonc`: the `neo-mjs-*` MCP entries plus the
- * `instructions` array (the memory-layer load wiring). Resident additions outside those keys are
- * free. Legal JSONC comments and trailing commas are normalized only for comparison; the source
- * bytes themselves remain resident-owned outside Fleet's narrow MCP replacements.
- * @private
- */
-function opencodeJsoncOwnedProjection(source) {
-    let parsed;
-    try {
-        parsed = parseJsonLike(source);
-    } catch {
-        return {__invalidJson: true};
-    }
-
-    const result = {instructions: parsed?.instructions},
-          mcp    = pickMcpEntries(parsed?.mcp);
-
-    if (Object.keys(mcp).length) result.mcp = mcp;
-
-    return canonicalize(result);
-}
-
-/**
- * @summary The lines of a generated `opencode.jsonc` a relocation may move: the `neo-mjs-*` MCP entries, the
- * `instructions`, and the `external_directory` grants the Fleet wrote for the seat's own folders (the keys
- * its rendering at the previous home has and its current rendering no longer does). An entry the operator
- * added stays theirs, however much it resembles a Fleet one.
- * @param {String} source
- * @param {Object} renderings `{previousContent, desiredContent}`.
- * @returns {Set<Number>}
- * @private
- */
-function opencodeJsoncRelocatableLines(source, {previousContent, desiredContent}) {
-    const grants = content => {
-        try {
-            return Object.keys(parseJsonLike(content)?.permission?.external_directory ?? {})
-        } catch {
-            return []
-        }
-    };
-    const kept = new Set(grants(desiredContent)), moved = new Set(grants(previousContent).filter(key => !kept.has(key)));
-
-    return linesStartingWithin(source, [
-        ...jsonPropertyRanges(source, ['mcp'], isNeoMcpName),
-        ...jsonPropertyRanges(source, [], key => key === 'instructions'),
-        ...jsonPropertyRanges(source, ['permission', 'external_directory'], key => moved.has(key))
-    ])
-}
-
-/**
  * @summary The lines whose first non-blank character lies inside one of the ranges.
  * @param {String}     source
  * @param {Number[][]} ranges `[start, end]` offsets.
@@ -2247,9 +2018,6 @@ const PROJECT_MCP_RECEIPT_FILE = '.neo-fleet-mcp-project.json';
 
 // Beside a Codex home config: the projection of the launcher tables Fleet last wrote there.
 const CODEX_LAUNCH_RECEIPT = '.neo-fleet-codex-launch.json';
-
-// Beside an OpenCode home config: the projection of the launcher rows Fleet last wrote there.
-const OPENCODE_LAUNCH_RECEIPT = '.neo-fleet-opencode-launch.json';
 
 /**
  * @summary The packaged runtime a seat's existing Codex project rows run, when an install has since moved

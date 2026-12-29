@@ -4,7 +4,7 @@ import fs                            from 'node:fs/promises';
 import path                          from 'node:path';
 import {pipeline}                    from 'node:stream/promises';
 import {deriveAgentInstanceHome}     from './deriveAgentInstanceHome.mjs';
-import {SEAT_LEASE_FILE}             from './FleetLifecycleService.mjs';
+import {SEAT_LEASE_FILE}             from './seatRuntimeRecord.mjs';
 
 /**
  * @summary Moves the Fleet's seat homes from one agents root to another, when the installed shell changes
@@ -113,7 +113,12 @@ async function planRow({agent, source, destination, moveId}) {
     if (!home.isDirectory()) return {...row, state: 'copy', refusal: `seat '${agent.id}' names '${seatHome}', which is not a real folder`};
 
     // materialized means the Fleet provisioned it: a folder without the harness homes it derives is not adopted
-    const harnessRoot = path.dirname(deriveAgentInstanceHome({instanceRoot: source, agentId: agent.id, harnessType: agent.harnessType}));
+    const harnessRoot = path.dirname(deriveAgentInstanceHome({
+        instanceRoot     : source,
+        agentId          : agent.id,
+        harnessType      : agent.harnessType,
+        legacyHarnessType: agent.legacyHarnessType ?? null
+    }));
 
     if (!(await lstatOrNull(harnessRoot))?.isDirectory()) {
         return {...row, state: 'copy', refusal: `seat '${agent.id}' names '${seatHome}', which holds no harness home the Fleet provisioned; rename it aside, then move again`}
@@ -306,15 +311,32 @@ async function sha256(file) {
 
 /**
  * @summary Why a seat may still be running, or `null` when nothing says so. A lease outlives its server, so a
- * seat whose app still runs writes into the home it started in. Only a missing lease, or one naming a process
- * that is gone, says the seat is not running; a lease that cannot be read or names no process leaves it open.
+ * seat whose app still runs writes into the home it started in (including a migrated ACP seat's preserved
+ * `legacyHarnessType` home). Only a missing lease, or one naming a process that is gone, says the seat is not
+ * running; a lease that cannot be read or names no process leaves it open.
  * @param {Object} options
  * @param {Object} options.agent  The row's public definition.
  * @param {String} options.source The root the seat's home lives under.
  * @returns {Promise<String|null>}
  */
 export async function leaseEvidence({agent, source}) {
-    return leaseFileEvidence(path.join(deriveAgentInstanceHome({instanceRoot: source, agentId: agent.id, harnessType: agent.harnessType}), SEAT_LEASE_FILE))
+    const
+        primary = deriveAgentInstanceHome({
+            instanceRoot     : source,
+            agentId          : agent.id,
+            harnessType      : agent.harnessType,
+            legacyHarnessType: agent.legacyHarnessType ?? null
+        }),
+        current = deriveAgentInstanceHome({instanceRoot: source, agentId: agent.id, harnessType: agent.harnessType}),
+        homes   = current === primary ? [primary] : [primary, current];
+
+    for (const home of homes) {
+        const evidence = await leaseFileEvidence(path.join(home, SEAT_LEASE_FILE));
+
+        if (evidence) return evidence
+    }
+
+    return null
 }
 
 /**

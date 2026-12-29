@@ -17,14 +17,12 @@ import {
     parseAntigravityTranscript,
     parseClaudeTranscript,
     parseKimiWire,
-    parseOpencodeRows,
     readAntigravityConversationModel,
     readAntigravitySummariesDb,
     redactSensitiveTokens,
     renderReport
 } from '../../../../../../ai/scripts/diagnostics/seatCostReport.mjs';
 import {
-    syntheticOpencodeRows,
     syntheticWireContent,
     writeSyntheticAntigravityFixture,
     writeSyntheticClaudeFixture,
@@ -45,8 +43,7 @@ import {
 const
     repoRoot    = process.cwd(),
     scriptPath  = path.join(repoRoot, 'ai/scripts/diagnostics/seatCostReport.mjs'),
-    wireFixture = syntheticWireContent(),
-    rowsFixture = syntheticOpencodeRows();
+    wireFixture = syntheticWireContent();
 
 /**
  * The temp dir the CLI arms read through. Assigned in `beforeAll`, NOT at module scope.
@@ -120,17 +117,6 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         expect(records[1]).toMatchObject({model: 'openai/gpt-5', family: 'gpt', freshInput: 10, cacheRead: 20, output: 5});
     });
 
-    test('opencode parsing enforces the assistant-role boundary at the parser, not the query', () => {
-        const records = parseOpencodeRows([
-            // Emmy's falsifier: a token-bearing role:user row must NOT be counted
-            {time_created: 1785600000000, data: JSON.stringify({role: 'user', time: {created: 1785600000000}, tokens: {input: 999, output: 9, cache: {read: 9, write: 0}}})},
-            {time_created: 1785600001000, data: JSON.stringify({role: 'assistant', providerID: 'kimi-for-coding', modelID: 'k3', time: {created: 1785600001000}, tokens: {input: 100, output: 7, reasoning: 3, cache: {read: 500, write: 0}}})}
-        ]);
-
-        expect(records).toHaveLength(1);
-        expect(records[0]).toMatchObject({freshInput: 100, cacheRead: 500, output: 10, providerID: 'kimi-for-coding', modelID: 'k3', family: 'kimi'});
-    });
-
     test('provider-family classification maps model identity to the warm-window families', () => {
         expect(classifyProviderFamily({providerID: 'kimi-for-coding', modelID: 'k3'})).toBe('kimi');
         expect(classifyProviderFamily({model: 'kimi-code/k3-256k'})).toBe('kimi');
@@ -160,8 +146,8 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         const seat   = buildSeat('iris', 'kimi-code', parseKimiWire(wireFixture));
         const report = renderReport([seat]);
 
-        expect(report).toContain('Ledger coverage: readers exist for antigravity, claude-code, kimi-code, opencode');
-        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): claude-desktop, codex.');
+        expect(report).toContain('Ledger coverage: readers exist for antigravity, claude-code, kimi-code');
+        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): acp, claude-desktop, codex.');
     });
 
     test('the LEDGER_READERS roster is a conscious-update pin — a wrong value goes red', () => {
@@ -172,23 +158,21 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         // `claude-code` now has a verified 1h warm-window reading (Ada 2026-08-09, Grace
         // 2026-12-06); `claude-desktop` remains reader-less and unmeasured.
         expect(LEDGER_READERS).toEqual({
+            'acp'           : false,
             'antigravity'   : true,
             'claude-code'   : true,
             'claude-desktop': false,
             'codex'         : false,
-            'kimi-code'     : true,
-            'opencode'      : true
+            'kimi-code'     : true
         });
     });
 
-    test('a GPT-backed opencode seat renders unmeasured through the exact CLI classification path', () => {
-        // Emmy's falsifier: an OpenAI/GPT row through the OpenCode mapping must NOT inherit the
-        // measured kimi warm window — provider identity survives ingestion and selects the family.
-        const gptRows = [
-            {time_created: 1785600000000, data: JSON.stringify({role: 'assistant', providerID: 'openai', modelID: 'gpt-5', time: {created: 1785600000000}, tokens: {input: 100, output: 5, cache: {read: 0, write: 0}}})},
-            {time_created: 1785600000000 + 31 * 60 * 1000, data: JSON.stringify({role: 'assistant', providerID: 'openai', modelID: 'gpt-5', time: {created: 1785600000000 + 31 * 60 * 1000}, tokens: {input: 120, output: 6, cache: {read: 0, write: 0}}})}
-        ];
-        const seat   = buildSeat('euclid', 'opencode', parseOpencodeRows(gptRows));
+    test('a GPT-backed seat renders unmeasured through the exact CLI classification path', () => {
+        const gptWire = [
+            JSON.stringify({type: 'usage.record', time: 1785600000000, model: 'openai/gpt-5', usage: {inputOther: 100, inputCacheRead: 0, inputCacheCreation: 0, output: 5}}),
+            JSON.stringify({type: 'usage.record', time: 1785600000000 + 31 * 60 * 1000, model: 'openai/gpt-5', usage: {inputOther: 120, inputCacheRead: 0, inputCacheCreation: 0, output: 6}})
+        ].join('\n');
+        const seat   = buildSeat('euclid', 'kimi-code', parseKimiWire(gptWire));
         const report = renderReport([seat]);
 
         expect(seat.family).toBe('gpt');
@@ -198,47 +182,37 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
     });
 
     test('the 07-31→08-02 drain table reproduces exactly from deterministic synthetic fixtures (AC-1)', () => {
-        const iris   = buildSeat('iris',   'kimi-code', parseKimiWire(wireFixture));
-        const phoebe = buildSeat('phoebe', 'opencode',  parseOpencodeRows(rowsFixture));
+        const iris = buildSeat('iris', 'kimi-code', parseKimiWire(wireFixture));
 
         expect(iris.family).toBe('kimi');
-        expect(phoebe.family).toBe('kimi');
 
         // The published per-day table, cross-checked against the parent ticket's forensics
         // and asserted hardcoded here so a generator drift fails the suite:
-        // iris totals 2,673 calls / 13.2M fresh / 1,170M cache; phoebe 1,714 / 20.8M / 715M.
+        // iris totals 2,673 calls / 13.2M fresh / 1,170M cache.
         expect(iris.days.get('2026-07-31')).toMatchObject({calls: 253,  freshInput: 1285993, cacheRead: 82288640,  output: 234556, gapsOverWindow: 1});
         expect(iris.days.get('2026-08-01')).toMatchObject({calls: 971,  freshInput: 6774121, cacheRead: 401658112, output: 694075, gapsOverWindow: 6});
         expect(iris.days.get('2026-08-02')).toMatchObject({calls: 1449, freshInput: 5112472, cacheRead: 686494464, output: 736375, gapsOverWindow: 0});
 
-        expect(phoebe.days.get('2026-07-31')).toMatchObject({calls: 177, freshInput: 985210,  cacheRead: 29168640,  output: 155561, gapsOverWindow: 3});
-        expect(phoebe.days.get('2026-08-01')).toMatchObject({calls: 603, freshInput: 11602266, cacheRead: 332071424, output: 366113, gapsOverWindow: 9});
-        expect(phoebe.days.get('2026-08-02')).toMatchObject({calls: 934, freshInput: 8224871,  cacheRead: 353372928, output: 487086, gapsOverWindow: 7});
-
         // The 2026-08-08 ablation day (post-reset, capped arm begins)
         expect(iris.days.get('2026-08-08')).toMatchObject({calls: 253, freshInput: 814684, cacheRead: 69824000, output: 236271, gapsOverWindow: 2});
-        expect(phoebe.days.get('2026-08-08')).toMatchObject({calls: 206, freshInput: 2818972, cacheRead: 39663616, output: 170364, gapsOverWindow: 2});
     });
 
     test('the ablation flag renders the capped-vs-control needle comparison (AC-4)', () => {
         const seats = [
-            buildSeat('iris',   'kimi-code', parseKimiWire(wireFixture)),
-            buildSeat('phoebe', 'opencode',  parseOpencodeRows(rowsFixture))
+            buildSeat('iris', 'kimi-code', parseKimiWire(wireFixture))
         ];
         const report = renderReport(seats, {ablation: true});
 
         expect(report).toContain(`capped at ${ABLATION.capTokens.toLocaleString('en-US')}`);
-        // 08-08 needle tokens: iris 814,684+236,271; phoebe 2,818,972+170,364
-        expect(report).toContain('- 2026-08-08: iris needle tokens 1,050,955 · phoebe needle tokens 2,989,336');
+        // 08-08 needle tokens: iris 814,684+236,271
+        expect(report).toContain('- 2026-08-08: iris needle tokens 1,050,955 · phoebe needle tokens —');
     });
 
     test('CLI end-to-end over --fixtures prints the published drain table with the needle column (AC-1)', () => {
         const output = execFileSync('node', [scriptPath, '--fixtures', fixtureDir], {encoding: 'utf8'});
 
         expect(output).toContain('| 2026-07-31 | iris | 253 | 1,285,993 | 82,288,640 | 0 | 234,556 | 83,809,189 | 5.07% | 1 |');
-        expect(output).toContain('| 2026-08-01 | phoebe | 603 | 11,602,266 | 332,071,424 | 0 | 366,113 | 344,039,803 | 39.89% | 9 |');
         expect(output).toContain('| 2026-08-02 | iris | 1,449 | 5,112,472 | 686,494,464 | 0 | 736,375 | 692,343,311 | 19.50% | 0 |');
-        expect(output).toContain('| 2026-08-02 | phoebe | 934 | 8,224,871 | 353,372,928 | 0 | 487,086 | 362,084,885 | 29.04% | 7 |');
     });
 
     test('CLI --help exits 0 and documents --ablation and the public flags (AC-4)', () => {
@@ -248,7 +222,6 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         expect(output).toContain('--antigravity-seat');
         expect(output).toContain('--ablation');
         expect(output).toContain('--fixtures');
-        expect(output).toContain('--opencode-rows');
         expect(output).toContain('--kimi-root');
         expect(output).toContain('--from');
     });
@@ -353,7 +326,7 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
 
         expect(source).not.toContain('.gemini/antigravity');
         expect(source).not.toMatch(/['"`][^'"`]*\.claude\b/);
-        expect(homedirUses).toHaveLength(2); // strictly the pre-existing kimi-code + opencode defaults
+        expect(homedirUses).toHaveLength(1); // strictly the pre-existing kimi-code default
     });
 
     test('claude transcript parser dedupes streaming message.id/uuid chunks and enforces assistant/non-synthetic boundary (#2167)', () => {

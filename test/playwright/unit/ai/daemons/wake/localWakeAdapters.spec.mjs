@@ -1,6 +1,7 @@
 import {test, expect} from '@playwright/test';
 
 import {
+    buildOsascriptArgs,
     dispatchLocalWake,
     formatLocalWakeDigest,
     probeSessionContext
@@ -176,15 +177,12 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
                   [record(undefined, route({})), {platform: 'darwin', ...noSpawn}, 'adapter-missing'],
                   [record('carrier-pigeon'), noSpawn, 'unknown-adapter:carrier-pigeon'],
                   [record('tmux'), noSpawn, 'tmux-session-missing'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})), {platform: 'linux', ...noSpawn}, 'osascript-needs-darwin:linux'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'Claude'})), {platform: 'linux', ...noSpawn}, 'osascript-needs-darwin:linux'],
                   [record('osascript', route({adapter: 'osascript', appName: 'Notes'})), {platform: 'darwin', ...noSpawn}, 'osascript-unsupported-app:Notes'],
+                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})), {platform: 'darwin', ...noSpawn}, 'osascript-unsupported-app:OpenCode'],
                   [record('osascript', route({adapter: 'osascript', appName: 'Antigravity', addressType: 'userDataDir', instanceAddress: '/seats/a'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Antigravity'],
                   [record('osascript', route({adapter: 'osascript', appName: 'Claude', addressType: 'userDataDir', instanceAddress: '/seats/c'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Claude'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', addressType: 'pid', instanceAddress: '44567'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Codex'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})),
-                      {platform: 'darwin', getDefaultTarget: async () => ({status: 'ambiguous'}), ...noSpawn}, 'default-target-ambiguous:OpenCode'],
-                  [record('osascript', route({adapter: 'osascript', appName: 'OpenCode'})),
-                      {platform: 'darwin', getDefaultTarget: async () => ({status: 'probe-failed'}), ...noSpawn}, 'default-target-probe-failed:OpenCode']
+                  [record('osascript', route({adapter: 'osascript', appName: 'Codex', focusSeedKey: 'r', addressType: 'pid', instanceAddress: '44567'})), {platform: 'darwin', ...noSpawn}, 'osascript-wake-retired:Codex']
               ];
 
         for (const [wake, effects, outcomeReason] of cases) {
@@ -323,36 +321,6 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
 
     // A missing instance is diagnosed by the resolver's own sentence, so the skip keeps it.
     test('instance-addressed UI delivery fails closed when the target cannot be resolved, and keeps the resolver\'s error (#1781)', async () => {
-        const addressed = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {
-                    adapter        : 'osascript',
-                    appName        : 'OpenCode',
-                    addressType    : 'pid',
-                    instanceAddress: '1234'
-                },
-                adapterConfig: {attemptTimeoutMs: 100}
-            }
-        });
-
-        expect(await dispatchLocalWake(addressed, {
-            platform             : 'darwin',
-            resolveGuiInstancePid: async () => {
-                throw new Error('target is stale');
-            }
-        })).toEqual({outcome: 'skipped', outcomeReason: 'instance-unresolved: target is stale'});
-
-        const verbose = await dispatchLocalWake(addressed, {
-            platform             : 'darwin',
-            resolveGuiInstancePid: async () => {
-                throw new Error(`No running OpenCode instance found for userDataDir='${'/seat'.repeat(100)}'.`);
-            }
-        });
-
-        expect(verbose.outcomeReason.length, 'a resolver message is bounded on the record').toBeLessThanOrEqual(240);
-
-        // the rotation itself: its own window addressed by data dir, and a reason other than a closed app
         const rotation = record('osascript', {
             envelope: {
                 schemaVersion: '1.0',
@@ -371,63 +339,39 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         expect(await dispatchLocalWake(rotation, {
             platform             : 'darwin',
             resolveGuiInstancePid: async () => {
+                throw new Error('target is stale');
+            }
+        })).toEqual({outcome: 'skipped', outcomeReason: 'instance-unresolved: target is stale'});
+
+        const verbose = await dispatchLocalWake(rotation, {
+            platform             : 'darwin',
+            resolveGuiInstancePid: async () => {
+                throw new Error(`No running Claude instance found for userDataDir='${'/seat'.repeat(100)}'.`);
+            }
+        });
+
+        expect(verbose.outcomeReason.length, 'a resolver message is bounded on the record').toBeLessThanOrEqual(240);
+
+        expect(await dispatchLocalWake(rotation, {
+            platform             : 'darwin',
+            resolveGuiInstancePid: async () => {
                 throw new Error('wake receiver instance targeting requires local deployment');
             }
         })).toEqual({outcome: 'skipped', outcomeReason: 'instance-unresolved: wake receiver instance targeting requires local deployment'});
     });
 
     // `delivered` here is a claim about the DISPATCH, never about a turn starting: the arm below proves the
-    // script was built and spawned, and `key code 36` was *sent* by it. This harness has no Accessibility
-    // consent and therefore no turn-start oracle, so an arm that read `delivered` as turn-start evidence
-    // would be asserting something it cannot observe — the exact overclaim the source JSDoc now disclaims.
-    test('UI delivery preserves bundle identity, draft restore, and the post-submit boundary — dispatch, not turn-start', async () => {
-        let osascriptArgs;
-        const uiRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {
-                    adapter: 'osascript',
-                    appName: 'OpenCode'
-                },
-                adapterConfig: {attemptTimeoutMs: 1000}
-            }
-        });
+    // script preserves bundle identity, draft restore, and verified target-process keystroke blocks.
+    test('UI delivery script preserves bundle identity, draft restore, and verified target keystroke blocks', () => {
+        const osascriptArgs = buildOsascriptArgs({appName: 'Claude', digest: '[WAKE] test', instancePid: null});
+        const script        = osascriptArgs.join('\n');
 
-        expect(await dispatchLocalWake(uiRecord, {
-            platform        : 'darwin',
-            getDefaultTarget: async () => ({
-                status       : 'single-instance',
-                pid          : null,
-                instanceCount: 1,
-                bundleName   : 'OpenCode'
-            }),
-            spawnAsync: async (command, args) => {
-                expect(command).toBe('osascript');
-                osascriptArgs = args;
-            }
-        })).toBe('delivered');
-
-        const script = osascriptArgs.join('\n');
         expect(script).toContain('bundle identifier of frontmostProcess');
         expect(script).toContain('before prompt clear');
-        // `key code 36` is the submit keystroke being SENT. The arm asserts the script sends it and the
-        // spawn resolves; it cannot assert the seat acted on it, so it does not claim to.
         expect(script).toContain('key code 36');
         expect(script).toContain('before user input restore paste');
         expect(script).toContain('set the clipboard to savedClipboard');
 
-        // Every keystroke block must type into the VERIFIED target, never a fresh frontmost read.
-        // The TOCTOU that misrouted a wake into another seat's session: each block used to open with
-        // `first application process whose frontmost is true` — a second read taken AFTER
-        // `assertTargetFrontmost` had approved the target — so the payload went wherever focus had
-        // drifted during the 0.2s-1.0s delays. Losing focus BEFORE a check aborts loudly; losing it
-        // AFTER raised nothing and typed one seat's wake, and on the restore path the operator's own
-        // recovered draft, into whichever window had taken focus.
-        //
-        // Folded into this arm rather than given its own: `dispatchLocalWake` serializes on
-        // module-level state, so a second delivery perturbs specs sharing the worker. A standalone
-        // version of this check broke an unrelated stale-replay arm — an isolation defect introduced
-        // by a test for an isolation defect.
         const tells = script.match(/tell (targetProcess|frontmostProcess)/g) ?? [];
 
         expect(tells.length, 'the delivery has keystroke blocks to check').toBeGreaterThan(0);
@@ -435,8 +379,6 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             `no keystroke block may tell a re-read frontmost process — saw ${tells.join(', ')}`).toBe(true);
         expect(script).not.toContain('first application process whose unix id is');
         expect(script).toContain('whose bundle identifier is targetBundleId');
-        // The assertion itself still reads whoever is frontmost — that is the comparison, not a
-        // delivery target. Without this the arm would pass on a build that deleted the check.
         expect(script, 'the frontmost READ survives inside the check')
             .toContain('set frontmostProcess to first application process whose frontmost is true');
     });
@@ -506,156 +448,48 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
         expect(delivery.indexOf('error "Exact target process changed"')).toBeLessThan(delivery.indexOf('set savedClipboard'));
     });
 
-    test('OpenCode retries changed coordinates once without allowing authority retarget', async () => {
-        const first = {
+    const claudeRotationRecord = (extraRoute = {}) => record('osascript', {
+        acceptedAt: new Date().toISOString(),
+        envelope  : {
+            schemaVersion: '1.0',
+            eventType    : 'session/rotate',
+            eventId      : 'session-rotate:MESSAGE:r-osa',
             agentIdentity,
-            hostname : '127.0.0.1',
-            port     : 4101,
-            sessionId: 'session-1',
-            projectId: 'project-1',
-            directory: '/workspace/one',
-            username : 'neo',
-            password : 'secret'
-        };
-        const rebound    = {...first, port: 4102};
-        let   readCount  = 0;
-        let   fetchCount = 0;
-
-        const opencode = record('opencode-server', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {
-                    adapter     : 'opencode-server',
-                    envelopePath: '/seat/opencode-envelope.json'
-                },
-                adapterConfig: {attemptTimeoutMs: 1000}
-            }
-        });
-
-        expect(await dispatchLocalWake(opencode, {
-            fs: {
-                readFile: async () => JSON.stringify(readCount++ === 0 ? first : rebound)
-            },
-            fetch: async () => {
-                fetchCount++;
-                if (fetchCount === 1) {
-                    const error = new Error('connection refused');
-                    error.code  = 'ECONNREFUSED';
-                    throw error;
-                }
-                return {status: 204};
-            }
-        })).toBe('delivered');
-        expect(readCount).toBe(2);
-        expect(fetchCount).toBe(2);
-
-        readCount  = 0;
-        fetchCount = 0;
-        expect(await dispatchLocalWake(opencode, {
-            fs: {
-                readFile: async () => JSON.stringify(readCount++ === 0
-                    ? first
-                    : {...rebound, sessionId: 'different-session'})
-            },
-            fetch: async () => {
-                fetchCount++;
-                const error = new Error('connection refused');
-                error.code  = 'ECONNREFUSED';
-                throw error;
-            }
-        })).toEqual({
-            outcome      : 'failed',
-            // The sibling boundary carries its cause too. Before this, every non-osascript adapter —
-            // opencode-server, tmux, codex-app-server, webhook — lost the reason at the shared catch,
-            // so a seat saw `failed` with nothing to act on.
-            outcomeReason: 'opencode-server authority tuple changed during coordinate rebind; refusing session retarget'
-        });
-        expect(fetchCount).toBe(1);
+            payload      : {receiptMessageId: 'MESSAGE:r-osa', oldSessionId: 'session-old', reason: 'sunset_restart', prompt: '/context-recovery'}
+        },
+        route: {
+            agentIdentity,
+            harnessTargetMetadata: {adapter: 'osascript', appName: 'Claude', addressType: 'pid', instanceAddress: '4321'},
+            adapterConfig        : {attemptTimeoutMs: 1000},
+            ...extraRoute
+        }
     });
 
-    test('a 404 from prompt_async is named stale coordinates, with no retry; any other status keeps its plain reading', async () => {
-        const envelope = {
-            agentIdentity,
-            hostname : '127.0.0.1',
-            port     : 4101,
-            sessionId: 'session-gone',
-            projectId: 'project-1',
-            directory: '/workspace/one',
-            username : 'neo',
-            password : 'secret'
-        };
-        const opencode = record('opencode-server', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {adapter: 'opencode-server', envelopePath: '/seat/opencode-envelope.json'},
-                adapterConfig        : {attemptTimeoutMs: 1000}
-            }
-        });
-        const dispatchAnswering = async status => {
-            let fetchCount = 0;
-
-            const outcome = await dispatchLocalWake(opencode, {
-                fs   : {readFile: async () => JSON.stringify(envelope)},
-                fetch: async () => { fetchCount++; return {status} }
-            });
-
-            return {fetchCount, outcome}
-        };
-
-        expect(await dispatchAnswering(404)).toEqual({
-            fetchCount: 1,
-            outcome   : {
-                outcome      : 'failed',
-                outcomeReason: 'opencode-server coordinates are stale: the server has no session by the id the envelope names (HTTP 404)'
-            }
-        });
-        expect(await dispatchAnswering(500)).toEqual({
-            fetchCount: 1,
-            outcome   : {outcome: 'failed', outcomeReason: 'opencode-server prompt_async expected HTTP 204, received 500'}
-        });
+    const claudeRotationEffects = (overrides = {}) => ({
+        platform             : 'darwin',
+        resolveGuiInstancePid: async () => 4321,
+        readHumanIdleMs      : () => 20_000,
+        readProcessStartTime : () => null,
+        readScreenLocked     : () => false,
+        ...overrides
     });
 
     test('a post-submit draft-restore focus race is delivered and never retried', async () => {
-        let   starts   = 0;
-        const uiRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                adapterConfig        : {attemptTimeoutMs: 1000}
-            }
-        });
+        let starts = 0;
 
-        expect(await dispatchLocalWake(uiRecord, {
-            platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            spawnAsync      : async () => {
+        expect(await dispatchLocalWake(claudeRotationRecord(), claudeRotationEffects({
+            spawnAsync: async () => {
                 starts++;
                 throw new Error('Target app lost frontmost status before user input restore paste (-2700)');
             }
-        })).toBe('delivered');
-        expect(starts, 'one wake starts osascript once').toBe(1);
+        }))).toBe('delivered');
+        expect(starts, 'one rotation starts osascript once').toBe(1);
     });
 
-    // The counterpart the previous arm needs: `-2700` is the sentinel the SCRIPT raises once `key code 36`
-    // has been sent, so it is the one failure that still counts as a dispatch. This arm pins the other side —
-    // a failure raised BEFORE the submit keystroke is a real failure and must say so. Without it, the
-    // post-submit tolerance above could widen to cover pre-submit aborts and the `delivered` field would
-    // report a wake that never reached the prompt.
     test('a pre-submit failure is failed, not delivered — the post-submit tolerance does not reach back', async () => {
-        const uiRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                adapterConfig        : {attemptTimeoutMs: 1000}
-            }
-        });
-
-        const outcome = await dispatchLocalWake(uiRecord, {
-            platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            // no `-2700`: the script aborts at the frontmost guard, before the submit keystroke
-            spawnAsync      : async () => { throw new Error('Target app is not frontmost (-2700 pre-submit)') }
-        });
+        const outcome = await dispatchLocalWake(claudeRotationRecord(), claudeRotationEffects({
+            spawnAsync: async () => { throw new Error('Target app is not frontmost (-2700 pre-submit)') }
+        }));
 
         expect(outcome).toMatchObject({outcome: 'failed'});
         expect(outcome, 'and it names why, rather than reporting a clean dispatch').toHaveProperty('outcomeReason')
@@ -663,126 +497,43 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
 
     test('a terminal osascript failure reports the captured stderr, in the log and on the outcome (#16259)', async () => {
         const logged   = [];
-        const uiRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                adapterConfig        : {attemptTimeoutMs: 1000}
-            }
-        });
+        const uiRecord = claudeRotationRecord();
+        const outcome  = await dispatchLocalWake(uiRecord, claudeRotationEffects({
+            log       : {error: line => logged.push(line)},
+            spawnAsync: async () => { throw new Error('kTCCServicePostEvent denied (-1743)') }
+        }));
 
-        const outcome = await dispatchLocalWake(uiRecord, {
-            platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            log             : {error: line => logged.push(line)},
-            // The real spawnAsync rejects with the child's captured stderr; this is that value.
-            spawnAsync      : async () => { throw new Error('kTCCServicePostEvent denied (-1743)') }
-        });
-
-        // Both surfaces, because they fail independently: the log is what a foreground operator sees,
-        // the outcome is what reaches the durable record under launchd.
         expect(outcome).toEqual({outcome: 'failed', outcomeReason: 'kTCCServicePostEvent denied (-1743)'});
         expect(logged.join('\n')).toContain('kTCCServicePostEvent denied (-1743)');
-
-        // Positive control: the assertion above can only pass on the INJECTED text, so a fixed
-        // string like the one this ticket removed would fail it.
         expect(logged.join('\n')).not.toBe(`[Wake Receiver] osascript failed for ${uiRecord.subscriptionId}`);
     });
 
     test('an osascript failure with empty stderr still names a cause (#16259)', async () => {
-        const logged   = [];
-        const uiRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                adapterConfig        : {attemptTimeoutMs: 1000}
-            }
-        });
+        const logged  = [];
+        const outcome = await dispatchLocalWake(claudeRotationRecord(), claudeRotationEffects({
+            log       : {error: line => logged.push(line)},
+            spawnAsync: async () => { throw new Error('osascript exited with code 1') }
+        }));
 
-        const outcome = await dispatchLocalWake(uiRecord, {
-            platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            log             : {error: line => logged.push(line)},
-            // spawnAsync's own fallback when the child wrote nothing to stderr.
-            spawnAsync      : async () => { throw new Error('osascript exited with code 1') }
-        });
-
-        // The fix must not regress into an empty reason when there is no stderr to carry.
         expect(outcome.outcomeReason).toBe('osascript exited with code 1');
         expect(outcome.outcomeReason.length).toBeGreaterThan(0);
         expect(logged.join('\n')).toContain('exited with code 1');
     });
 
     test('a reported failure reason never carries the route signing key (#16259)', async () => {
-        const logged   = [];
-        const key      = 'b'.repeat(64);
-        const uiRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                signingKey           : key,
-                harnessTargetMetadata: {adapter: 'osascript', appName: 'OpenCode'},
-                adapterConfig        : {attemptTimeoutMs: 1000}
-            }
-        });
-
-        const outcome = await dispatchLocalWake(uiRecord, {
-            platform        : 'darwin',
-            getDefaultTarget: async () => ({status: 'resolved', pid: 4321, instanceCount: 1, bundleName: 'OpenCode'}),
-            log             : {error: line => logged.push(line)},
-            spawnAsync      : async () => { throw new Error('script error at line 3') }
-        });
+        const logged  = [];
+        const key     = 'b'.repeat(64);
+        const outcome = await dispatchLocalWake(claudeRotationRecord({signingKey: key}), claudeRotationEffects({
+            log       : {error: line => logged.push(line)},
+            spawnAsync: async () => { throw new Error('script error at line 3') }
+        }));
 
         expect(outcome.outcomeReason).not.toContain(key);
         expect(logged.join('\n')).not.toContain(key);
-
-        // Positive control: a key present in the reason WOULD be caught. Without this, the two
-        // assertions above pass equally well against a route that never carried a key at all.
         expect(`leaked ${key}`).toContain(key);
     });
 
-    test('an OpenCode-named route dispatches through the generic osascript choreography', async () => {
-        let osascriptArgs;
-        const openCodeRecord = record('osascript', {
-            route: {
-                agentIdentity,
-                harnessTargetMetadata: {
-                    adapter        : 'osascript',
-                    appName        : 'OpenCode',
-                    addressType    : 'userDataDir',
-                    instanceAddress: '/seat/ai.opencode.desktop'
-                },
-                adapterConfig: {attemptTimeoutMs: 1000}
-            }
-        });
-
-        expect(await dispatchLocalWake(openCodeRecord, {
-            platform             : 'darwin',
-            resolveGuiInstancePid: async () => 5719,
-            spawnAsync           : async (command, args) => {
-                expect(command).toBe('osascript');
-                osascriptArgs = args;
-            }
-        })).toBe('delivered');
-
-        const script = osascriptArgs.join('\n');
-
-        // Process-addressed path: resolves the exact System Events automation id for the
-        // resolved pid (5719), never calling LaunchServices `tell application "OpenCode" to activate`,
-        // `id of application "OpenCode"`, or `first process whose unix id is 5719`.
-        expect(script).toContain('set targetProcessId to "5719"');
-        expect(script).toContain('set frontmost of application process id targetAutomationId to true');
-        expect(script).toContain('tell application process id targetAutomationId');
-        expect(script).not.toContain('tell application "OpenCode" to activate');
-        expect(script).not.toContain('id of application "OpenCode"');
-        expect(script).not.toContain('first process whose unix id is 5719');
-        expect(script).not.toContain('first application process whose unix id is');
-        expect(script).toContain('set the clipboard to wakePayload');
-        expect(script).toContain('key code 36');
-        // …and no Codex-only Esc prelude: the OpenCode route gets the generic submit, not a quirk.
-        expect(script).not.toContain('key code 53');
-    });
-
-    test('retired Antigravity and Codex osascript wakes never resolve a pid or spawn osascript (#1735)', async () => {
+    test('retired Antigravity, Claude, and Codex osascript wakes never resolve a pid or spawn osascript (#1735)', async () => {
         let resolved = 0, spawned = 0;
         for (const [appName, meta] of [
             ['Antigravity', {adapter: 'osascript', appName: 'Antigravity', addressType: 'userDataDir', instanceAddress: '/agents/neo-gemini-pro/harness/antigravity'}],
@@ -801,53 +552,7 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
     });
 
     test.describe('probeSessionContext (#16682 context gate)', () => {
-        const openCodeRecord = () => record('opencode-server');
-        const kimiRecord     = () => record('kimi-pull-bridge');
-
-        const openCodeEnvelope = JSON.stringify({
-            // Names the seat that WROTE it. The envelope path is per-seat only while each seat owns
-            // its XDG_DATA_HOME, so the file has to say whose it is or a sharing seat inherits it.
-            agentIdentity: '@neo-gpt',
-            hostname     : '127.0.0.1',
-            port         : 63181,
-            sessionId    : 'ses_probe',
-            projectId    : 'proj',
-            directory    : '/seat',
-            username     : 'opencode',
-            password     : 'secret'
-        });
-
-        const messageList = [
-            {info: {role: 'assistant', time: {created: 1000}, tokens: {input: 40_000, cache: {read: 300_000}}}},
-            {info: {role: 'user',      time: {created: 2000}}},
-            {info: {role: 'assistant', time: {created: 3000}, tokens: {input: 12_000, cache: {read: 438_000}}}}
-        ];
-
-        test('reads context occupancy from the opencode server message API', async () => {
-            let   requestedUrl = null;
-            const probe        = await probeSessionContext(openCodeRecord(), {
-                homedir: () => '/home/seat',
-                fs     : {readFile: async () => openCodeEnvelope},
-                fetch  : async url => {
-                    requestedUrl = url;
-                    return {ok: true, json: async () => messageList};
-                }
-            });
-
-            expect(requestedUrl).toBe('http://127.0.0.1:63181/session/ses_probe/message?limit=30');
-            // The NEWEST assistant turn owns the occupancy — 12k fresh + 438k cached, not the older one.
-            expect(probe).toEqual({contextTokens: 450_000, lastActivityAt: 3000, sessionId: 'ses_probe'});
-        });
-
-        test('an unreadable opencode server fails open to null', async () => {
-            const probe = await probeSessionContext(openCodeRecord(), {
-                homedir: () => '/home/seat',
-                fs     : {readFile: async () => openCodeEnvelope},
-                fetch  : async () => { throw new Error('ECONNREFUSED'); }
-            });
-
-            expect(probe).toBeNull();
-        });
+        const kimiRecord = () => record('kimi-pull-bridge');
 
         test('reads the kimi seat from the wire.jsonl tail, newest usage line wins', async () => {
             const wireLines = [
@@ -894,164 +599,6 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
             for (const adapter of ['osascript', 'tmux', 'test']) {
                 expect(await probeSessionContext(record(adapter), {})).toBeNull();
             }
-        });
-    });
-
-    /**
-     * The envelope names ONE seat, and two seats on one host can end up sharing the file.
-     *
-     * `<XDG_DATA_HOME>/opencode/wake-envelope.json` is per-seat by construction — until two seats run
-     * under one `HOME` with no per-seat `XDG_DATA_HOME`, at which point whichever booted last owns
-     * delivery for both. Observed live: a peer's own broadcasts echoed back into its session inside
-     * envelopes addressed to a different seat, three times in 22 minutes, because the reader validated
-     * six coordinate fields and never the owner.
-     *
-     * `deliverKimiPullBridge` already refuses on `record.route.agentIdentity`; these arms hold the
-     * OpenCode adapter to the same contract. Delivery is the load-bearing one, but the probe matters
-     * too — it READS session messages, so a misrouted probe leaks a transcript rather than a wake.
-     */
-    test.describe('opencode envelope owner check (#17586)', () => {
-        const foreignEnvelope = JSON.stringify({
-            agentIdentity: '@neo-kimi-phoebe',   // written by the OTHER seat
-            hostname     : '127.0.0.1',
-            port         : 63181,
-            sessionId    : 'ses_phoebe',
-            projectId    : 'proj',
-            directory    : '/seat',
-            username     : 'opencode',
-            password     : 'secret'
-        });
-        const ownEnvelope = JSON.stringify({
-            agentIdentity: '@neo-gpt',           // matches record().route.agentIdentity
-            hostname     : '127.0.0.1',
-            port         : 63181,
-            sessionId    : 'ses_own',
-            projectId    : 'proj',
-            directory    : '/seat',
-            username     : 'opencode',
-            password     : 'secret'
-        });
-
-        test('a wake refuses an envelope written by another seat, and issues NO request', async () => {
-            let calls = 0;
-
-            const outcome = await dispatchLocalWake(record('opencode-server'), {
-                homedir: () => '/home/seat',
-                fs     : {readFile: async () => foreignEnvelope},
-                fetch  : async () => { calls++; return {status: 204}; }
-            });
-
-            // The refusal REASON is asserted, not just the outcome: a `failed` that happened to come
-            // from an unreadable file would satisfy the outcome alone and prove nothing about ownership.
-            expect(outcome, 'a wake for one seat must not deliver into another seat\'s session')
-                .toMatchObject({outcome: 'failed', outcomeReason: 'opencode-server envelope does not match the configured seat owner'});
-            // The assertion that matters: refusing AFTER the POST would already have started a turn on
-            // somebody else's lane. A wake is a turn-creation primitive.
-            expect(calls, 'no request may be issued against a session this wake does not own').toBe(0);
-        });
-
-        test('POSITIVE CONTROL: the same wake delivers when the envelope is its own', async () => {
-            let posted = null;
-
-            const outcome = await dispatchLocalWake(record('opencode-server'), {
-                homedir: () => '/home/seat',
-                fs     : {readFile: async () => ownEnvelope},
-                fetch  : async url => { posted = url; return {status: 204}; }
-            });
-
-            // Without this the guard could refuse everything and the arm above would still pass —
-            // a check that never admits anything is not a check, it is an outage.
-            expect(outcome).toBe('delivered');
-            expect(posted).toContain('/session/ses_own/prompt_async');
-        });
-
-        test('a pre-#17586 envelope carrying no owner is refused, not trusted', async () => {
-            // Envelopes already on disk predate the field. Fail closed: an unnamed owner cannot be
-            // proven to be this seat, and "probably ours" is how the original defect delivered.
-            const unnamed = JSON.stringify(JSON.parse(ownEnvelope, (key, value) =>
-                key === 'agentIdentity' ? undefined : value));
-            let calls = 0;
-
-            const outcome = await dispatchLocalWake(record('opencode-server'), {
-                homedir: () => '/home/seat',
-                fs     : {readFile: async () => unnamed},
-                fetch  : async () => { calls++; return {status: 204}; }
-            });
-
-            expect(outcome).toMatchObject({outcome: 'failed'});
-            expect(outcome.outcomeReason, 'the refusal names the missing field rather than guessing an owner')
-                .toContain("requires 'agentIdentity'");
-            expect(calls).toBe(0);
-        });
-
-        test('a REBIND that hands back another seat\'s envelope is refused before the retry POST', async () => {
-            // The reviewer's falsifier found this uncovered: deleting the rebound owner assertion left
-            // every other arm green, because they all refuse on the FIRST read.
-            //
-            // The tuple is held IDENTICAL across the re-read on purpose. `deliverOpenCode` already
-            // refuses when `sessionId`/`projectId`/`directory` move, so a rebound envelope that also
-            // changed those would be caught by that check and this arm would pass with the owner
-            // assertion deleted — proving nothing. Same tuple, different owner, different port isolates
-            // the owner check as the only thing that can refuse.
-            const own = {
-                agentIdentity: '@neo-gpt',
-                hostname     : '127.0.0.1',
-                port         : 4201,
-                sessionId    : 'ses_rebind',
-                projectId    : 'proj-rebind',
-                directory    : '/seat/rebind',
-                username     : 'opencode',
-                password     : 'secret'
-            };
-            // Same authority tuple, foreign owner, moved coordinates — without the owner check this is
-            // a legal rebind and the digest is delivered into another seat's session.
-            const stolen = {...own, agentIdentity: '@neo-kimi-phoebe', port: 4202};
-
-            let   reads = 0,
-                  posts = 0;
-            const opencode = record('opencode-server', {
-                route: {
-                    agentIdentity,
-                    harnessTargetMetadata: {adapter: 'opencode-server', envelopePath: '/seat/envelope.json'},
-                    adapterConfig        : {attemptTimeoutMs: 2000}
-                }
-            });
-
-            const outcome = await dispatchLocalWake(opencode, {
-                fs   : {readFile: async () => JSON.stringify(reads++ === 0 ? own : stolen)},
-                fetch: async () => {
-                    posts++;
-                    const error = new Error('connection refused');
-
-                    error.code = 'ECONNREFUSED';
-                    throw error
-                }
-            });
-
-            expect(reads, 'the rebind path was entered — the envelope was re-read').toBe(2);
-            expect(outcome).toMatchObject({
-                outcome      : 'failed',
-                outcomeReason: 'opencode-server envelope does not match the configured seat owner'
-            });
-            // THE DISCRIMINATOR. Remove the rebound owner assertion and the coordinates-changed branch
-            // accepts this as a legal retry, so a second POST lands on the other seat's session.
-            expect(posts, 'no retry POST may be issued against an envelope this wake does not own').toBe(1)
-        });
-
-        test('the context probe refuses a foreign envelope rather than reading its transcript', async () => {
-            let calls = 0;
-
-            const probe = await probeSessionContext(record('opencode-server'), {
-                homedir: () => '/home/seat',
-                fs     : {readFile: async () => foreignEnvelope},
-                fetch  : async () => { calls++; return {ok: true, json: async () => []}; }
-            });
-
-            // `null` is this path's documented fail-open value, so the outcome alone cannot
-            // distinguish "refused" from "unreadable". The request count is what proves the refusal
-            // happened BEFORE another seat's messages were fetched.
-            expect(probe).toBeNull();
-            expect(calls, 'a misrouted probe would read a peer\'s session messages').toBe(0);
         });
     });
 });

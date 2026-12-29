@@ -20,7 +20,7 @@ import RequestContextService  from '../../mcp/server/shared/services/RequestCont
  * @summary Durable per-seat voluntary sleep / quiet-window state (`set_seat_sleep`).
  *
  * Lets any seat across every harness (`claude-desktop`, `antigravity`, `codex-desktop`,
- * `opencode-desktop`) hold normal/low wakes and open-work wakes until a scheduled `wakeAt`
+ * `acp`) hold normal/low wakes and open-work wakes until a scheduled `wakeAt`
  * or explicit `'operator'` wake without executing `/session-sunset` or holding a `SESSION_ROTATE`
  * route. Caller identity is server-derived: a seat changes only its own sleep state unless the
  * authenticated caller is the registered human operator.
@@ -217,23 +217,23 @@ class SeatSleepService extends Base {
                   ? readPreSleepHighMessageIds(sqlite, target, nowIso)
                   : [],
               record             = {
-                  identity          : target,
-                  state             : 'asleep',
-                  sleepId           : crypto.randomUUID(),
-                  since             : nowIso,
-                  wakeAt            : normalizedWakeAt,
-                  wakeEarly         : effectiveWakeEarly,
-                  reason            : normalizedReason,
-                  setBy             : caller,
-                  source            : 'seat_sleep',
-                  wokenAt           : null,
-                  manualWokenAt     : null,
-                  heldUntil         : null,
-                  wakeReason        : null,
-                  wokenBy           : null,
+                  identity     : target,
+                  state        : 'asleep',
+                  sleepId      : crypto.randomUUID(),
+                  since        : nowIso,
+                  wakeAt       : normalizedWakeAt,
+                  wakeEarly    : effectiveWakeEarly,
+                  reason       : normalizedReason,
+                  setBy        : caller,
+                  source       : 'seat_sleep',
+                  wokenAt      : null,
+                  manualWokenAt: null,
+                  heldUntil    : null,
+                  wakeReason   : null,
+                  wokenBy      : null,
                   preSleepMessageIds,
-                  wakeDelivery      : null,
-                  updatedAt         : nowIso
+                  wakeDelivery : null,
+                  updatedAt    : nowIso
               };
 
         GraphService.upsertNode({

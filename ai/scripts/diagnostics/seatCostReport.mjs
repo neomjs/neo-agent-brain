@@ -14,7 +14,7 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *
  * @summary Per-seat session-cost reporter for the swarm's harness seats.
  *
- * Aggregates the four harness-local token ledgers into one per-seat, per-day table:
+ * Aggregates the three harness-local token ledgers into one per-seat, per-day table:
  *   - antigravity: explicit `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`
  *     (`PLANNER_RESPONSE` + `CHECKPOINT` steps), `<root>/conversation_summaries.db`
  *     (`(root + child)` recursive lineage + optional workspace filter), and optional
@@ -33,19 +33,13 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *     provider switch) and both are kept. The `agents/main`
  *     scope is contractual: subagent wires are excluded —
  *     empirically 1 usage record across 32 wires on the reference machine (2026-08-08 census).
- *   - opencode: `~/.local/share/opencode/opencode.db` `message.data` JSON (`tokens.input` /
- *     `tokens.output` / `tokens.reasoning` / `tokens.cache.read` / `tokens.cache.write`),
- *     **assistant messages only, enforced at the parser boundary** (the sqlite `like` pre-filter
- *     is a cheap scan aid, not the contract). better-sqlite3 is required lazily, only when a
- *     live db is read (fixture and JSON paths never load it — the base install tier has no
- *     native compile).
  *
  * Harnesses without a ledger reader produce NO rows and are named on the report's coverage
  * line ({@link LEDGER_READERS}) — a missing source must be as visible as a missing measurement.
  *
  * Provider-family classification is preserved through ingestion: each record carries its
- * model identity (kimi `model`; opencode `providerID`/`modelID`) and the seat's warm window
- * resolves from the classified family — a GPT-backed opencode seat renders `unmeasured`,
+ * model identity (`model` / `providerID` / `modelID`) and the seat's warm window
+ * resolves from the classified family — a GPT-backed seat renders `unmeasured`,
  * never an invented number.
  *
  * Origin: the 2026-08-08 flatrate-drain forensics (the swarm's two K3 seats drained a weekly
@@ -105,12 +99,12 @@ export const WARM_WINDOWS = {
  * @type {Object<String,Boolean>}
  */
 export const LEDGER_READERS = {
+    'acp'           : false,
     'antigravity'   : true,
     'claude-code'   : true,
     'claude-desktop': false,
     'codex'         : false,
-    'kimi-code'     : true,
-    'opencode'      : true
+    'kimi-code'     : true
 };
 
 /**
@@ -170,8 +164,8 @@ function parseTokenCount(value) {
  *
  * @param {Object}   [identity]
  * @param {String}   [identity.model]      wire / transcript `model` field (e.g. `kimi-code/k3`, `gemini-4-carbon`)
- * @param {String}   [identity.providerID] opencode message `providerID` (e.g. `kimi-for-coding`)
- * @param {String}   [identity.modelID]    opencode message `modelID` (e.g. `k3`)
+ * @param {String}   [identity.providerID] optional provider identifier (e.g. `kimi-for-coding`)
+ * @param {String}   [identity.modelID]    optional model identifier (e.g. `k3`)
  * @returns {'kimi'|'claude'|'gpt'|'gemini'|null}
  */
 export function classifyProviderFamily({model, providerID, modelID} = {}) {
@@ -253,44 +247,6 @@ export function parseKimiWire(content) {
 }
 
 /**
- * Parses opencode `message` rows (`{time_created, data}`) into usage records.
- * **Assistant messages only — enforced here, not delegated to the sqlite pre-filter**:
- * a token-bearing `role: 'user'` row passed to this parser is rejected, and each kept
- * record preserves `providerID`/`modelID` for provider-family classification.
- *
- * @param {Array<{time_created:Number, data:String}>} rows
- * @returns {Array<{time:Number, freshInput:Number, cacheRead:Number, cacheWrite:Number, output:Number, providerID:String, modelID:String, family:(String|null)}>}
- */
-export function parseOpencodeRows(rows) {
-    const records = [];
-
-    for (const row of rows) {
-        try {
-            const m = JSON.parse(row.data);
-
-            if (m.role !== 'assistant') continue;
-
-            const t = m.tokens;
-
-            if (!t) continue;
-
-            records.push({
-                time      : m.time?.created ?? row.time_created,
-                freshInput: t.input            || 0,
-                cacheRead : t.cache?.read      || 0,
-                cacheWrite: t.cache?.write     || 0,
-                output    : (t.output || 0) + (t.reasoning || 0),
-                providerID: m.providerID       || '',
-                modelID   : m.modelID          || '',
-                family    : classifyProviderFamily({providerID: m.providerID, modelID: m.modelID})
-            });
-        } catch {}
-    }
-
-    return records
-}
-
-/**
  * @summary Lazily requires `better-sqlite3` and opens a SQLite file strictly read-only.
  * @param {String} dbPath
  * @returns {Object}
@@ -305,25 +261,6 @@ function openReadonlySqlite(dbPath) {
     }
 
     return new Database(dbPath, {readonly: true, fileMustExist: true})
-}
-
-/**
- * Reads an opencode sqlite store. better-sqlite3 is loaded lazily so the module stays
- * importable where the native dependency is absent (base install tier). The `like`
- * pre-filter only narrows the scan; the assistant-role contract is enforced by
- * {@link parseOpencodeRows} at the parsing boundary.
- *
- * @param {String} dbPath
- * @returns {Array<{time_created:Number, data:String}>}
- */
-export function readOpencodeDb(dbPath) {
-    const db = openReadonlySqlite(dbPath);
-
-    try {
-        return db.prepare(`select time_created, data from message where data like '%"role":"assistant"%'`).all();
-    } finally {
-        db.close();
-    }
 }
 
 /**
@@ -884,7 +821,7 @@ const USAGE = `Usage: node ai/scripts/diagnostics/seatCostReport.mjs [flags]
 
 Per-seat per-day session-cost table from the harness-local token ledgers
 (antigravity transcript.jsonl + conversation_summaries.db; claude-code session
-JSONL transcripts; kimi-code wire.jsonl; opencode message token rows, assistant-only).
+JSONL transcripts; kimi-code wire.jsonl).
 
 Ledger flags:
   --antigravity-root <dir>              explicit Antigravity appDataDir (no homedir default)
@@ -893,10 +830,7 @@ Ledger flags:
   --claude-seat <seat>=<dir>            repeatable named Claude Code seat + explicit transcripts directory
   --kimi-root <dir>                     kimi-code sessions root (default ~/.kimi-code/sessions);
                                         collects agents/main/wire.jsonl per session
-  --opencode-db <path>                  opencode sqlite store (default ~/.local/share/opencode/opencode.db);
-                                        needs the brain-tier better-sqlite3
-  --opencode-rows <json>                read opencode rows from a JSON file instead of the live db
-  --fixtures <dir>                      read fixture files (kimi-wire.jsonl + opencode-rows.json), e.g.
+  --fixtures <dir>                      read fixture files (kimi-wire.jsonl), e.g.
                                         the spec suite's deterministic synthetic fixtures
 
 Report flags:
@@ -976,8 +910,6 @@ function parseArgs(argv) {
         else if (arg === '--from')                   options.from = requireArgValue(argv, ++i, arg);
         else if (arg === '--to')                     options.to = requireArgValue(argv, ++i, arg);
         else if (arg === '--kimi-root')              options.kimiRoot = requireArgValue(argv, ++i, arg);
-        else if (arg === '--opencode-db')            options.opencodeDb = requireArgValue(argv, ++i, arg);
-        else if (arg === '--opencode-rows')          options.opencodeRows = requireArgValue(argv, ++i, arg);
         else if (arg === '--fixtures')               options.fixtures = requireArgValue(argv, ++i, arg);
         else if (arg === '--antigravity-root')       options.antigravitySeats.push({seat: 'antigravity', rootDir: requireArgValue(argv, ++i, arg), workspaceFilter: null});
         else if (arg === '--antigravity-seat')       options.antigravitySeats.push(parseAntigravitySeatSpec(requireArgValue(argv, ++i, arg)));
@@ -1044,25 +976,19 @@ function main() {
         const seats               = [];
         const hasAntigravityFlags = options.antigravitySeats.length > 0;
         const hasClaudeFlags      = options.claudeSeats.length > 0;
-        const hasKimiOrOcFlags    = Boolean(options.kimiRoot || options.opencodeDb || options.opencodeRows);
+        const hasKimiFlags        = Boolean(options.kimiRoot);
 
         if (options.fixtures) {
             const wireContent = fs.readFileSync(path.join(options.fixtures, 'kimi-wire.jsonl'), 'utf8');
-            const rows        = JSON.parse(fs.readFileSync(path.join(options.fixtures, 'opencode-rows.json'), 'utf8'));
 
             seats.push(
-                buildSeat('iris',   'kimi-code', parseKimiWire(wireContent)),
-                buildSeat('phoebe', 'opencode',  parseOpencodeRows(rows))
+                buildSeat('iris', 'kimi-code', parseKimiWire(wireContent))
             );
-        } else if ((!hasAntigravityFlags && !hasClaudeFlags) || hasKimiOrOcFlags) {
+        } else if ((!hasAntigravityFlags && !hasClaudeFlags) || hasKimiFlags) {
             const kimiRoot = options.kimiRoot || path.join(os.homedir(), '.kimi-code/sessions');
-            const ocRows   = options.opencodeRows
-                ? JSON.parse(fs.readFileSync(options.opencodeRows, 'utf8'))
-                : readOpencodeDb(options.opencodeDb || path.join(os.homedir(), '.local/share/opencode/opencode.db'));
 
             seats.push(
-                buildSeat('iris',   'kimi-code', collectKimiRecords(kimiRoot)),
-                buildSeat('phoebe', 'opencode',  parseOpencodeRows(ocRows))
+                buildSeat('iris', 'kimi-code', collectKimiRecords(kimiRoot))
             );
         }
 
@@ -1105,7 +1031,7 @@ function main() {
             : redactSensitiveTokens(error?.message);
         console.error(`Error: ${safeMessage}`);
         console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--claude-root <dir>] [--claude-seat <seat>=<dir>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
-        console.error('  defaults read the live harness ledgers; --fixtures <dir> reads fixture files (kimi-wire.jsonl + opencode-rows.json)');
+        console.error('  defaults read the live harness ledgers; --fixtures <dir> reads fixture files (kimi-wire.jsonl)');
         process.exit(1);
     }
 }

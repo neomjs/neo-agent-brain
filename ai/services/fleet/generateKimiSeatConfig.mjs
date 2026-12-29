@@ -3,10 +3,8 @@ import {REMOTE_MCP_CREDENTIAL_ENV_VAR}                                          
 import {renderAboutThisLayerMd, renderIdentityAnchorHookMjs, renderIdentityMd, renderMemoryIndexMd} from './seatMemoryLayerTemplate.mjs';
 
 /**
- * The canonical MCP server set every Kimi Code seat wires — the same four servers as
- * `OPENCODE_SEAT_SERVERS` (`generateOpenCodeSeatConfig.mjs`). Mirrored as fixed module data on
- * purpose: two call-sites do not justify a shared constant with a misleading harness-specific
- * name, and an unlisted server here is a deliberate caller override via `options.servers`,
+ * The canonical MCP server set every Kimi Code seat wires. Kept as fixed module data on
+ * purpose: an unlisted server here is a deliberate caller override via `options.servers`,
  * never an accident of omission.
  * @type {ReadonlyArray<{name: String, script: String, needsCwd: Boolean}>}
  */
@@ -21,8 +19,7 @@ export const KIMI_SEAT_SERVERS = Object.freeze([
  * Generate every config/scaffold file a Kimi Code seat boots from, as a PURE params→files
  * emission (the AiConfig SSOT purity discipline: no config imports, no env reads, no fs access,
  * no hidden defaults — callers resolve every path). The launch path writes the returned files;
- * this module only decides their content. Sibling of `generateOpenCodeSeatConfig.mjs` — same
- * three load-bearing constraints, with the harness-specific surfaces mapped:
+ * this module only decides their content, enforcing three load-bearing constraints:
  *
  * 1. **AgentOS runtime authority.** MCP server CODE runs from the AgentOS runtime root (the Memory Core
  *    resolves its data root from the server code's own file location — a per-seat copy forks an
@@ -126,7 +123,7 @@ export function generateKimiSeatConfig({agentosRuntimeRoot, targetRepoRoot, seat
  * Render the seat's `config.toml`: permission posture + default model + the wake-envelope
  * SessionStart hook + the identity-anchor hook pair + the five turn-presence hooks (git-tracked,
  * present in every neo checkout). The turn-presence commands ride Node's own `--env-file`
- * against the seat's `.env` — the same file the MCP servers trust (constraint #2) — so hook
+ * against the seat's `.env` — the same file the MCP servers trust (constraint 2) — so hook
  * processes get `NEO_AGENT_IDENTITY` with zero launch-shell discipline and zero identity
  * literals. The identity-anchor hook is EMITTED into the harness home (not checkout-tracked,
  * since the seat's memoryDir is baked in) and its command pins the node binary + absolute path.
@@ -162,7 +159,7 @@ function renderConfigToml({defaultModel, nodeBinary, seatEnvFile, kimiHome, serv
         '#    from server-code location, so target-repo server copies fork an empty graph island.',
         '# 2. SEAT PERSONAL: identity + credentials load via --env-file from the seat\'s own .env.',
         '# 3. PERMISSION: wake-fired turns must not freeze on approval dialogs for the seat\'s own MCP',
-        '#    calls (2026-07-18 incident, opencode-seat parity); default mode is auto.',
+        '#    calls (2026-07-18 incident); default mode is auto.',
         '# 4. WAKE: the SessionStart hook is git-tracked and KIMI_CODE_HOME-aware; a Fleet seat\'s',
         '#    envelope lands beside its own server/instances coordinates (#15596 contract).',
         '# 5. TURN PRESENCE: the five hooks below ride Node\'s --env-file against the seat\'s own .env',
