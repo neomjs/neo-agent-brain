@@ -26,19 +26,13 @@ export const STATE_SCHEMA_VERSION = 1;
 
 /**
  * Ordered Markdown columns rendered in `learn/agentos/agents/README.md`.
- * Compact headers keep horizontal scroll minimal on 390px viewports.
+ * A two-column layout keeps every agent name, version, and check result simultaneously readable
+ * at 390px mobile viewport widths without horizontal scrolling.
  * @type {ReadonlyArray<String>}
  */
 export const TABLE_COLUMNS = Object.freeze([
     'Agent',
-    'Version',
-    'Starts',
-    'Servers',
-    'Permission',
-    'Restart',
-    'Wake',
-    'Tried by',
-    'Date'
+    'Checks'
 ]);
 
 /**
@@ -57,18 +51,19 @@ export const MANUAL_STEP_COLUMNS = Object.freeze([
  * @type {Readonly<Object<String, String>>}
  */
 export const CELL_LABELS = Object.freeze({
-    archive      : 'archive',
-    brokenArchive: 'broken archive',
-    failed       : 'failed',
-    installFailed: 'install failed',
-    missing      : 'missing',
-    noAnswer     : 'no answer',
-    notTried     : 'not tried',
-    passed       : 'passed',
-    runnerFailed : 'runner failed',
-    startFailed  : 'start failed',
-    stdoutNoise  : 'stdout noise',
-    wrongProtocol: 'wrong protocol'
+    archive        : 'archive',
+    brokenArchive  : 'broken archive',
+    failed         : 'failed',
+    installFailed  : 'install failed',
+    missing        : 'missing',
+    noAnswer       : 'no answer',
+    notTried       : 'not tried',
+    passed         : 'passed',
+    passedWithNoise: 'passed (stdout noise)',
+    runnerFailed   : 'runner failed',
+    startFailed    : 'start failed',
+    stdoutNoise    : 'failed (stdout noise)',
+    wrongProtocol  : 'wrong protocol'
 });
 
 /**
@@ -101,13 +96,29 @@ function normalizeText(value) {
 }
 
 /**
- * @summary Escapes text for safe inclusion inside a single Markdown table cell.
+ * @summary Escapes text for safe inclusion inside a single Markdown table cell, including angle
+ * brackets so `<br>` cell formatting cannot be broken by foreign registry text.
  * @param {*} value
  * @returns {String}
  * @private
  */
 function escapeCell(value) {
-    return normalizeText(value).replace(/\\/g, '\\\\').replace(/\|/g, '\\|')
+    return normalizeText(value)
+        .replace(/\\/g, '\\\\')
+        .replace(/\|/g, '\\|')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+}
+
+/**
+ * @summary Reports whether a normalized `startsStatus` represents a successful ACP handshake
+ * (either clean `green` or warning `warn` when stdout noise preceded a valid handshake).
+ * @param {String|null|undefined} status
+ * @returns {Boolean}
+ * @private
+ */
+function isStartHealthy(status) {
+    return status === 'green' || status === 'warn'
 }
 
 /**
@@ -214,7 +225,7 @@ export function isManualReportOld(dateValue, now = new Date()) {
  * @param {String}                [meta.runnerError='']
  * @param {String|null}           [meta.signal=null]
  * @param {Boolean}               [meta.timedOut=false]
- * @returns {{label: String, reason: String, status: ('green'|'red'|'missing'|'unknown')}}
+ * @returns {{label: String, reason: String, status: ('green'|'warn'|'red'|'missing'|'unknown')}}
  */
 export function classifyWalkFailure(report, meta = {}) {
     const
@@ -294,6 +305,14 @@ export function classifyWalkFailure(report, meta = {}) {
     const helloNote = typeof helloStep.note === 'string' ? helloStep.note.trim() : '';
 
     if (helloStep.result === 'passed') {
+        if (foreignLines > 0 || STDOUT_NOISE_RE.test(helloNote)) {
+            return {
+                label : CELL_LABELS.passedWithNoise,
+                reason: helloNote || `handshake succeeded after non-JSON stdout (${foreignLines} line(s))`,
+                status: 'warn'
+            }
+        }
+
         return {label: CELL_LABELS.passed, reason: helloNote || installNote, status: 'green'}
     }
 
@@ -339,7 +358,7 @@ export function classifyManualStep(step) {
 /**
  * @summary Normalizes either an array or an ID-keyed object of walk entries into a `Map<String, Object>`.
  * @param {Array|Object|Map|null|undefined} collection
- * @returns {Map<String, {meta: Object, report: Object|null, triedBy: String|null, date: String|null}>}
+ * @returns {Map<String, {agentVersion: String|null, date: String|null, meta: Object, report: Object|null, triedBy: String|null}>}
  * @private
  */
 function indexReportCollection(collection) {
@@ -351,18 +370,20 @@ function indexReportCollection(collection) {
         if (!raw || typeof raw !== 'object') return;
 
         const
-            isWrapped = Object.hasOwn(raw, 'report') || Object.hasOwn(raw, 'meta'),
-            report    = isWrapped ? (raw.report ?? null) : raw,
-            meta      = isWrapped && raw.meta && typeof raw.meta === 'object' ? raw.meta : {},
-            agentId   = raw.agentId ?? meta.agentId ?? report?.agent?.id ?? fallbackId;
+            isWrapped  = Object.hasOwn(raw, 'report') || Object.hasOwn(raw, 'meta'),
+            report     = isWrapped ? (raw.report ?? null) : raw,
+            meta       = isWrapped && raw.meta && typeof raw.meta === 'object' ? raw.meta : {},
+            agentId    = raw.agentId ?? meta.agentId ?? report?.agent?.id ?? fallbackId,
+            rawVersion = raw.agentVersion ?? meta.agentVersion ?? report?.registryVersion ?? report?.agentVersion ?? report?.agent?.version ?? null;
 
         if (!agentId || typeof agentId !== 'string') return;
 
         map.set(agentId, {
-            date   : raw.date ?? meta.date ?? report?.date ?? null,
+            agentVersion: rawVersion ? normalizeText(rawVersion) : null,
+            date        : raw.date ?? meta.date ?? report?.date ?? null,
             meta,
             report,
-            triedBy: raw.triedBy ?? meta.triedBy ?? report?.triedBy ?? null
+            triedBy     : raw.triedBy ?? meta.triedBy ?? report?.triedBy ?? null
         })
     };
 
@@ -391,19 +412,21 @@ function indexReportCollection(collection) {
  */
 export function toSemanticRow(row) {
     return {
-        date        : row.date,
-        id          : row.id,
-        isOld       : Boolean(row.isOld),
-        manualDate  : row.manualDate ?? null,
-        name        : row.name,
-        permission  : row.permission,
-        restart     : row.restart,
-        servers     : row.servers,
-        starts      : row.starts,
-        startsStatus: row.startsStatus,
-        triedBy     : row.triedBy,
-        version     : row.version,
-        wake        : row.wake
+        date         : row.date,
+        id           : row.id,
+        isOld        : Boolean(row.isOld),
+        manualDate   : row.manualDate ?? null,
+        manualVersion: row.manualVersion ?? null,
+        name         : row.name,
+        permission   : row.permission,
+        restart      : row.restart,
+        servers      : row.servers,
+        starts       : row.starts,
+        startsStatus : row.startsStatus,
+        startsVersion: row.startsVersion ?? null,
+        triedBy      : row.triedBy,
+        version      : row.version,
+        wake         : row.wake
     }
 }
 
@@ -440,12 +463,22 @@ export function sortAgentsByName(items) {
  * manual reports, and the previous state snapshot into sorted table rows, semantic change status,
  * removed-agent records, and green-to-red / red-to-green transitions.
  *
+ * Enforces three integrity invariants:
+ * 1. Every published automated or manual result is strictly bound to the release version actually
+ *    tried (`agentVersion` vs current registry `version`); a version bump resets results to
+ *    `not tried` until the new release is checked.
+ * 2. Omitting an agent from `autoReports` (subset runs or manual-only table regenerations)
+ *    preserves its prior automated result from `previousSnapshot` while its version matches.
+ * 3. Missing agents are declared removed ONLY when `registryAuthoritative` is `true`; fallback or
+ *    incomplete snapshots retain prior rows instead of falsely declaring removals.
+ *
  * @param {Object}                      options
- * @param {Object[]}                    options.registryAgents   Current validated registry agents.
- * @param {Object|Array|Map}            [options.autoReports={}] Automated walk reports keyed by agent id.
- * @param {Object|Array|Map}            [options.manualReports={}] Hand-run walk reports keyed by agent id.
+ * @param {Object[]}                    options.registryAgents        Current validated registry agents.
+ * @param {Object|Array|Map}            [options.autoReports={}]      Automated walk reports keyed by agent id.
+ * @param {Object|Array|Map}            [options.manualReports={}]    Hand-run walk reports keyed by agent id.
  * @param {Object|null}                 [options.previousSnapshot=null] Prior `state.json` snapshot.
- * @param {Date|Number|String}          [options.now=new Date()] Clock anchor for 90-day staleness.
+ * @param {Boolean}                     [options.registryAuthoritative=false] True only for complete live registry snapshots.
+ * @param {Date|Number|String}          [options.now=new Date()]      Clock anchor for 90-day staleness.
  * @returns {{
  *   changed          : Boolean,
  *   changedFailures  : Object[],
@@ -460,11 +493,12 @@ export function sortAgentsByName(items) {
  * }}
  */
 export function mergeAgentStatus({
-    registryAgents   = [],
-    autoReports      = {},
-    manualReports    = {},
-    previousSnapshot = null,
-    now              = new Date()
+    registryAgents        = [],
+    autoReports           = {},
+    manualReports         = {},
+    previousSnapshot      = null,
+    registryAuthoritative = false,
+    now                   = new Date()
 } = {}) {
     const
         autoMap         = indexReportCollection(autoReports),
@@ -480,33 +514,62 @@ export function mergeAgentStatus({
 
     for (const agent of sortedAgents) {
         const
-            autoEntry   = autoMap.get(agent.id) ?? null,
-            manualEntry = manualMap.get(agent.id) ?? null,
-            startsInfo  = autoEntry
-                ? classifyWalkFailure(autoEntry.report, autoEntry.meta)
-                : {label: CELL_LABELS.notTried, reason: '', status: 'unknown'},
-            manualSteps = manualEntry?.report?.steps ?? null,
-            servers     = classifyManualStep(findStep(manualSteps, 'servers')),
-            permission  = classifyManualStep(findStep(manualSteps, 'permission')),
-            restart     = classifyManualStep(findStep(manualSteps, 'restart')),
-            wake        = classifyManualStep(findStep(manualSteps, 'wake')),
-            hasManual   = Boolean(manualEntry),
-            manualDate  = hasManual ? formatIsoDate(manualEntry.date) : null,
-            isOld       = Boolean(manualDate && isManualReportOld(manualDate, now)),
-            dateCell    = manualDate ? (isOld ? `${manualDate} (old)` : manualDate) : '—',
-            rawTriedBy  = hasManual && typeof manualEntry.triedBy === 'string' ? normalizeText(manualEntry.triedBy) : '',
-            triedBy     = rawTriedBy || '—',
-            version     = normalizeText(
-                agent.version ||
-                autoEntry?.report?.agent?.version ||
-                manualEntry?.report?.agent?.version ||
+            prev           = prevById.get(agent.id) ?? null,
+            autoEntry      = autoMap.get(agent.id) ?? null,
+            manualEntry    = manualMap.get(agent.id) ?? null,
+            currentVersion = normalizeText(agent.version || ''),
+            displayVersion = currentVersion || normalizeText(
+                autoEntry?.agentVersion ||
+                manualEntry?.agentVersion ||
                 '—'
+            );
+
+        let startsInfo    = {label: CELL_LABELS.notTried, reason: '', status: 'unknown'},
+            startsVersion = null;
+
+        if (autoEntry) {
+            const triedVersion = autoEntry.agentVersion;
+
+            if (!triedVersion || !currentVersion || triedVersion === currentVersion) {
+                startsInfo    = classifyWalkFailure(autoEntry.report, autoEntry.meta);
+                startsVersion = startsInfo.status !== 'unknown'
+                    ? (triedVersion || currentVersion || null)
+                    : null
+            }
+        } else if (prev && prev.starts && prev.starts !== CELL_LABELS.notTried) {
+            const prevStartsVersion = normalizeText(prev.startsVersion ?? prev.version ?? '') || null;
+
+            if (!currentVersion || !prevStartsVersion || prevStartsVersion === currentVersion) {
+                startsInfo    = {label: prev.starts, reason: '', status: prev.startsStatus || 'unknown'};
+                startsVersion = prevStartsVersion || currentVersion || null
+            }
+        }
+
+        const
+            manualTriedVersion = manualEntry?.agentVersion ?? null,
+            manualApplies      = Boolean(
+                manualEntry &&
+                (!manualTriedVersion || !currentVersion || manualTriedVersion === currentVersion)
             ),
-            row         = {
+            manualSteps        = manualApplies ? (manualEntry?.report?.steps ?? null) : null,
+            servers            = classifyManualStep(findStep(manualSteps, 'servers')),
+            permission         = classifyManualStep(findStep(manualSteps, 'permission')),
+            restart            = classifyManualStep(findStep(manualSteps, 'restart')),
+            wake               = classifyManualStep(findStep(manualSteps, 'wake')),
+            manualDate         = manualApplies ? formatIsoDate(manualEntry.date) : null,
+            isOld              = Boolean(manualDate && isManualReportOld(manualDate, now)),
+            dateCell           = manualDate ? (isOld ? `${manualDate} (old)` : manualDate) : '—',
+            rawTriedBy         = manualApplies && typeof manualEntry.triedBy === 'string'
+                ? normalizeText(manualEntry.triedBy)
+                : '',
+            triedBy            = rawTriedBy || '—',
+            manualVersion      = manualApplies ? (manualTriedVersion || currentVersion || null) : null,
+            row                = {
                 date        : dateCell,
                 id          : agent.id,
                 isOld,
                 manualDate,
+                manualVersion,
                 name        : normalizeText(agent.name || agent.id),
                 permission,
                 restart,
@@ -514,16 +577,15 @@ export function mergeAgentStatus({
                 starts      : startsInfo.label,
                 startsNote  : startsInfo.reason,
                 startsStatus: startsInfo.status,
+                startsVersion,
                 triedBy,
-                version,
+                version     : displayVersion,
                 wake
             };
 
         rows.push(row);
 
-        const prev = prevById.get(agent.id);
-
-        if (prev?.startsStatus === 'green' && row.startsStatus === 'red') {
+        if (isStartHealthy(prev?.startsStatus) && row.startsStatus === 'red') {
             regressions.push({
                 id     : row.id,
                 name   : row.name,
@@ -540,7 +602,7 @@ export function mergeAgentStatus({
                 starts        : row.starts,
                 version       : row.version
             })
-        } else if (prev?.startsStatus === 'red' && row.startsStatus === 'green') {
+        } else if (prev?.startsStatus === 'red' && isStartHealthy(row.startsStatus)) {
             recoveries.push({
                 id            : row.id,
                 name          : row.name,
@@ -551,13 +613,47 @@ export function mergeAgentStatus({
         }
     }
 
+    const missingFromRegistry = previousAgents.filter(agent => !currentIds.has(agent.id));
+
+    let removedAgents = [];
+
+    if (registryAuthoritative) {
+        removedAgents = sortAgentsByName(missingFromRegistry)
+            .map(({id, name}) => ({id, name: normalizeText(name || id)}))
+    } else if (missingFromRegistry.length > 0) {
+        for (const prev of missingFromRegistry) {
+            const
+                manualDate = prev.manualDate ? formatIsoDate(prev.manualDate) : null,
+                isOld      = Boolean(manualDate && isManualReportOld(manualDate, now)),
+                dateCell   = manualDate ? (isOld ? `${manualDate} (old)` : manualDate) : (prev.date || '—');
+
+            rows.push({
+                date         : dateCell,
+                id           : prev.id,
+                isOld,
+                manualDate,
+                manualVersion: prev.manualVersion ?? null,
+                name         : normalizeText(prev.name || prev.id),
+                permission   : prev.permission || CELL_LABELS.notTried,
+                restart      : prev.restart || CELL_LABELS.notTried,
+                servers      : prev.servers || CELL_LABELS.notTried,
+                starts       : prev.starts || CELL_LABELS.notTried,
+                startsNote   : '',
+                startsStatus : prev.startsStatus || 'unknown',
+                startsVersion: prev.startsVersion ?? (prev.starts && prev.starts !== CELL_LABELS.notTried ? (prev.version || null) : null),
+                triedBy      : prev.triedBy || '—',
+                version      : normalizeText(prev.version || '—'),
+                wake         : prev.wake || CELL_LABELS.notTried
+            })
+        }
+    }
+
     const
-        removedAgents     = sortAgentsByName(previousAgents.filter(agent => !currentIds.has(agent.id)))
-            .map(({id, name}) => ({id, name: normalizeText(name || id)})),
+        orderedRows       = sortAgentsByName(rows),
         removedCommitNote = removedAgents.length > 0
             ? `Removed from registry: ${removedAgents.map(agent => agent.name).join(', ')}`
             : null,
-        semanticRows      = rows.map(toSemanticRow),
+        semanticRows      = orderedRows.map(toSemanticRow),
         semanticDigest    = computeSemanticDigest(semanticRows),
         previousDigest    = previousSnapshot
             ? (typeof previousSnapshot.semanticDigest === 'string'
@@ -574,9 +670,9 @@ export function mergeAgentStatus({
 
     if (removedCommitNote || regressions.length > 0 || recoveries.length > 0) {
         commitLines.push('');
-        if (removedCommitNote)     commitLines.push(`- ${removedCommitNote}`);
-        if (regressions.length)    commitLines.push(`- Regressions (${regressions.length}): ${regressions.map(item => `${item.name} (${item.starts})`).join(', ')}`);
-        if (recoveries.length)     commitLines.push(`- Recoveries (${recoveries.length}): ${recoveries.map(item => item.name).join(', ')}`)
+        if (removedCommitNote)  commitLines.push(`- ${removedCommitNote}`);
+        if (regressions.length) commitLines.push(`- Regressions (${regressions.length}): ${regressions.map(item => `${item.name} (${item.starts})`).join(', ')}`);
+        if (recoveries.length)  commitLines.push(`- Recoveries (${recoveries.length}): ${recoveries.map(item => item.name).join(', ')}`)
     }
 
     return {
@@ -588,7 +684,7 @@ export function mergeAgentStatus({
         regressions,
         removedAgents,
         removedCommitNote,
-        rows,
+        rows         : orderedRows,
         semanticDigest
     }
 }
@@ -596,9 +692,10 @@ export function mergeAgentStatus({
 /**
  * @summary Renders `learn/agentos/agents/README.md` from merged compatibility rows.
  *
- * Keeps headers and cell values concise so the table remains readable on narrow mobile viewports
- * (390px) with minimal horizontal scroll, and explicitly frames the table as factual protocol
- * verification (no rankings or quality judgments).
+ * Uses a two-column stacked layout (`Agent` + `Checks`) so every check result stays visibly paired
+ * with its agent name and version at 390px phone viewport width with zero horizontal scrolling,
+ * while explicitly framing the table as factual protocol verification (no rankings or quality
+ * judgments).
  *
  * @param {Object}   options
  * @param {Object[]} options.rows
@@ -609,17 +706,17 @@ export function renderAgentTableMarkdown({rows = [], registryAgentCount = rows.l
     const
         header    = `| ${TABLE_COLUMNS.join(' | ')} |`,
         separator = `| ${TABLE_COLUMNS.map(() => '---').join(' | ')} |`,
-        bodyRows  = rows.map(row => `| ${[
-            escapeCell(row.name),
-            escapeCell(row.version),
-            escapeCell(row.starts),
-            escapeCell(row.servers),
-            escapeCell(row.permission),
-            escapeCell(row.restart),
-            escapeCell(row.wake),
-            escapeCell(row.triedBy),
-            escapeCell(row.date)
-        ].join(' | ')} |`);
+        bodyRows  = rows.map(row => {
+            const
+                agentCell  = `**${escapeCell(row.name)}**<br>${escapeCell(row.version)}`,
+                checksCell = [
+                    `**Starts:** ${escapeCell(row.starts)}`,
+                    `**Servers:** ${escapeCell(row.servers)} · **Permission:** ${escapeCell(row.permission)} · **Restart:** ${escapeCell(row.restart)} · **Wake:** ${escapeCell(row.wake)}`,
+                    `**Tried by:** ${escapeCell(row.triedBy)} · **Date:** ${escapeCell(row.date)}`
+                ].join('<br>');
+
+            return `| ${agentCell} | ${checksCell} |`
+        });
 
     const lines = [
         '# ACP Agents Compatible with Neo',
@@ -629,6 +726,7 @@ export function renderAgentTableMarkdown({rows = [], registryAgentCount = rows.l
         '',
         '- **Starts** is checked automatically in an isolated container (`install` + `hello`, no account or secrets).',
         '- **Servers**, **Permission**, **Restart**, and **Wake** require an account and are filled from hand-run `npm run ai:acp-walk` reports under `reports/manual/`.',
+        '- Each result is bound to the listed agent version; when a new release version appears, unverified checks reset to `not tried`.',
         '- Manual results older than 90 days are marked `(old)`.',
         '',
         header,
@@ -637,13 +735,14 @@ export function renderAgentTableMarkdown({rows = [], registryAgentCount = rows.l
         '',
         '## Cell key',
         '',
-        '- `passed` — step succeeded.',
-        '- `not tried` — step has not been run yet.',
+        '- `passed` — step succeeded cleanly.',
+        '- `passed (stdout noise)` — ACP handshake succeeded, but the agent wrote non-JSON output to stdout during startup.',
+        '- `not tried` — step has not been run yet for this agent version.',
         '- `archive` — distributed as a binary archive or `uvx` package (not runnable via `npx` auto-check).',
         '- `missing` — agent does not advertise this optional capability.',
         '- `broken archive` — download, checksum, or archive extraction failed.',
         '- `no answer` — agent timed out without finishing the handshake or turn.',
-        '- `stdout noise` — agent wrote non-JSON output before its first ACP message.',
+        '- `failed (stdout noise)` — agent wrote non-JSON output to stdout and failed to complete the ACP handshake.',
         '- `wrong protocol` — agent answered with an unsupported ACP protocol version.',
         '- `install failed` / `start failed` / `runner failed` / `failed` — step failed during setup, start, or walk execution.',
         '- `YYYY-MM-DD (old)` — hand-run result is more than 90 days old and needs a fresh walk.',
@@ -751,7 +850,7 @@ export function planIssueTransitions({
                     title : `ACP agent check failed: ${row.name} (${row.id})`
                 })
             }
-        } else if (existing && (row.startsStatus === 'green' || recoveredById.has(row.id))) {
+        } else if (existing && (isStartHealthy(row.startsStatus) || recoveredById.has(row.id))) {
             actions.push({
                 action     : 'close',
                 agentId    : row.id,

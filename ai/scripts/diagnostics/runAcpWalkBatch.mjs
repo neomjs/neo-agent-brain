@@ -78,18 +78,23 @@ function collectFixtureCommand(pair, acc) {
 
 /**
  * @summary Loads and validates a registry JSON document from disk, optionally fetching a live URL
- * first and falling back to the local snapshot on network or validation failure.
+ * first and falling back to the local snapshot on network or validation failure. Marks
+ * `registryAuthoritative: true` ONLY when a live registry fetch succeeded with zero rejected
+ * entries (or when an explicit local file explicitly declared `registryAuthoritative: true` with
+ * zero rejected entries), so fallback or partial snapshots never declare false removals.
  * @param {Object}      options
  * @param {String}      options.registryFile
  * @param {String|null} [options.fetchRegistryUrl=null]
  * @param {Function}    [options.fetchImpl=globalThis.fetch]
- * @returns {Promise<{agents: Object[], rawDocument: Object, source: String, version: String}>}
+ * @returns {Promise<{agents: Object[], rawDocument: Object, registryAuthoritative: Boolean, source: String, version: String}>}
  */
 export async function loadRegistryForBatch({
     registryFile     = DEFAULT_REGISTRY,
     fetchRegistryUrl = null,
     fetchImpl        = globalThis.fetch
 } = {}) {
+    let fellBack = false;
+
     if (fetchRegistryUrl && typeof fetchImpl === 'function') {
         try {
             const response = await fetchImpl(fetchRegistryUrl, {
@@ -103,15 +108,27 @@ export async function loadRegistryForBatch({
                     parsed = parseRegistryDocument(raw);
 
                 if (parsed.ok && parsed.agents.length > 0) {
+                    const registryAuthoritative = (parsed.rejected?.length ?? 0) === 0;
+
                     return {
                         agents     : parsed.agents,
-                        rawDocument: {agents: parsed.agents, version: parsed.version},
-                        source     : 'live',
-                        version    : parsed.version
+                        rawDocument: {
+                            agents        : parsed.agents,
+                            registryAuthoritative,
+                            registrySource: 'live',
+                            version       : parsed.version
+                        },
+                        registryAuthoritative,
+                        source : 'live',
+                        version: parsed.version
                     }
                 }
             }
+
+            fellBack = true;
+            console.warn(`[acp-walk-batch] Live registry fetch returned unusable response; falling back to ${registryFile}`)
         } catch (error) {
+            fellBack = true;
             console.warn(`[acp-walk-batch] Live registry fetch failed (${error.message}); falling back to ${registryFile}`)
         }
     }
@@ -124,10 +141,20 @@ export async function loadRegistryForBatch({
         throw new Error(`Invalid ACP registry document at ${registryFile}: ${parsed.reason}`)
     }
 
+    const
+        source                = fellBack ? 'fallback' : 'file',
+        registryAuthoritative = !fellBack && raw?.registryAuthoritative === true && (parsed.rejected?.length ?? 0) === 0;
+
     return {
         agents     : parsed.agents,
-        rawDocument: {agents: parsed.agents, version: parsed.version},
-        source     : 'file',
+        rawDocument: {
+            agents        : parsed.agents,
+            registryAuthoritative,
+            registrySource: source,
+            version       : parsed.version
+        },
+        registryAuthoritative,
+        source,
         version    : parsed.version
     }
 }
@@ -192,6 +219,7 @@ function killProcessGroup(child) {
  * process with a hard wall-clock timeout and returns structured report metadata.
  * @param {Object}      options
  * @param {String}      options.agentId
+ * @param {String|null} [options.agentVersion=null]
  * @param {String}      options.outDir
  * @param {Number}      options.timeoutMs
  * @param {String}      [options.walkScript=DEFAULT_WALK_SCRIPT]
@@ -199,10 +227,11 @@ function killProcessGroup(child) {
  * @param {String|null} [options.registryFile=null]
  * @param {Number|null} [options.startTimeoutMs=null]
  * @param {Object}      [options.baseEnv=process.env]
- * @returns {Promise<{agentId: String, exitCode: Number|null, reportFile: String, reportPresent: Boolean, runnerError: String, signal: String|null, timedOut: Boolean}>}
+ * @returns {Promise<{agentId: String, agentVersion: String|null, exitCode: Number|null, reportFile: String, reportPresent: Boolean, runnerError: String, signal: String|null, timedOut: Boolean}>}
  */
 export function runSingleAgentWalk({
     agentId,
+    agentVersion   = null,
     outDir,
     timeoutMs,
     walkScript     = DEFAULT_WALK_SCRIPT,
@@ -292,6 +321,7 @@ export function runSingleAgentWalk({
 
             resolve({
                 agentId,
+                agentVersion,
                 exitCode,
                 reportFile   : path.basename(reportFile),
                 reportPresent,
@@ -324,13 +354,15 @@ export function runSingleAgentWalk({
 export async function runWalkBatch({
     agents,
     outDir,
-    concurrency     = DEFAULT_CONCURRENCY,
-    timeoutMs       = DEFAULT_TIMEOUT_SEC * 1000,
-    fixtureCommands = {},
-    registryFile    = null,
-    walkScript      = DEFAULT_WALK_SCRIPT,
-    startTimeoutMs  = null,
-    runner          = runSingleAgentWalk
+    concurrency           = DEFAULT_CONCURRENCY,
+    timeoutMs             = DEFAULT_TIMEOUT_SEC * 1000,
+    fixtureCommands       = {},
+    registryFile          = null,
+    registryAuthoritative = false,
+    registrySource        = 'file',
+    walkScript            = DEFAULT_WALK_SCRIPT,
+    startTimeoutMs        = null,
+    runner                = runSingleAgentWalk
 }) {
     fs.mkdirSync(outDir, {recursive: true});
 
@@ -350,6 +382,7 @@ export async function runWalkBatch({
 
             results[index] = await runner({
                 agentId       : agent.id,
+                agentVersion  : agent.version ?? null,
                 fixtureCommand: fixture,
                 outDir,
                 registryFile,
@@ -367,11 +400,13 @@ export async function runWalkBatch({
     const
         metaPath = path.join(outDir, 'batch-meta.json'),
         payload  = {
-            agentCount    : results.length,
+            agentCount           : results.length,
             concurrency,
+            registryAuthoritative: Boolean(registryAuthoritative),
+            registrySource,
             results,
-            schemaVersion : 1,
-            timeoutSeconds: Math.round(timeoutMs / 1000)
+            schemaVersion        : 1,
+            timeoutSeconds       : Math.round(timeoutMs / 1000)
         };
 
     fs.writeFileSync(metaPath, `${JSON.stringify(payload, null, 2)}\n`);
@@ -431,13 +466,15 @@ async function main() {
     console.log(`[acp-walk-batch] Registry (${loaded.source}): ${loaded.agents.length} agents total, walking ${selected.length} with concurrency=${opts.concurrency}, timeout=${opts.agentTimeout}s.`);
 
     const {results} = await runWalkBatch({
-        agents         : selected,
-        concurrency    : opts.concurrency,
-        fixtureCommands: opts.fixtureCommand,
-        outDir         : opts.outDir,
-        registryFile   : resolvedRegistryFile,
-        startTimeoutMs : opts.startTimeoutMs ?? null,
-        timeoutMs      : opts.agentTimeout * 1000
+        agents               : selected,
+        concurrency          : opts.concurrency,
+        fixtureCommands      : opts.fixtureCommand,
+        outDir               : opts.outDir,
+        registryAuthoritative: loaded.registryAuthoritative,
+        registryFile         : resolvedRegistryFile,
+        registrySource       : loaded.source,
+        startTimeoutMs       : opts.startTimeoutMs ?? null,
+        timeoutMs            : opts.agentTimeout * 1000
     });
 
     const

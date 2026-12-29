@@ -5,66 +5,68 @@ It reports only what each check observed — no rankings, scores, or quality jud
 
 - **Starts** is checked automatically in an isolated container (`install` + `hello`, no account or secrets).
 - **Servers**, **Permission**, **Restart**, and **Wake** require an account and are filled from hand-run `npm run ai:acp-walk` reports under `reports/manual/`.
+- Each result is bound to the listed agent version; when a new release version appears, unverified checks reset to `not tried`.
 - Manual results older than 90 days are marked `(old)`.
 
-| Agent | Version | Starts | Servers | Permission | Restart | Wake | Tried by | Date |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Amp | 0.14.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Auggie CLI | 1.3.1 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Autohand Code | 0.9.16 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Bob | 2.2.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Claude Agent | 0.120.1 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Cline | 3.0.77 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Codebuddy Code | 2.192.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Codex | 2.18.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Cortex Code | 1.0.73 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Corust Agent | 0.6.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| crow-cli | 0.1.56 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Cursor | 2026.12.23 | not tried | not tried | not tried | not tried | not tried | — | — |
-| DeepAgents | 0.1.7 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Devin | 3000.18.13 | not tried | not tried | not tried | not tried | not tried | — | — |
-| DimCode | 0.5.50 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Dirac | 0.6.9 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Factory Droid | 1.42.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| fast-agent | 0.10.66 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Gemini CLI | 0.74.1 | not tried | not tried | not tried | not tried | not tried | — | — |
-| GitHub Copilot | 1.0.129 | not tried | not tried | not tried | not tried | not tried | — | — |
-| GitLab Duo | 10.11.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| GLM Agent | 1.21.1 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Google Antigravity | 1.6.2 | not tried | not tried | not tried | not tried | not tried | — | — |
-| goose | 1.64.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Grok Build | 1.0.122 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Harn | 0.10.205 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Junie | 4327.12.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Kilo | 7.8.32 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Kimchi | 1.70.1 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Kimi CLI (Legacy) | 1.52.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Kimi Code | 2.11.1 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Kiro CLI | 3.14.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| MiniMax Code | 0.9.2 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Minion Code | 0.1.44 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Mistral Vibe | 3.2.8 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Muse Code | 1.5.5 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Nova | 1.1.71 | not tried | not tried | not tried | not tried | not tried | — | — |
-| OpenCode | 2.6.7 | not tried | not tried | not tried | not tried | not tried | — | — |
-| OpenCode (legacy ID) | 2.6.7 | not tried | not tried | not tried | not tried | not tried | — | — |
-| pi ACP | 0.0.36 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Poolside | 1.0.16 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Qoder CLI | 1.2.6 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Qwen Code | 0.32.0 | not tried | not tried | not tried | not tried | not tried | — | — |
-| siGit Code | 1.7.13 | not tried | not tried | not tried | not tried | not tried | — | — |
-| Stakpak | 0.3.88 | not tried | not tried | not tried | not tried | not tried | — | — |
-| VT Code | 0.96.14 | not tried | not tried | not tried | not tried | not tried | — | — |
+| Agent | Checks |
+| --- | --- |
+| **Amp**<br>0.14.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Auggie CLI**<br>1.3.1 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Autohand Code**<br>0.9.16 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Bob**<br>2.2.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Claude Agent**<br>0.120.1 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Cline**<br>3.0.77 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Codebuddy Code**<br>2.192.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Codex**<br>2.18.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Cortex Code**<br>1.0.73 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Corust Agent**<br>0.6.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **crow-cli**<br>0.1.56 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Cursor**<br>2026.12.23 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **DeepAgents**<br>0.1.7 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Devin**<br>3000.18.13 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **DimCode**<br>0.5.50 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Dirac**<br>0.6.9 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Factory Droid**<br>1.42.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **fast-agent**<br>0.10.66 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Gemini CLI**<br>0.74.1 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **GitHub Copilot**<br>1.0.129 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **GitLab Duo**<br>10.11.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **GLM Agent**<br>1.21.1 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Google Antigravity**<br>1.6.2 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **goose**<br>1.64.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Grok Build**<br>1.0.122 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Harn**<br>0.10.205 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Junie**<br>4327.12.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Kilo**<br>7.8.32 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Kimchi**<br>1.70.1 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Kimi CLI (Legacy)**<br>1.52.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Kimi Code**<br>2.11.1 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Kiro CLI**<br>3.14.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **MiniMax Code**<br>0.9.2 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Minion Code**<br>0.1.44 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Mistral Vibe**<br>3.2.8 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Muse Code**<br>1.5.5 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Nova**<br>1.1.71 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **OpenCode**<br>2.6.7 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **OpenCode (legacy ID)**<br>2.6.7 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **pi ACP**<br>0.0.36 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Poolside**<br>1.0.16 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Qoder CLI**<br>1.2.6 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Qwen Code**<br>0.32.0 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **siGit Code**<br>1.7.13 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **Stakpak**<br>0.3.88 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
+| **VT Code**<br>0.96.14 | **Starts:** not tried<br>**Servers:** not tried · **Permission:** not tried · **Restart:** not tried · **Wake:** not tried<br>**Tried by:** — · **Date:** — |
 
 ## Cell key
 
-- `passed` — step succeeded.
-- `not tried` — step has not been run yet.
+- `passed` — step succeeded cleanly.
+- `passed (stdout noise)` — ACP handshake succeeded, but the agent wrote non-JSON output to stdout during startup.
+- `not tried` — step has not been run yet for this agent version.
 - `archive` — distributed as a binary archive or `uvx` package (not runnable via `npx` auto-check).
 - `missing` — agent does not advertise this optional capability.
 - `broken archive` — download, checksum, or archive extraction failed.
 - `no answer` — agent timed out without finishing the handshake or turn.
-- `stdout noise` — agent wrote non-JSON output before its first ACP message.
+- `failed (stdout noise)` — agent wrote non-JSON output to stdout and failed to complete the ACP handshake.
 - `wrong protocol` — agent answered with an unsupported ACP protocol version.
 - `install failed` / `start failed` / `runner failed` / `failed` — step failed during setup, start, or walk execution.
 - `YYYY-MM-DD (old)` — hand-run result is more than 90 days old and needs a fresh walk.

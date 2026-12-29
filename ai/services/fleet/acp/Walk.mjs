@@ -138,6 +138,19 @@ class Walk extends Base {
     }
 
     /**
+     * Number of non-JSON stdout lines observed during the {@link #hello} handshake (count only;
+     * raw foreign stdout text is never retained).
+     * @member {Number} helloForeignLines=0
+     * @protected
+     */
+    helloForeignLines = 0
+    /**
+     * Registry release version installed for this walk, when loaded from an ACP registry document.
+     * @member {String|null} registryVersion=null
+     * @protected
+     */
+    registryVersion = null
+    /**
      * The walk's own folder.
      * @member {String|null} root=null
      * @protected
@@ -271,11 +284,15 @@ class Walk extends Base {
         let me     = this,
             {seat} = me;
 
+        me.helloForeignLines = 0;
+
         try {
             await seat.start()
         } catch (error) {
             if (!seat.agent) {
                 const foreignLines = seat.connection?.foreignLines ?? seat.lastForeignLines ?? 0;
+
+                me.helloForeignLines = foreignLines;
 
                 if (foreignLines > 0) {
                     throw new Error(`${error.message} (non-JSON stdout before first ACP message: ${foreignLines} line${foreignLines === 1 ? '' : 's'})`)
@@ -287,7 +304,19 @@ class Walk extends Base {
             me.sessionError = error
         }
 
-        return seat.agent.info ? `${seat.agent.info.title ?? seat.agent.info.name} ${seat.agent.info.version}` : 'it does not say its name'
+        const
+            foreignLines = seat.connection?.foreignLines ?? seat.lastForeignLines ?? 0,
+            baseNote     = seat.agent.info
+                ? `${seat.agent.info.title ?? seat.agent.info.name} ${seat.agent.info.version}`
+                : 'it does not say its name';
+
+        me.helloForeignLines = foreignLines;
+
+        if (foreignLines > 0) {
+            return `${baseNote} (non-JSON stdout noise: ${foreignLines} line${foreignLines === 1 ? '' : 's'})`
+        }
+
+        return baseNote
     }
 
     /**
@@ -333,6 +362,8 @@ class Walk extends Base {
         agent = registryDoc.agents.find(({id}) => id === me.agentId);
 
         if (!agent) throw new Error(`the registry has no agent "${me.agentId}"`);
+
+        me.registryVersion = agent.version ?? null;
 
         const {targets} = resolvePlatformTargets();
 
@@ -540,12 +571,14 @@ class Walk extends Base {
             capabilities   : agent?.capabilities ?? null,
             date           : new Date().toISOString().slice(0, 10),
             env            : Object.keys(me.env ?? {}),
+            foreignLines   : me.helloForeignLines,
             home           : me.freshHome ? 'empty' : "the person's",
             protocolVersion: me.seat.protocolVersion ?? me.protocolVersion,
-            source         : me.command != null ? 'installed' : 'registry',
+            ...(me.registryVersion ? {registryVersion: me.registryVersion} : {}),
+            source: me.command != null ? 'installed' : 'registry',
             steps,
-            system         : `${process.platform} ${process.arch}, Node.js ${process.versions.node}`,
-            walk           : 1
+            system: `${process.platform} ${process.arch}, Node.js ${process.versions.node}`,
+            walk  : 1
         }, [
             [me.root,      '<walk>'],
             [os.homedir(), '~'],

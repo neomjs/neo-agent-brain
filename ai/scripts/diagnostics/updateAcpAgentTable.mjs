@@ -70,6 +70,7 @@ export function loadAutoReportsDir(autoDir) {
             out[item.agentId] = {
                 meta: {
                     agentId      : item.agentId,
+                    agentVersion : item.agentVersion ?? null,
                     exitCode     : item.exitCode ?? null,
                     reportMissing: !item.reportPresent,
                     runnerError  : item.runnerError ?? '',
@@ -207,8 +208,10 @@ export function createGitHubIssueClient({repo, token, fetchImpl = globalThis.fet
  * @param {String|null}   [options.autoDir=null]
  * @param {String|null}   [options.manualDir=DEFAULT_MANUAL]
  * @param {String}        [options.stateFile=DEFAULT_STATE]
+ * @param {String|null}   [options.previousStateFile=null] Optional baseline state snapshot (e.g. from pending automation PR branch).
  * @param {String}        [options.readmeFile=DEFAULT_README]
  * @param {String|null}   [options.summaryOut=null]
+ * @param {Boolean|null}  [options.registryAuthoritative=null] Override authoritative-registry detection (`true`/`false`), or `null` to read metadata.
  * @param {Date|String}   [options.now=new Date()]
  * @param {Boolean}       [options.dryRun=false]
  * @param {Boolean}       [options.forceWrite=false]
@@ -218,18 +221,20 @@ export function createGitHubIssueClient({repo, token, fetchImpl = globalThis.fet
  * @returns {Promise<Object>}
  */
 export async function updateAcpAgentTable({
-    registryFile    = DEFAULT_REGISTRY,
-    autoDir         = null,
-    manualDir       = DEFAULT_MANUAL,
-    stateFile       = DEFAULT_STATE,
-    readmeFile      = DEFAULT_README,
-    summaryOut      = null,
-    now             = new Date(),
-    dryRun          = false,
-    forceWrite      = false,
-    reconcileIssues = false,
-    issueClient     = null,
-    runUrl          = null
+    registryFile          = DEFAULT_REGISTRY,
+    autoDir               = null,
+    manualDir             = DEFAULT_MANUAL,
+    stateFile             = DEFAULT_STATE,
+    previousStateFile     = null,
+    readmeFile            = DEFAULT_README,
+    summaryOut            = null,
+    registryAuthoritative = null,
+    now                   = new Date(),
+    dryRun                = false,
+    forceWrite            = false,
+    reconcileIssues       = false,
+    issueClient           = null,
+    runUrl                = null
 } = {}) {
     const
         rawRegistry = JSON.parse(fs.readFileSync(registryFile, 'utf8')),
@@ -241,17 +246,28 @@ export async function updateAcpAgentTable({
 
     const
         autoReports      = loadAutoReportsDir(autoDir),
+        batchMeta        = autoDir ? readJsonIfExists(path.join(autoDir, 'batch-meta.json')) : null,
         manualReports    = loadManualReportsDir(manualDir),
-        previousSnapshot = readJsonIfExists(stateFile),
+        baselineFile     = previousStateFile && fs.existsSync(previousStateFile) ? previousStateFile : stateFile,
+        previousSnapshot = readJsonIfExists(baselineFile),
+        isAuthoritative  = (parsed.rejected?.length ?? 0) === 0 && (
+            typeof registryAuthoritative === 'boolean'
+                ? registryAuthoritative
+                : Boolean(
+                    rawRegistry?.registryAuthoritative === true ||
+                    (rawRegistry?.registryAuthoritative !== false && batchMeta?.registryAuthoritative === true)
+                )
+        ),
         merged           = mergeAgentStatus({
             autoReports,
             manualReports,
             now,
             previousSnapshot,
-            registryAgents: parsed.agents
+            registryAgents       : parsed.agents,
+            registryAuthoritative: isAuthoritative
         }),
         markdown         = renderAgentTableMarkdown({
-            registryAgentCount: parsed.agents.length,
+            registryAgentCount: merged.rows.length,
             rows              : merged.rows
         }),
         wroteFiles       = !dryRun && (merged.changed || forceWrite);
@@ -295,18 +311,24 @@ export async function updateAcpAgentTable({
             ...(issueNumber != null ? {issueNumber} : {}),
             ...(title ? {title} : {})
         })),
-        recoveries       : merged.recoveries,
-        regressions      : merged.regressions,
-        removedAgents    : merged.removedAgents,
-        removedCommitNote: merged.removedCommitNote,
-        rowCount         : merged.rows.length,
-        rows             : merged.rows.map(({date, id, isOld, name, starts, version}) => ({
+        recoveries           : merged.recoveries,
+        registryAuthoritative: isAuthoritative,
+        regressions          : merged.regressions,
+        removedAgents        : merged.removedAgents,
+        removedCommitNote    : merged.removedCommitNote,
+        rowCount             : merged.rows.length,
+        rows                 : merged.rows.map(({date, id, isOld, name, permission, restart, servers, starts, triedBy, version, wake}) => ({
             date,
             id,
             isOld,
             name,
+            permission,
+            restart,
+            servers,
             starts,
-            version
+            triedBy,
+            version,
+            wake
         })),
         semanticDigest     : merged.semanticDigest,
         wroteFiles
@@ -332,8 +354,11 @@ function parseArgs(argv) {
         .option('--auto-dir <dir>', 'directory containing Job-1 automated walk JSON reports')
         .option('--manual-dir <dir>', 'directory containing hand-run manual walk JSON reports', DEFAULT_MANUAL)
         .option('--state-file <file>', 'path to persisted semantic state JSON', DEFAULT_STATE)
+        .option('--previous-state-file <file>', 'optional prior semantic state snapshot (e.g. pending automation branch) used for comparison and preservation')
         .option('--readme-file <file>', 'path to generated Markdown table', DEFAULT_README)
         .option('--summary-out <file>', 'optional path to write machine-readable summary JSON')
+        .option('--registry-authoritative', 'treat --registry-file as an authoritative complete snapshot (allows genuine removals)')
+        .option('--no-registry-authoritative', 'treat --registry-file as non-authoritative/incomplete (never removes missing agents)')
         .option('--now <isoDate>', 'optional ISO date override for deterministic 90-day staleness checks')
         .option('--dry-run', 'compute summary without modifying README.md, state.json, or GitHub issues', false)
         .option('--force-write', 'write README.md and state.json even when semantic state is unchanged', false)
@@ -365,18 +390,20 @@ async function main() {
     }
 
     const summary = await updateAcpAgentTable({
-        autoDir        : opts.autoDir ?? null,
-        dryRun         : opts.dryRun,
-        forceWrite     : opts.forceWrite,
+        autoDir              : opts.autoDir ?? null,
+        dryRun               : opts.dryRun,
+        forceWrite           : opts.forceWrite,
         issueClient,
-        manualDir      : opts.manualDir,
-        now            : opts.now ? new Date(opts.now) : new Date(),
-        readmeFile     : opts.readmeFile,
-        reconcileIssues: opts.reconcileIssues,
-        registryFile   : opts.registryFile,
-        runUrl         : opts.runUrl ?? null,
-        stateFile      : opts.stateFile,
-        summaryOut     : opts.summaryOut ?? null
+        manualDir            : opts.manualDir,
+        now                  : opts.now ? new Date(opts.now) : new Date(),
+        previousStateFile    : opts.previousStateFile ?? null,
+        readmeFile           : opts.readmeFile,
+        reconcileIssues      : opts.reconcileIssues,
+        registryAuthoritative: typeof opts.registryAuthoritative === 'boolean' ? opts.registryAuthoritative : null,
+        registryFile         : opts.registryFile,
+        runUrl               : opts.runUrl ?? null,
+        stateFile            : opts.stateFile,
+        summaryOut           : opts.summaryOut ?? null
     });
 
     console.log(
