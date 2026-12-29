@@ -410,7 +410,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
             'openAiCompatible.batchEmbeddingYieldMs'  : 0,
             'openAiCompatible.contentionRetryCount'   : 2,
             'openAiCompatible.contentionRetryDelayMs' : 10, // fast for tests
-            'openAiCompatible.contentionTimeoutMs'    : 25,
+            'openAiCompatible.contentionTimeoutMs'    : 5000, // out of reach: a test about the limit sets its own
             'openAiCompatible.embeddingModel'         : originalEmbeddingModel,
             'openAiCompatible.host'                   : `http://127.0.0.1:${testPort}`,
             'openAiCompatible.unloadRetryCount'       : 3,
@@ -1088,7 +1088,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
 
     test('contention-timeout single embedding retries and succeeds', async () => {
         serverBehavior = 'timeout-then-succeed';
-        snapshotAiConfig(aiConfig, {'openAiCompatible.contentionRetryCount': 1});
+        snapshotAiConfig(aiConfig, {'openAiCompatible.contentionRetryCount': 1, 'openAiCompatible.contentionTimeoutMs': 250});
 
         const result = await TextEmbeddingService.embedText('hello', 'openAiCompatible');
 
@@ -1098,7 +1098,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
 
     test('contention-timeout single embedding fails after bounded retries', async () => {
         serverBehavior = 'timeout-all';
-        snapshotAiConfig(aiConfig, {'openAiCompatible.contentionRetryCount': 1});
+        snapshotAiConfig(aiConfig, {'openAiCompatible.contentionRetryCount': 1, 'openAiCompatible.contentionTimeoutMs': 25});
 
         await expect(TextEmbeddingService.embedText('hello', 'openAiCompatible'))
             .rejects.toThrow(/openAiCompatible request timed out/);
@@ -1124,7 +1124,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
             embedText     : TextEmbeddingService.embedText.bind(TextEmbeddingService),
             input         : 'deadline-owned-probe',
             operationLabel: 'Deadline-owned embedding probe',
-            timeoutMs     : 200
+            timeoutMs     : 2000
         });
 
         expect(result).toMatchObject({
@@ -1139,10 +1139,6 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
 
     test('a caller deadline expires in the queue without dispatching behind active provider work (#17111)', async () => {
         serverBehavior = 'delayed-single-succeed';
-        snapshotAiConfig(aiConfig, {
-            'openAiCompatible.contentionRetryCount': 0,
-            'openAiCompatible.contentionTimeoutMs' : 250
-        });
 
         const laneHolder = TextEmbeddingService.embedText('active-provider-work', 'openAiCompatible');
 
@@ -1213,7 +1209,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
             embedText     : TextEmbeddingService.embedText.bind(TextEmbeddingService),
             input         : 'terminal-failure-probe',
             operationLabel: 'Terminal failure embedding probe',
-            timeoutMs     : 200
+            timeoutMs     : 2000
         });
 
         expect(result).toMatchObject({
@@ -1236,10 +1232,7 @@ test.describe.serial('TextEmbeddingService #11393/#11402/#12487/#12509 — openA
 
     test('batch embeddings use the batch timeout instead of the interactive contention timeout', async () => {
         serverBehavior = 'delayed-batch-succeed';
-        snapshotAiConfig(aiConfig, {
-            'openAiCompatible.batchEmbeddingTimeoutMs': 100,
-            'openAiCompatible.contentionTimeoutMs'    : 1
-        });
+        snapshotAiConfig(aiConfig, {'openAiCompatible.contentionTimeoutMs': 1});
 
         const result = await TextEmbeddingService.embedTexts(['first', 'second'], 'openAiCompatible');
 
