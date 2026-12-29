@@ -13,9 +13,13 @@ setup({
     }
 });
 
-import {test, expect} from '@playwright/test';
-import Neo            from 'neo.mjs/src/Neo.mjs';
-import * as core      from 'neo.mjs/src/core/_export.mjs';
+import {test, expect}            from '@playwright/test';
+import Neo                       from 'neo.mjs/src/Neo.mjs';
+import * as core                 from 'neo.mjs/src/core/_export.mjs';
+import Database                  from '../../../../../../ai/graph/Database.mjs';
+import SQLite                    from '../../../../../../ai/graph/storage/SQLite.mjs';
+import {resolveConcepts}         from '../../../../../../ai/services/graph/conceptAnchoredRetrieval.mjs';
+import {walkConceptNeighborhood} from '../../../../../../ai/services/graph/conceptNeighborhoodProbe.mjs';
 
 test.describe('Neo.ai.services.knowledge-base.SearchService model guard', () => {
     let SearchService, QueryService, GraphService, ChromaManager;
@@ -172,6 +176,116 @@ test.describe('Neo.ai.services.knowledge-base.SearchService model guard', () => 
         const flat = await SearchService.ask({query: 'How does KB work?'});
         expect(readyAwaited).toBe(false);
         expect('conceptWalk' in flat).toBe(false);
+    });
+
+    test.describe('concept admission in ask', () => {
+        let db, originalDb, originalLookup, originalTimestamps;
+
+        const ask = query => SearchService.ask({query, conceptWalk: true}),
+              doc = source => ({source, name: source, score: 1, metadata: {tenantId: 'fixture', content: 'body of ' + source}});
+
+        test.beforeEach(async () => {
+            await GraphService.ready();
+            originalDb         = GraphService.db;
+            originalLookup     = QueryService.findDocBySource;
+            originalTimestamps = SearchService.askCallTimestamps;
+
+            const storage = Neo.create(SQLite, {dbPath: ':memory:'});
+            await storage.ready();
+            db                              = Neo.create(Database, {storage});
+            GraphService.db                 = db;
+            QueryService.queryDocuments     = async () => ({results: []});
+            QueryService.findDocBySource    = async source => doc(source);
+            SearchService.askCallTimestamps = [];
+            // Return the context verbatim so an unwanted source is visible in the answer too.
+            SearchService.model = {generateContent: async prompt => ({response: {text: () => prompt}})};
+            withCollectionCount(1);
+
+            for (const [name, properties] of [
+                ['copperwhale', {validated: false}],
+                ['purplecone',  {validated: true}],
+                ['saffroncar',  {}],
+                ['bluefin',     {validated: false, canonicalConceptId: 'CONCEPT:purplecone', aliases: ['hiddenalias']}]
+            ]) {
+                const source = 'CONCEPT:' + name,
+                      target = 'file:' + name + '.md';
+
+                db.addNode({id: source, label: 'CONCEPT', properties});
+                db.addNode({id: target, label: 'FILE'});
+                db.addEdge({source, target, type: 'EXPLAINED_BY'});
+            }
+            db.addEdge({source: 'CONCEPT:purplecone', target: 'CONCEPT:copperwhale', type: 'RELATES_TO'});
+        });
+
+        test.afterEach(() => {
+            GraphService.db                 = originalDb;
+            QueryService.findDocBySource    = originalLookup;
+            SearchService.askCallTimestamps = originalTimestamps;
+            const {storage} = db;
+            db.destroy();
+            storage.db.close();
+            storage.destroy();
+        });
+
+        test('candidates cannot match, score an alias cluster or add to flat results', async () => {
+            for (const query of ['copperwhale', 'hiddenalias', 'unmatched']) {
+                const result = await ask(query);
+
+                expect(result.conceptWalk.resolvedConcepts).toEqual([]);
+                expect(result.references).toEqual([]);
+                expect(result.answer).toBe('No relevant documents found in the knowledge base.');
+            }
+
+            QueryService.queryDocuments = async () => ({results: [doc('flat.md')]});
+            const flat = await ask('copperwhale');
+            expect(flat.references.map(ref => ref.source)).toEqual(['flat.md']);
+            expect(flat.answer).toContain('body of flat.md');
+            expect(flat.answer).not.toContain('copperwhale.md');
+        });
+
+        test('a rejected intermediate cannot supply a path, even after eviction or alongside a valid route', async () => {
+            db.maxGraphNodes = 1;
+            db.runGarbageCollector();
+            expect(db.nodes.has('CONCEPT:copperwhale')).toBe(false);
+
+            const admitted = await ask('purplecone');
+            expect(admitted.conceptWalk.resolvedConcepts).toEqual(['purplecone']);
+            expect(admitted.references.map(ref => ref.source)).toEqual(['purplecone.md']);
+            expect(admitted.answer).toContain('body of purplecone.md');
+            expect(admitted.answer).not.toMatch(/copperwhale|bluefin/);
+            expect((await ask('saffroncar')).answer).toContain('body of saffroncar.md');
+
+            db.addEdge({source: 'CONCEPT:purplecone', target: 'CONCEPT:saffroncar', type: 'REQUIRES'});
+            db.addEdge({source: 'CONCEPT:saffroncar', target: 'file:copperwhale.md', type: 'EXEMPLIFIED_BY'});
+            const both = await ask('purplecone'),
+                  refs = both.references.filter(ref => ref.source === 'copperwhale.md');
+
+            expect(refs).toHaveLength(1);
+            expect(refs[0].conceptPath.hops.map(hop => hop.edgeType)).toEqual(['REQUIRES', 'EXEMPLIFIED_BY']);
+        });
+
+        test('CLASS matches keep their own semantics and file lookup can still refuse a source', async () => {
+            db.addNode({id: 'CLASS:Amber', label: 'CLASS', properties: {validated: false}});
+            db.addEdge({source: 'CLASS:Amber', target: 'file:saffroncar.md', type: 'IMPLEMENTED_BY'});
+            expect((await ask('Amber')).answer).toContain('body of saffroncar.md');
+            QueryService.findDocBySource = async () => null;
+            const denied = await ask('Amber');
+            expect(denied.references).toEqual([]);
+            expect(denied.conceptWalk.filteredOut).toBe(1);
+        });
+
+        test('the default graph still sees discovery rows and a rejected hop spends no budget', () => {
+            const options      = {graphService: GraphService, conceptId: 'CONCEPT:purplecone', maxHops: 1},
+                  admitConcept = properties => properties?.validated !== false;
+
+            expect(resolveConcepts({...options, query: 'hiddenalias'})[0].members).toContain('CONCEPT:bluefin');
+            expect(resolveConcepts({...options, query: 'purplecone', admitConcept})[0].members).toEqual(['CONCEPT:purplecone']);
+            expect(walkConceptNeighborhood(options).hops.map(h => h.neighborId)).toContain('CONCEPT:copperwhale');
+            expect(walkConceptNeighborhood({...options, admitConcept, conceptId: 'CONCEPT:copperwhale'}).hops).toEqual([]);
+            const walk = walkConceptNeighborhood({...options, admitConcept, hopBudget: 1});
+            expect(walk.hops.map(h => h.neighborId)).toEqual(['file:purplecone.md']);
+            expect(walk.truncated).toBe(false);
+        });
     });
 
     test('ask threads the construct-time stale-config reason into the degraded envelope (#12846 AC1)', async () => {

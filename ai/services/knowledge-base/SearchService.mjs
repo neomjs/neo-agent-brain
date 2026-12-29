@@ -652,11 +652,13 @@ class SearchService extends Base {
                 query                : retrievalQuery,
                 candidates           : references,
                 conceptWalk          : true,
+                // Discovery keeps candidates in the graph. Legacy seeds have no validation flag.
+                admitConcept         : properties => properties?.validated !== false,
                 getCandidateId       : ref => ref.source,
                 traversableNodeLabels: ['FILE'],
                 traversableLabels    : ['CONCEPT'],   // fork-1: KB expands through CONCEPT only; FILE is terminal (a candidate, never traversed THROUGH past the KB result boundary)
                 traversableEdgeTypes : CONCEPT_EXPANSION_EDGE_TYPES, // (i) expansion: walk THROUGH concept↔concept relations only
-                terminalEdgeTypes    : KB_TERMINAL_EDGE_TYPES,       // (i) terminal admission: only IMPLEMENTED_BY→FILE hydrates a candidate (an arbitrary SENT_TO→FILE is rejected)
+                terminalEdgeTypes    : KB_TERMINAL_EDGE_TYPES,
                 resolveCandidate     : buildKbFileResolveCandidate({
                     findKbDocBySource: (source, scope) => QueryService.findDocBySource(source, type, scope)
                 }),

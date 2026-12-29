@@ -111,6 +111,7 @@ export function detectAxisPresence(properties = {}) {
  * @param {String} options.conceptId Root concept node id.
  * @param {Number} [options.maxHops=2] Hop bound.
  * @param {Number} [options.hopBudget=80] Max edges consumed across the whole walk.
+ * @param {Function|null} [options.admitConcept=null] Checks CONCEPT properties before a node can contribute a hop or path.
  * @param {Function|null} [options.rlsPredicate=null] Opt-in per-intermediate visibility gate
  *     `(neighborId, neighborLabel) => Boolean`. When supplied, the walk expands THROUGH a neighbor only
  *     if it returns true — so a private / other-tenant intermediate is never traversed to reach a deeper
@@ -132,12 +133,16 @@ export function detectAxisPresence(properties = {}) {
  *     (probe full-graph reachability). Distinct from `rlsPredicate` (which gates NODE traversal).
  * @returns {Object} `{root, hops: [{fromId, edge, neighborId, neighborLabel, axisPresence}], truncated}`
  */
-export function walkConceptNeighborhood({graphService, conceptId, maxHops = 2, hopBudget = 80, traversableLabels = null, traversableEdgeTypes = null, edgeRlsPredicate = null, rlsPredicate = null}) {
-    if (rlsPredicate) {
+export function walkConceptNeighborhood({
+    graphService, conceptId, maxHops = 2, hopBudget = 80, traversableLabels = null,
+    traversableEdgeTypes = null, edgeRlsPredicate = null, rlsPredicate = null, admitConcept = null
+}) {
+    if (rlsPredicate || admitConcept) {
         const rootNode  = graphService?.db?.getNode?.(conceptId),
               rootLabel = rootNode?.label || 'CONCEPT';
 
-        if (!rlsPredicate(conceptId, rootLabel)) {
+        if ((rlsPredicate && !rlsPredicate(conceptId, rootLabel)) ||
+            (rootLabel === 'CONCEPT' && admitConcept && !admitConcept(rootNode?.properties))) {
             return {root: conceptId, hops: [], truncated: false}
         }
     }
@@ -175,6 +180,7 @@ export function walkConceptNeighborhood({graphService, conceptId, maxHops = 2, h
                 // hops.push / budget / path. Measurement mode (rlsPredicate=null) short-circuits → recorded,
                 // privacy applied at render via applyPrivacyContract.
                 if (rlsPredicate && !rlsPredicate(neighborId, label)) continue;
+                if (label === 'CONCEPT' && admitConcept && !admitConcept(node.properties)) continue;
 
                 if (hops.length >= hopBudget) {
                     truncated = true;
