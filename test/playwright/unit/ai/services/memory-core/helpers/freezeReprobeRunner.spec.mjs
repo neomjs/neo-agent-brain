@@ -10,7 +10,13 @@ import {
     FREEZE_ESCALATION_SERVING_FENCED,
     runFreezeReprobe
 } from '../../../../../../../ai/services/memory-core/helpers/freezeReprobeRunner.mjs';
-import {getFreezeRecord, readFreezeRecords, removeFreezeRecord, upsertFreezeRecord} from '../../../../../../../ai/services/memory-core/helpers/freezeRecordStore.mjs';
+import {
+    getFreezeRecord,
+    getFreezeRecordsFilePath,
+    readFreezeRecords,
+    removeFreezeRecord,
+    upsertFreezeRecord
+} from '../../../../../../../ai/services/memory-core/helpers/freezeRecordStore.mjs';
 import {
     appendHealEvent,
     foldFutilityFreezeState,
@@ -18,6 +24,12 @@ import {
     summarizeHealLedger
 } from '../../../../../../../ai/services/memory-core/helpers/healEventLedgerStore.mjs';
 import {FUTILITY_ESCALATIONS} from '../../../../../../../ai/services/memory-core/helpers/healActionDispatch.mjs';
+import {
+    isCollectionQuarantined,
+    quarantineCollection,
+    storeFenceTargets,
+    unquarantineCollection
+} from '../../../../../../../ai/services/memory-core/helpers/quarantineStore.mjs';
 
 async function tmpDir() {
     return await fs.mkdtemp(path.join(os.tmpdir(), 'freeze-reprobe-runner-'));
@@ -204,6 +216,44 @@ test.describe('freezeReprobeRunner — createStoreFenceOperations (#14276 store-
         expect(unfenced).toEqual(fenced);
         expect(unfenceTargets).toEqual(fenceTargets);
     });
+
+    for (const [title, records, lifted] of [
+        ['nothing is frozen',            {},                                          ['memory', 'sessions']],
+        ['one collection is frozen',     {memory: {frozenAt: 1}},                     ['sessions']],
+        ['the whole store is frozen',    {'mc-server': {frozenAt: 1}},                []],
+        ['the freeze has been released', {'mc-server': {frozenAt: 1, unfrozenAt: 2}}, ['memory', 'sessions']],
+        ['the records are unreadable',   '{ not json',                                null]
+    ]) {
+        test(`lift ends a quarantine, but never a freeze: ${title} (#3037)`, async () => {
+            const dir    = await tmpDir(),
+                  served = ['memory', 'sessions'],
+                  ops    = createStoreFenceOperations({
+                      quarantine       : quarantineCollection,
+                      unquarantine     : unquarantineCollection,
+                      expand           : storeFenceTargets,
+                      freezeRecordsDir : dir,
+                      servedCollections: served,
+                      quarantineOptions: {dir}
+                  });
+
+            try {
+                await fs.writeFile(getFreezeRecordsFilePath(dir), typeof records === 'string' ? records : JSON.stringify(records));
+                await ops.fence({collection: 'mc-server', now: 1});
+
+                for (const collection of served) {
+                    if (lifted) {
+                        expect(await ops.lift(collection)).toBe(lifted.includes(collection));
+                    } else {
+                        await expect(ops.lift(collection)).rejects.toThrow();
+                    }
+
+                    expect(await isCollectionQuarantined(collection, {dir})).toBe(!lifted?.includes(collection));
+                }
+            } finally {
+                await fs.rm(dir, {recursive: true, force: true});
+            }
+        });
+    }
 
     test('requires quarantine/unquarantine/expand functions (fail fast on a mis-wired pair)', () => {
         expect(() => createStoreFenceOperations({unquarantine: () => {}, expand: () => []})).toThrow(/quarantine.*required/);

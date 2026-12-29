@@ -199,6 +199,22 @@ test.describe('Neo.ai.daemons.services.DataIntegrityDiagnosisService', () => {
         expect(decision.heals).toHaveLength(0);                                                   // nothing fenced → nothing recorded
     });
 
+    test('reversibility: a lift that fails is recorded, and the other collections still come back (#3037)', async () => {
+        const service = createService({
+            evidenceGatherer: async () => [clean('neo-agent-memory'), clean('neo-agent-sessions')],
+            recoveryActuator: fakeActuator(),
+            liftQuarantine  : async collection => {
+                if (collection === 'neo-agent-memory') throw new Error('freeze records unreadable');
+                return true;
+            }
+        });
+
+        expect((await service.gatherAndDiagnose()).heals.map(({collection, outcome}) => [collection, outcome])).toEqual([
+            ['neo-agent-memory',   {status: 'failed', error: 'freeze records unreadable'}],
+            ['neo-agent-sessions', {status: 'unquarantined'}]
+        ]);
+    });
+
     test('systemic circuit TRIPPED → suppresses every heal + records circuit-open (no mass-heal storm)', async () => {
         const actuator = fakeActuator(),
               events   = [],

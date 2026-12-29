@@ -29,17 +29,20 @@ test.describe('freezeRecordStore — durable mutable freeze-state', () => {
     test('a missing file reads as an empty set (fail-safe → nothing frozen)', async () => {
         const dir = await tmpDir();
         expect(await readFreezeRecords({dir})).toEqual({});
+        expect(await readFreezeRecords({dir, strict: true})).toEqual({});
         expect(await getFreezeRecord({dir, collectionName: 'absent'})).toBeNull();
         await fs.rm(dir, {recursive: true, force: true});
     });
 
-    test('a corrupt file reads as an empty set, never throws', async () => {
+    test('a corrupt file reads as an empty set, and only the strict reader throws', async () => {
         const dir = await tmpDir();
         await fs.writeFile(getFreezeRecordsFilePath(dir), '{ not json', 'utf8');
         expect(await readFreezeRecords({dir})).toEqual({});
+        await expect(readFreezeRecords({dir, strict: true})).rejects.toThrow(SyntaxError);
 
         await fs.writeFile(getFreezeRecordsFilePath(dir), JSON.stringify(['array-not-map']), 'utf8');
         expect(await readFreezeRecords({dir})).toEqual({}); // a non-object map degrades to empty
+        await expect(readFreezeRecords({dir, strict: true})).rejects.toThrow('not a map');
         await fs.rm(dir, {recursive: true, force: true});
     });
 

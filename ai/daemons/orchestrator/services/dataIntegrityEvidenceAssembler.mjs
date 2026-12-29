@@ -24,6 +24,8 @@
  * @param {Object[]} [options.diagnoses=[]] The detect-producers' `recovery-diagnosis` events (each with `evidenceFacts`).
  * @param {Object} [options.collectionSizes={}] `{collection: rowCount}` — the per-collection stored-row counts (false-storm denominator).
  * @param {Object} [options.documentsPresentByCollection={}] `{collection: documentsPresentCount}` — the doc-presence audit (WAL-stall-vs-wipe).
+ * @param {String[]} [options.measuredCollections=[]] Collections whose coverage is known. Each gets a row, and without
+ *     a finding it classifies as clean, which is what ends a quarantine.
  * @param {String} [options.serviceId='mc-server'] The Memory Core compose-service id (the store-level row's collection key).
  * @returns {Object[]} Per-collection classifier-input rows (+ one store-level row when a sqlite/bloat signal fired).
  */
@@ -31,6 +33,7 @@ export function assembleDataIntegrityEvidence({
     diagnoses                    = [],
     collectionSizes              = {},
     documentsPresentByCollection = {},
+    measuredCollections          = [],
     serviceId                    = 'mc-server'
 } = {}) {
     const byCollection = new Map();
@@ -51,6 +54,8 @@ export function assembleDataIntegrityEvidence({
         }
         return byCollection.get(collection);
     };
+
+    measuredCollections.forEach(ensureRow);
 
     for (const diagnosis of (Array.isArray(diagnoses) ? diagnoses : [])) {
         for (const fact of (Array.isArray(diagnosis?.evidenceFacts) ? diagnosis.evidenceFacts : [])) {

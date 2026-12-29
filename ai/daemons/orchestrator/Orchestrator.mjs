@@ -508,6 +508,14 @@ export class Orchestrator extends OrchestratorBase {
     }
 
     /**
+     * @summary Resolves the folder of the freeze records beneath the runtime data root.
+     * @returns {String}
+     */
+    getFreezeRecordsDir() {
+        return path.join(this.dataDir, 'data-freeze-records');
+    }
+
+    /**
      * @summary Reads and validates heal-ledger retention bounds fresh from the AiConfig provider.
      * @returns {{maxEvents: Number, triggerBytes: Number}}
      */
@@ -836,7 +844,7 @@ export class Orchestrator extends OrchestratorBase {
         });
 
         const healLedgerDir      = this.getHealLedgerDir();
-        const freezeRecordsDir   = path.join(this.dataDir, 'data-freeze-records');
+        const freezeRecordsDir   = this.getFreezeRecordsDir();
         const restoreLedgerDir   = path.join(this.dataDir, 'restore-empty-target-ledger');
         const restoreStagingRoot = path.join(this.dataDir, 'restore-empty-target-staging');
 
@@ -1074,18 +1082,40 @@ export class Orchestrator extends OrchestratorBase {
      * @summary The symmetric store-level fence/unfence pair used by BOTH the `freeze` heal-op and the re-probe
      * auto-unfreeze — built from one factory (`createStoreFenceOperations`) so they cannot diverge: a store-level
      * freeze fences the served collections (memory + session) and the auto-unfreeze lifts exactly that same set.
-     * @returns {{fence: Function, unfence: Function, expandTargets: Function}}
+     * Its `lift` ends a quarantine after a clean audit.
+     * @returns {{expandTargets: Function, fence: Function, lift: Function, unfence: Function}}
      */
     getStoreFenceOperations() {
         return createStoreFenceOperations({
-            quarantine  : quarantineCollection,
-            unquarantine: unquarantineCollection,
-            expand      : storeFenceTargets,
+            quarantine      : quarantineCollection,
+            unquarantine    : unquarantineCollection,
+            expand          : storeFenceTargets,
+            freezeRecordsDir: this.getFreezeRecordsDir(),
             // Served collection NAMES come from the Memory Core config SSOT (memoryCoreConfig.collections — the same
             // source the quarantine op + the store consumers read), NOT top-level AiConfig (no `collections` key).
             servedCollections: [memoryCoreConfig.collections.memory, memoryCoreConfig.collections.session],
-            quarantineOptions: {dir: AiConfig.engines.chroma.dataDir}
+            quarantineOptions: {dir: AiConfig.orchestrator.recoveryActuator.servingFenceDir}
         });
+    }
+
+    /**
+     * @summary Opens a fence, only while this process holds the authority lease. After a loss a successor owns the
+     * plane and may have fenced the collection again.
+     * @param {String} operation `lift` after a clean audit, `unfence` after a freeze
+     * @param {String} collection
+     * @returns {Promise<*>} The answer of that fence operation
+     * @throws {FileLeaseLostError} So a caller never takes a fence for opened that is still closed
+     */
+    async openFence(operation, collection) {
+        if (this.authorityLeaseLost) {
+            throw new FileLeaseLostError({
+                lockPath: authorityLeaseFilename(this.authorityProfile),
+                pid     : process.pid,
+                reason  : `${operation} refused, the authority lease was lost`
+            });
+        }
+
+        return this.getStoreFenceOperations()[operation](collection);
     }
 
     /**
@@ -1196,7 +1226,7 @@ export class Orchestrator extends OrchestratorBase {
      */
     async runFreezeReprobeCycleIfActive(now = Date.now()) {
         return runFreezeReprobe({
-            freezeRecordsDir   : path.join(this.dataDir, 'data-freeze-records'),
+            freezeRecordsDir   : this.getFreezeRecordsDir(),
             healLedgerDir      : this.getHealLedgerDir(),
             healLedgerRetention: this.getHealLedgerRetention(),
             now,
@@ -1205,17 +1235,7 @@ export class Orchestrator extends OrchestratorBase {
             // while the re-probe was in flight must ABORT the success pipeline — a silent skip would
             // still ledger the unfreeze, tombstone the record, and report `unfrozen` over a store
             // that was never unfenced. The throw routes to the cycle's `failed` outcome.
-            unfence            : async (...args) => {
-                if (this.authorityLeaseLost) {
-                    throw new FileLeaseLostError({
-                        lockPath: authorityLeaseFilename(this.authorityProfile),
-                        pid     : process.pid,
-                        reason  : 'unfence fenced — the authority lease was lost mid-reprobe'
-                    });
-                }
-
-                return this.getStoreFenceOperations().unfence(...args);
-            }
+            unfence            : collection => this.openFence('unfence', collection)
         });
     }
 
@@ -1230,7 +1250,7 @@ export class Orchestrator extends OrchestratorBase {
             evidenceGatherer: this.dataIntegrityEvidenceGatherer,
             // Reversibility: a clean re-audit (terminalAction `none`) lifts the serving fence. The store-level
             // fence is per-served-collection, so each lifts as it re-audits clean.
-            liftQuarantine  : async collection => unquarantineCollection(collection, {dir: AiConfig.engines.chroma.dataDir}),
+            liftQuarantine  : collection => this.openFence('lift', collection),
             // Systemic circuit-breaker: fold the heal-ledger → decide whether a cross-collection embedder outage
             // should suppress this cycle's heals (bounds read FRESH from the AiConfig recovery-actuator leaf).
             systemicCircuitGate: async ({now}) => {
@@ -1355,7 +1375,8 @@ export class Orchestrator extends OrchestratorBase {
      * @summary Builds the data-integrity EVIDENCE gatherer: isolates coverage from dimension and KB dead-element
      * gatherers so a failed coverage probe (`sqlite3` unavailable) yields `probe-unavailable` for coverage alone
      * (running zero coverage heals) while KB dead-element diagnoses still reach the classifier.
-     * An absent index has only the queue. An unreadable one leaves coverage unknown.
+     * An absent index has only the queue. An unreadable one leaves coverage unknown. Every measured collection gets a
+     * row, so a healthy one can come back into service.
      * @returns {Function} `async () => Promise<{rows: Object[], probes: Object}>`
      */
     get dataIntegrityEvidenceGatherer() {
@@ -1366,9 +1387,11 @@ export class Orchestrator extends OrchestratorBase {
                   serviceId
               });
         return async () => {
-            const observedAt        = Date.now();
-            let   coverageDiagnosis = null,
-                  coverageProbe     = {status: 'ok'};
+            const observedAt = Date.now();
+
+            let coverageDiagnosis   = null,
+                coverageProbe       = {status: 'ok'},
+                measuredCollections = [];
 
             try {
                 const {collections} = await this.dataIntegrityCoverageGatherer(),
@@ -1377,12 +1400,15 @@ export class Orchestrator extends OrchestratorBase {
                           if (ok !== false || (error != null && indexFileAbsent !== true)) return false;
                           return (Number.isSafeInteger(count) && count > 0) || (indexFileAbsent === true && count === 0 && extra === 0);
                       }),
-                      gaps          = measured.filter(row => row.missingFromVectorCount > 0);
+                      gaps          = measured.filter(row => row.missingFromVectorCount > 0),
+                      unresolved    = collections.filter(row => !measured.includes(row)).map(({name}) => name);
 
                 // An unreadable index or extra vectors alone cannot prove missing rows or a clean re-audit.
-                if (measured.length !== collections.length) {
+                if (unresolved.length) {
                     coverageProbe = {status: 'probe-unavailable', probeError: 'Unresolved vector coverage'};
                 }
+                // Chroma can hold a name twice. It counts as measured only if both are.
+                measuredCollections = measured.map(({name}) => name).filter(name => !unresolved.includes(name));
                 coverageDiagnosis = buildDataIntegrityCoverageDiagnosis({coverageResult: {collections: gaps}, observedAt, serviceId});
             } catch (error) {
                 coverageProbe = {status: 'probe-unavailable', probeError: error?.message ?? String(error)};
@@ -1399,12 +1425,12 @@ export class Orchestrator extends OrchestratorBase {
 
             const diagnoses = [coverageDiagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean);
 
-            if (!diagnoses.length && coverageProbe.status !== 'ok' && kbProbe.status !== 'clean') {
+            if (!diagnoses.length && !measuredCollections.length && coverageProbe.status !== 'ok' && kbProbe.status !== 'clean') {
                 throw new Error(`${coverageProbe.probeError}; kbDeadElements: ${kbProbe.probeError || kbProbe.reason || kbProbe.status}`);
             }
 
             return {
-                rows  : assembleDataIntegrityEvidence({diagnoses, serviceId}),
+                rows  : assembleDataIntegrityEvidence({diagnoses, measuredCollections, serviceId}),
                 probes: {coverage: coverageProbe, kbDeadElements: kbProbe}
             };
         };

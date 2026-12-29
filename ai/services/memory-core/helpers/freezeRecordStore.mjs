@@ -58,22 +58,19 @@ export function getFreezeRecordsFilePath(dir) {
  * (fail-safe → an empty frozen set, never a crash).
  * @param {Object} options
  * @param {String} options.dir State directory.
+ * @param {Boolean} [options.strict=false] Throws for a file that exists but can't be read. For whoever opens a
+ *     fence: there "unreadable" must not pass for "nothing is frozen".
  * @returns {Promise<Object>} The keyed freeze-record map.
  */
-export async function readFreezeRecords({dir} = {}) {
-    let raw;
-
+export async function readFreezeRecords({dir, strict = false} = {}) {
     try {
-        raw = await readFile(getFreezeRecordsFilePath(dir), 'utf8');
-    } catch (error) {
-        return {}; // ENOENT or any unreadable marker degrades to an empty set
-    }
+        const records = JSON.parse(await readFile(getFreezeRecordsFilePath(dir), 'utf8'));
 
-    try {
-        const parsed = JSON.parse(raw);
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        if (records && typeof records === 'object' && !Array.isArray(records)) return records;
+        throw new TypeError('Freeze records are not a map');
     } catch (error) {
-        return {}; // a corrupt map must not crash the recovery loop
+        if (strict && error.code !== 'ENOENT') throw error;
+        return {};
     }
 }
 

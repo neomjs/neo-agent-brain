@@ -15,7 +15,7 @@ import {runFreezeReprobeCycle}                                                  
 /**
  * Default contained-recovery cooldown. A collection capped at the thrash limit (`contained`) is re-opened for a
  * fresh round of auto-unfreeze attempts after this long — so a *transient* fault that happened to flap past the cap
- * is never permanently stranded (the #1 weeks-bar risk the freeze cycle exists to kill), while thrash stays bounded to one
+ * is never permanently stranded (the top weeks-bar risk the freeze cycle exists to kill), while thrash stays bounded to one
  * recovery round per cooldown. This is the time-based realisation of the "reopen path" the decider anticipates.
  * Overridable via `runFreezeReprobe`'s `containedCooldownMs` (e.g. an AiConfig leaf) per deployment.
  * @type {Number}
@@ -46,21 +46,35 @@ export const DEFAULT_FLAP_WINDOW_MS = DEFAULT_CONTAINED_COOLDOWN_MS; // 6h
 export const FREEZE_ESCALATION_SERVING_FENCED = 'serving-fenced-pending-reprobe';
 
 /**
+ * @summary Keeps what is frozen right now. A released record stays behind as a tombstone (`unfrozenAt` set): its fence
+ * is already open, and it only carries the attempts that a re-freeze inherits.
+ * @param {Object} freezeRecords The keyed freeze-record map.
+ * @returns {Object}
+ */
+function selectActiveFreezes(freezeRecords) {
+    return Object.fromEntries(Object.entries(freezeRecords).filter(([, record]) => !Number.isFinite(record?.unfrozenAt)));
+}
+
+/**
  * @summary Builds the SYMMETRIC store-level fence/unfence pair. A store-level fault (e.g. `mc-server`) fences
  * every served collection in the store (memory + session) via `expand` (`storeFenceTargets`); the matching
  * unfence MUST lift exactly that expanded set. Co-locating both in one factory makes them symmetric by
  * construction — they cannot diverge into the bug where a freeze fences N collections but the auto-unfreeze lifts
  * only the record key, reporting `unfrozen` while the served collections stay fenced. The quarantine primitives +
  * served set are injected, so the pair is unit-testable without a live Chroma store.
+ *
+ * A `quarantine` uses the same fence and ends differently: `lift` opens it after a clean audit. A freeze that still
+ * covers the collection keeps it closed.
  * @param {Object} options
+ * @param {String} options.freezeRecordsDir Durable freeze-record state directory, read by `lift`.
  * @param {Function} options.quarantine `async (collection, opts) => any` — fence one collection from serving.
  * @param {Function} options.unquarantine `async (collection, opts) => any` — lift one collection's fence.
  * @param {Function} options.expand `(collection, servedCollections) => String[]` — the store→served expansion.
  * @param {ReadonlyArray<String>} options.servedCollections The served collections a store-level freeze fences.
  * @param {Object} [options.quarantineOptions={}] Options forwarded to quarantine/unquarantine (`{dir}`, etc.).
- * @returns {{fence: Function, unfence: Function, expandTargets: Function}} A symmetric-by-construction pair.
+ * @returns {{expandTargets: Function, fence: Function, lift: Function, unfence: Function}}
  */
-export function createStoreFenceOperations({quarantine, unquarantine, expand, servedCollections, quarantineOptions = {}}) {
+export function createStoreFenceOperations({quarantine, unquarantine, expand, freezeRecordsDir, servedCollections, quarantineOptions = {}}) {
     if (typeof quarantine !== 'function' || typeof unquarantine !== 'function' || typeof expand !== 'function') {
         throw new TypeError('createStoreFenceOperations: quarantine, unquarantine, and expand functions are required');
     }
@@ -74,6 +88,13 @@ export function createStoreFenceOperations({quarantine, unquarantine, expand, se
             const targets = expandTargets(collection);
             for (const target of targets) await quarantine(target, {...quarantineOptions, reason, now});
             return targets;
+        },
+        // Answers whether a fence was opened. Throws when nobody can tell what is frozen, so the fence stays.
+        lift: async collection => {
+            const freezes = selectActiveFreezes(await readFreezeRecords({dir: freezeRecordsDir, strict: true})),
+                  frozen  = Object.keys(freezes).flatMap(expandTargets);
+
+            return !frozen.includes(collection) && unquarantine(collection, quarantineOptions);
         },
         // The re-probe's unfence: expand to the SAME served set + unquarantine each (symmetric to fence).
         unfence: async collection => {
@@ -213,7 +234,7 @@ export async function runFreezeReprobe({freezeRecordsDir, healLedgerDir, healLed
     // permanently stranded. Once its containment is older than the cooldown, reset the attempt count + restart the
     // cooldown clock so it re-enters the normal probe flow THIS cycle — a transient fault that has since cleared then
     // auto-unfreezes; a still-flapping one simply re-caps. At most one recovery round per cooldown, so thrash stays
-    // bounded. Without this, a transient fault that flapped past the cap would freeze forever (the #1 weeks-bar risk).
+    // bounded. Without this, a transient fault that flapped past the cap would freeze forever (the top weeks-bar risk).
     for (const [collectionName, record] of Object.entries(freezeRecords)) {
         if (Number.isFinite(record?.containedAt) && (now - record.containedAt) >= containedCooldownMs) {
             freezeRecords[collectionName] = await upsertFreezeRecord({dir: freezeRecordsDir, collectionName, unfreezeAttempts: 0, containedAt: now});
@@ -221,11 +242,7 @@ export async function runFreezeReprobe({freezeRecordsDir, healLedgerDir, healLed
         }
     }
 
-    // The ACTIVE frozen set excludes released tombstones (`unfrozenAt` set): their fence is already lifted, so they
-    // are not frozen and must never be re-probed — they linger only as the anti-thrash memory a re-freeze inherits.
-    const activeRecords = Object.fromEntries(
-        Object.entries(freezeRecords).filter(([, record]) => !Number.isFinite(record?.unfrozenAt))
-    );
+    const activeRecords = selectActiveFreezes(freezeRecords);
 
     if (Object.keys(activeRecords).length === 0) {
         return []; // only released tombstones remain → nothing actively frozen to re-probe this tick
