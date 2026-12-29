@@ -45,6 +45,8 @@ import {createManagedAgentWorkspacePlan}                                        
 import {startAgentProvisioned}                                                                from '../../../../ai/services/fleet/startAgentProvisioned.mjs';
 import {writeFileAtomicSync}                                                                  from '../../../../ai/services/shared/atomicFileWrite.mjs';
 import {createAntigravityLaunchBinding, createCodexLaunchBinding, createDesktopLaunchBinding} from '../../../../ai/services/fleet/launchProfileCustody.mjs';
+import {holdLaunchAdmissionHandoff, isAdmissionSnapshot, readLaunchAdmissionJournal}          from '../../../../ai/services/fleet/launchAdmissionJournal.mjs';
+import {normalizeLegacySeatEntries}                                                           from '../../../../ai/services/fleet/acp/legacyDefinitions.mjs';
 import {composeTargetEnv}                                                                     from '../../../../ai/mcp/client/fleetMcpLauncher.mjs';
 import {materializeHarnessGeneration}                                                         from '../../../../ai/services/fleet/harnessGeneration.mjs';
 import {
@@ -3048,6 +3050,139 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — seat survival', (
             }
         });
     }
+
+    test('a v9 handoff carrying a stopped legacy opencode-desktop v4 seat upgrades, recovers sibling admissions, and never restores v4 grants', async () => {
+        const fixture = await admittedDesktopSeats(['seat']);
+        try {
+            expect(await FleetLifecycleService.handoffRuntimeCustody({verifyRuntime: fixture.runtime})).toEqual({state: 'handed-off'});
+
+            const issuerFile  = path.join(fixture.directory, 'issuer.json');
+            const sealedState = JSON.parse(fs.readFileSync(issuerFile, 'utf8'));
+            const siblingSeat = sealedState.snapshot.seats[0];
+            const siblingGen  = sealedState.snapshot.generations[0];
+            const legacyGrant = mintLaunchGrant();
+            const legacyHome  = path.join(FleetLifecycleService.instanceRoot, 'legacy-oc', 'harness', 'opencode-desktop');
+            const legacyStart = {
+                ...structuredClone(siblingSeat.start),
+                agentId            : 'legacy-oc',
+                identity           : 'legacy-oc',
+                harnessType        : 'opencode-desktop',
+                pid                : 999999,
+                pidStartedAt       : 'Tue Dec 29 10:00:00 2026',
+                instanceHome       : legacyHome,
+                profileArg         : null,
+                leaseRequired      : true,
+                admissionGeneration: 'legacy-opencode-gen',
+                profile            : {
+                    version          : 4,
+                    kind             : 'opencode',
+                    identity         : 'legacy-oc',
+                    issuer           : sealedState.origin,
+                    opencodeConfigDir: path.join(legacyHome, 'opencode'),
+                    workspaceRoot    : siblingSeat.start.cwd,
+                    projectionSha256 : 'c'.repeat(64),
+                    grants           : {'neural-link': {id: legacyGrant.id, sha256: createHash('sha256').update(legacyGrant.capability).digest('hex')}}
+                }
+            };
+            const legacyGen = {
+                ...structuredClone(siblingGen),
+                id                : 'legacy-opencode-gen',
+                agentId           : 'legacy-oc',
+                identity          : 'legacy-oc',
+                state             : 'revoked',
+                reason            : 'stop-requested',
+                revokedAt         : '2026-12-29T11:00:00.000Z',
+                credentialBindings: {},
+                servers           : [{
+                    key           : 'neural-link',
+                    grantId       : legacyGrant.id,
+                    state         : 'revoked',
+                    reason        : 'stop-requested',
+                    capabilityHash: legacyStart.profile.grants['neural-link'].sha256
+                }]
+            };
+
+            sealedState.snapshot.seats.push({
+                start              : legacyStart,
+                state              : 'stopped',
+                ownershipUnresolved: false,
+                cleanupUnresolved  : false
+            });
+            sealedState.snapshot.generations.push(legacyGen);
+            fs.writeFileSync(issuerFile, JSON.stringify(sealedState) + '\n', {mode: 0o600});
+
+            // Installer pre-replacement compatibility read and update hold both accept the v9 snapshot.
+            expect(isAdmissionSnapshot(sealedState.snapshot)).toBe(true);
+            const observed = readLaunchAdmissionJournal({directory: fixture.directory});
+            expect(observed).toMatchObject({handoffProved: true, reason: null});
+            const hold = holdLaunchAdmissionHandoff({
+                directory: fixture.directory,
+                expected : {issuer: observed.state.issuer, epoch: observed.state.epoch}
+            });
+            try {
+                hold.assertCurrent()
+            } finally {
+                expect(hold.release()).toBe(true)
+            }
+
+            // Legacy opencode-desktop registry entry migrates to ACP while sibling definition stays intact.
+            const rawLegacy   = {id: 'legacy-oc', githubUsername: 'legacy-oc', harnessType: 'opencode-desktop'};
+            const {agents: migratedAgents, migrated} = normalizeLegacySeatEntries({'legacy-oc': rawLegacy});
+            expect(migrated).toBe(true);
+            expect(migratedAgents.get('legacy-oc')).toMatchObject({
+                harnessType      : 'acp',
+                acpAgent         : 'opencode',
+                legacyHarnessType: 'opencode-desktop'
+            });
+            const originalGetDef = FleetLifecycleService.registry.getDefinition.bind(FleetLifecycleService.registry);
+            FleetLifecycleService.registry.getDefinition = id => id === 'legacy-oc' ? migratedAgents.get('legacy-oc') : originalGetDef(id);
+            FleetLifecycleService.registry.listAgents    = () => [{id: 'seat'}, {id: 'legacy-oc'}];
+            const originalSignal = FleetLifecycleService.processSignalFn;
+            FleetLifecycleService.processSignalFn = (pid, sig) => {
+                if (pid === 999999) throw Object.assign(new Error('ESRCH'), {code: 'ESRCH'});
+                return originalSignal(pid, sig)
+            };
+
+            const recovered = await fixture.reboot();
+            expect(recovered.map(row => [row.agentId, row.state])).toEqual([
+                ['seat', 'active'],
+                ['legacy-oc', 'revoked']
+            ]);
+            expect(FleetLifecycleService.status('legacy-oc')).toMatchObject({state: 'stopped', running: false, failureReason: null});
+            expect(await fixture.redeem('seat')).toMatchObject({outcome: 'admitted'});
+            expect(McpLaunchAdmissionService.grants.has(legacyGrant.id)).toBe(false);
+
+            // Re-persisted snapshot and subsequent handoff both succeed cleanly.
+            expect(isAdmissionSnapshot(fixture.sealed())).toBe(true);
+            expect(await FleetLifecycleService.handoffRuntimeCustody({verifyRuntime: fixture.runtime})).toEqual({state: 'handed-off'});
+            expect(isAdmissionSnapshot(fixture.sealed())).toBe(true);
+
+            // Even if a persisted v9 snapshot marks a legacy v4 opencode-desktop seat running + active,
+            // recovery fails closed on the retired seat without blocking sibling recovery.
+            const activeSnapshot = JSON.parse(fs.readFileSync(issuerFile, 'utf8'));
+            const legacySeatRow  = activeSnapshot.snapshot.seats.find(row => row.start.agentId === 'legacy-oc');
+            const legacyGenRow   = activeSnapshot.snapshot.generations.find(row => row.agentId === 'legacy-oc');
+            legacySeatRow.state             = 'running';
+            legacyGenRow.state              = 'active';
+            legacyGenRow.reason             = null;
+            legacyGenRow.revokedAt          = null;
+            legacyGenRow.servers[0].state   = 'active';
+            legacyGenRow.servers[0].reason  = null;
+            fs.writeFileSync(issuerFile, JSON.stringify(activeSnapshot) + '\n', {mode: 0o600});
+
+            const recoveredActive = await fixture.reboot();
+            expect(recoveredActive.map(row => [row.agentId, row.state])).toEqual([
+                ['seat', 'active'],
+                ['legacy-oc', 'stale']
+            ]);
+            expect(await fixture.redeem('seat')).toMatchObject({outcome: 'admitted'});
+            const legacyReq = createLaunchRequest({grant: legacyGrant, identity: 'legacy-oc', server: 'neural-link'});
+            expect(await McpLaunchAdmissionService.redeem(legacyReq)).toMatchObject({outcome: 'refused', code: 'unknown-grant'});
+            expect(McpLaunchAdmissionService.grants.has(legacyGrant.id)).toBe(false);
+        } finally {
+            await fixture.teardown()
+        }
+    });
 
     test('after an unclean issuer exit, recovery runs no payload inventory and a verifyRuntime spy sees zero full reads (#1198 AC-1)', async () => {
         const fixture = await admittedDesktopSeats(['seat', 'peer'], {sealed: true}), fullReads = [];

@@ -3,6 +3,7 @@ import fs             from 'node:fs/promises';
 import os             from 'node:os';
 import path           from 'node:path';
 import {createHash}   from 'node:crypto';
+import * as launchProfileCustody from '../../../../../../ai/services/fleet/launchProfileCustody.mjs';
 import {
     DESKTOP_PROFILE_RECEIPT,
     createDesktopLaunchBinding,
@@ -424,5 +425,55 @@ test.describe('Codex original profile custody', () => {
         expect(spawnEnvForLaunchAdmission(env, {plan: [{key: 'neural-link', enabled: true}]}, 'NEO_FLEET_BRIDGE_TOKEN')).toEqual({
             HOME: '/home/u', GH_TOKEN: 'pat'
         });
+    });
+});
+
+test.describe('retired OpenCode launch profile binding (v4 read-only compatibility)', () => {
+    let opencodeConfigDir, v4Binding;
+
+    test.beforeEach(async () => {
+        workspace         = path.join(root, 'workspace');
+        opencodeConfigDir = path.join(home, 'opencode');
+        await fs.mkdir(opencodeConfigDir, {recursive: true, mode: 0o700});
+        await fs.mkdir(workspace, {recursive: true, mode: 0o755});
+        v4Binding = {
+            version          : 4,
+            kind             : 'opencode',
+            identity         : 'seat-login',
+            issuer           : 'http://127.0.0.1:47123',
+            opencodeConfigDir,
+            workspaceRoot    : workspace,
+            projectionSha256 : 'c'.repeat(64),
+            grants           : {'neural-link': {id: grant.id, sha256: hash(grant.capability)}}
+        };
+        await write(path.join(opencodeConfigDir, 'opencode.jsonc'), JSON.stringify({mcp: {}}));
+    });
+
+    test('accepts closed v4 bindings for read-only snapshot compatibility while keeping creators retired', () => {
+        expect(isLaunchProfileBinding(v4Binding)).toBe(true);
+        expect(Object.hasOwn(launchProfileCustody, 'createOpenCodeLaunchBinding')).toBe(false);
+        expect(Object.hasOwn(launchProfileCustody, 'opencodeProfileProjection')).toBe(false);
+    });
+
+    test('refuses grant recovery for retired v4 bindings without leaking capabilities or falling through', async () => {
+        await expect(recover({binding: v4Binding})).rejects.toMatchObject({
+            code  : 'FLEET_LAUNCH_PROFILE_UNVERIFIED',
+            reason: 'retired-profile'
+        });
+    });
+
+    test('rejects malformed v4 bindings fail-closed', async () => {
+        for (const invalid of [
+            {...v4Binding, extra: true},
+            {...v4Binding, kind: 'codex'},
+            {...v4Binding, opencodeConfigDir: 'relative/opencode'},
+            {...v4Binding, workspaceRoot: 'relative/workspace'},
+            {...v4Binding, projectionSha256: 'not-a-hash'},
+            {...v4Binding, issuer: 'https://127.0.0.1:443'},
+            {...v4Binding, grants: {'neural-link': {id: 'short', sha256: 'd'.repeat(64)}}}
+        ]) {
+            expect(isLaunchProfileBinding(invalid)).toBe(false);
+            await expect(recover({binding: invalid})).rejects.toMatchObject({reason: 'invalid-binding'});
+        }
     });
 });

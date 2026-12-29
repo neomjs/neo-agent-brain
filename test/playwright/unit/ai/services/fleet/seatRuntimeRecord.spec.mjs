@@ -149,3 +149,35 @@ test('fixed target capture preserves required and absent optional slots without 
     expect(() => createSeatRuntimeRecord({...options, plan: plan.map(row => ({...row, command: '/other/node'}))}))
         .toThrow(/does not bind its runtime/);
 });
+
+test('persisted stopped opencode-desktop v2 Starts with retired v4 profiles remain readable while new Starts refuse them', () => {
+    const record  = {...fixture('opencode-desktop'), admissionGeneration: 'legacy-opencode-gen'};
+    const profile = {
+        version          : 4,
+        kind             : 'opencode',
+        identity         : 'seat-login',
+        issuer           : 'http://127.0.0.1:47123',
+        opencodeConfigDir: '/managed/seat/profile/opencode',
+        workspaceRoot    : record.cwd,
+        projectionSha256 : 'c'.repeat(64),
+        grants           : {'neural-link': {id: 'a'.repeat(22), sha256: 'd'.repeat(64)}}
+    };
+
+    // Retired v4 bindings can never mint a new Start record.
+    expect(() => createSeatRuntimeRecord({record, identity: 'seat-login', plan: [], leaseRequired: true, profile}))
+        .toThrow(/Retired OpenCode launch profile bindings/);
+
+    // A persisted v9 handoff snapshot containing a stopped legacy opencode-desktop Start stays readable.
+    const baseStart   = createSeatRuntimeRecord({record, identity: 'seat-login', plan: [], leaseRequired: true, profile: null});
+    const legacyStart = {...baseStart, profile};
+    expect(isSeatRuntimeRecord(legacyStart)).toBe(true);
+    for (const state of ['stopped', 'exited']) {
+        const seatSnapshot = {start: legacyStart, state, ownershipUnresolved: false, cleanupUnresolved: false};
+        expect(isSeatRuntimeSnapshot(seatSnapshot)).toBe(true);
+        expect(isAdmissionSnapshot({version: 9, generations: [], seats: [seatSnapshot]})).toBe(true);
+    }
+
+    // Identity mismatch or extra fields on a v4 binding still refuse fail-closed.
+    expect(isSeatRuntimeRecord({...legacyStart, profile: {...profile, identity: 'other-seat'}})).toBe(false);
+    expect(isSeatRuntimeRecord({...legacyStart, profile: {...profile, extra: 1}})).toBe(false);
+});
