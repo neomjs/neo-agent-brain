@@ -122,3 +122,33 @@ export function validateAcpSeatDeclaration({method, harnessType, acpAgent, acpVe
 
     return result
 }
+
+/**
+ * @summary Applies validated ACP agent/version fields onto a registry definition during
+ * `configureAgent`, clearing ACP fields when switching to a non-self-owning harness and clearing
+ * any previous `sessionId` and omitted `acpVersion` pin whenever `acpAgent` changes.
+ * @param {Object} def
+ * @param {Object} options
+ * @param {Object} options.existing
+ * @param {String} options.nextHarnessType
+ * @param {Object} options.acpFields
+ */
+export function applyAcpSeatConfigureFields(def, {acpFields, existing, nextHarnessType}) {
+    if (!isSelfOwningHarness(nextHarnessType)) {
+        delete def.acpAgent;
+        delete def.acpVersion;
+        delete def.sessionId;
+        return
+    }
+
+    if (existing.acpAgent && existing.acpAgent !== acpFields.acpAgent) {
+        delete def.sessionId;
+        delete def.acpVersion
+    }
+
+    def.acpAgent = acpFields.acpAgent;
+
+    if (Object.hasOwn(acpFields, 'acpVersion')) {
+        acpFields.acpVersion === null ? delete def.acpVersion : def.acpVersion = acpFields.acpVersion
+    }
+}

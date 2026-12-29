@@ -1,23 +1,23 @@
-import crypto                                                                               from 'crypto';
-import fs                                                                                   from 'fs';
-import path                                                                                 from 'path';
-import {isDeepStrictEqual}                                                                  from 'node:util';
-import AiConfig                                                                             from '../../config.mjs';
-import Base                                                                                 from 'neo.mjs/src/core/Base.mjs';
-import Observable                                                                           from 'neo.mjs/src/core/Observable.mjs';
-import {HARNESS_TYPES, isSelfOwningHarness}                                                 from '../../../src/fleet/contract/harnessTypes.mjs';
-import AcpRegistryService                                                                   from './acp/RegistryService.mjs';
-import {holdFileLease}                                                                      from '../../daemons/shared/fileLease.mjs';
-import {writeFileAtomicSync}                                                                from '../shared/atomicFileWrite.mjs';
-import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}                             from '../../../src/fleet/contract/mcpServers.mjs';
-import {REPO_FORGES, assertSeatSegment}                                                     from './deriveAgentRepoPath.mjs';
-import {isSeatFamilyIdentifier}                                                             from './familyManualAct.mjs';
-import {mcpDeclarationRefusal}                                                              from './managedAgentWorkspacePlan.mjs';
-import {normalizeMcpTarget}                                                                 from './mcpServers.mjs';
-import {normalizeMemoryImport}                                                              from './seatMemoryImport.mjs';
-import {normalizeGitIdentityDeclaration, readSeatForgeSubject}                              from './seatGitIdentity.mjs';
-import {SEAT_DECLARATION_FIELDS, normalizeSeatModelDeclaration, validateAcpSeatDeclaration} from './seatModelDeclaration.mjs';
-import SeatOperatorRegistryService, {isOwnerPrincipal}                                      from './SeatOperatorRegistryService.mjs';
+import crypto                                                                                                            from 'crypto';
+import fs                                                                                                                from 'fs';
+import path                                                                                                              from 'path';
+import {isDeepStrictEqual}                                                                                               from 'node:util';
+import AiConfig                                                                                                          from '../../config.mjs';
+import Base                                                                                                              from 'neo.mjs/src/core/Base.mjs';
+import Observable                                                                                                        from 'neo.mjs/src/core/Observable.mjs';
+import {HARNESS_TYPES, isSelfOwningHarness}                                                                              from '../../../src/fleet/contract/harnessTypes.mjs';
+import AcpRegistryService                                                                                                from './acp/RegistryService.mjs';
+import {holdFileLease}                                                                                                   from '../../daemons/shared/fileLease.mjs';
+import {writeFileAtomicSync}                                                                                             from '../shared/atomicFileWrite.mjs';
+import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}                                                          from '../../../src/fleet/contract/mcpServers.mjs';
+import {REPO_FORGES, assertSeatSegment}                                                                                  from './deriveAgentRepoPath.mjs';
+import {isSeatFamilyIdentifier}                                                                                          from './familyManualAct.mjs';
+import {mcpDeclarationRefusal}                                                                                           from './managedAgentWorkspacePlan.mjs';
+import {normalizeMcpTarget}                                                                                              from './mcpServers.mjs';
+import {normalizeMemoryImport}                                                                                           from './seatMemoryImport.mjs';
+import {normalizeGitIdentityDeclaration, readSeatForgeSubject}                                                           from './seatGitIdentity.mjs';
+import {SEAT_DECLARATION_FIELDS, applyAcpSeatConfigureFields, normalizeSeatModelDeclaration, validateAcpSeatDeclaration} from './seatModelDeclaration.mjs';
+import SeatOperatorRegistryService, {isOwnerPrincipal}                                                                   from './SeatOperatorRegistryService.mjs';
 
 const
     REGISTRY_STAMP_FIELDS   = Object.freeze(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']),
@@ -863,24 +863,7 @@ class FleetRegistryService extends Base {
             consent === null ? delete def.memoryImport : def.memoryImport = consent
         }
 
-        if (!isSelfOwningHarness(nextHarnessType)) {
-            delete def.acpAgent;
-            delete def.acpVersion;
-            delete def.sessionId
-        } else {
-            const agentChanged = Boolean(existing.acpAgent && existing.acpAgent !== acpFields.acpAgent);
-
-            if (agentChanged) {
-                delete def.sessionId;
-                delete def.acpVersion
-            }
-
-            def.acpAgent = acpFields.acpAgent;
-
-            if (Object.hasOwn(acpFields, 'acpVersion')) {
-                acpFields.acpVersion === null ? delete def.acpVersion : def.acpVersion = acpFields.acpVersion
-            }
-        }
+        applyAcpSeatConfigureFields(def, {acpFields, existing, nextHarnessType});
 
         const nextAgents = new Map(this.agents);
         nextAgents.set(id, def);
