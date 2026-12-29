@@ -7,12 +7,52 @@ import {
     boundUtf8Head,
     boundUtf8Tail,
     createDeploymentStateSnapshot,
+    foldDockerDeathWindow,
     readDeploymentStateSnapshot,
     selectLastServiceDeath,
     writeDeploymentStateSnapshot
 } from '../../../../../../../ai/services/memory-core/helpers/deploymentStateBridgeStore.mjs';
 
 test.describe('deploymentStateBridgeStore', () => {
+    test('a split OOM survives an empty window and pairs only with the next death of its container', () => {
+        const oom    = {action: 'oom', containerId: 'old', atMs: 8500},
+              die    = {action: 'die', containerId: 'old', atMs: 10100, exitCode: 137},
+              first  = foldDockerDeathWindow([oom]),
+              empty  = foldDockerDeathWindow([], first),
+              second = foldDockerDeathWindow([{...die, containerId: 'other', atMs: 10000}, die], empty),
+              replay = foldDockerDeathWindow([oom, die, {...die, atMs: 12000}], second);
+
+        expect(first.deaths).toEqual([]);
+        expect(second.deaths).toEqual([
+            {at: new Date(10100).toISOString(), exitCode: 137, oomKilled: true},
+            {at: new Date(10000).toISOString(), exitCode: 137, oomKilled: false}
+        ]);
+        expect(replay.deaths).toEqual([{at: new Date(12000).toISOString(), exitCode: 137, oomKilled: false}, ...second.deaths]);
+        expect(replay.pending).toEqual([])
+    });
+
+    test('replaying a death followed by an OOM at the same timestamp preserves their order', () => {
+        const pair = [{containerId: 'one', action: 'die', atMs: 200, exitCode: 0}, {containerId: 'one', action: 'oom', atMs: 200}],
+              once = foldDockerDeathWindow(pair);
+
+        expect(once.deaths[0].oomKilled).toBe(false);
+        expect(foldDockerDeathWindow(pair, once)).toEqual(once)
+    });
+
+    test('a replayed earlier death cannot consume a later OOM, and pending evidence expires and stays bounded', () => {
+        const events = [300, 100, 200].map(atMs => ({action: 'oom', containerId: String(atMs), atMs})),
+              first  = foldDockerDeathWindow(events, undefined, 2),
+              die    = {action: 'die', containerId: '300', atMs: 250, exitCode: 0},
+              back   = foldDockerDeathWindow([die], first, 2, 300);
+
+        expect(first.pending.map(e => e.atMs)).toEqual([300, 200]);
+        expect(back.deaths[0].oomKilled).toBe(false);
+        expect(back.pending).toEqual([events[0]]);
+        expect(foldDockerDeathWindow([{...die, atMs: 400}], back, 2, 300).deaths[0].oomKilled).toBe(true);
+        expect(foldDockerDeathWindow([{...die, atMs: 400}], back, 2, 301).deaths[0].oomKilled).toBe(false);
+        expect(foldDockerDeathWindow(events, undefined, 0)).toEqual({deaths: [], pending: []})
+    });
+
     test('writes and reads a fresh deployment-state snapshot', async () => {
         const dir      = await fs.mkdtemp(path.join(os.tmpdir(), 'deployment-state-bridge-')),
               filePath = path.join(dir, 'snapshot.json'),

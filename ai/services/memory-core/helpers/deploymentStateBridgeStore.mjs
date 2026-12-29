@@ -692,6 +692,18 @@ export function isSafeServiceKey(value) {
  * @returns {Object[]}
  */
 export function foldDockerDeathEvents(events, previous = [], limit = 10) {
+    return foldDockerDeathWindow(events, {deaths: previous}, limit).deaths
+}
+
+/**
+ * @summary Carries unmatched OOM events into the next successful read of the same service.
+ * @param {Object[]} events Normalized events, including any cursor overlap.
+ * @param {Object} [previous] Prior successful fold. Only deaths are published.
+ * @param {Number} [limit=10] Maximum deaths and maximum pending containers retained separately.
+ * @param {Number} [pendingSinceMs=0] Oldest pending OOM still eligible for carry-over.
+ * @returns {{deaths: Object[], pending: Object[]}} Newest first, at most one pending event per container.
+ */
+export function foldDockerDeathWindow(events, previous = {}, limit = 10, pendingSinceMs = 0) {
     if (!Number.isInteger(limit) || limit < 0) {
         throw new TypeError('foldDockerDeathEvents: limit must be a non-negative integer');
     }
@@ -707,44 +719,37 @@ export function foldDockerDeathEvents(events, previous = [], limit = 10) {
               merged.set(key, prior?.oomKilled ? prior : normalized);
           };
 
-    for (const record of copyArray(previous)) {
+    for (const record of copyArray(previous.deaths)) {
         recordDeath(Date.parse(record?.at || ''), record?.exitCode, record?.oomKilled);
     }
 
-    const grouped = new Map();
+    const pending = new Map(),
+          current = copyArray(events).filter(event => positiveNumberOrNull(event?.atMs) !== null),
+          carried = copyArray(previous.pending).filter(oom => oom.atMs >= pendingSinceMs &&
+              !current.some(event => event.containerId === oom.containerId && event.atMs === oom.atMs &&
+                  String(event.action).toLowerCase() === 'oom'));
 
-    for (const event of copyArray(events)) {
-        const action = String(event?.action || '').toLowerCase();
+    // Let the replay establish ordering when an OOM and death share a timestamp.
+    const ordered = carried.concat(current);
 
-        if (!event || typeof event.containerId !== 'string' || !event.containerId ||
-            positiveNumberOrNull(event.atMs) === null || (action !== 'oom' && action !== 'die')) {
-            continue;
-        }
+    // Replayed deaths can predate a pending OOM. Merge in event time before consuming it.
+    for (const event of ordered.sort((a, b) => a.atMs - b.atMs)) {
+        const {containerId, atMs} = event,
+              action              = String(event.action || '').toLowerCase();
 
-        const list = grouped.get(event.containerId) || [];
-        list.push({atMs: event.atMs, action, exitCode: event.exitCode});
-        grouped.set(event.containerId, list);
-    }
+        if (typeof containerId !== 'string' || !containerId) continue;
 
-    for (const list of grouped.values()) {
-        let oomSeen = false;
-
-        list.sort((left, right) => left.atMs - right.atMs);
-
-        for (const event of list) {
-            if (event.action === 'oom') {
-                oomSeen = true;
-                continue;
-            }
-
-            recordDeath(event.atMs, event.exitCode, oomSeen);
-            oomSeen = false;
+        if (action === 'oom') {
+            pending.set(containerId, {containerId, atMs, action})
+        } else if (action === 'die') {
+            recordDeath(atMs, event.exitCode, pending.delete(containerId))
         }
     }
 
-    return [...merged.values()]
-        .sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
-        .slice(0, limit);
+    return {
+        deaths : [...merged.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, limit),
+        pending: [...pending.values()].filter(event => event.atMs >= pendingSinceMs).sort((a, b) => b.atMs - a.atMs).slice(0, limit)
+    }
 }
 
 /**
