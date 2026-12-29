@@ -54,6 +54,20 @@ const buildSubscription = (overrides = {}) => ({
 });
 
 test.describe('CoalescingEngineService', () => {
+    const dispatchDefaults = Object.freeze({
+        coalesceWindowSeconds       : 30,
+        flushRefractorySeconds      : 120,
+        flushHardCapSeconds         : 300,
+        urgentCoalesceWindowMs      : 50,
+        urgentFlushRefractorySeconds: 5
+    });
+
+    /** @summary Cancel timers on their owning clock before releasing the test's injected callbacks. */
+    const resetCoalescer = () => {
+        CoalescingEngineService.clearAll();
+        CoalescingEngineService.configure(dispatchDefaults);
+    };
+
     let originalDeliver;
     let deliverCalls;
 
@@ -75,19 +89,10 @@ test.describe('CoalescingEngineService', () => {
             deliverCalls.push({subscription, eventData});
             return 'delivered';
         };
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        });
-        CoalescingEngineService.clearAll();
+        resetCoalescer();
     });
 
-    test.afterEach(() => {
-        CoalescingEngineService.clearAll();
-    });
+    test.afterEach(resetCoalescer);
 
     test.afterAll(async () => {
         const { cleanupChromaManager } = await import('./util.mjs');
@@ -607,13 +612,7 @@ test.describe('CoalescingEngineService', () => {
      * contract across every aggregate, not only the bucket that already worked.
      */
     test('an already-read HIGH tail is excluded from every digest field and cannot be named latest', async () => {
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        }, {
+        CoalescingEngineService.configure(dispatchDefaults, {
             resolveDeliveryReadState: messageId => messageId === 'M-READ' ? {readAt: '2026-08-10T10:00:00.000Z'} : {}
         });
 
@@ -659,13 +658,7 @@ test.describe('CoalescingEngineService', () => {
      * or body would turn a wake-safety repair into a content leak.
      */
     test('an all-read queue is consumed without a header-only wake or refractory claim', async () => {
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        }, {
+        CoalescingEngineService.configure(dispatchDefaults, {
             resolveDeliveryReadState: () => ({readAt: '2026-08-23T22:53:02.704Z'})
         });
 
@@ -706,13 +699,7 @@ test.describe('CoalescingEngineService', () => {
 
     test('NON-VACUITY — the same two events both count when neither is read', async () => {
         // Without this arm the assertion above passes against a resolver that suppresses everything.
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        }, {
+        CoalescingEngineService.configure(dispatchDefaults, {
             resolveDeliveryReadState: () => ({})
         });
 
@@ -742,13 +729,7 @@ test.describe('CoalescingEngineService', () => {
      * reader survived review the first time.
      */
     test('AC-6 — a MISSING message counts but can never be named latest', async () => {
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        }, {
+        CoalescingEngineService.configure(dispatchDefaults, {
             resolveDeliveryReadState: messageId => messageId === 'M-GONE' ? {missing: true} : {present: true}
         });
 
@@ -769,13 +750,7 @@ test.describe('CoalescingEngineService', () => {
     });
 
     test('FAIL-SAFE — a resolver that THROWS renders the event rather than dropping it', async () => {
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        }, {
+        CoalescingEngineService.configure(dispatchDefaults, {
             resolveDeliveryReadState: () => { throw new Error('graph unavailable') }
         });
 
@@ -789,13 +764,7 @@ test.describe('CoalescingEngineService', () => {
     });
 
     test('FAIL-SAFE — no resolver injected renders exactly as before read-state existed', async () => {
-        CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        });
+        CoalescingEngineService.configure(dispatchDefaults);
 
         const sub = buildSubscription({harnessTargetMetadata: {url: 'https://example.com/wake', coalesceWindow: 0.05}});
         CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {messageId: 'M1'}, 10));
@@ -807,13 +776,7 @@ test.describe('CoalescingEngineService', () => {
     });
 
     test('configure REFUSES a non-function resolver rather than silently ignoring it', () => {
-        expect(() => CoalescingEngineService.configure({
-            coalesceWindowSeconds       : 30,
-            flushRefractorySeconds      : 120,
-            flushHardCapSeconds         : 300,
-            urgentCoalesceWindowMs      : 50,
-            urgentFlushRefractorySeconds: 5
-        }, {
+        expect(() => CoalescingEngineService.configure(dispatchDefaults, {
             resolveDeliveryReadState: 'not-a-function'
         })).toThrow(/resolveDeliveryReadState/);
     });
@@ -1533,13 +1496,7 @@ test.describe('CoalescingEngineService', () => {
                     return response.status === 202 ? 'delivered' : 'failed';
                 };
 
-                CoalescingEngineService.configure({
-                    coalesceWindowSeconds       : 30,
-                    flushRefractorySeconds      : 120,
-                    flushHardCapSeconds         : 300,
-                    urgentCoalesceWindowMs      : 50,
-                    urgentFlushRefractorySeconds: 5
-                }, {
+                CoalescingEngineService.configure(dispatchDefaults, {
                     resolveDeliveryReadState: () => ({}),
                     nowFn                   : () => currentNow,
                     setTimerFn              : () => 1,
@@ -1596,25 +1553,13 @@ test.describe('CoalescingEngineService', () => {
             NEWER   = '2026-12-07T00:17:29.198Z';
 
         test('configure rejects non-function resolveOpenWork', () => {
-            expect(() => CoalescingEngineService.configure({
-                coalesceWindowSeconds       : 30,
-                flushRefractorySeconds      : 120,
-                flushHardCapSeconds         : 300,
-                urgentCoalesceWindowMs      : 50,
-                urgentFlushRefractorySeconds: 5
-            }, {resolveOpenWork: 'bad'})).toThrow(/resolveOpenWork/)
+            expect(() => CoalescingEngineService.configure(dispatchDefaults, {resolveOpenWork: 'bad'})).toThrow(/resolveOpenWork/)
         });
 
         test('all-superseded open-work queue clears without dispatch or arming refractory', async () => {
             const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}});
 
-            CoalescingEngineService.configure({
-                coalesceWindowSeconds       : 30,
-                flushRefractorySeconds      : 120,
-                flushHardCapSeconds         : 300,
-                urgentCoalesceWindowMs      : 50,
-                urgentFlushRefractorySeconds: 5
-            }, {
+            CoalescingEngineService.configure(dispatchDefaults, {
                 nowFn          : () => NOW_MS,
                 resolveOpenWork: () => ({
                     state           : 'ok',
@@ -1644,13 +1589,7 @@ test.describe('CoalescingEngineService', () => {
         test('mixed queue suppresses only the superseded open-work wake and delivers the surviving peer DM', async () => {
             const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}});
 
-            CoalescingEngineService.configure({
-                coalesceWindowSeconds       : 30,
-                flushRefractorySeconds      : 120,
-                flushHardCapSeconds         : 300,
-                urgentCoalesceWindowMs      : 50,
-                urgentFlushRefractorySeconds: 5
-            }, {
+            CoalescingEngineService.configure(dispatchDefaults, {
                 nowFn          : () => NOW_MS,
                 resolveOpenWork: () => ({
                     state           : 'ok',
@@ -1763,13 +1702,7 @@ test.describe('CoalescingEngineService', () => {
         test('throwing resolveOpenWork fails open and delivers the queued open-work wake', async () => {
             const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}});
 
-            CoalescingEngineService.configure({
-                coalesceWindowSeconds       : 30,
-                flushRefractorySeconds      : 120,
-                flushHardCapSeconds         : 300,
-                urgentCoalesceWindowMs      : 50,
-                urgentFlushRefractorySeconds: 5
-            }, {
+            CoalescingEngineService.configure(dispatchDefaults, {
                 nowFn          : () => NOW_MS,
                 resolveOpenWork: () => { throw new Error('boom') }
             });
