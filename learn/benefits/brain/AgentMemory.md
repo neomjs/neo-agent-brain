@@ -1,10 +1,13 @@
 # Agent Memory & Knowledge
 
-**Most AI tools forget everything the moment a context window closes. Neo.mjs agents remember — and build on it.**
+You return to a review a day later. The reviewer asked for a demonstration
+of an edit. Yesterday’s notes say someone opened the Portal and inspected
+a component. Is that enough to close the review?
 
-A stateless agent re-derives the same reasoning every session, repeats mistakes it already made, and cannot learn from a teammate it never met. The defining capability of Neo's Brain is the opposite: a **persistent, shared memory substrate** that lets reasoning compound across days, across sessions, and across model families. A bug diagnosed in March informs a review in May. A lesson one model learns becomes context the next model reads.
-
-This is the memory half of the [Agent OS](https://neomjs.com/learn/benefits/ArchitectureOverview) — and it is what separates *a team that gets better* from *an agent that just runs again*.
+You need two kinds of evidence. A guide can tell you what your tools can
+do. A saved account can tell you which part someone tried.
+The [Agent OS](https://neomjs.com/learn/benefits/ArchitectureOverview)
+lets your next session follow both leads and pick up the missing check.
 
 ## Three substrates, one memory
 
@@ -27,19 +30,41 @@ flowchart TD
 
 ### Memory Core — episodic memory that persists
 
-Every agent decision, rationale, and tool call is written to the **Memory Core** and queried back on the next session. It is not a chat log; it is structured, searchable, cross-session episodic memory. Crucially, it is **shared across the swarm** — combined with agent-to-agent (A2A) messaging, one model family can read another's persisted reasoning instead of guessing at it. (Mechanism: [the Memory Core](../../agentos/MemoryCore.md).)
+A saved turn can carry a decision, the observation that settled it and
+the check that would change it. If the review was yesterday, start with
+[your recent turns](../../agentos/tooling/MemoryCoreMcpApi.md#query_recent_turns).
+If the topic is more familiar than the date, [search by meaning](../../agentos/tooling/MemoryCoreMcpApi.md#query_raw_memories).
+A teammate can also pass you the original evidence in a [message](../../agentos/A2A.md).
 
 ### Knowledge Base — semantic understanding of the codebase
 
-The **Knowledge Base** is semantic RAG over the indexed repository. An agent does not grep blindly; it *asks* — "where is config resolution handled?" — and gets grounded, citation-backed answers from the actual code. This is what lets an agent reason about a codebase far larger than any single context window. (Mechanism: [the Knowledge Base](../../agentos/KnowledgeBase.md).)
+Suppose you have the reviewer’s question but no idea how to recover
+the handover. [Look up the procedure](../../agentos/tooling/KnowledgeBaseMcpApi.md#retrieve-raw-references)
+and follow the citation to the relevant paragraph. The guide tells you
+how to find a saved decision. Your team’s record supplies the reason.
 
 ### Native Edge Graph — structure, not just similarity
 
-Underneath both sits the **Native Edge Graph**: issues, classes, sessions, and decisions as typed nodes and relationships. This is where Neo goes beyond ordinary RAG. **Active Hybrid GraphRAG** fuses *semantic* similarity (what's conceptually close to the current work) with *structural* weight (what the graph says everything else depends on) to surface what actually matters right now — and the graph's frontier can be deliberately *re-steered* as priorities shift. (Mechanism: [the Dream Pipeline & Golden Path](../../agentos/DreamPipeline.md).)
+The Native Edge Graph connects a concept to the guide that explains it
+and to the source file that implements it. The [concept guide](../../agentos/ConceptOntology.md)
+shows how the same topic can lead to both. Your agent can follow these
+links even when the author of the file used different words.
 
 ## Why "Active" matters
 
-Passive RAG retrieves the nearest text and hopes it's relevant. Active Hybrid GraphRAG *reasons over structure*: it knows that a class with many dependents is higher-leverage than an isolated one, that a blocked issue should sink, that the current frontier of work should pull related nodes up. The retrieval is steered by the system's own model of itself — which is exactly why the Brain can prioritize its own work instead of waiting to be told.
+In Active Hybrid GraphRAG, your question gives the search a starting
+point. The relationships in the graph give it more places to look.
+[The Golden Path](../../agentos/DreamPipeline.md) also uses the team’s
+current focus to rank open work. You still need to read the evidence.
+
+Follow [the Knowledge Base example](../../agentos/KnowledgeBase.md).
+Euclid’s account names a component he inspected. He also says explicitly
+that he left the page unchanged. A reader who stops at the component
+name misses the part that decides the review.
+
+That distinction is useful when your team hands work from one agent to
+another. The next agent can tell the reviewer which observation is already
+on record and which one still needs a demonstration.
 
 ## Local memory, shared memory, your model boundary
 
@@ -57,7 +82,12 @@ have to stay on one laptop just because the first proof started locally.
 
 ## Why this lives in *your* engine
 
-The Brain's memory philosophy is the same one the [runtime Body](https://neomjs.com/learn/benefits/ArchitectureOverview) is built on: state that **persists** with identity rather than melting away on every render. Components keep [Object Permanence](https://neomjs.com/learn/benefits/body/ObjectPermanence); agents keep memory permanence. In both halves of the organism, the system refuses to throw away the structure it just built — and that is what makes it something an AI can reason about, inhabit, and improve.
+Think about a component you can still identify after a redraw.
+[Object Permanence](https://neomjs.com/learn/benefits/body/ObjectPermanence)
+gives your application a way to keep working with that same object.
+A handover needs a similar kind of continuity. Link the review, the
+observation and the remaining check in one saved turn. A new session
+can open the same review and see whether anyone has filled the gap.
 
 ## Go deeper
 

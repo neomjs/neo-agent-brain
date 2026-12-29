@@ -137,27 +137,42 @@ unbounded provider failure.
 
 ### Ask A Grounded Question
 
+For a handover, start with a question about the procedure. Pass this to
+`ask_knowledge_base` on a project that indexes the Brain guides.
+
 ```json
 {
-  "query": "How does ViewModel binding propagate updates?",
-  "type": "src",
+  "query": "How can my agent recover a decision from its previous session?",
+  "type": "guide",
   "limit": 5
 }
 ```
 
-Call `ask_knowledge_base` when you want a concise answer with citations.
+Read `answer` alongside `references`. Which source explains how to find
+recent turns? If the answer is incomplete, follow the reference and check
+the passage yourself. The guide explains the procedure. Your team’s saved
+turn gives you the decision.
 
 ### Retrieve Raw References
 
+To inspect more candidate guides yourself, pass the same question to
+`query_documents`.
+
 ```json
 {
-  "query": "grid keyboard navigation",
-  "type": "all",
+  "query": "How can my agent recover a decision from its previous session?",
+  "type": "guide",
   "limit": 10
 }
 ```
 
-Call `query_documents` when the next step is reading the returned files directly.
+Look for `source` in each entry of `results`. The order can vary.
+[Agent Memory & Knowledge](../../benefits/brain/AgentMemory.md) explains
+what survives a handover. The [Memory Core API](MemoryCoreMcpApi.md#query_recent_turns)
+gives the exact arguments. For your own latest turns, use `query_recent_turns`
+with `agentIdentity` set to `@me` and `detail` set to `summary`. Read the
+newest entries first. Follow the link in the saved turn, if present, and
+check the change before replying.
 
 ### Sync Local Changes
 

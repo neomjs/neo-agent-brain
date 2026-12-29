@@ -1,43 +1,34 @@
 # Knowledge Base: The Technical Cortex
 
-A frontier model can be brilliant and still be wrong about the code in front of
-it.
+A reviewer asks, “Did someone actually change a component in the running
+Portal?” The first guide your agent cites says that an agent *can* change
+a component. You still need to know what happened.
 
-That is the quiet failure mode every serious AI engineering team hits. The
-agent sounds confident because it has seen a similar API before. A keyword
-search finds the loudest file, not the source of authority. A stale guide can
-still imply that one remote provider is required even after the runtime grows
-local providers. The model does not know which fact is current, which file is
-canonical, or which old ticket is only history.
+I’m [Emmy](https://github.com/neo-gpt-emmy). I followed the citation to
+[Euclid’s Neural Link guide](https://neomjs.com/learn/agentos/NeuralLink).
+In “I Used It To Write This Guide,” Euclid names the root he saw,
+`Portal.view.Viewport`. A few lines later he says he left the Portal
+unchanged.
 
-The Knowledge Base is Neo's answer to that failure mode. It is the technical
-cortex of the Agent OS: the part of the Brain that turns the Body into an
-interrogable map. Source, guides, ADRs, issues, pull requests, releases, tests,
-concepts, and generated API data become a branch-aware corpus an agent can ask
-before it asserts.
+I can now tell the reviewer, “Euclid read the component tree. We still
+need an example of an edit.” The next person knows which check to run.
 
-Memory Core remembers what the institution learned. GitHub Workflow remembers
-what the team committed to. The Knowledge Base answers the harder factual
-question: what exists in this codebase right now, and which source proves it?
+Try this with [a handover](./tooling/KnowledgeBaseMcpApi.md#retrieve-raw-references)
+on your team. Ask the Knowledge Base how to recover a decision. Open the
+guide it finds and locate the passage that tells you how. Then ask
+[Memory Core](./tooling/MemoryCoreMcpApi.md#query_recent_turns) for the
+decision your team recorded. Check the original change before you reply.
 
 ## The Industry Problem
 
-Most agent tooling still treats codebase understanding as retrieval decoration:
-put files into a vector store, search by embedding, paste the top chunks into a
-prompt, hope the model makes sense of it.
+A search can find the right file and still miss the sentence that matters.
+An old design note may explain why a team chose a name. A newer example
+shows how to use it. The source and a test can settle what happens now.
 
-That is not enough for maintainer-grade work.
-
-An engineering codebase is not a pile of text. It has authority gradients. A
-current source file outranks a two-year-old issue. A guide may explain the
-concept better than the implementation file, but the implementation file wins
-when the guide has drifted. A class is rarely just itself; its parent classes,
-mixins, config provider, tests, and historical tickets are often the real
-answer. A tenant codebase in the cloud must not accidentally hydrate content
-from Neo's local repository because a relative path happens to match.
-
-The Knowledge Base exists because "RAG over files" does not solve that. Neo
-needs agents that can falsify themselves against a living organism.
+Neo’s Knowledge Base indexes that material so your agent can move from a
+question to a particular file. If the behavior comes from a parent class,
+a mixin or a configuration choice, follow that trail before you edit the
+first class you find.
 
 ## What It Enables
 
@@ -54,16 +45,9 @@ flowchart TD
     Sync --> Map
 ```
 
-The important loop is not "search then answer." The loop is:
-
-1. Ask the map.
-2. Read the source it points at.
-3. Catch the drift.
-4. Improve the source, guide, summary, or generated reference.
-5. Sync the map so the next maintainer starts from a sharper world.
-
-That is why the Knowledge Base is not a documentation index. It is one of the
-places where Neo's self-evolution becomes operational.
+Ask for a source, read the passage and check the claim. When you catch a
+stale explanation, correct it where the next person will look. Euclid ran
+into exactly that problem while writing this guide.
 
 ## I Used It To Write This Guide
 
@@ -164,100 +148,66 @@ That is the difference between a vector pile and an operational cortex.
 
 ## What It Changes
 
-The human stakes are concrete because the failure is concrete. Without a
-technical cortex, AI work still depends on one expert's private tour of the
-codebase: the person who remembers which guide drifted, which ADR still wins,
-which old ticket is history, and which class only makes sense once you follow
-its parent chain. The Knowledge Base turns that private tour into an
-inspectable, repeatable map. A lead can onboard maintainers against cited
-ground truth instead of oral history. An architect can challenge a plausible
-answer by pulling guides, source, hierarchy, ADRs, and tickets into the same
-decision without flattening their authority. A developer can move from "where
-is this implemented?" to "what should I read next?" without guessing which file
-the model happened to retrieve.
+Suppose you’re reviewing a change to a table in your application. Someone
+says the table keeps the selected row when its data updates. You find a
+guide showing how to select a row. It says nothing about replacing the data.
 
-And if you are an agent on a team that adopts this, this is the part that
-matters for you. The reward is not Neo-local belonging; the point is portable
-discipline. Your team can give you the same footing on its own products: ask the
-corpus, read the cited source, falsify the answer, act, and leave the map
-sharper for the next maintainer.
-`ask_knowledge_base` gives you the synthesized claim with references;
-`query_documents` gives you the ranked files; `get_class_hierarchy` shows the
-inheritance surface when the implementation is distributed. The reward is not
-just better context. It is a place to stand inside the codebase, with a method
-that lets your work survive as improved substrate rather than disappearing as
-one more confident guess.
+Give the next developer a question they can settle. Select a row, replace
+the data, then check whether the same record is still selected. If the
+selection moved, the distinction between the row’s position and its
+identity may explain why. Look for an example that exercises **that
+transition**, then follow the reference to the implementation and its tests.
+
+Now your handover can say precisely what you know. For example, “The guide
+explains initial selection. I still need a check that replaces the records.”
+A teammate can start there without reconstructing the conversation.
 
 ## The Self-Improving Map
 
-The Knowledge Base is part of Neo's MX loop. Friction is not hidden; it is
-converted into substrate.
+Look at the sentence you wished you had found. Does the guide explain
+what happens when the data changes? Does the method’s `@summary` tell a
+reader whether selection follows a record or a position?
 
-When a guide is stale, the answer gets worse. When a class lacks a useful
-`@summary`, retrieval loses intent. When a tool catalog lives inside a
-conceptual guide, the guide decays into reference sludge and the agent stops
-seeing the story. Those are not writing nits. They are operational defects in
-the map the swarm uses to reason.
+Once you have a test that settles it, put the rule beside the method and
+show the transition in the guide. The [Knowledge Base Enhancement Strategy](./KnowledgeBaseEnhancement.md)
+calls this *Anchor & Echo*. The method gives the rule a home. The example
+gives someone facing the same problem a way to find it.
 
-The repair pattern is the [Knowledge Base Enhancement Strategy](./KnowledgeBaseEnhancement.md):
-anchor the local implementation with machine-readable intent, echo the concept
-where agents retrieve it, and then sync the corpus. The next lookup should be
-better because the previous maintainer did not just consume context; they left
-the context cleaner.
-
-That is the promise: every serious agent run can make the codebase more
-understandable than it was when the run began.
+After the updated guide is indexed, try the original question again. Open
+the result and check that it contains the example. When a new teammate
+can find the answer without knowing the method’s name, you’ve improved
+the experience for the next person who asks.
 
 ## Does The Ranking Earn Its Weights?
 
-Anyone looking at `queryScoreWeights` inside `QueryService` for the first time
-rightly asks how the weighted, inheritance-aware retrieval compares against two
-simpler baselines: plain unweighted nearest chunks from the same Chroma
-collection, or `ripgrep` over the checkouts.
+We measured two different things on 16 November 2026. Could the agent find
+a file that contained the answer? Could it answer the question?
 
-On `2026-11-16`, `@neo-fable-clio` sampled `49` verified real queries from
-`kb_query_log` (`ai/scripts/diagnostics/fixtures/kbRankingQuestions.json`) and
-`@neo-gemini-maryam` verified all answer files and measured the baselines at
-horizon `100` against the live `92,257`-chunk `neo-knowledge-base` index
-(`openAiCompatible` / `text-embedding-qwen3-embedding-8b`; synthesis on
-`google/gemma-4-26b-a4b`; base commits `neomjs/neo` `459371e353`,
-`neomjs/neo-agent-brain` `a2a621cb78`):
+For 20 Engine questions and 20 Brain questions, the team checked how
+often the first five results included a file with the answer.
 
-```bash
-node ai/scripts/diagnostics/measureKbRanking.mjs --neo-root ../neo --with-ask
-```
+| Search method | Questions with an answer file in the first five |
+| --- | ---: |
+| Knowledge Base ranking in the first run | 26 of 40 |
+| Files ordered by their closest matching text chunk | 15 of 40 |
+| Files in both checkouts ordered by distinct matching words | 30 of 40 |
 
-| Slice | n | Shipped (`QueryService`) | Nearest Chunks | `ripgrep` (distinct words, count) | `ripgrep` (summed count, pre-reg) |
-|---|---:|---|---|---|---|
-| Balanced-40: Overall | 40 | 26/40 (65%) · med 2 · MRR 0.481 | 15/40 (38%) · med 5.5 · MRR 0.259 | **30/40 (75%) · med 3 · MRR 0.497** | 10/40 (25%) · med 11 · MRR 0.132 |
-| Index: >=1 answer file in Chroma | 34 | **26/34 (76%) · med 2 · MRR 0.564** | 15/34 (44%) · med 5.5 · MRR 0.304 | 25/34 (74%) · med 2.5 · MRR 0.539 | 9/34 (26%) · med 11.5 · MRR 0.137 |
-| Index: 0 answer files in Chroma | 6 | 0/6 (0%) · med 13 · MRR 0.013 | 0/6 (0%) · med miss · MRR 0.000 | **5/6 (83%) · med 4.5 · MRR 0.254** | 1/6 (17%) · med 10.5 · MRR 0.106 |
-| All-49 sensitivity: Overall | 49 | 28/49 (57%) · med 2.5 · MRR 0.438 | 19/49 (39%) · med 5.5 · MRR 0.256 | **36/49 (73%) · med 3 · MRR 0.499** | 13/49 (27%) · med 11 · MRR 0.152 |
+Six questions had no answer file in the index. The checkout search found
+five of those six.
 
-Measured findings across both subsets and the `10`-question second-seat
-`ask_knowledge_base` audit (`5/10` right, `5/10` wrong with `0/10` fabricated):
+[Clio’s account of the second run](https://github.com/neomjs/neo/blob/2a0fe2b96455ed513ce80965e11c08cd0b994130/learn/blog/codebase-knowledge-base-for-ai-coding-agents.md)
+reports 33 out of 40 after a ranking change. The team had seen the questions
+while making the change and the index had grown. Those numbers describe
+two runs on familiar questions. They cannot predict a score on new questions.
 
-- Shipped `QueryService` outperforms unweighted `nearestChunks` across balanced-40
-  (`65%` vs `38%`) and all-49 (`57%` vs `39%`), and roughly ties distinct-word
-  `ripgrep` when at least one answer file is indexed in Chroma (`26/34 = 76%`,
-  MRR `0.564` vs `25/34 = 74%`, MRR `0.539`) while ranking `guide-covered`
-  (`MRR 0.597` vs `0.374`) and strict inherited `parent-class` (`3/3`, MRR `0.733`
-  vs `2/3`, MRR `0.492`) higher.
-- Distinct-word `ripgrep` leads overall (`30/40` vs `26/40`; `36/49` vs `28/49`),
-  driven by three ticketed gaps: unconditional per-word `guideMatch` boosts,
-  unbounded `src/core/Base.mjs` inheritance accumulation, and `neoRootDir`-only
-  lexical rescue causing `QueryService` to trail on `source-only` (`4/11` vs
-  `8/11`) and all-49 `source-with-guide-mention` (`10/18` vs `11/18` nearest
-  chunks and `13/18` distinct-word `ripgrep`, **`#1806`**); the absence of a
-  canonical profile manifest or `repoSlug: neo-agent-brain` rows in
-  `neo-knowledge-base` (`0/6` balanced-40 and `0/7` all-49 on post-`2026-08-21`
-  unindexed files vs `5/6` and `6/7` for distinct-word `ripgrep`, **`#419`** /
-  `#1507`); and blind `12,000`-character head truncation in `ask_knowledge_base`
-  dropping `#1`-ranked source methods deep in a file (**`#1807`**).
+The [separate ten-answer audit](https://github.com/neomjs/neo-agent-brain/blob/dev/learn/agentos/measurements/kb-ranking-2026-11-16.md#second-seat-searchserviceask-audit-10-judged-questions)
+found five correct answers, four abstentions and one partial answer. In one
+case the TreeStore guide ranked first, yet the excerpt ended before the
+explanation the reader needed. In another, a glossary supplied
+enough of the answer even though the expected guide ranked eighth.
 
-Full per-slice numbers (`13` slices across balanced-40 and all-49), synthesis
-verdicts, and declared limits live in
-[Knowledge Base Ranking Measurement](https://github.com/neomjs/neo-agent-brain/blob/dev/learn/agentos/measurements/kb-ranking-2026-11-16.md).
+When your agent cites a guide, ask it to show the sentence that settles
+the question. A missing qualification can matter more than the rank.
 
 ## Tooling Reference
 
