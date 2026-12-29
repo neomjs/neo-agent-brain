@@ -251,6 +251,86 @@ test.describe('SyncService — active chunk metadata path alignment', () => {
         expect(findSharedConfigMutations(source)).toEqual([]);
     });
 
+    test('a fresh fetch repairs missing unchanged PR and discussion files once, in both tiers', async () => {
+        const {default: graphql} = await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs'),
+              originalQuery      = graphql.query,
+              lookups            = [],
+              pageInfo           = {hasNextPage: false, endCursor: null},
+              timestamp          = '2026-09-01T00:00:00Z',
+              item               = (number, closed) => ({
+                  number, title: 'Mirror ' + number, body: 'Content ' + number, author: {login: 'fixture'},
+                  createdAt: timestamp, updatedAt: timestamp, closedAt: closed ? timestamp : null,
+                  comments : {nodes: [], totalCount: 0, pageInfo}
+              }),
+              discussions        = [false, true].map((closed, i) => ({
+                  ...item(501 + i, closed), closed, id: 'D_' + i, category: {name: 'General'}
+              })),
+              pulls              = [false, true].map((closed, i) => ({
+                  ...item(901 + i, closed), state: closed ? 'CLOSED' : 'OPEN',
+                  baseRefName: 'dev', headRefName: 'feature', reviews: {nodes: []},
+                  mergedAt   : null, url: `https://github.com/neomjs/neo/pull/${901 + i}`
+              }));
+
+        DiscussionSyncer.syncDiscussions             = originalSyncDiscussions;
+        PullRequestSyncer.syncPullRequests           = originalSyncPullRequests;
+        PullRequestSyncer.reconcilePullRequestIndex  = originalReconcilePullIndex;
+        PullRequestSyncer.verifyCorpusIntegrity      = originalVerifyPullIntegrity;
+        graphql.query = async query => {
+            lookups.push(query);
+            if (query.includes('FetchDiscussionsForSync')) {
+                return {repository: {discussions: {nodes: structuredClone(discussions), pageInfo}}};
+            }
+            if (query.includes('FetchPullRequestsForSync')) {
+                return {repository: {pullRequests: {nodes: structuredClone(pulls), pageInfo}}};
+            }
+            throw new Error('Unexpected extra provider lookup');
+        };
+
+        try {
+            const seed = await SyncService.emitConversationCorpus();
+            expect(seed.discussionStats.synced).toEqual([501, 502]);
+            expect(seed.pullStats2.synced).toEqual([901, 902]);
+
+            const metadata = await MetadataManager.load(),
+                  mirrors  = [];
+
+            for (const [type, records] of [['discussions', discussions], ['pulls', pulls]]) {
+                for (const {number, closedAt} of records) {
+                    const relative = metadata[type][number].path,
+                          file     = path.join(tempRoot, relative);
+
+                    expect(relative.startsWith('neo/archive/')).toBe(Boolean(closedAt));
+                    mirrors.push({type, number, relative, file, bytes: await fsp.readFile(file)});
+                    await fsp.unlink(file);
+                }
+            }
+
+            const repaired = await SyncService.emitConversationCorpus(),
+                  reopened = await MetadataManager.load(),
+                  index    = await readJson(path.join(tempRoot, '_index.json')),
+                  past     = new Date('2026-01-01T00:00:00Z');
+
+            expect(repaired.discussionStats.synced).toEqual([501, 502]);
+            expect(repaired.pullStats2.synced).toEqual([901, 902]);
+            for (const {type, number, relative, file, bytes} of mirrors) {
+                expect(await fsp.readFile(file)).toEqual(bytes);
+                expect(reopened[type][number]).toEqual(metadata[type][number]);
+                expect(index.filter(row => row.repoSlug === 'neo' && row.type === type && row.id === number)
+                    .map(row => row.path)).toEqual([relative]);
+                await fsp.utimes(file, past, past);
+            }
+
+            const replay = await SyncService.emitConversationCorpus();
+
+            expect(lookups).toHaveLength(6);
+            expect(replay.discussionStats.synced).toEqual([]);
+            expect(replay.pullStats2.synced).toEqual([]);
+            for (const {file} of mirrors) expect((await fsp.stat(file)).mtimeMs).toBe(past.getTime());
+        } finally {
+            graphql.query = originalQuery;
+        }
+    });
+
     test('moves an untouched survivor across a chunk boundary and aligns file, index, and reopened metadata without touching peer origins or sealed archives', async () => {
         const
             neoOrigin       = path.join(tempRoot, 'neo'),

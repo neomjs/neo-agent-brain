@@ -577,7 +577,8 @@ export function formatAuthoredCommentBlocks({
 }
 
 /**
- * @summary Writes modified delta items to disk, skips unchanged content hashes, removes moved old copies, and prunes empty directories.
+ * @summary Writes fetched items when their rendering changed or the destination is missing.
+ * Skips unchanged hashes only at existing paths, removes moved old copies and prunes empty directories.
  * @param {Object} options
  * @param {'pulls'|'discussions'} options.type Content type segment.
  * @param {Array<Object>} options.items Fetched GitHub nodes to write (mutated with `contentHash` and `relativeOutputPath`).
@@ -619,7 +620,7 @@ export async function syncDeltaMarkdownItems({
                 (checkUpdatedAt && cached.updatedAt !== item.updatedAt) ||
                 oldAbsolutePath !== targetPath;
 
-            if (!needsUpdate && cached.contentHash === currentHash) {
+            if (!needsUpdate && cached.contentHash === currentHash && existsSync(targetPath)) {
                 logger.debug(`Skipping ${meta.label} #${item.number}, content unchanged.`);
                 item.contentHash        = currentHash;
                 item.relativeOutputPath = oldPathRelative;
