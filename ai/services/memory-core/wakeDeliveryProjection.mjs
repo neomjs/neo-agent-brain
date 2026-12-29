@@ -91,6 +91,10 @@ function unknownVerdict() {
  * success returns it to 0 and a seat that recovers stops reading broken; `consecutiveSkips` counts
  * the skips newer than any conclusion.
  *
+ * Pending work freezes both streaks and leaves the verdict unknown. Older records can still
+ * supply the last delivery, attempt and failure reason. Only concluded records (including
+ * skips) advance the attempt timestamp. An unrecognized state stops the history scan.
+ *
  * Records for different subscriptions never interact: one broken seat cannot mask a healthy one,
  * and a healthy one cannot clear a broken one's streak.
  *
@@ -153,7 +157,7 @@ export function projectWakeDelivery(records = []) {
                 // whether a wake can land.
                 verdict.lastAttemptedAt ??= when;
 
-                if (record.outcomeReason !== SOURCE_EVENTS_HANDLED_REASON && !sawDelivered && verdict.consecutiveFailures === 0) {
+                if (!leadingUnknown && record.outcomeReason !== SOURCE_EVENTS_HANDLED_REASON && !sawDelivered && verdict.consecutiveFailures === 0) {
                     verdict.consecutiveSkips++;
                 }
 
@@ -174,13 +178,9 @@ export function projectWakeDelivery(records = []) {
                 continue;
             }
 
-            // `pending`, malformed, or a state this projection does not recognise. None of them is
-            // a failure and none is a success, and — critically — none of them may be resolved by
-            // whatever happened BEFORE it. A leading unreadable record means the most recent
-            // dispatch has no known fate, and an older success is not evidence about a later
-            // attempt. Stop here: nothing further back can speak to it.
             leadingUnknown = true;
-            break;
+            if (state !== 'pending') break;
+            streakOpen = false;
         }
 
         if (leadingUnknown) {
