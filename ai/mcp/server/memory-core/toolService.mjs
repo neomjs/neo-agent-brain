@@ -151,12 +151,6 @@ const readPrLaneActivityTool = args => prLaneActivityStore.read({
     prEvents    : args?.prEvents !== false
 });
 
-// `explore_memory_history` — the Memory/session temporal Bird View runtime op. The pure composition
-// (`exploreMemoryHistory`) is dependency-injected; this handler binds the impure edges at the MC server:
-// the recency spine + semantic enrichment ride `MemoryService`; synthesis reuses the generation model
-// already owned by `SessionService` instead of rebuilding provider config at the tool boundary; and
-// the `unified` roster is the union of the who-is-online buckets (every AgentIdentity sits in exactly one).
-// The real clock is injected here; the composition stays deterministic on the value it receives.
 // `explore_lane_landscape` — the CURRENT-STATE Bird View, the third self-awareness context slot beside
 // the two historical views. It carries no window: the historical tools answer "what happened in
 // [start, end)", this one answers "what IS the structure right now", so `capturedAt` is its honest key.
@@ -230,13 +224,15 @@ const exploreLaneLandscapeOp = () => {
     })
 };
 
+/** @summary Binds the caller-scoped turn reader and optional synthesis dependencies to the history window. */
 const exploreMemoryHistoryOp = args => exploreMemoryHistory({
-    partition  : args?.partition,
-    preset     : args?.preset,
-    windowStart: args?.windowStart,
-    windowEnd  : args?.windowEnd,
-    now        : new Date(),
-    deps       : {
+    sessionsOnly: args?.sessionsOnly,
+    partition   : args?.partition,
+    preset      : args?.preset,
+    windowStart : args?.windowStart,
+    windowEnd   : args?.windowEnd,
+    now         : new Date(),
+    deps        : {
         queryRecentTurns: MemoryService.queryRecentTurns.bind(MemoryService),
         queryMemories   : MemoryService.queryMemories.bind(MemoryService),
         generate        : makeChatModelGenerate({
@@ -252,8 +248,6 @@ const exploreMemoryHistoryOp = args => exploreMemoryHistory({
             const {online, idle, dark, neverConnected, benched} = await WakeSubscriptionService.whoIsOnline();
             return [...(online || []), ...(idle || []), ...(dark || []), ...(neverConnected || []), ...(benched || [])]
         },
-        // the team-visible session-summary coverage leg — recovers the peer sessions the tenant-bound
-        // recency walk structurally cannot see (query_recent_turns is caller-userId-bound)
         listSummaries: SummaryService.listSummaries.bind(SummaryService)
     }
 });

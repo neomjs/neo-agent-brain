@@ -1,33 +1,10 @@
+import {toEpochMs} from './temporalWindowResolver.mjs';
+
 /**
  * @module ai/services/memory-core/helpers/chronologicalWindowSources
- * @summary The chronological completeness **spine** of the temporal Bird View retrieve leg: walks the
- * recency cursor to exhaustion across the requested partition, keeps only the items inside the half-open
- * window, cross-agent de-duplicates, and reports an honest coverage manifest.
- *
- * This is the backbone that PROVES which sources exist in a window — not a relevance-ranked semantic sample.
- * Completeness is earned by exhaustion: a partition is complete only when every walked identity's cursor
- * reached its end (or paged strictly past the window's start) within the runaway cap and no page fetch
- * failed. A cap hit or a fetch error yields `coverage.degraded` with a reason, so the envelope withholds any
- * narrative — a partial recency walk must never masquerade as "everything that happened."
- *
- * The page fetch is **injected** (`fetchPage`), so the pagination / window-filter / de-dup logic is pure and
- * hermetically testable while the real `query_recent_turns` adapter plugs into the same seam. Pages are
- * assumed newest-first (recency order), matching the recency cursor contract.
+ * @summary Exhausts each identity's newest-first cursor within a half-open interval, then deduplicates
+ * sources by id. A page cap or failed read degrades coverage so callers can withhold incomplete results.
  */
-
-/**
- * @summary Coerces a `Date` / ISO-8601 string / epoch-ms number to finite epoch milliseconds, or `null`.
- * (Duplicated across the temporal helpers — extract to a shared helper if a further consumer appears.)
- * @param {Date|String|Number} value
- * @returns {Number|null}
- */
-function toEpochMs(value) {
-    if (value instanceof Date)     return Number.isFinite(value.getTime()) ? value.getTime() : null;
-    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
-    if (typeof value === 'string') return Number.isFinite(Date.parse(value)) ? Date.parse(value) : null;
-
-    return null
-}
 
 /**
  * @summary Walks the recency cursor to exhaustion for one identity, collecting the items inside the window.

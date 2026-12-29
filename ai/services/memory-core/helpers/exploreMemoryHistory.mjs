@@ -4,20 +4,11 @@ import {makeSemanticEnrichment}              from './semanticEnrichment.mjs';
 import {makeSessionSummaryReader}            from './sessionSummaryReader.mjs';
 import {makeTemporalSynthesize}              from './temporalSynthesis.mjs';
 import {synthesizeTemporalBirdView}          from './temporalBirdViewSynthesizer.mjs';
+import {resolveTemporalWindow}               from './temporalWindowResolver.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/exploreMemoryHistory
- * @summary The Memory/session temporal Bird View composition — wires the resolved window through the
- * chronological completeness spine, best-effort semantic enrichment, and cited synthesis into one honest
- * `notAuthority` envelope. This is the logic behind the `explore_memory_history` runtime operation, kept
- * separate from its MCP-server registration so the whole path is dependency-injected and hermetically
- * testable.
- *
- * All Memory Core / inference touchpoints are injected via `deps` (`queryRecentTurns`, `queryMemories`,
- * `generate`, `listIdentities`), so this composes the eight tested primitives without reaching for a global.
- * Coverage is the recency spine's alone; enrichment only foregrounds themes; the envelope withholds the
- * narrative on any coverage gap. The `unified` partition walks the full identity roster and cross-agent
- * de-duplicates; an `@<identity>` partition walks exactly that identity.
+ * @summary Projects caller-visible session activity or synthesizes a cited history from injected readers.
  */
 
 const DEFAULT_ENRICHMENT_QUERY = 'notable engineering decisions, friction, and outcomes';
@@ -51,10 +42,11 @@ async function withTimeout(promise, timeoutMs) {
 }
 
 /**
- * @summary Runs one `explore_memory_history` synthesis and returns the non-authoritative Bird View envelope.
+ * @summary Reads one history window. Session observations use only the permitted turn stream.
  *
  * @param {Object} options
  * @param {String} [options.partition='unified'] `'unified'` or a canonical `'@<identity>'`.
+ * @param {Boolean} [options.sessionsOnly=false] Group one identity's turns by session without inference.
  * @param {String} [options.preset] A grain preset (mutually exclusive with an explicit window).
  * @param {Date|String|Number} [options.windowStart] Explicit inclusive start.
  * @param {Date|String|Number} [options.windowEnd]   Explicit exclusive end.
@@ -68,15 +60,41 @@ async function withTimeout(promise, timeoutMs) {
  * @param {Function} options.deps.generate         The LLM `generate` call.
  * @param {Function} options.deps.listIdentities   `async () => string[]` — the roster walked for `unified`.
  * @param {Function} options.deps.listSummaries    Bound `listSummaries` — the team-visible session-summary coverage leg.
- * @returns {Promise<Object>} The `notAuthority` Bird View envelope.
+ * @returns {Promise<Object>} A history envelope or observed sessions (null on incomplete coverage).
  */
 export async function exploreMemoryHistory({
-    partition = 'unified', preset, windowStart, windowEnd, now, generatedAt,
+    partition = 'unified', preset, windowStart, windowEnd, now, generatedAt, sessionsOnly = false,
     enrichmentQuery = DEFAULT_ENRICHMENT_QUERY,
     synthesisTimeoutMs = DEFAULT_SYNTHESIS_TIMEOUT_MS,
     deps
 } = {}) {
     const {queryRecentTurns, queryMemories, generate, listIdentities, listSummaries} = deps || {};
+
+    if (sessionsOnly) {
+        if (typeof partition !== 'string' || !/^@[A-Za-z0-9][A-Za-z0-9._-]*$/.test(partition)) {
+            throw new Error('sessionsOnly requires one @identity or @me')
+        }
+
+        const window              = resolveTemporalWindow({partition, preset, windowStart, windowEnd, now}),
+              fetchPage           = makeRecentTurnsFetchPage({queryRecentTurns, sessionsOnly}),
+              {sources, coverage} = await enumerateChronologicalWindowSources({window, identities: [partition], fetchPage}),
+              latest              = new Map();
+
+        // The cursor is newest first. Even a completed session remains observable until its last turn ages out.
+        for (const {sessionId, timestamp} of sources) {
+            if (typeof sessionId !== 'string' || !sessionId.trim()) {
+                coverage.degraded = true;
+                coverage.degradedReason ??= 'missing-session-id';
+                break
+            }
+            if (!latest.has(sessionId)) latest.set(sessionId, {sessionId, lastObservedAt: timestamp})
+        }
+
+        return {
+            window, coverage, notAuthority: true, runningSessionCount: 'unknown',
+            observedSessions: coverage.degraded ? null : [...latest.values()]
+        }
+    }
 
     if (typeof queryRecentTurns !== 'function' || typeof queryMemories !== 'function' ||
         typeof generate !== 'function' || typeof listIdentities !== 'function' ||
@@ -89,10 +107,7 @@ export async function exploreMemoryHistory({
           enrich              = makeSemanticEnrichment({queryMemories}),
           generateNarrative   = makeTemporalSynthesize({generate});
 
-    // Coverage has TWO legs: the tenant-scoped recency walk (the caller's own turns) AND the team-visible
-    // session-summary leg (the peer sessions the recency walk structurally cannot see — query_recent_turns
-    // is userId-bound). Merged + deduped by id; a failure in EITHER leg degrades coverage honestly, so the
-    // narrative is withheld rather than served partial.
+    // Synthesis additionally admits visible summaries. A failure on either leg withholds the narrative.
     const retrieve = async ({window}) => {
         const identities              = window.partition === 'unified' ? await listIdentities() : [window.partition],
               [turnResult, summaries] = await Promise.all([

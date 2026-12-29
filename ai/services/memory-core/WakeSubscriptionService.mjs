@@ -656,24 +656,13 @@ class WakeSubscriptionService extends Base {
     }
 
     /**
-     * @summary Projects per-maintainer live availability — the `who_is_online` read tool.
+     * @summary Returns one advisory presence verdict per maintainer identity, regardless of session count.
+     * For caller-visible Memory Core sessions in a time window use `explore_memory_history` with
+     * `sessionsOnly`. Neither read establishes how many harness sessions are running.
      *
-     * Composes the liveness layers, in precedence order:
-     * 1. **`participationStatus` hard gate** — `operator_benched` / `temporarily_unreachable`
-     *    report `online:false` regardless of any softer signal.
-     * 2. **`add_memory`-recency (primary)** — the deployment-agnostic activity signal
-     *    ({@link WakeSubscriptionService#_readActivityRecency}): a rostered agent's most-recent OWN
-     *    `AGENT_MEMORY` write within the freshness window ⇒ recently active ⇒ online; stale or none ⇒
-     *    dark. `add_memory` is the universal activity write every authenticated agent produces — so the
-     *    signal works identically in the swarm and a multi-tenant cloud deployment, unlike a harness
-     *    beacon (emitted only by the neo-swarm harness, inert elsewhere) or process-presence
-     *    (pid/clone-local — the "local neo activity" coupling that is not mergeable). The read is
-     *    roster-scoped (the AgentIdentity roster is the visibility boundary, not the per-caller tenant)
-     *    and graph-backed (survives an embed-drain — it reads the durable node, not Chroma).
-     *
-     * Deliberately **advisory**: it surfaces *probably-dark* maintainers for review-routing /
-     * lane-handoff / lead-baton / wake-targeting so a request to a dark agent fails loud instead
-     * of stalling silently; it is not a hard routing gate.
+     * Participation gates the verdict. For active identities a fresh turn beacon can establish presence
+     * before the next memory write. Otherwise {@link WakeSubscriptionService#_readActivityRecency}
+     * checks the roster identity's latest graph write, even during an embedding backlog.
      *
      * **Plane declaration (what this answer is NOT).** The presence signal is
      * `add_memory`-recency — a container-side proxy observed at turn boundaries, never an

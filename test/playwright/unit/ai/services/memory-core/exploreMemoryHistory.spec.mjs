@@ -17,6 +17,45 @@ const makeDeps = (over = {}) => ({
 });
 
 test.describe('exploreMemoryHistory — the full Memory/session Bird View composition (8 primitives end-to-end)', () => {
+    test('sessionsOnly follows visible turns across pages, including fresh completed sessions until they age out', async () => {
+        const last    = '2026-07-12T11:59:00Z',
+              earlier = '2026-07-12T11:40:00Z',
+              cursor  = {id: 'new', timestamp: last},
+              deps    = {
+                  queryRecentTurns: async ({agentIdentity, before}, controls) => {
+                      expect(controls.sessionsOnly).toBe(true);
+                      expect(agentIdentity).toBe('@a');
+                      if (!before) return {turns: [{id: 'end', sessionId: 'future', timestamp: NOW},
+                          {id: 'new', sessionId: 'A', timestamp: last, summary: 'private'}], nextCursor: cursor};
+                      expect(before).toEqual(cursor);
+                      return {turns: [{id: 'old', sessionId: 'A', timestamp: earlier},
+                          {id: 'done', sessionId: 'B', timestamp: earlier, status: 'completed'}], nextCursor: null}
+                  }
+              },
+              read    = windowStart => exploreMemoryHistory({sessionsOnly: true, partition: '@a', windowStart, windowEnd: NOW, now: NOW, deps}),
+              result  = await read(earlier);
+
+        expect(result.window.windowStart).toBe(Date.parse(earlier));
+        expect(result.coverage).toMatchObject({totalResolved: 3, degraded: false});
+        expect(result.runningSessionCount).toBe('unknown');
+        expect(result.observedSessions).toEqual([{sessionId: 'A', lastObservedAt: last}, {sessionId: 'B', lastObservedAt: earlier}]);
+        expect((await read(last)).observedSessions).toEqual([{sessionId: 'A', lastObservedAt: last}]);
+        expect(result).not.toHaveProperty('synthesis');
+        expect(JSON.stringify(result)).not.toContain('private')
+    });
+
+    test('sessionsOnly requires one identity and distinguishes a refused or interrupted walk from zero observations', async () => {
+        const read = (partition, page) => exploreMemoryHistory({partition, sessionsOnly: true, preset: 'daily', now: NOW,
+            deps: makeDeps({queryRecentTurns: async () => page})});
+
+        await expect(read('unified')).rejects.toThrow(/identity/);
+        expect((await read('@me', {turns: []})).observedSessions).toEqual([]);
+        for (const page of [{error: 'offline'}, {scope: 'fail-closed', turns: []},
+            {turns: [{id: 'missing-session', timestamp: '2026-07-12T11:59:00Z'}]}]) {
+            expect(await read('@me', page)).toMatchObject({observedSessions: null, coverage: {degraded: true}})
+        }
+    });
+
     test('unified happy path: walks the roster, complete coverage, enriched + synthesized envelope', async () => {
         const envelope = await exploreMemoryHistory({partition: 'unified', preset: 'weekly', now: NOW, deps: makeDeps()});
 
