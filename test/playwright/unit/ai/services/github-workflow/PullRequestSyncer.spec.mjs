@@ -24,6 +24,10 @@ import {fileURLToPath}             from 'url';
 import {findSharedConfigMutations} from '../../../../../../ai/scripts/lint/check-aiconfig-test-mutation.mjs';
 import {snapshotAiConfig}          from '../../services/memory-core/util.mjs';
 import {readContentIndex}          from '../../../../../../ai/services/github-workflow/shared/contentIndex.mjs';
+import {
+    declaredIssueNumbers,
+    legacyIssueNumbers
+} from '../../../../../../ai/services/github-workflow/shared/pullRequestDeclarations.mjs';
 
 test.describe('Neo.ai.services.github-workflow.sync.PullRequestSyncer', () => {
     let aiConfig;
@@ -264,6 +268,80 @@ test.describe('Neo.ai.services.github-workflow.sync.PullRequestSyncer', () => {
         pr.body = 'Refs #91001';
         await PullRequestSyncer.refetchPullsByNumber([pr.number], metadata);
         expect((await read()).data.declaredIssueNumbers).toEqual([]);
+    });
+
+    test('qualified declarations require both origin coordinates and legacy mirrors keep their old grammar', () => {
+        const owner = 'test-org',
+              repo  = 'app.core',
+              body  = [
+                  '\uFEFFResolves #91021', 'Fixes: #91022', 'Closes TEST-ORG/App.Core#91023',
+                  'Resolves test-org/appXcore#91024', 'Resolves wrong/app.core#91025',
+                  'Resolves test-org/wrong#91026', 'Closes #91027', 'Fixes #91027',
+                  'Resolves #0', 'Resolves #9007199254740992'
+              ].join('\n');
+
+        expect(declaredIssueNumbers(body, {owner, repo})).toEqual([91021, 91022, 91023, 91027]);
+        for (const origin of [undefined, null, {}, {owner}, {repo}, {owner: [owner], repo}]) {
+            expect(declaredIssueNumbers('Resolves test-org/app.core#91023', origin)).toEqual([]);
+        }
+        expect(legacyIssueNumbers(body)).toEqual([91027]);
+        expect(declaredIssueNumbers('\uFEFF~~~md\nResolves #91021\n~~~\nFixes #91022')).toEqual([91022]);
+        expect(declaredIssueNumbers('\uFEFF    Resolves #91021')).toEqual([]);
+    });
+
+    test('bulk sync and refetch project local declarations into SQLite without prose or foreign associations', async () => {
+        const {default: ingestor}       = await import('../../../../../../ai/services/ingestion/IssueIngestor.mjs'),
+              {default: graph}          = await import('../../../../../../ai/services/memory-core/GraphService.mjs'),
+              {CORPUS_PROJECTION_OWNER} = await import('../../../../../../ai/services/graph/corpusProjectionContract.mjs'),
+              origin                    = aiConfig.owner + '/' + aiConfig.repo,
+              pr                        = buildPullRequest(93003),
+              metadata                  = {pulls: {}},
+              contentRoot               = aiConfig.issueSync.originRoot,
+              expected                  = [91031, 91032, 91033, 91034, 91035, 91036],
+              issues                    = [...expected, 91037, 91038, 91039].map(n => 'issue-' + n);
+
+        await graph.ready();
+        const sql = graph.db.storage.db;
+        expect(sql.memory).toBe(true);
+        pr.body = [
+            '\uFEFFResolves #91031', 'Resolves: #91032', 'Resolves ' + origin + '#91033',
+            'Fixes: ' + origin.toUpperCase() + '#91034', 'Closes ' + origin + '#91035.',
+            'Resolves ' + origin + '#91036 · extra context', 'Closes: #91032',
+            'Prior work closed #91037.', '| Check | Closed #91037 |', 'Resolves other/' + aiConfig.repo + '#91038',
+            '> Resolves: #91039', '~~~', 'Closes ' + origin + '#91039', '~~~', '<!--', 'Fixes: #91039', '-->'
+        ].join('\n');
+        pr.title = 'Resolves: #91039';
+        pr.reviews.nodes.push({author: pr.author, createdAt: pr.createdAt, state: 'COMMENTED', body: 'Resolves ' + origin + '#91039'});
+        GraphqlService.query = async (_, {prNumber}) => ({repository: prNumber
+            ? {pullRequest: pr}
+            : {pullRequests: {nodes: [pr], pageInfo: {hasNextPage: false, endCursor: null}}}
+        });
+
+        try {
+            for (const id of issues) graph.upsertNode({id, type: 'ISSUE', name: id});
+            for (const named of [false, true]) {
+                if (named) {
+                    const result = await PullRequestSyncer.refetchPullsByNumber([pr.number], metadata);
+                    expect(result).toMatchObject({refetched: {pulls: [pr.number]}, errors: []});
+                } else {
+                    await PullRequestSyncer.syncPullRequests(metadata);
+                }
+
+                const file = path.join(tmpRoot, metadata.pulls[pr.number].path);
+                expect(matter(await fs.readFile(file, 'utf8')).data.declaredIssueNumbers).toEqual(expected);
+                await ingestor.ingestPullRequestFeedback({
+                    contentRoot, strict: true, reconcile: true,
+                    changes          : {addedOrChanged: [path.relative(contentRoot, file)], deleted: []},
+                    projectionContext: {
+                        owner: CORPUS_PROJECTION_OWNER, sourceRepository: 'fixture', sourceRef: 'dev', sourceRevision: 'b'.repeat(40)
+                    }
+                });
+                const rows = sql.prepare("SELECT target FROM Edges WHERE source = ? AND type = 'RESOLVES' ORDER BY target").all('pr-93003');
+                expect(rows.map(row => row.target)).toEqual(expected.map(n => 'issue-' + n));
+            }
+        } finally {
+            graph.removeNodes(['pr-93003', ...issues]);
+        }
     });
 
     test('PR retargeting retires only owned resolution links while preserving review tags', async () => {

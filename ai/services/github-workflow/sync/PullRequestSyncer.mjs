@@ -313,7 +313,7 @@ class PullRequestSyncer extends Base {
             base                : pr.baseRefName,
             url                 : pr.url,
             contentTrust,
-            declaredIssueNumbers: declaredIssueNumbers(projectedPr.body || '')
+            declaredIssueNumbers: declaredIssueNumbers(projectedPr.body || '', {owner: aiConfig.owner, repo: aiConfig.repo})
         };
 
         let body = (projectedPr.body || '') + formatAuthoredCommentBlocks({

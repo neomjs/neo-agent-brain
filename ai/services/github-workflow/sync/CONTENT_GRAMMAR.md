@@ -23,8 +23,8 @@ Verified against the emit code (`PullRequestSyncer.mjs`, `DiscussionSyncer.mjs`,
 ## Pull Requests — `PullRequestSyncer`
 
 - Frontmatter includes `number`, `title`, `state` (`OPEN`, `MERGED` or `CLOSED`), `author`, `createdAt`, `updatedAt`, `closedAt`, `mergedAt`, `base`, `head`, `url`, `contentTrust` and `declaredIssueNumbers`.
-- `declaredIssueNumbers` lists distinct positive local issue numbers in first-seen order. A closing line in the author's description starts with `Resolves`, `Closes` or `Fixes` and a local number. Historical trailing notes are allowed. Code blocks, the title and conversation entries supply no declarations.
-- An empty list means no declarations. Older mirrors can lack the field. Read only the prefix before a possible child section in that case. Neither missing nor malformed metadata authorizes link removal.
+- `declaredIssueNumbers` lists distinct positive local issue numbers in first-seen order. A closing line in the author's description starts with `Resolves`, `Closes` or `Fixes`, an optional colon, whitespace and either `#N` or `owner/repo#N`. Both coordinates must match the configured origin, ignoring case. The reader skips an initial byte-order mark before checking fences and allows trailing notes. Code blocks, the title and conversation entries supply no declarations.
+- An empty list means no declarations. Older mirrors can lack the field. For those mirrors only the original bare-number grammar applies before a possible child section, without colon or byte-order mark handling. Neither missing nor malformed metadata authorizes link removal.
 - The author's description comes first, without a required heading. The syncer appends `## Comments` and `## Reviews` separately. Authors can use the same headings in their text.
   - Comment entries start with `` ### `@user` commented on <ISO_Z> ``.
   - Review entries start with `` ### `@user` (<STATE>) reviewed on <ISO_Z> ``. Treat unknown states as neutral.
