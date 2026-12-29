@@ -310,7 +310,7 @@ test.describe('Neo.ai.services.fleet.acp.LoginService', () => {
         expect(['idle', 'busy']).toContain(termResult.seatState);
         expect(spawned).toHaveLength(1);
         expect(spawned[0].command).toBe(process.execPath);
-        expect(spawned[0].args).toEqual([AGENT, '--complete-terminal-login', '--login-home']);
+        expect(spawned[0].args).toEqual([AGENT, '--login-mode', 'terminal', '--login-home', AGENT, '--complete-terminal-login', '--login-home']);
         expect(spawned[0].env.HOME).toBe(seatHome);
         expect(spawned[0].env.ACP_TERMINAL_HINT).toBe('1');
         expect(await queuedTermPrompt).toEqual({stopReason: 'end_turn'});

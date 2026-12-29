@@ -178,15 +178,19 @@ test.describe('Neo.ai.services.fleet.acp.Walk', () => {
     });
 
     test('a person can log in while the walk waits', async () => {
+        let oldPid;
         const walk = create(['--login'], {
             loginFn: ({authMethods}) => {
+                oldPid = walk.seat.child?.pid;
                 fs.writeFileSync(path.join(walk.seat.cwd, 'login'), '');
                 return authMethods.length === 1
             },
             only: ['login']
         });
 
-        expect(results(await walk.run())).toEqual({...after('login', 'passed', 'skipped')})
+        expect(results(await walk.run())).toEqual({...after('login', 'passed', 'skipped')});
+        expect(walk.seat.child?.pid).toBeTruthy();
+        expect(walk.seat.child?.pid).not.toBe(oldPid)
     });
 
     test('some steps can run alone, together with what they stand on', async () => {

@@ -482,7 +482,7 @@ class Walk extends Base {
         const {authMethods} = seat.agent,
               names         = authMethods.map(({name}) => name).join(', ');
 
-        if (!await me.loginFn?.({authMethods}) || await seat.openSession() === 'login') throw new Error(`it waits for a login: ${names}`);
+        if (!await me.loginFn?.({authMethods}) || await seat.reconnectAfterLogin() === 'login') throw new Error(`it waits for a login: ${names}`);
 
         return names
     }
