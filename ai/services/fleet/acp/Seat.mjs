@@ -32,11 +32,22 @@ import {
     summarizeServerUsage
 }                                                      from './servers.mjs';
 import {
+    applySessionOpenOptions,
+    flushPendingSeatOptionChanges,
+    handleAgentOptionUpdate,
+    handleOptionChoicesConfigSet,
+    hasPendingOptionWork,
+    initSeatOptions,
+    rejectPendingSeatOptionChanges,
+    setSeatOption
+}                                                      from './seatOptions.mjs';
+import {
+    acceptSeatWakeBatch,
     buildWakeStateSnapshot,
     cancelQueuedWakes,
+    dispatchSeatWakeQueue,
     evaluateWakeDelivery,
     isWakeProgressEvent,
-    partitionWakeBatch,
     recordDeliveredWakeReceipt,
     requeueAuthRequiredWakeBatch
 }                                                      from './seatWake.mjs';
@@ -117,6 +128,12 @@ class Seat extends Base {
          */
         command: null,
         /**
+         * Last normalized ACP `configOptions` offered by the agent (complete replacement on each update).
+         * @member {Object[]} configOptions_=[]
+         * @reactive
+         */
+        configOptions_: [],
+        /**
          * The absolute path of the folder the agent works in.
          * @member {String|null} cwd=null
          */
@@ -149,6 +166,25 @@ class Seat extends Base {
          */
         nodePath: null,
         /**
+         * Desired per-seat config-option choices (`{[optionId]: value}`). Setting it sends
+         * `session/set_config_option` (or defers until the active turn ends) and persists the choice.
+         * @member {Object|null} optionChoices_=null
+         * @reactive
+         */
+        optionChoices_: null,
+        /**
+         * Secret-free summary of offered options, choices, vanished-choice notices, pending changes,
+         * and pending oversight confirmations.
+         * @member {Object|null} optionState_=null
+         * @reactive
+         */
+        optionState_: null,
+        /**
+         * Optional folder where per-seat option choices (`options.json`) are persisted.
+         * @member {String|null} optionsDir=null
+         */
+        optionsDir: null,
+        /**
          * Number of open permission questions this seat is currently waiting on.
          * @member {Number} pendingPermissions_=0
          * @reactive
@@ -173,6 +209,12 @@ class Seat extends Base {
          * @member {Number|null} permissionTimeoutMs=null
          */
         permissionTimeoutMs: null,
+        /**
+         * Whether to persist per-seat option choices under `AiConfig.fleet.agentsRoot/<agentId>/options.json`
+         * when {@link #optionsDir} is not explicitly set.
+         * @member {Boolean} persistOptions=false
+         */
+        persistOptions: false,
         /**
          * Negotiated ACP protocol version: `null` before the first hello, then the version agreed last (`1` or `2`).
          * @member {Number|null} protocolVersion_=null
@@ -288,6 +330,12 @@ class Seat extends Base {
      * @protected
      */
     deliveredWakes = new Map()
+    /**
+     * Internal option-lifecycle state bag managed by `seatOptions.mjs`.
+     * @member {Object|null} optionBag=null
+     * @protected
+     */
+    optionBag = null
     /**
      * The state the end of the process leads to. Only {@link #stop} makes it `stopped`.
      * @member {String} endState='failed'
@@ -455,7 +503,15 @@ class Seat extends Base {
     }
 
     /**
-     * An idle seat flushes any deferred server reload first, then queued prompts, then coalesced wake digests.
+     * @summary Reactive hook forwarding external {@link #optionChoices} updates to {@link #setOption}.
+     * @param {Object|null} value
+     * @param {Object|null} oldValue
+     * @protected
+     */
+    afterSetOptionChoices(value, oldValue) { handleOptionChoicesConfigSet(this, value, oldValue) }
+
+    /**
+     * An idle seat flushes any deferred option changes and server reload first, then queued prompts, then coalesced wake digests.
      * Emits one `stateChange` event so roster cards, transcripts, and wake routes share one transition hook.
      * @param {String} value
      * @param {String} oldValue
@@ -474,14 +530,29 @@ class Seat extends Base {
             })
         }
 
-        if (value === 'idle' && !this.reloading) {
-            if (this.pendingReload) {
-                this.flushPendingReload().catch(Neo.emptyFn)
-            } else if (this.queue.length) {
-                this.runTurn(this.queue.shift())
-            } else if (this.wakeQueue.length) {
-                this.flushWakeQueue()
-            }
+        if (value === 'idle') {
+            this.drainIdleWork()
+        }
+    }
+
+    /**
+     * @summary Runs the next deferred idle operation in strict priority order: queued mid-turn
+     * option changes, server reload, queued prompts, then coalesced wake digests.
+     * @protected
+     */
+    drainIdleWork() {
+        let me = this;
+
+        if (me.isDestroyed || me.ending || me.state !== 'idle' || me.reloading || me.optionBag?.flushing || me.optionBag?.activeRpcCount > 0) return;
+
+        if (me.optionBag?.pendingChanges.length) {
+            flushPendingSeatOptionChanges(me).catch(Neo.emptyFn)
+        } else if (me.pendingReload) {
+            me.flushPendingReload().catch(Neo.emptyFn)
+        } else if (me.queue.length) {
+            me.runTurn(me.queue.shift())
+        } else if (me.wakeQueue.length) {
+            me.flushWakeQueue()
         }
     }
 
@@ -570,6 +641,7 @@ class Seat extends Base {
 
         this.rememberSecrets(this.mcpServers);
         this.serverState = this.buildServerState();
+        initSeatOptions(this);
         this.updateWakeState();
         this.updateLoginState();
 
@@ -642,6 +714,7 @@ class Seat extends Base {
     destroy(...args) {
         this.activeWakeTurn = null;
         this.deliveredWakes.clear();
+        rejectPendingSeatOptionChanges(this, Neo.isDestroyed);
         this.pendingReload  = null;
         this.pendingServers = null;
         this.stderrRedactor = null;
@@ -683,6 +756,13 @@ class Seat extends Base {
             done.abort()
         }
     }
+
+    /**
+     * @summary Applies any deferred mid-turn option changes and then resumes queued work when idle.
+     * @returns {Promise<void>}
+     * @protected
+     */
+    flushPendingOptionChanges() { return flushPendingSeatOptionChanges(this) }
 
     /**
      * @summary Drain any coalesced {@link #updateServers} reload requests after a turn finishes or while idle.
@@ -736,52 +816,15 @@ class Seat extends Base {
         } finally {
             me.reloading = null;
             resolveRun();
-
-            if (!me.isDestroyed && !me.ending && me.state === 'idle' && !me.pendingReload) {
-                if (me.queue.length) {
-                    me.runTurn(me.queue.shift())
-                } else if (me.wakeQueue.length) {
-                    me.flushWakeQueue()
-                }
-            }
+            me.drainIdleWork()
         }
     }
 
     /**
-     * @summary Drains queued wake digests in {@link #wakeQueue} into one bounded coalesced `session/prompt`
-     * turn when the seat is idle, using `formatPrimaryWakeBatch` capped at `MAX_PRIMARY_WAKE_BATCH_EVENTS`
-     * events and `MAX_WAKE_BATCH_BYTES` bytes. Overflow entries remain queued for the next idle boundary.
+     * @summary Drains queued wake digests in {@link #wakeQueue} into one bounded coalesced `session/prompt` turn.
      * @protected
      */
-    flushWakeQueue() {
-        let me = this;
-
-        if (!me.wakeQueue.length || me.isDestroyed || me.ending || !me.child || me.state !== 'idle' || me.reloading || me.pendingReload) {
-            return
-        }
-
-        const {overflow, selected, text} = partitionWakeBatch(me.wakeQueue);
-
-        me.wakeQueue = overflow;
-        me.updateWakeState();
-
-        const batch = {
-            coalescedCount: selected.length,
-            deliveryIds   : selected.map(item => item.deliveryId).filter(Boolean),
-            items         : selected,
-            promptId      : `wake-prompt-${++me.wakePromptSeq}`,
-            sessionId     : me.sessionId,
-            settled       : false
-        };
-
-        me.activeWakeTurn = batch;
-        me.runTurn({
-            content  : [{type: 'text', text}],
-            reject   : Neo.emptyFn,
-            resolve  : Neo.emptyFn,
-            wakeBatch: batch
-        })
-    }
+    flushWakeQueue() { dispatchSeatWakeQueue(this, Neo.emptyFn) }
 
     /**
      * @summary Emit any buffered stderr tail held by {@link #stderrRedactor} once the pipe closes or the seat exits.
@@ -849,7 +892,7 @@ class Seat extends Base {
                 version
             },
             send     = protocolVersion => me.connection.request({
-                ...me.connection.encodeInitialize({capabilities: {auth: {terminal: true}}, info, protocolVersion}),
+                ...me.connection.encodeInitialize({capabilities: {auth: {terminal: true}, session: {configOptions: {boolean: true}}}, info, protocolVersion}),
                 signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
             }),
             answer;
@@ -1016,6 +1059,7 @@ class Seat extends Base {
         connection.destroy();
         exit.resolve(true);
         turnDone?.reject(protocolError('session/prompt', {message: me.exitReason}));
+        rejectPendingSeatOptionChanges(me, protocolError('session/set_config_option', {message: me.exitReason}));
         preservingForReconnect || queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
         pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
     }
@@ -1040,6 +1084,11 @@ class Seat extends Base {
         }
 
         const ownSession = sessionId == null || me.sessionId == null || sessionId === me.sessionId;
+
+        if (event.type === 'config_options' || event.type === 'current_mode') {
+            ownSession && handleAgentOptionUpdate(me, {configOptions: event.configOptions ?? null, currentModeId: event.currentModeId ?? null, replay, sessionId});
+            return
+        }
 
         if (event.type === 'turn_start') {
             if (replay || !ownSession) return;
@@ -1317,7 +1366,8 @@ class Seat extends Base {
             me.loginStatusOverride = null;
             me.pendingServers      = null;
             me.serverState         = me.buildServerState();
-            me.sessionId           = nextSessionId
+            me.sessionId           = nextSessionId;
+            await applySessionOpenOptions(me, answer)
         } catch (error) {
             me.flushUpdateStream();
 
@@ -1350,7 +1400,7 @@ class Seat extends Base {
         return me.trap(new Promise((resolve, reject) => {
             const turn = {content: typeof content === 'string' ? [{type: 'text', text: content}] : content, reject, resolve};
 
-            if (me.state === 'idle' && !me.reloading && !me.pendingReload) {
+            if (me.state === 'idle' && !me.reloading && !me.pendingReload && !hasPendingOptionWork(me)) {
                 me.runTurn(turn)
             } else {
                 me.queue.push(turn);
@@ -1365,33 +1415,7 @@ class Seat extends Base {
      * @param {Object} batch Active wake batch created by {@link #flushWakeQueue}.
      * @protected
      */
-    markActiveWakeAccepted(batch) {
-        let me = this;
-
-        if (!batch || batch.settled) return;
-
-        batch.settled = true;
-
-        const acceptedAt = new Date().toISOString();
-
-        for (const deliveryId of batch.deliveryIds) {
-            me.recordDeliveredWake(deliveryId, {
-                acceptedAt,
-                coalescedCount: batch.coalescedCount,
-                promptId      : batch.promptId,
-                sessionId     : batch.sessionId
-            })
-        }
-
-        me.updateWakeState();
-        me.isDestroyed || me.fire('wake', {
-            coalescedCount: batch.coalescedCount,
-            deliveryIds   : [...batch.deliveryIds],
-            promptId      : batch.promptId,
-            seat          : me,
-            sessionId     : batch.sessionId
-        })
-    }
+    markActiveWakeAccepted(batch) { acceptSeatWakeBatch(this, batch) }
 
     /**
      * @summary Restarts the agent process after an out-of-band `terminal` login while preserving
@@ -1423,6 +1447,18 @@ class Seat extends Base {
      * @protected
      */
     recordDeliveredWake(deliveryId, receipt) { recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes) }
+
+    /**
+     * @summary Sets one ACP config option on this seat (deferring until turn end if `busy`/`asks`,
+     * gating oversight-removing modes, persisting per seat, and updating reactive {@link #configOptions}).
+     * @param {Object}         params
+     * @param {String}         [params.actor='user']
+     * @param {Boolean}        [params.confirmed=false]
+     * @param {String}         params.optionId
+     * @param {String|Boolean} params.value
+     * @returns {Promise<Object>}
+     */
+    setOption(params) { return setSeatOption(this, params) }
 
     /**
      * @summary Applies or clears a transient login status override (e.g. `authenticating`, `cancelled`,
@@ -1703,10 +1739,11 @@ class Seat extends Base {
         // A seat that is ending has no next turn, its agent no longer listens
         if (!me.isDestroyed && (me.state === 'busy' || me.state === 'asks') && !me.ending) {
             me.turn = null;
+            me.optionBag?.pendingChanges.length && await flushPendingSeatOptionChanges(me);
 
             if (me.pendingReload) {
                 await me.flushPendingReload()
-            } else {
+            } else if (!me.isDestroyed && (me.state === 'busy' || me.state === 'asks') && !me.ending) {
                 me.state = 'idle'
             }
         }

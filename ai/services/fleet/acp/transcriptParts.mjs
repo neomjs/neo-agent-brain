@@ -26,9 +26,7 @@ export const MAX_TRANSCRIPT_READ_BYTES = 256 * 1024;
  * @type {ReadonlyArray<String>}
  */
 export const DROPPED_UPDATE_KINDS = Object.freeze([
-    'available_commands_update',
-    'config_option_update',
-    'current_mode_update'
+    'available_commands_update'
 ]);
 
 /**

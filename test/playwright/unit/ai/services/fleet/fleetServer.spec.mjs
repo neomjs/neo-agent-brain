@@ -1045,7 +1045,7 @@ test.describe('Fleet S1 wire policy', () => {
             'defineAgent', 'getBootIdentity', 'fleetDeploymentState',
             'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
             'listPermissionRequests', 'answerPermission',
-            'startSeatLogin'
+            'startSeatLogin', 'setSeatOption'
         ]);
 
         for (const scopeClass of Object.values(FLEET_METHOD_SCOPE_CLASSES)) {

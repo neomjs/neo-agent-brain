@@ -25,7 +25,7 @@ import {
 
 const
     FILE_MODE        = 0o600,
-    PRESERVED_KEYS   = new Set(['agentId', 'count', 'interrupted', 'kind', 'replayed', 'role', 'seq', 'sessionId', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
+    PRESERVED_KEYS   = new Set(['actor', 'agentId', 'category', 'changeKind', 'count', 'interrupted', 'kind', 'optionId', 'reason', 'replayed', 'role', 'seq', 'sessionId', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
     SPILLABLE_FIELDS = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
 
 /**
@@ -235,6 +235,7 @@ class Transcript extends Base {
 
         if (seat) {
             seat.on({
+                optionChange  : me.onOptionChange,
                 permission    : me.onPermission,
                 promptAccepted: me.onPromptAccepted,
                 scope         : me,
@@ -262,6 +263,7 @@ class Transcript extends Base {
 
         if (seat && !seat.isDestroyed) {
             seat.un({
+                optionChange  : me.onOptionChange,
                 permission    : me.onPermission,
                 promptAccepted: me.onPromptAccepted,
                 scope         : me,
@@ -586,6 +588,32 @@ class Transcript extends Base {
     }
 
     /**
+     * @summary Records one config-option change (or restore notice) noting who made it (`actor`).
+     * @param {Object} data
+     * @protected
+     */
+    onOptionChange({actor, category, changeKind, name, optionId, previousValue, reason, sessionId, value}={}) {
+        let me = this;
+
+        if (!me.ensureSession(sessionId)) return;
+
+        me.flushStream();
+        me.flushPlan();
+
+        me.writeEntry({
+            actor        : actor ?? 'agent',
+            ...(category != null ? {category} : {}),
+            ...(changeKind ? {changeKind} : {}),
+            kind         : 'config_option',
+            ...(name != null ? {name} : {}),
+            optionId,
+            previousValue: previousValue ?? null,
+            reason       : reason ?? null,
+            value        : value ?? null
+        })
+    }
+
+    /**
      * @summary Records a permission question and its resolved decision with full provenance: who
      * answered, when, what exactly was asked (via the shared pure formatter), and which option.
      * @param {Object} data
@@ -753,7 +781,7 @@ class Transcript extends Base {
         if (replay && me.hasPriorEntries) return;
 
         if (event) {
-            if (event.type === 'dropped' || event.type === 'turn_start' || event.type === 'turn_end' || event.type === 'foreground_state') return;
+            if (event.type === 'dropped' || event.type === 'turn_start' || event.type === 'turn_end' || event.type === 'foreground_state' || event.type === 'config_options' || event.type === 'current_mode') return;
 
             if (event.type === 'replay_complete') {
                 if (me.inReplay) {
@@ -1030,7 +1058,7 @@ class Transcript extends Base {
 
         const kind = update.sessionUpdate;
 
-        if (isDroppedUpdateKind(kind)) return;
+        if (isDroppedUpdateKind(kind) || kind === 'config_option_update' || kind === 'current_mode_update') return;
 
         if (replay) {
             me.inReplay = true

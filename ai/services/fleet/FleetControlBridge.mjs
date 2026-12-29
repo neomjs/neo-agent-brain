@@ -2,6 +2,7 @@ import crypto                                                    from 'node:cryp
 import Base                                                      from 'neo.mjs/src/core/Base.mjs';
 import AiConfig                                                  from '../../config.mjs';
 import LoginService                                              from './acp/LoginService.mjs';
+import OptionService                                             from './acp/OptionService.mjs';
 import PermissionService                                         from './acp/PermissionService.mjs';
 import {listSeatTranscriptsFromHost, readSeatTranscriptFromHost} from './acp/transcriptStore.mjs';
 import {readSeatUsageFromHost}                                   from './acp/usageStore.mjs';
@@ -2428,6 +2429,15 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     startSeatLogin(params = {}, admission = null) { return (this.loginService ?? LoginService).startSeatLogin(params, admission, {registry: this.getRegistry()}) }
+
+    /**
+     * @summary LIFECYCLE-WRITE: sets one ACP config option (`model`, `mode`, `thought_level`, boolean,
+     * or any agent-offered option) on an operator's seat under server-stamped admission.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Promise<Object>}
+     */
+    setSeatOption(params = {}, admission = null) { return (this.optionService ?? OptionService).setSeatOption(params, admission, {registry: this.getRegistry()}) }
 }
 
 export default Neo.setupClass(FleetControlBridge);

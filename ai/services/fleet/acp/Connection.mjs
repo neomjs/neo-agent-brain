@@ -217,6 +217,15 @@ class Connection extends Base {
     }
 
     /**
+     * @summary Encodes a config-option change call using the negotiated protocol translator.
+     * @param {Object} options
+     * @returns {{method: String, params: Object}}
+     */
+    encodeSetConfigOption(options) {
+        return this.translator.encodeSetConfigOption(options)
+    }
+
+    /**
      * @summary Encodes a session open/resume/load call using the negotiated protocol translator.
      * @param {Object} options
      * @returns {{method: String, params: Object}}
