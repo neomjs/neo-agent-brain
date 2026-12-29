@@ -69,7 +69,9 @@ x-neo-exact-tool-profiles:
         Zero-daemon standalone Memory Core npx surface backed by canonical JSONL
         WAL segments and a derived node:sqlite FTS5 BM25 index. Exposes only
         health, tool handbook, episodic write, recent turn recall (deterministic
-        summaryFallback excerpt), lexical FTS5 search, and session recall.
+        summaryFallback excerpt), lexical FTS5 search, session recall, and a
+        deterministic zero-LLM pre_brief_session briefing over query/files/ticket
+        selectors sharing the plane parameter contract.
       tools:
         healthcheck: {}
         get_mcp_tool_handbook: {}
@@ -165,6 +167,30 @@ x-neo-exact-tool-profiles:
                 minimum: 0
                 default: 0
                 description: Zero-based pagination offset.
+        pre_brief_session:
+          inputSchema:
+            type: object
+            properties:
+              query:
+                type: string
+                description: "Optional lexical query. Every whitespace-separated token must appear in the turn text (case-insensitive); the axis also ranks within the narrowed candidate pool via FTS5 BM25."
+              files:
+                type: array
+                description: "Optional normalized relative paths. A turn matches when at least one path equals a structured artifacts entry or an exact normalized path mention in the turn text — never loose FTS OR-token matching. Mention and selector spellings normalize identically (leading ./ trimmed, backslashes to /, duplicate slashes collapsed, case-preserved exact segment match); absolute mentions never satisfy a relative selector. A root-level name with no separator matches a bare or ./-prefixed occurrence of that exact name — never a subdirectory path, a prefix/suffix decoy, or a longer tail."
+                items:
+                  type: string
+              ticket:
+                type: string
+                description: "Optional project-local ticket reference: '#42', '42', or locally qualified 'owner/repo#42'. Bare and local qualified references match; foreign qualified references and different numbers never match. Locality derives from each turn's own workspace key. A blank or whitespace-only string is an ABSENT axis (dropped, not malformed); a wrong-typed (non-string) ticket is INVALID_PARAMETERS."
+              workspace:
+                type: string
+                description: "Optional workspace key override. Defaults to the active resolved workspace; pass '*' for explicit cross-workspace recall."
+              limit:
+                type: integer
+                minimum: 1
+                maximum: 50
+                default: 10
+                description: "Maximum briefing turns returned (integers 1..50; the schema rejects values outside that range at MCP validation). A supplied value below 1 (zero or negative) is rejected with INVALID_PARAMETERS instead of silently becoming the default; an absent or blank limit keeps the default 10."
 
 paths:
   /community/batches/admit:
@@ -1926,7 +1952,7 @@ paths:
 
   /context/pre_brief:
     post:
-      summary: "Hydrate top-weight graph neighbors and linked summaries for a node targetId; use when priming context on a graph node."
+      summary: "Brief a targetId and/or selector-matched turns (query, files, ticket, workspace); use when priming session context."
       operationId: pre_brief_session
       x-neo-tool-tier: extended
       x-neo-tool-catalog: true
@@ -1935,6 +1961,53 @@ paths:
         Instantly contextualizes the agent by targeting a specific Epic or Graph Node,
         loading its high-weight semantic relationships and returning a structured brief.
         This provides zero-friction context-switching for the LLM.
+
+        Selector axes `query`, `files`, and `ticket` share one parameter contract with the
+        standalone `npx neo-memory-core` surface: they narrow CONJUNCTIVELY over the caller's
+        tenant-scoped recent turns inside ONE workspace scope. `workspace` binds that scope
+        before matching, ranking, and limiting: absent or blank binds the plane's active
+        workspace (the corpus graph origin — the same terminal fallback real recency reads
+        apply to rows that carry no stored workspace provenance), an explicit key scopes to
+        exactly that workspace (explicit slugs stay distinct from Git-derived keys), and `*`
+        opts into cross-workspace recall. `files` matches normalized relative paths against
+        structured artifacts metadata and exact normalized path mentions (never loose FTS
+        OR-token bleed; mention-side spellings normalize like selectors, absolute mentions
+        never satisfy relative selectors, and a root-level name with no separator matches a
+        bare or ./-prefixed occurrence of that exact name — never a subdirectory path, a
+        prefix/suffix decoy, or a longer tail); `ticket` enforces project-local identity
+        against each candidate turn's own workspace provenance when present, falling back to
+        the corpus graph origin for legacy rows without one (bare `#42` and local qualified
+        `owner/repo#42` admitted, foreign qualified references and `#420` strictly excluded);
+        `query` matches every token and ranks within the narrowed pool by match strength
+        before recency. Selector matching considers a FIXED recency window — up to the 100
+        most recent tenant-scoped turns, the `query_recent_turns` page ceiling — independent
+        of the output `limit`, which then caps only the returned turns. Returned turns carry
+        their resolved `workspace` plus the harness provenance the store carries.
+
+        MIXING RULE (exactly one): schema validation runs before the service — inputs that
+        violate the declared types or ranges (a non-string `query`, a non-array `files`, a
+        non-integer `limit` outside the declared range) are rejected at MCP validation and
+        never reach the lookup, so the precedence below governs inputs that pass schema
+        validation. `targetId` resolves FIRST, before limit and selector
+        validation. An unknown `targetId` returns `NODE_NOT_FOUND` regardless of any supplied
+        selectors or limit. A known `targetId` returns the legacy `{target, context}` brief
+        verbatim; when selectors are also supplied, the brief is enriched with the
+        selector-matched `decisions`, `failures`, `artifacts`, and `turns`. A known `targetId`
+        combined with a malformed selector — an unparseable ticket string or a wrong-typed
+        axis that reached the service (non-string `query`, non-array `files` or non-string
+        entries, non-string `ticket`, non-string `workspace`) — fails closed with
+        `INVALID_PARAMETERS` AFTER the graph lookup succeeds. Without `targetId`, the call is
+        a pure selector search: zero matches returns a valid empty briefing (`count: 0`),
+        never an error — explicitly distinct from `NODE_NOT_FOUND`. A FAILED recency read
+        (the `query_recent_turns` error envelope) surfaces verbatim for pure and mixed calls
+        alike — it is never composed into a successful zero-count briefing — while a genuine
+        empty page, including the tenant-scoped fail-closed empty read, still returns the
+        valid empty briefing. At least one of `targetId`, `query`, `files`, or `ticket` must
+        be supplied (`workspace` alone supplies no axis). Limit contract: a supplied value
+        below 1 fails closed with `INVALID_PARAMETERS` on the selector surface and for
+        negative values everywhere, EXCEPT the legacy targetId-only call with limit exactly
+        0, which keeps the pre-selector behavior (the target with an empty context); an
+        absent, blank, or unparseable limit keeps the default.
       tags: [System]
       requestBody:
         required: true
@@ -1942,15 +2015,27 @@ paths:
           application/json:
             schema:
               type: object
-              required:
-                - targetId
               properties:
                 targetId:
                   type: string
-                  description: The Target Epic / Node ID to brief against.
+                  description: The Target Epic / Node ID to brief against. Resolves first, before limit and selector validation; an unknown targetId returns NODE_NOT_FOUND regardless of selectors or limit.
+                query:
+                  type: string
+                  description: Optional lexical query over the caller's tenant-scoped recent turns inside the workspace scope; every whitespace-separated token must match, and the axis ranks within the narrowed pool by match strength before recency.
+                files:
+                  type: array
+                  description: Optional normalized relative paths; a turn matches when at least one path equals a structured artifacts entry or an exact normalized path mention in the turn text. Mention-side spellings normalize like selectors; absolute mentions never satisfy relative selectors; a root-level name with no separator matches a bare or ./-prefixed occurrence of that exact name, never a subdirectory path, prefix/suffix decoy, or longer tail.
+                  items:
+                    type: string
+                ticket:
+                  type: string
+                  description: Optional project-local ticket reference ('#42', '42', or locally qualified 'owner/repo#42'); locality derives from each candidate turn's own workspace provenance when present, falling back to the corpus graph origin for legacy rows; foreign qualified references and different numbers never match. A blank or whitespace-only string is an ABSENT axis (dropped, not malformed); a wrong-typed ticket is INVALID_PARAMETERS.
+                workspace:
+                  type: string
+                  description: Optional workspace scope for the selector search. Absent or blank binds the plane's active workspace (the corpus graph origin); an explicit key scopes to exactly that workspace (explicit slugs stay distinct from Git-derived keys); '*' opts into cross-workspace recall. Supplies no selector axis on its own.
                 limit:
                   type: number
-                  description: Max context neighbors to pull.
+                  description: Max context neighbors to pull (legacy targetId brief) and max selector-matched turns (clamped 1..50). The wire schema imposes no minimum so the legacy zero reaches the handler; the handler enforces the limit rules — a targetId-only brief with limit exactly 0 keeps the legacy behavior (the target with an empty context), while zero on the selector surface and negative or fractional values are rejected with INVALID_PARAMETERS. An absent, blank, or unparseable limit keeps the default 5.
                   default: 5
       responses:
         '200':

@@ -19,7 +19,8 @@ export const STANDALONE_APPROVED_TOOLS = Object.freeze([
     'add_memory',
     'query_recent_turns',
     'query_raw_memories',
-    'get_session_memories'
+    'get_session_memories',
+    'pre_brief_session'
 ]);
 
 /**
@@ -97,7 +98,7 @@ function throwStandalonePolicyRefused(toolName) {
 }
 
 /**
- * @summary Creates an isolated `ToolService` binder for the standalone 6-tool Memory Core profile.
+ * @summary Creates an isolated `ToolService` binder for the standalone 7-tool Memory Core profile.
  * @param {Object} options
  * @param {Function} options.getConfig Returns the resolved standalone config proxy.
  * @param {Function} options.getSqliteIndex Returns the active `StandaloneSqliteIndex` instance.
@@ -253,6 +254,12 @@ export function createStandaloneToolService({
             const sqliteIndex = getSqliteIndex();
             const workspace   = resolveEffectiveWorkspace(args.workspace);
             return sqliteIndex.getSessionMemories({...args, workspace});
+        },
+
+        pre_brief_session: async (args = {}) => {
+            const sqliteIndex = getSqliteIndex();
+            const workspace   = resolveEffectiveWorkspace(args.workspace);
+            return sqliteIndex.preBriefSession({...args, workspace});
         }
     };
 

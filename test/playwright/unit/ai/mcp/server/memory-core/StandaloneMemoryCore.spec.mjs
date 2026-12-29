@@ -453,7 +453,7 @@ test.describe('Standalone Memory Core MCP Server', () => {
         }
     });
 
-    test('AC-3: stdio MCP surface exposes exact 6 tools, fails closed on non-profile tools, emits workflow instructions, and imports zero heavy dependencies', async () => {
+    test('AC-3: stdio MCP surface exposes exact 7 tools, fails closed on non-profile tools, emits workflow instructions, and imports zero heavy dependencies', async () => {
         const entryFiles = [
             STANDALONE_BIN,
             path.join(REPO_ROOT, 'ai/mcp/server/memory-core/standaloneServer.mjs'),
@@ -507,7 +507,7 @@ test.describe('Standalone Memory Core MCP Server', () => {
             const listed    = await session.client.listTools();
             const toolNames = listed.tools.map(tool => tool.name);
 
-            expect(toolNames).toHaveLength(6);
+            expect(toolNames).toHaveLength(7);
             expect(toolNames).toEqual([...STANDALONE_APPROVED_TOOLS]);
 
             for (const forbiddenTool of ['query_summaries', 'list_messages', 'delete_message']) {
