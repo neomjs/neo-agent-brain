@@ -240,6 +240,78 @@ export function recordDeliveredWakeReceipt(deliveredWakes, deliveryId, receipt, 
 }
 
 /**
+ * @summary Drains queued wake digests on `seat` into one bounded coalesced `session/prompt` turn
+ * when idle, returning `true` if a batch was launched.
+ * @param {Neo.ai.services.fleet.acp.Seat} seat
+ * @param {Function}                       emptyFn
+ * @returns {Boolean}
+ */
+export function dispatchSeatWakeQueue(seat, emptyFn) {
+    if (
+        !seat.wakeQueue.length || seat.isDestroyed || seat.ending || !seat.child ||
+        seat.state !== 'idle' || seat.reloading || seat.pendingReload ||
+        seat.optionBag?.flushing || seat.optionBag?.pendingChanges?.length
+    ) {
+        return false
+    }
+
+    const {overflow, selected, text} = partitionWakeBatch(seat.wakeQueue);
+
+    seat.wakeQueue = overflow;
+    seat.updateWakeState();
+
+    const batch = {
+        coalescedCount: selected.length,
+        deliveryIds   : selected.map(item => item.deliveryId).filter(Boolean),
+        items         : selected,
+        promptId      : `wake-prompt-${++seat.wakePromptSeq}`,
+        sessionId     : seat.sessionId,
+        settled       : false
+    };
+
+    seat.activeWakeTurn = batch;
+    seat.runTurn({
+        content  : [{type: 'text', text}],
+        reject   : emptyFn,
+        resolve  : emptyFn,
+        wakeBatch: batch
+    });
+
+    return true
+}
+
+/**
+ * @summary Marks an active wake batch accepted on `seat`, records its `deliveryId`s, and emits `wake`.
+ * @param {Neo.ai.services.fleet.acp.Seat} seat
+ * @param {Object|null}                    batch
+ */
+export function acceptSeatWakeBatch(seat, batch) {
+    if (!batch || batch.settled) return;
+
+    batch.settled = true;
+
+    const acceptedAt = new Date().toISOString();
+
+    for (const deliveryId of batch.deliveryIds) {
+        seat.recordDeliveredWake(deliveryId, {
+            acceptedAt,
+            coalescedCount: batch.coalescedCount,
+            promptId      : batch.promptId,
+            sessionId     : batch.sessionId
+        })
+    }
+
+    seat.updateWakeState();
+    seat.isDestroyed || seat.fire('wake', {
+        coalescedCount: batch.coalescedCount,
+        deliveryIds   : [...batch.deliveryIds],
+        promptId      : batch.promptId,
+        seat,
+        sessionId     : batch.sessionId
+    })
+}
+
+/**
  * @summary Re-queues unsettled wake batch items at the head of `wakeQueue` when `session/prompt`
  * fails with `authRequired`, preserving order without duplicating already-queued `deliveryId`s.
  * @param {Object[]}    wakeQueue

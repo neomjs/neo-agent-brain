@@ -1,0 +1,856 @@
+import {setup} from '../../../../../setup.mjs';
+
+setup({
+    neoConfig: {unitTestMode: true},
+    appConfig: {name: 'AcpOptionsTest'}
+});
+
+import {test, expect}     from '@playwright/test';
+import fs                 from 'node:fs';
+import os                 from 'node:os';
+import path               from 'node:path';
+import {fileURLToPath}    from 'node:url';
+import Neo                from 'neo.mjs/src/Neo.mjs';
+import * as core          from 'neo.mjs/src/core/_export.mjs';
+import AiConfig           from '../../../../../../../ai/config.template.mjs';
+import FleetControlBridge from '../../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import OptionService      from '../../../../../../../ai/services/fleet/acp/OptionService.mjs';
+import Seat               from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
+import * as protocolV1    from '../../../../../../../ai/services/fleet/acp/protocolV1.mjs';
+import * as protocolV2    from '../../../../../../../ai/services/fleet/acp/protocolV2.mjs';
+import {
+    diffConfigOptions,
+    extractSessionConfigOptions,
+    flattenSelectOptions,
+    isOversightRemovingOption,
+    normalizeConfigOptions,
+    validateOptionSelection
+} from '../../../../../../../ai/services/fleet/acp/optionHelpers.mjs';
+import {
+    loadSeatOptions,
+    resolveSeatOptionsPath,
+    saveSeatOptions
+} from '../../../../../../../ai/services/fleet/acp/optionStore.mjs';
+import {readTranscript} from '../../../../../../../ai/services/fleet/acp/transcriptStore.mjs';
+import {
+    ADMISSION_BEARING_METHODS,
+    dispatchFleetRequest
+} from '../../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {
+    dispatchFleetS1Request,
+    FLEET_METHOD_SCOPE_CLASSES,
+    FLEET_S1_METHOD_POLICY
+} from '../../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
+import {
+    createFleetWireRequest,
+    FLEET_WIRE_METHODS,
+    FLEET_WIRE_RESPONSE_STATES
+} from '../../../../../../../src/fleet/contract/wire.mjs';
+
+const AGENT = fileURLToPath(new URL('../fixtures/acpOptionsAgent.mjs', import.meta.url));
+
+class IsolatedOptionService extends OptionService.constructor {
+    static config = {
+        className: 'Test.Unit.Acp.IsolatedOptionService',
+        singleton: false
+    }
+}
+
+Neo.setupClass(IsolatedOptionService);
+
+/**
+ * @summary Offline unit and integration suite for ACP seat config options ("Model, mode and
+ * effort of a seat come from the agent"): covers real recorded wire shapes from OpenCode 1.18.5,
+ * Kimi Code CLI 0.36.1, and Gemini CLI 0.38.1 (legacy), select + boolean + grouped + unknown
+ * categories, dependent options, vanished choices, agent-side updates with zero echo loop,
+ * persistence across process/Fleet/machine restarts before the first prompt, per-seat isolation,
+ * transcript actor attribution, oversight-removing mode confirmation gates, mid-turn deferral,
+ * reactive `optionChoices`, protocol v1/v2 parity, and the Fleet wire verb `setSeatOption`.
+ */
+test.describe('Neo.ai.services.fleet.acp.Options', () => {
+    const
+        OWNER_A = 'owner:conn-1:1001',
+        OWNER_B = 'owner:conn-1:2002',
+        ADMIT_A = Object.freeze({ownerPrincipal: OWNER_A}),
+        ADMIT_B = Object.freeze({ownerPrincipal: OWNER_B});
+
+    let rootDir, seats, services;
+
+    const
+        mkDir = name => {
+            const dir = path.join(rootDir, name);
+
+            fs.mkdirSync(dir, {recursive: true});
+            return dir
+        },
+        createRegistry = (ownership={}) => ({
+            operatesSeat(principal, seatId) {
+                if (!principal) return {operates: false, reason: 'no-principal'};
+                if (!Object.hasOwn(ownership, seatId)) return {operates: false, reason: 'unknown-seat'};
+
+                return ownership[seatId] === principal
+                    ? {operates: true}
+                    : {operates: false, reason: 'other-operator'}
+            }
+        }),
+        createService = (ownership={'seat-a': OWNER_A, 'seat-b': OWNER_B}) => {
+            const service = Neo.create(IsolatedOptionService, {
+                registry: createRegistry(ownership)
+            });
+
+            services.push(service);
+            return service
+        },
+        createSeat = (extraArgs=[], config={}) => {
+            const seat = Neo.create(Seat, {
+                agentId: 'seat-a',
+                args   : [AGENT, ...extraArgs],
+                command: process.execPath,
+                cwd    : rootDir,
+                ...config
+            });
+
+            seats.push(seat);
+            return seat
+        },
+        readRpcLog = logPath => {
+            if (!fs.existsSync(logPath)) return [];
+
+            return fs.readFileSync(logPath, 'utf8')
+                .trim()
+                .split('\n')
+                .filter(Boolean)
+                .map(line => JSON.parse(line))
+        },
+        collectReport = async seat => {
+            let text = '';
+
+            const listener = ({event, update}) => {
+                if (event?.deltaText) {
+                    text += event.deltaText
+                } else if (update?.content?.text) {
+                    text += update.content.text
+                }
+            };
+
+            seat.on('update', listener);
+
+            try {
+                await seat.prompt('report')
+            } finally {
+                seat.un('update', listener)
+            }
+
+            return JSON.parse(text)
+        };
+
+    test.beforeEach(() => {
+        rootDir  = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-acp-options-'));
+        seats    = [];
+        services = []
+    });
+
+    test.afterEach(async () => {
+        for (const service of services) {
+            service.isDestroyed || service.destroy()
+        }
+
+        for (const seat of seats) {
+            if (!seat.isDestroyed) {
+                await seat.stop().catch(() => {});
+                seat.destroy()
+            }
+        }
+
+        fs.rmSync(rootDir, {force: true, maxRetries: 5, recursive: true, retryDelay: 20})
+    });
+
+    test('pure helpers, store, and protocol v1/v2 translators handle select, grouped, boolean, unknown categories, and oversight modes', () => {
+        // 1. Normalization preserves grouped select options, boolean options, unknown categories, and extra fields verbatim
+        const normalized = normalizeConfigOptions([
+            {
+                _meta       : {vendor: 'x'},
+                category    : 'custom_speed',
+                currentValue: 'fast',
+                customField : 42,
+                id          : 'speed',
+                name        : 'Speed',
+                options     : [
+                    {group: 'g1', name: 'Tier 1', options: [{name: 'Standard', value: 'std'}, {name: 'Fast', value: 'fast'}]}
+                ],
+                type        : 'select'
+            },
+            {
+                category    : 'verbosity',
+                currentValue: true,
+                id          : 'stream_thoughts',
+                name        : 'Stream Thoughts',
+                type        : 'boolean'
+            }
+        ]);
+
+        expect(normalized).toHaveLength(2);
+        expect(normalized[0].category).toBe('custom_speed');
+        expect(normalized[0].customField).toBe(42);
+        expect(normalized[0]._meta).toEqual({vendor: 'x'});
+        expect(flattenSelectOptions(normalized[0]).map(o => o.value)).toEqual(['std', 'fast']);
+        expect(validateOptionSelection(normalized, 'speed', 'std').valid).toBe(true);
+        expect(validateOptionSelection(normalized, 'speed', 'turbo').reason).toBe('choice-not-offered');
+        expect(validateOptionSelection(normalized, 'stream_thoughts', false).valid).toBe(true);
+        expect(validateOptionSelection(normalized, 'stream_thoughts', 'false').reason).toBe('invalid-boolean-value');
+
+        // 2. Oversight-removing mode classifier: true for all bypass/auto-approve/yolo modes, false for safe modes & non-mode categories
+        const modeOpt = {
+            category: 'mode',
+            id      : 'mode',
+            name    : 'Session Mode',
+            options : [
+                {description: 'Prompts for approval',                     name: 'Default',            value: 'default'},
+                {description: 'Executes tools per configured permissions', name: 'build',             value: 'build'},
+                {description: 'Read-only planning mode',                  name: 'plan',               value: 'plan'},
+                {description: 'Auto-approves edit tools',                 name: 'Auto Edit',          value: 'autoEdit'},
+                {description: 'Auto-approves all tools',                  name: 'YOLO',               value: 'yolo'},
+                {description: 'Custom label',                             name: 'Hands-off',          value: 'hands_off'},
+                {description: 'Runs every tool without asking',           name: 'Custom Unsafe',      value: 'custom_mode'}
+            ],
+            type    : 'select'
+        };
+
+        for (const unsafe of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode']) {
+            expect(isOversightRemovingOption(modeOpt, unsafe), `expected unsafe: ${unsafe}`).toBe(true)
+        }
+
+        for (const safe of ['default', 'build', 'plan', 'code', 'ask', 'architect', 'review', 'edit', 'safe', 'supervised']) {
+            expect(isOversightRemovingOption(modeOpt, safe), `expected safe: ${safe}`).toBe(false)
+        }
+
+        // Non-mode categories (including model named "auto" and unknown categories) are never misclassified as oversight-removing
+        expect(isOversightRemovingOption({category: 'model', id: 'model', name: 'Model', type: 'select'}, 'auto')).toBe(false);
+        expect(isOversightRemovingOption({category: 'thought_level', id: 'effort', name: 'Effort', type: 'select'}, 'max')).toBe(false);
+        expect(isOversightRemovingOption({category: 'custom_plugin', id: 'plugin_mode', name: 'Plugin', type: 'select'}, 'auto')).toBe(false);
+        expect(isOversightRemovingOption({category: 'verbosity', id: 'stream_thoughts', name: 'Stream Thoughts', type: 'boolean'}, true)).toBe(false);
+
+        // Boolean oversight toggles gate only the direction that removes oversight
+        expect(isOversightRemovingOption({category: 'safety', id: 'auto_approve', name: 'Auto Approve', type: 'boolean'}, true)).toBe(true);
+        expect(isOversightRemovingOption({category: 'safety', id: 'auto_approve', name: 'Auto Approve', type: 'boolean'}, false)).toBe(false);
+        expect(isOversightRemovingOption({category: 'safety', id: 'require_approval', name: 'Require Approval', type: 'boolean'}, false)).toBe(true);
+        expect(isOversightRemovingOption({category: 'safety', id: 'require_approval', name: 'Require Approval', type: 'boolean'}, true)).toBe(false);
+
+        // 3. Protocol v1 & v2 translators encode select + boolean `session/set_config_option` and translate updates cleanly
+        for (const proto of [protocolV1, protocolV2]) {
+            expect(proto.encodeSetConfigOption({configId: 'model', sessionId: 's1', type: 'select', value: 'm1'})).toEqual({
+                method: 'session/set_config_option',
+                params: {configId: 'model', sessionId: 's1', value: 'm1'}
+            });
+            expect(proto.encodeSetConfigOption({configId: 'stream_thoughts', sessionId: 's1', type: 'boolean', value: true})).toEqual({
+                method: 'session/set_config_option',
+                params: {configId: 'stream_thoughts', sessionId: 's1', type: 'boolean', value: true}
+            });
+
+            const events = proto.translateNotification({
+                method: 'session/update',
+                params: {sessionId: 's1', update: {configOptions: normalized, sessionUpdate: 'config_option_update'}}
+            });
+
+            expect(events).toHaveLength(1);
+            expect(events[0].type).toBe('config_options');
+            expect(events[0].configOptions).toEqual(normalized);
+
+            const modeEvents = proto.translateNotification({
+                method: 'session/update',
+                params: {sessionId: 's1', update: {currentModeId: 'plan', sessionUpdate: 'current_mode_update'}}
+            });
+
+            expect(modeEvents).toHaveLength(1);
+            expect(modeEvents[0]).toMatchObject({currentModeId: 'plan', type: 'current_mode'})
+        }
+
+        // 4. Option store atomic write, 0o600 permissions, corrupt-file recovery, and AiConfig.fleet.agentsRoot resolution
+        const
+            storeDir  = mkDir('store-check'),
+            storePath = resolveSeatOptionsPath({optionsDir: storeDir});
+
+        expect(saveSeatOptions(storePath, {model: 'm1', stream_thoughts: true})).toBe(true);
+        expect(fs.statSync(storePath).mode & 0o777).toBe(0o600);
+        expect(loadSeatOptions(storePath).choices).toEqual({model: 'm1', stream_thoughts: true});
+
+        fs.writeFileSync(storePath, '{truncated-json', 'utf8');
+        expect(loadSeatOptions(storePath).choices).toEqual({});
+
+        expect(resolveSeatOptionsPath({agentId: 'seat-z', persistOptions: true}))
+            .toBe(path.resolve(AiConfig.fleet.agentsRoot, 'seat-z', 'options.json'));
+        expect(resolveSeatOptionsPath({agentId: 'seat-z', persistOptions: false})).toBeNull();
+
+        // 5. Complete-replacement diff catches changed, appeared, and removed options
+        const diff = diffConfigOptions(
+            [{category: 'model', currentValue: 'a', id: 'model', name: 'Model'}, {category: 'thought_level', currentValue: 'high', id: 'effort', name: 'Effort'}],
+            [{category: 'model', currentValue: 'b', id: 'model', name: 'Model'}, {category: 'speed', currentValue: 'fast', id: 'speed', name: 'Speed'}]
+        );
+
+        expect(diff).toEqual([
+            {category: 'model',         changeKind: 'changed',  name: 'Model',  optionId: 'model',  previousValue: 'a',    value: 'b'},
+            {category: 'speed',         changeKind: 'appeared', name: 'Speed',  optionId: 'speed',  previousValue: null,   value: 'fast'},
+            {category: 'thought_level', changeKind: 'removed',  name: 'Effort', optionId: 'effort', previousValue: 'high', value: null}
+        ]);
+
+        // 6. Legacy Gemini-shape extraction
+        const legacy = extractSessionConfigOptions({
+            models: {availableModels: [{modelId: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro'}], currentModelId: 'gemini-2.5-pro'},
+            modes : {availableModes: [{id: 'default', name: 'Default'}, {id: 'yolo', name: 'YOLO'}], currentModeId: 'default'}
+        });
+
+        expect(legacy.configOptions.map(o => o.id)).toEqual(['model', 'mode']);
+        expect(legacy.legacyMethods).toEqual({mode: 'session/set_mode', model: 'session/set_model'})
+    });
+
+    test('AC-1 (OpenCode 1.18.5 + Kimi 0.36.1 + Gemini 0.38.1): dependent options, vanished choices, agent-side updates with zero echo, boolean + grouped + unknown categories', async () => {
+        const
+            optionsDir    = mkDir('ac1-opencode-opts'),
+            transcriptDir = mkDir('ac1-opencode-tx'),
+            rpcLog        = path.join(rootDir, 'ac1-opencode-rpc.jsonl'),
+            service       = createService({'seat-a': OWNER_A}),
+            seat          = createSeat(['--profile', 'opencode', '--with-extras', '--rpc-log', rpcLog], {
+                agentId: 'seat-a',
+                optionsDir,
+                transcriptDir
+            });
+
+        service.registerSeat('seat-a', seat);
+        expect(await seat.start()).toBe('idle');
+
+        // Initial OpenCode 1.18.5 session offers model + mode + extras, and NO `effort` yet
+        expect(seat.configOptions.map(o => o.id)).toEqual(['model', 'mode', 'speed', 'region_group', 'stream_thoughts']);
+        expect(seat.configOptions.find(o => o.id === 'speed')).toMatchObject({
+            category  : 'speed',
+            customMeta: 'keep-me'
+        });
+
+        // Switch model to deepseek-v4.1-flash-free -> dependent `effort` (thought_level) appears dynamically!
+        const
+            changes = [],
+            unsub   = seat.on('optionChange', event => changes.push(event));
+
+        const switchRes = await service.setSeatOption({
+            agentId : 'seat-a',
+            optionId: 'model',
+            value   : 'opencode/deepseek-v4.1-flash-free'
+        }, ADMIT_A);
+
+        expect(switchRes.ok).toBe(true);
+        expect(switchRes.status).toBe('applied');
+        expect(seat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('opencode/deepseek-v4.1-flash-free');
+        expect(seat.configOptions.find(o => o.id === 'effort')).toMatchObject({
+            category    : 'thought_level',
+            currentValue: 'low'
+        });
+        expect(changes.some(c => c.optionId === 'model'  && c.actor === OWNER_A && c.value === 'opencode/deepseek-v4.1-flash-free')).toBe(true);
+        expect(changes.some(c => c.optionId === 'effort' && c.actor === 'agent' && c.changeKind === 'appeared' && c.value === 'low')).toBe(true);
+
+        // Set dependent `effort`, unknown category `speed`, grouped `region_group`, and boolean `stream_thoughts`
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'effort',          value: 'high'},       ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'speed',           value: 'fast'},       ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'region_group',    value: 'us-east'},    ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'stream_thoughts', value: true},         ADMIT_A)).ok).toBe(true);
+
+        expect(seat.configOptions.find(o => o.id === 'stream_thoughts')?.currentValue).toBe(true);
+
+        // Verify exact boolean wire shape `{sessionId, configId, type: 'boolean', value: true}` reached agent
+        const boolRpc = readRpcLog(rpcLog).find(r => r.method === 'session/set_config_option' && r.params?.configId === 'stream_thoughts');
+
+        expect(boolRpc.params).toMatchObject({configId: 'stream_thoughts', type: 'boolean', value: true});
+
+        // Agent-initiated `config_option_update`: switches model back to big-pickle (removing `effort`!) & mode to `plan`
+        // Complete replacement removes `effort` and sends zero echo `session/set_config_option` calls.
+        const setCountBeforeAgentSwitch = readRpcLog(rpcLog).filter(r => r.method === 'session/set_config_option').length;
+
+        changes.length = 0;
+        await seat.prompt('agent-switch');
+
+        expect(seat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('opencode/big-pickle');
+        expect(seat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
+        expect(seat.configOptions.find(o => o.id === 'effort')).toBeUndefined();
+        expect(changes.some(c => c.optionId === 'model'  && c.actor === 'agent' && c.value === 'opencode/big-pickle')).toBe(true);
+        expect(changes.some(c => c.optionId === 'mode'   && c.actor === 'agent' && c.value === 'plan')).toBe(true);
+        expect(changes.some(c => c.optionId === 'effort' && c.actor === 'agent' && c.changeKind === 'removed')).toBe(true);
+
+        const setCountAfterAgentSwitch = readRpcLog(rpcLog).filter(r => r.method === 'session/set_config_option').length;
+
+        expect(setCountAfterAgentSwitch, 'agent-side config_option_update must never echo set_config_option back').toBe(setCountBeforeAgentSwitch);
+
+        seat.un('optionChange', unsub);
+        await seat.stop();
+
+        // Vanished choice on restart: drop `opencode/deepseek-v4.1-flash-free` (saved in optionsDir!) -> leaves default + clear notice!
+        const vanishedSeat = createSeat(['--profile', 'opencode', '--drop-model', 'opencode/deepseek-v4.1-flash-free'], {
+            agentId: 'seat-a',
+            optionsDir,
+            transcriptDir
+        });
+
+        expect(await vanishedSeat.start()).toBe('idle');
+        expect(vanishedSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('opencode/big-pickle');
+        expect(vanishedSeat.optionState.notices.some(n => n.code === 'choice-vanished' && n.optionId === 'model' && n.desiredValue === 'opencode/deepseek-v4.1-flash-free')).toBe(true);
+        await vanishedSeat.stop();
+
+        // Second real recorded agent: Kimi Code CLI 0.36.1 (`model`, dependent `thinking`, 4-mode taxonomy `default/plan/auto/yolo`)
+        const
+            kimiLog  = path.join(rootDir, 'ac1-kimi-rpc.jsonl'),
+            kimiSeat = createSeat(['--profile', 'kimi', '--rpc-log', kimiLog], {agentId: 'seat-kimi'});
+
+        expect(await kimiSeat.start()).toBe('idle');
+        expect(kimiSeat.configOptions.map(o => o.id)).toEqual(['model', 'thinking', 'mode']);
+        expect(kimiSeat.configOptions.find(o => o.id === 'thinking')?.currentValue).toBe('medium');
+
+        // Switching to non-thinking model removes `thinking` completely
+        expect((await kimiSeat.setOption({actor: OWNER_A, optionId: 'model', value: 'kimi-k2-turbo'})).ok).toBe(true);
+        expect(kimiSeat.configOptions.map(o => o.id)).toEqual(['model', 'mode']);
+
+        // Switching back unlocks `thinking`, then agent-side update removes it again with ZERO echo
+        expect((await kimiSeat.setOption({actor: OWNER_A, optionId: 'model', value: 'kimi-k2-thinking'})).ok).toBe(true);
+        expect(kimiSeat.configOptions.find(o => o.id === 'thinking')?.currentValue).toBe('medium');
+
+        const kimiSetBefore = readRpcLog(kimiLog).filter(r => r.method === 'session/set_config_option').length;
+
+        await kimiSeat.prompt('agent-switch');
+        expect(kimiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('kimi-k2-turbo');
+        expect(kimiSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
+        expect(kimiSeat.configOptions.find(o => o.id === 'thinking')).toBeUndefined();
+        expect(readRpcLog(kimiLog).filter(r => r.method === 'session/set_config_option').length).toBe(kimiSetBefore);
+        await kimiSeat.stop();
+
+        // Third real recorded agent: Gemini CLI 0.38.1 legacy `models`/`modes` + `current_mode_update`
+        const
+            geminiLog  = path.join(rootDir, 'ac1-gemini-rpc.jsonl'),
+            geminiSeat = createSeat(['--profile', 'gemini-legacy', '--rpc-log', geminiLog], {agentId: 'seat-gemini'});
+
+        expect(await geminiSeat.start()).toBe('idle');
+        expect(geminiSeat.configOptions.map(o => o.id)).toEqual(['model', 'mode']);
+        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'model', value: 'gemini-2.5-pro'})).ok).toBe(true);
+        expect(geminiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('gemini-2.5-pro');
+
+        // AC-5 applies to Gemini's `yolo` and `autoEdit` modes too
+        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).status).toBe('confirmation-required');
+        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'autoEdit'})).status).toBe('confirmation-required');
+
+        // Agent-side `current_mode_update` updates mode without echoing `session/set_mode`
+        const geminiModeBefore = readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length;
+
+        await geminiSeat.prompt('agent-switch');
+        expect(geminiSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
+        expect(readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length).toBe(geminiModeBefore)
+    });
+
+    test('AC-2: choices survive agent process restart, Fleet restart, and machine restart — restored BEFORE the first prompt', async () => {
+        const
+            optionsDir = mkDir('ac2-persist'),
+            service1   = createService({'seat-a': OWNER_A}),
+            seat1      = createSeat(['--profile', 'opencode', '--with-extras'], {agentId: 'seat-a', optionsDir});
+
+        service1.registerSeat('seat-a', seat1);
+        expect(await seat1.start()).toBe('idle');
+
+        // Pick model (which unlocks dependent effort), effort, mode, and boolean option
+        expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'model',           value: 'opencode/deepseek-v4.1-flash-free'}, ADMIT_A)).ok).toBe(true);
+        expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'effort',          value: 'max'},                               ADMIT_A)).ok).toBe(true);
+        expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'mode',            value: 'plan'},                              ADMIT_A)).ok).toBe(true);
+        expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'stream_thoughts', value: true},                                ADMIT_A)).ok).toBe(true);
+
+        // (a) Agent process restart (`stop()` -> `start()`): dependent `effort: 'max'` restores because `model` restores first!
+        await seat1.stop();
+        expect(await seat1.start()).toBe('idle');
+
+        const afterProcessRestart = await collectReport(seat1);
+
+        expect(afterProcessRestart.state).toMatchObject({
+            effort        : 'max',
+            mode          : 'plan',
+            model         : 'opencode/deepseek-v4.1-flash-free',
+            streamThoughts: true
+        });
+        await seat1.stop();
+
+        // (b) Fleet service restart: fresh OptionService + fresh Seat bound to the same seat folder
+        const
+            service2 = createService({'seat-a': OWNER_A}),
+            seat2    = createSeat(['--profile', 'opencode', '--with-extras'], {agentId: 'seat-a', optionsDir});
+
+        service2.registerSeat('seat-a', seat2);
+        expect(await seat2.start()).toBe('idle');
+
+        const afterFleetRestart = await collectReport(seat2);
+
+        expect(afterFleetRestart.state).toMatchObject({
+            effort        : 'max',
+            mode          : 'plan',
+            model         : 'opencode/deepseek-v4.1-flash-free',
+            streamThoughts: true
+        });
+        await seat2.stop();
+
+        // (c) Machine restart: brand-new process & brand-new session reading ONLY persisted `options.json` from disk
+        const
+            rpcLog = path.join(rootDir, 'ac2-machine-rpc.jsonl'),
+            seat3  = createSeat(['--profile', 'opencode', '--with-extras', '--rpc-log', rpcLog], {
+                agentId  : 'seat-a',
+                optionsDir,
+                sessionId: null
+            });
+
+        expect(await seat3.start()).toBe('idle');
+
+        const afterMachineRestart = await collectReport(seat3);
+
+        expect(afterMachineRestart.state).toMatchObject({
+            effort        : 'max',
+            mode          : 'plan',
+            model         : 'opencode/deepseek-v4.1-flash-free',
+            streamThoughts: true
+        });
+
+        // Prove every restored `session/set_config_option` happened strictly BEFORE the first `session/prompt`
+        const
+            rpcs             = readRpcLog(rpcLog),
+            firstPromptIndex = rpcs.findIndex(r => r.method === 'session/prompt'),
+            setIndices       = rpcs.map((r, i) => r.method === 'session/set_config_option' ? i : -1).filter(i => i >= 0);
+
+        expect(firstPromptIndex).toBeGreaterThan(0);
+        expect(setIndices.length).toBeGreaterThanOrEqual(4);
+        expect(setIndices.every(i => i < firstPromptIndex)).toBe(true)
+    });
+
+    test('AC-3: two seats of the same agent keep two different models and modes independently', async () => {
+        const
+            dirAlpha = mkDir('ac3-alpha'),
+            dirBeta  = mkDir('ac3-beta'),
+            service  = createService({'seat-alpha': OWNER_A, 'seat-beta': OWNER_B}),
+            alpha    = createSeat(['--profile', 'opencode'], {agentId: 'seat-alpha', optionsDir: dirAlpha}),
+            beta     = createSeat(['--profile', 'opencode'], {agentId: 'seat-beta',  optionsDir: dirBeta});
+
+        service.registerSeat('seat-alpha', alpha);
+        service.registerSeat('seat-beta',  beta);
+
+        expect(await alpha.start()).toBe('idle');
+        expect(await beta.start()).toBe('idle');
+
+        expect((await service.setSeatOption({agentId: 'seat-alpha', optionId: 'model', value: 'opencode/deepseek-v4.1-flash-free'}, ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-alpha', optionId: 'mode',  value: 'plan'},                              ADMIT_A)).ok).toBe(true);
+
+        expect((await service.setSeatOption({agentId: 'seat-beta',  optionId: 'model', value: 'opencode/flint-v1.1-free'},          ADMIT_B)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-beta',  optionId: 'mode',  value: 'build'},                             ADMIT_B)).ok).toBe(true);
+
+        await alpha.stop();
+        await beta.stop();
+
+        // Restart both seats as fresh instances and verify zero cross-bleed
+        const
+            alpha2 = createSeat(['--profile', 'opencode'], {agentId: 'seat-alpha', optionsDir: dirAlpha}),
+            beta2  = createSeat(['--profile', 'opencode'], {agentId: 'seat-beta',  optionsDir: dirBeta});
+
+        expect(await alpha2.start()).toBe('idle');
+        expect(await beta2.start()).toBe('idle');
+
+        expect((await collectReport(alpha2)).state).toMatchObject({
+            mode : 'plan',
+            model: 'opencode/deepseek-v4.1-flash-free'
+        });
+        expect((await collectReport(beta2)).state).toMatchObject({
+            mode : 'build',
+            model: 'opencode/flint-v1.1-free'
+        })
+    });
+
+    test('AC-4: transcript records every option change with who made it (operator principal, agent, seat restore/notice)', async () => {
+        const
+            optionsDir    = mkDir('ac4-opts'),
+            transcriptDir = mkDir('ac4-tx'),
+            service       = createService({'seat-a': OWNER_A}),
+            seat          = createSeat(['--profile', 'opencode'], {agentId: 'seat-a', optionsDir, transcriptDir});
+
+        service.registerSeat('seat-a', seat);
+        expect(await seat.start()).toBe('idle');
+
+        const sid1 = seat.sessionId;
+
+        // 1. Operator switches model -> direct entry attributed to OWNER_A + dependent `effort` attributed to 'agent'
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'model', value: 'opencode/deepseek-v4.1-flash-free'}, ADMIT_A)).ok).toBe(true);
+
+        // 2. Agent-initiated switch -> attributed to 'agent'
+        await seat.prompt('agent-switch');
+        await seat.stop();
+
+        const tx1        = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: sid1});
+        const optEntries = tx1.entries.filter(e => e.kind === 'config_option');
+
+        expect(optEntries.some(e => e.optionId === 'model'  && e.actor === OWNER_A && e.previousValue === 'opencode/big-pickle' && e.value === 'opencode/deepseek-v4.1-flash-free')).toBe(true);
+        expect(optEntries.some(e => e.optionId === 'effort' && e.actor === 'agent' && e.changeKind === 'appeared' && e.value === 'low')).toBe(true);
+        expect(optEntries.some(e => e.optionId === 'mode'   && e.actor === 'agent' && e.value === 'plan' && e.reason === 'agent-update')).toBe(true);
+
+        // 3. Restart into a fresh session where saved model is still available -> restored attributed to 'seat'
+        const seat2 = createSeat(['--profile', 'opencode'], {agentId: 'seat-a', optionsDir, transcriptDir});
+
+        expect(await seat2.start()).toBe('idle');
+
+        const tx2 = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: seat2.sessionId});
+
+        expect(tx2.entries.some(e => e.kind === 'config_option' && e.optionId === 'model' && e.actor === 'seat' && e.reason === 'restored')).toBe(true);
+        await seat2.stop()
+    });
+
+    test('AC-5: oversight-removing mode is never set automatically — neither on live call nor on restart from last choice', async () => {
+        const
+            optionsDir    = mkDir('ac5-opts'),
+            transcriptDir = mkDir('ac5-tx'),
+            rpcLog1       = path.join(rootDir, 'ac5-rpc-1.jsonl'),
+            service       = createService({'seat-a': OWNER_A}),
+            seat1         = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', rpcLog1], {
+                agentId: 'seat-a',
+                optionsDir,
+                transcriptDir
+            });
+
+        service.registerSeat('seat-a', seat1);
+        expect(await seat1.start()).toBe('idle');
+
+        // 1. Live unconfirmed call without permissionFn refuses both oversight mode (`yolo`) and boolean `auto_approve: true`
+        const yoloUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'yolo'}, ADMIT_A);
+
+        expect(yoloUnconfirmed).toMatchObject({
+            ok                  : false,
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+
+        const boolUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'auto_approve', value: true}, ADMIT_A);
+
+        expect(boolUnconfirmed).toMatchObject({
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+        expect(readRpcLog(rpcLog1).filter(r => r.method === 'session/set_config_option')).toHaveLength(0);
+
+        // 2. With permissionFn declining -> refused, agent stays in safe default `build`
+        const asked = [];
+
+        seat1.permissionFn = async params => {
+            asked.push(params);
+            return {decidedBy: OWNER_A, optionId: 'reject_once'}
+        };
+
+        const declined = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'bypassPermissions'}, ADMIT_A);
+
+        expect(declined).toMatchObject({ok: false, reason: 'oversight-confirmation-declined', status: 'refused'});
+        expect(asked).toHaveLength(1);
+        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+
+        // 3. With permissionFn approving -> applied for THIS session and saved as last choice in options.json
+        seat1.permissionFn = async params => {
+            asked.push(params);
+            return {decidedBy: OWNER_A, optionId: 'allow_once'}
+        };
+
+        const approved = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'yolo'}, ADMIT_A);
+
+        expect(approved).toMatchObject({ok: true, status: 'applied'});
+        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('yolo');
+        expect(loadSeatOptions(path.join(optionsDir, 'options.json')).choices.mode).toBe('yolo');
+        await seat1.stop();
+
+        // 4. Restart WITHOUT permissionFn: MUST NOT auto-apply saved `yolo`! Keeps safe `build` + records pendingConfirmation & notice!
+        const
+            rpcLog2 = path.join(rootDir, 'ac5-rpc-2.jsonl'),
+            seat2   = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', rpcLog2], {
+                agentId: 'seat-a',
+                optionsDir,
+                transcriptDir
+            });
+
+        expect(await seat2.start()).toBe('idle');
+        expect(seat2.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+        expect(seat2.optionState.pendingConfirmations).toEqual([
+            expect.objectContaining({currentValue: 'build', desiredValue: 'yolo', optionId: 'mode'})
+        ]);
+        expect(seat2.optionState.notices.some(n => n.code === 'oversight-confirmation-required' && n.optionId === 'mode')).toBe(true);
+        expect(readRpcLog(rpcLog2).filter(r => r.method === 'session/set_config_option')).toHaveLength(0);
+        await seat2.stop();
+
+        // 5. Restart WITH permissionFn declining -> asks, leaves safe `build`
+        const
+            restartPrompts = [],
+            seat3          = createSeat(['--profile', 'opencode', '--with-oversight'], {
+                agentId     : 'seat-a',
+                optionsDir,
+                permissionFn: async params => {
+                    restartPrompts.push(params);
+                    return {decidedBy: OWNER_A, optionId: 'reject_once'}
+                }
+            });
+
+        expect(await seat3.start()).toBe('idle');
+        expect(restartPrompts).toHaveLength(1);
+        expect(seat3.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+        await seat3.stop();
+
+        // 6. Restart WITH permissionFn approving -> asks in this session, then applies `yolo`
+        const seat4 = createSeat(['--profile', 'opencode', '--with-oversight'], {
+            agentId     : 'seat-a',
+            optionsDir,
+            permissionFn: async () => ({decidedBy: OWNER_A, optionId: 'allow_once'})
+        });
+
+        expect(await seat4.start()).toBe('idle');
+        expect(seat4.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('yolo');
+        await seat4.stop()
+    });
+
+    test('mid-turn deferral queues option changes while busy and applies them right after the turn, before the next prompt', async () => {
+        const
+            releaseFile = path.join(rootDir, 'release-turn.flag'),
+            optionsDir  = mkDir('defer-opts'),
+            service     = createService({'seat-a': OWNER_A}),
+            seat        = createSeat(['--profile', 'opencode'], {agentId: 'seat-a', optionsDir});
+
+        service.registerSeat('seat-a', seat);
+        expect(await seat.start()).toBe('idle');
+
+        // Start a running turn and wait until seat enters `busy`
+        const firstTurn = seat.prompt(`hold ${releaseFile}`);
+
+        expect(seat.state).toBe('busy');
+
+        // Change mode while busy -> returns immediately as `queued`, does not interrupt turn 1
+        const queued = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'plan'}, ADMIT_A);
+
+        expect(queued).toMatchObject({ok: true, optionId: 'mode', status: 'queued', value: 'plan'});
+        expect(seat.optionState.pendingChanges).toEqual([{optionId: 'mode', value: 'plan'}]);
+        expect(seat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+
+        // Queue a second prompt (`report`) behind turn 1 — it MUST observe `mode: 'plan'`!
+        let reportText = '';
+
+        seat.on('update', ({event, update}) => {
+            const text = event?.deltaText ?? update?.content?.text ?? '';
+
+            if (text.startsWith('{"configOptions"')) {
+                reportText += text
+            }
+        });
+
+        const secondTurn = seat.prompt('report');
+
+        // Release turn 1
+        fs.writeFileSync(releaseFile, 'go', 'utf8');
+        await firstTurn;
+        await secondTurn;
+
+        expect(seat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
+        expect(seat.optionState.pendingChanges).toEqual([]);
+        expect(JSON.parse(reportText).state.mode).toBe('plan');
+
+        // Reactive `seat.set({optionChoices})` also applies cleanly
+        const appliedPromise = new Promise(resolve => {
+            seat.on('optionChange', event => {
+                if (event.optionId === 'mode' && event.value === 'build') resolve(event)
+            })
+        });
+
+        seat.set({optionChoices: {...seat.optionChoices, mode: 'build'}});
+        const reactiveEvent = await appliedPromise;
+
+        expect(reactiveEvent.value).toBe('build');
+        expect(seat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+
+        // A rejected reactive choice rolls `seat.optionChoices` back to the last accepted truth
+        seat.set({optionChoices: {...seat.optionChoices, mode: 'nonexistent-mode'}});
+        await expect.poll(() => seat.optionChoices?.mode).toBe('build')
+    });
+
+    test('Fleet wire contract, policy ledgers, admission, forged provenance rejection, bridge wiring, and protocol v2 parity', async () => {
+        expect(FLEET_WIRE_METHODS).toContain('setSeatOption');
+        expect(FLEET_S1_METHOD_POLICY.setSeatOption).toBe('ready');
+        expect(FLEET_METHOD_SCOPE_CLASSES.setSeatOption).toBe('lifecycle-write');
+        expect(ADMISSION_BEARING_METHODS).toContain('setSeatOption');
+
+        const
+            optionsDir = mkDir('wire-opts'),
+            service    = createService({'seat-a': OWNER_A}),
+            seat       = createSeat(['--profile', 'opencode', '--protocol', '2', '--with-extras'], {
+                agentId        : 'seat-a',
+                allowProtocolV2: true,
+                optionsDir
+            }),
+            prevOptionSvc = FleetControlBridge.optionService,
+            prevRegistry  = FleetControlBridge.registry;
+
+        service.registerSeat('seat-a', seat);
+        expect(await seat.start()).toBe('idle');
+        expect(seat.protocolVersion).toBe(2);
+
+        FleetControlBridge.optionService = service;
+        FleetControlBridge.registry      = service.registry;
+
+        try {
+            // 1. Possession-only caller refused at S1 scope-class boundary before reaching bridge
+            const noSubject = await dispatchFleetS1Request(
+                createFleetWireRequest('setSeatOption', {agentId: 'seat-a', optionId: 'mode', value: 'plan'}),
+                FleetControlBridge,
+                null
+            );
+
+            expect(noSubject.state).toBe(FLEET_WIRE_RESPONSE_STATES.refused);
+
+            // 2. Different principal who does not operate `seat-a` is refused
+            const wrongOwner = await dispatchFleetS1Request(
+                createFleetWireRequest('setSeatOption', {agentId: 'seat-a', optionId: 'mode', value: 'plan'}),
+                FleetControlBridge,
+                ADMIT_B
+            );
+
+            expect(wrongOwner.ok).toBe(true);
+            expect(wrongOwner.result).toMatchObject({ok: false, reason: 'other-operator', status: 'refused'});
+
+            // 3. Forged provenance keys rejected
+            const forged = await dispatchFleetRequest(
+                createFleetWireRequest('setSeatOption', {actor: 'spoofed', agentId: 'seat-a', optionId: 'mode', value: 'plan'}),
+                FleetControlBridge,
+                ADMIT_A
+            );
+
+            expect(forged.result).toMatchObject({ok: false, reason: 'invalid-params', status: 'rejected'});
+
+            // 4. Unknown extra keys rejected
+            const extraKey = await dispatchFleetRequest(
+                createFleetWireRequest('setSeatOption', {agentId: 'seat-a', evil: true, optionId: 'mode', value: 'plan'}),
+                FleetControlBridge,
+                ADMIT_A
+            );
+
+            expect(extraKey.result).toMatchObject({ok: false, reason: 'invalid-params', status: 'rejected'});
+
+            // 5. Authorized operator applies select + boolean options cleanly over v2 wire
+            const okSelect = await dispatchFleetS1Request(
+                createFleetWireRequest('setSeatOption', {agentId: 'seat-a', optionId: 'mode', value: 'plan'}),
+                FleetControlBridge,
+                ADMIT_A
+            );
+
+            expect(okSelect.ok).toBe(true);
+            expect(okSelect.result).toMatchObject({agentId: 'seat-a', ok: true, optionId: 'mode', status: 'applied', value: 'plan'});
+
+            const okBool = await dispatchFleetS1Request(
+                createFleetWireRequest('setSeatOption', {agentId: 'seat-a', optionId: 'stream_thoughts', value: true}),
+                FleetControlBridge,
+                ADMIT_A
+            );
+
+            expect(okBool.ok).toBe(true);
+            expect(okBool.result).toMatchObject({agentId: 'seat-a', ok: true, optionId: 'stream_thoughts', status: 'applied', value: true});
+            expect(seat.configOptions.find(o => o.id === 'stream_thoughts')?.currentValue).toBe(true)
+        } finally {
+            FleetControlBridge.optionService = prevOptionSvc;
+            FleetControlBridge.registry      = prevRegistry
+        }
+    })
+});

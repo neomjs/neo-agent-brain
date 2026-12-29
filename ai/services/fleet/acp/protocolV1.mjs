@@ -125,6 +125,39 @@ export function encodePrompt({content, sessionId}) {
 }
 
 /**
+ * @summary Encodes a v1 config option change (`session/set_config_option` for select and boolean
+ * options, or legacy `session/set_mode` / `session/set_model` for agents without `configOptions`).
+ * @param {Object}         data
+ * @param {String}         data.configId
+ * @param {String|null}    [data.legacyMethod=null]
+ * @param {String}         data.sessionId
+ * @param {String|null}    [data.type=null]
+ * @param {String|Boolean} data.value
+ * @returns {{method: String, params: Object}}
+ */
+export function encodeSetConfigOption({configId, legacyMethod=null, sessionId, type=null, value}) {
+    if (legacyMethod === 'session/set_mode') {
+        return {method: 'session/set_mode', params: {modeId: value, sessionId}}
+    }
+
+    if (legacyMethod === 'session/set_model') {
+        return {method: 'session/set_model', params: {modelId: value, sessionId}}
+    }
+
+    if (type === 'boolean' || typeof value === 'boolean') {
+        return {
+            method: 'session/set_config_option',
+            params: {configId, sessionId, type: 'boolean', value: Boolean(value)}
+        }
+    }
+
+    return {
+        method: 'session/set_config_option',
+        params: {configId, sessionId, value}
+    }
+}
+
+/**
  * @summary Encodes a v1 session open or continuation call (`session/resume`, `session/load`, or `session/new`).
  * @param {Object}      data
  * @param {Object}      [data.capabilities]
@@ -287,6 +320,24 @@ export function translateNotification({method, params}) {
             sessionId,
             type      : 'item_change',
             wireUpdate: update
+        }]
+    }
+
+    if (kind === 'config_option_update') {
+        return [{
+            configOptions: Array.isArray(update.configOptions) ? update.configOptions : [],
+            sessionId,
+            type         : 'config_options',
+            wireUpdate   : update
+        }]
+    }
+
+    if (kind === 'current_mode_update') {
+        return [{
+            currentModeId: update.currentModeId ?? null,
+            sessionId,
+            type         : 'current_mode',
+            wireUpdate   : update
         }]
     }
 

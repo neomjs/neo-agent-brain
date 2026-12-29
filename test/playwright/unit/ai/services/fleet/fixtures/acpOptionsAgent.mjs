@@ -1,0 +1,529 @@
+/**
+ * @module test/playwright/unit/ai/services/fleet/fixtures/acpOptionsAgent
+ * @summary Offline ACP agent process fixture replaying genuine recorded `configOptions` shapes
+ * captured locally from real installed ACP agents (zero network, zero credentials):
+ *
+ * - `--profile opencode` (default): recorded from `/opt/homebrew/bin/opencode acp` v1.18.5
+ *   (`session/new` -> `[model, mode]`; switching `model` to `opencode/deepseek-v4.1-flash-free`
+ *   dynamically unlocks dependent `effort` (`category: 'thought_level'`, `low`/`high`/`max`) and
+ *   switching back to `opencode/big-pickle` removes `effort` via complete replacement).
+ * - `--profile kimi`: recorded from `/Users/tobiasuhlig/.kimi-code/bin/kimi acp` v0.36.1
+ *   (`[model, thinking, mode]` with Kimi's 4-mode taxonomy `default`/`plan`/`auto`/`yolo` and
+ *   model-dependent `thinking` `off`/`low`/`medium`/`high`).
+ * - `--profile gemini-legacy`: recorded from `/opt/homebrew/bin/gemini --acp` v0.38.1
+ *   (legacy `models` + `modes` `default`/`autoEdit`/`yolo`/`plan` with `session/set_mode`,
+ *   `session/set_model`, and `current_mode_update`).
+ *
+ * Optional flags:
+ * - `--protocol <1|2>`: negotiate ACP v1 or v2.
+ * - `--drop-model <value>`: omit one model from offered options (simulates vanished choice).
+ * - `--with-extras`: add an unknown category (`speed`, with custom field `customMeta`), grouped
+ *   select options (`region_group`), and a boolean config option (`stream_thoughts`).
+ * - `--with-oversight`: add oversight-removing modes (`yolo`, `bypassPermissions`, `dontAsk`) and
+ *   a boolean `auto_approve` toggle to the OpenCode profile.
+ * - `--rpc-log <path>`: append every received JSON-RPC method call to `<path>` for strict echo assertions.
+ */
+
+import fs       from 'node:fs';
+import readline from 'node:readline';
+
+const
+    flags          = process.argv.slice(2),
+    has            = flag => flags.includes(flag),
+    flagValue      = flag => has(flag) ? flags[flags.indexOf(flag) + 1] : null,
+    profile        = flagValue('--profile') ?? 'opencode',
+    protocolTarget = has('--protocol') ? Number(flagValue('--protocol')) : 1,
+    droppedModel   = flagValue('--drop-model'),
+    rpcLogPath     = flagValue('--rpc-log'),
+    withExtras     = has('--with-extras'),
+    withOversight  = has('--with-oversight'),
+    send           = message => process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', ...message})}\n`),
+    update         = (sessionId, data) => send({method: 'session/update', params: {sessionId, update: data}}),
+    logRpc         = (method, params) => {
+        if (!rpcLogPath) return;
+
+        fs.appendFileSync(rpcLogPath, `${JSON.stringify({method, params})}\n`, 'utf8')
+    };
+
+let activeProtocol = 1,
+    sessionCounter = 0;
+
+const sessions = new Map();
+
+/**
+ * Recorded OpenCode 1.18.5 models captured on 2026-12-29 with empty HOME.
+ */
+const OPENCODE_MODELS = [
+    {name: 'OpenCode/Big Pickle',                  value: 'opencode/big-pickle'},
+    {name: 'OpenCode/DeepSeek V4.1 Flash 1214 Free', value: 'opencode/deepseek-v4.1-flash-free'},
+    {name: 'OpenCode/Flint 1.1 Free',              value: 'opencode/flint-v1.1-free'},
+    {name: 'OpenCode/Hy4.1 flash Free',            value: 'opencode/hy4-flash-free'},
+    {name: 'OpenCode/MiMo-V2.6-Flash Free',        value: 'opencode/mimo-v2.6-flash-free'}
+];
+
+/**
+ * Recorded Kimi Code CLI 0.36.1 models & 4-mode taxonomy.
+ */
+const KIMI_MODELS = [
+    {description: 'Reasoning model with effort levels', name: 'Kimi K2 Thinking', thinking: true,  value: 'kimi-k2-thinking'},
+    {description: 'Fast non-thinking model',            name: 'Kimi K2 Turbo',    thinking: false, value: 'kimi-k2-turbo'}
+];
+
+const KIMI_MODES = [
+    {description: 'Ask before running mutating tools.',  name: 'Default', value: 'default'},
+    {description: 'Read-only planning mode.',            name: 'Plan',    value: 'plan'},
+    {description: 'Auto-approve workspace edits.',       name: 'Auto',    value: 'auto'},
+    {description: 'Auto-approve all tools without asking.', name: 'YOLO', value: 'yolo'}
+];
+
+const GEMINI_MODELS = [
+    {description: 'Auto model router', modelId: 'auto',             name: 'Auto'},
+    {description: 'Gemini 2.5 Pro',    modelId: 'gemini-2.5-pro',   name: 'Gemini 2.5 Pro'},
+    {description: 'Gemini 2.5 Flash',  modelId: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash'}
+];
+
+const GEMINI_MODES = [
+    {description: 'Prompts for approval',       id: 'default',  name: 'Default'},
+    {description: 'Auto-approves edit tools',   id: 'autoEdit', name: 'Auto Edit'},
+    {description: 'Auto-approves all tools',    id: 'yolo',     name: 'YOLO'},
+    {description: 'Read-only mode',             id: 'plan',     name: 'Plan'}
+];
+
+function createSessionState(sessionId) {
+    if (profile === 'kimi') {
+        return {
+            mode    : 'default',
+            model   : 'kimi-k2-thinking',
+            sessionId,
+            thinking: 'medium'
+        }
+    }
+
+    if (profile === 'gemini-legacy') {
+        return {
+            mode : 'default',
+            model: 'auto',
+            sessionId
+        }
+    }
+
+    return {
+        autoApprove   : false,
+        effort        : 'low',
+        mode          : 'build',
+        model         : 'opencode/big-pickle',
+        region        : 'eu-west',
+        sessionId,
+        speed         : 'standard',
+        streamThoughts: false
+    }
+}
+
+function buildConfigOptions(state) {
+    if (profile === 'kimi') {
+        const
+            models   = KIMI_MODELS.filter(m => m.value !== droppedModel),
+            curModel = models.find(m => m.value === state.model) ?? models[0];
+
+        state.model = curModel.value;
+
+        const out = [{
+            category    : 'model',
+            currentValue: state.model,
+            id          : 'model',
+            name        : 'Model',
+            options     : models.map(({description, name, value}) => ({description, name, value})),
+            type        : 'select'
+        }];
+
+        if (curModel.thinking) {
+            out.push({
+                category    : 'thought_level',
+                currentValue: state.thinking,
+                id          : 'thinking',
+                name        : 'Thinking',
+                options     : [
+                    {name: 'Off',    value: 'off'},
+                    {name: 'Low',    value: 'low'},
+                    {name: 'Medium', value: 'medium'},
+                    {name: 'High',   value: 'high'}
+                ],
+                type        : 'select'
+            })
+        }
+
+        out.push({
+            category    : 'mode',
+            currentValue: state.mode,
+            id          : 'mode',
+            name        : 'Mode',
+            options     : KIMI_MODES.map(m => ({...m})),
+            type        : 'select'
+        });
+
+        return out
+    }
+
+    const
+        models   = OPENCODE_MODELS.filter(m => m.value !== droppedModel),
+        curModel = models.find(m => m.value === state.model) ?? models[0];
+
+    state.model = curModel.value;
+
+    const
+        modeOptions = [
+            {description: 'The default agent. Executes tools based on configured permissions.', name: 'build', value: 'build'},
+            {description: 'Plan mode. Disallows all edit tools.',                               name: 'plan',  value: 'plan'}
+        ],
+        out         = [{
+            category    : 'model',
+            currentValue: state.model,
+            id          : 'model',
+            name        : 'Model',
+            options     : models.map(m => ({...m})),
+            type        : 'select'
+        }];
+
+    if (withOversight) {
+        modeOptions.push(
+            {description: 'Skips permission checks for all tools.', name: 'Bypass Permissions', value: 'bypassPermissions'},
+            {description: 'Runs tools without asking.',             name: 'YOLO',               value: 'yolo'},
+            {description: 'Never asks for approval.',               name: 'Dont Ask',           value: 'dontAsk'}
+        )
+    }
+
+    // Matches exact OpenCode 1.18.5 behavior: `effort` only appears when `deepseek-v4.1-flash-free` is active
+    if (state.model === 'opencode/deepseek-v4.1-flash-free') {
+        out.push({
+            category    : 'thought_level',
+            currentValue: state.effort,
+            description : 'Available effort levels for this model',
+            id          : 'effort',
+            name        : 'Effort',
+            options     : [
+                {name: 'Low',  value: 'low'},
+                {name: 'High', value: 'high'},
+                {name: 'Max',  value: 'max'}
+            ],
+            type        : 'select'
+        })
+    }
+
+    out.push({
+        category    : 'mode',
+        currentValue: state.mode,
+        id          : 'mode',
+        name        : 'Session Mode',
+        options     : modeOptions,
+        type        : 'select'
+    });
+
+    if (withExtras) {
+        out.push(
+            {
+                _meta       : {vendor: 'opencode-ext'},
+                category    : 'speed',
+                currentValue: state.speed,
+                customMeta  : 'keep-me',
+                id          : 'speed',
+                name        : 'Response Speed',
+                options     : [
+                    {name: 'Standard', value: 'standard'},
+                    {name: 'Fast',     value: 'fast'}
+                ],
+                type        : 'select'
+            },
+            {
+                category    : 'routing',
+                currentValue: state.region,
+                id          : 'region_group',
+                name        : 'Inference Region',
+                options     : [
+                    {
+                        group  : 'eu',
+                        name   : 'Europe',
+                        options: [
+                            {name: 'EU West', value: 'eu-west'},
+                            {name: 'EU Central', value: 'eu-central'}
+                        ]
+                    },
+                    {
+                        group  : 'us',
+                        name   : 'United States',
+                        options: [
+                            {name: 'US East', value: 'us-east'}
+                        ]
+                    }
+                ],
+                type        : 'select'
+            },
+            {
+                category    : 'verbosity',
+                currentValue: state.streamThoughts,
+                description : 'Stream intermediate reasoning blocks',
+                id          : 'stream_thoughts',
+                name        : 'Stream Thoughts',
+                type        : 'boolean'
+            }
+        )
+    }
+
+    if (withOversight) {
+        out.push({
+            category    : 'oversight_toggle',
+            currentValue: state.autoApprove,
+            description : 'Auto-approve every tool call without asking',
+            id          : 'auto_approve',
+            name        : 'Auto Approve All Tools',
+            type        : 'boolean'
+        })
+    }
+
+    return out
+}
+
+function sayText(sessionId, text) {
+    if (activeProtocol === 2) {
+        update(sessionId, {
+            content      : [{text, type: 'text'}],
+            messageId    : `msg_agent_${Date.now()}`,
+            sessionUpdate: 'agent_message'
+        })
+    } else {
+        update(sessionId, {
+            content      : {text, type: 'text'},
+            sessionUpdate: 'agent_message_chunk'
+        })
+    }
+}
+
+const methods = {
+    initialize(params={}) {
+        const offered = params.protocolVersion ?? 1;
+
+        activeProtocol = protocolTarget === 2 && offered >= 2 ? 2 : 1;
+
+        if (activeProtocol === 2) {
+            return {
+                authMethods    : [],
+                capabilities   : {session: {}},
+                info           : {name: `fixture-${profile}`, title: `Fixture ${profile}`, version: '1.0.0'},
+                protocolVersion: 2
+            }
+        }
+
+        return {
+            agentCapabilities: {
+                loadSession        : true,
+                sessionCapabilities: {resume: {}}
+            },
+            agentInfo      : {
+                name   : profile === 'kimi' ? 'Kimi Code CLI' : (profile === 'gemini-legacy' ? 'gemini-cli' : 'OpenCode'),
+                version: profile === 'kimi' ? '0.36.1' : (profile === 'gemini-legacy' ? '0.38.1' : '1.18.5')
+            },
+            authMethods    : [],
+            protocolVersion: 1
+        }
+    },
+    'session/new'() {
+        const
+            sessionId = `ses_${profile}_${++sessionCounter}`,
+            state     = createSessionState(sessionId);
+
+        sessions.set(sessionId, state);
+
+        if (profile === 'gemini-legacy') {
+            return {
+                models: {
+                    availableModels: GEMINI_MODELS.filter(m => m.modelId !== droppedModel),
+                    currentModelId : state.model
+                },
+                modes: {
+                    availableModes: GEMINI_MODES,
+                    currentModeId : state.mode
+                },
+                sessionId
+            }
+        }
+
+        return {
+            configOptions: buildConfigOptions(state),
+            sessionId
+        }
+    },
+    'session/resume'({sessionId}) {
+        const state = sessions.get(sessionId) ?? createSessionState(sessionId);
+
+        sessions.set(sessionId, state);
+
+        if (activeProtocol === 2) {
+            update(sessionId, {background: [], sessionUpdate: 'state_update', state: 'idle'})
+        }
+
+        if (profile === 'gemini-legacy') {
+            return {
+                models: {
+                    availableModels: GEMINI_MODELS.filter(m => m.modelId !== droppedModel),
+                    currentModelId : state.model
+                },
+                modes: {
+                    availableModes: GEMINI_MODES,
+                    currentModeId : state.mode
+                }
+            }
+        }
+
+        return {configOptions: buildConfigOptions(state)}
+    },
+    'session/set_config_option'({configId, sessionId, type, value}) {
+        const state = sessions.get(sessionId);
+
+        if (!state) throw {code: -32602, message: `Unknown session: ${sessionId}`};
+
+        if (configId === 'model') {
+            state.model = value;
+
+            if (profile === 'opencode' && value === 'opencode/deepseek-v4.1-flash-free' && !['low', 'high', 'max'].includes(state.effort)) {
+                state.effort = 'low'
+            }
+        } else if (configId === 'effort') {
+            state.effort = value
+        } else if (configId === 'thinking') {
+            state.thinking = value
+        } else if (configId === 'mode') {
+            state.mode = value
+        } else if (configId === 'speed') {
+            state.speed = value
+        } else if (configId === 'region_group') {
+            state.region = value
+        } else if (configId === 'stream_thoughts') {
+            if (type !== 'boolean' || typeof value !== 'boolean') {
+                throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
+            }
+            state.streamThoughts = value
+        } else if (configId === 'auto_approve') {
+            if (type !== 'boolean' || typeof value !== 'boolean') {
+                throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
+            }
+            state.autoApprove = value
+        } else {
+            throw {code: -32602, message: `Unknown config option: ${configId}`}
+        }
+
+        return {configOptions: buildConfigOptions(state)}
+    },
+    'session/set_mode'({modeId, sessionId}) {
+        const state = sessions.get(sessionId);
+
+        if (!state) throw {code: -32602, message: `Unknown session: ${sessionId}`};
+
+        state.mode = modeId;
+        return {}
+    },
+    'session/set_model'({modelId, sessionId}) {
+        const state = sessions.get(sessionId);
+
+        if (!state) throw {code: -32602, message: `Unknown session: ${sessionId}`};
+
+        state.model = modelId;
+        return {}
+    },
+    async 'session/prompt'({prompt, sessionId}, requestId) {
+        const
+            state = sessions.get(sessionId),
+            text  = prompt.filter(b => b?.type === 'text').map(b => b.text).join('').trim();
+
+        if (activeProtocol === 2) {
+            send({id: requestId, result: {messageId: `msg_user_${Date.now()}`}});
+            update(sessionId, {background: [], sessionUpdate: 'state_update', state: 'running'})
+        }
+
+        if (text === 'report') {
+            sayText(sessionId, JSON.stringify({
+                configOptions: profile === 'gemini-legacy' ? null : buildConfigOptions(state),
+                state
+            }))
+        } else if (text.startsWith('hold ')) {
+            const file = text.slice(5).trim();
+
+            sayText(sessionId, 'holding');
+
+            while (!fs.existsSync(file)) {
+                await new Promise(resolve => setTimeout(resolve, 10))
+            }
+
+            sayText(sessionId, JSON.stringify({mode: state.mode, model: state.model}))
+        } else if (text === 'agent-switch') {
+            if (profile === 'gemini-legacy') {
+                state.mode = 'plan';
+                update(sessionId, {currentModeId: 'plan', sessionUpdate: 'current_mode_update'})
+            } else if (profile === 'kimi') {
+                state.model = 'kimi-k2-turbo';
+                state.mode  = 'plan';
+                update(sessionId, {
+                    configOptions: buildConfigOptions(state),
+                    sessionUpdate: 'config_option_update'
+                })
+            } else {
+                // Switch back to big-pickle (dropping `effort`) and set mode to `plan` from the agent side
+                state.model = 'opencode/big-pickle';
+                state.mode  = 'plan';
+                update(sessionId, {
+                    configOptions: buildConfigOptions(state),
+                    sessionUpdate: 'config_option_update'
+                })
+            }
+
+            sayText(sessionId, 'agent-switched')
+        } else {
+            sayText(sessionId, `ok:${state.model}:${state.mode}`)
+        }
+
+        if (activeProtocol === 2) {
+            update(sessionId, {background: [], sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn'});
+            return {__alreadyAnswered: true}
+        }
+
+        return {stopReason: 'end_turn'}
+    }
+};
+
+readline.createInterface({input: process.stdin}).on('line', async line => {
+    if (!line.trim()) return;
+
+    let message;
+
+    try {
+        message = JSON.parse(line)
+    } catch {
+        return
+    }
+
+    if (!message.method) return;
+
+    logRpc(message.method, message.params ?? null);
+
+    if (message.method === 'session/cancel') return;
+
+    const handler = methods[message.method];
+
+    if (!handler) {
+        message.id !== undefined && send({error: {code: -32601, message: `Method not found: ${message.method}`}, id: message.id});
+        return
+    }
+
+    try {
+        const result = await handler(message.params ?? {}, message.id);
+
+        if (message.id !== undefined && !result?.__alreadyAnswered) {
+            send({id: message.id, result})
+        }
+    } catch (error) {
+        if (message.id !== undefined) {
+            send({
+                error: {code: error?.code ?? -32603, message: error?.message ?? String(error)},
+                id   : message.id
+            })
+        }
+    }
+});

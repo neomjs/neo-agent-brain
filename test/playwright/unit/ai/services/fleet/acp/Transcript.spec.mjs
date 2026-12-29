@@ -160,13 +160,11 @@ test.describe('Neo.ai.services.fleet.acp.Transcript', () => {
         transcript.openSession('session-10k');
 
         // Explicitly name every update kind dropped by the transcript pipeline:
-        // 1. Ephemeral protocol chatter: DROPPED_UPDATE_KINDS ('available_commands_update', 'config_option_update', 'current_mode_update')
+        // 1. Ephemeral protocol chatter: DROPPED_UPDATE_KINDS ('available_commands_update')
         // 2. Chunk framing boundaries: consecutive streaming chunk updates joined into one line per finished thought/message/tool call
         // 3. Superseded intermediate progress frames inside a single tool call, back-to-back plan updates, and back-to-back usage updates
         expect(DROPPED_UPDATE_KINDS).toEqual([
-            'available_commands_update',
-            'config_option_update',
-            'current_mode_update'
+            'available_commands_update'
         ]);
 
         const
@@ -284,13 +282,41 @@ test.describe('Neo.ai.services.fleet.acp.Transcript', () => {
         for (const dropped of DROPPED_UPDATE_KINDS) {
             expect(entries.some(e => e.kind === dropped)).toBe(false)
         }
+
+        // Option changes are no longer dropped chatter: Transcript#onOptionChange records actor + values cleanly.
+        transcript.onOptionChange({
+            actor        : 'owner:conn-1:1001',
+            category     : 'model',
+            changeKind   : 'changed',
+            name         : 'Model',
+            optionId     : 'model',
+            previousValue: 'opencode/big-pickle',
+            reason       : 'user-selected',
+            sessionId    : 'session-10k',
+            value        : 'opencode/deepseek-v4.1-flash-free'
+        });
+
+        const updatedEntries = fs.readFileSync(path.join(dir, 'session-10k.jsonl'), 'utf8')
+            .trim()
+            .split('\n')
+            .map(line => JSON.parse(line));
+
+        expect(updatedEntries.at(-1)).toMatchObject({
+            actor        : 'owner:conn-1:1001',
+            category     : 'model',
+            kind         : 'config_option',
+            optionId     : 'model',
+            previousValue: 'opencode/big-pickle',
+            reason       : 'user-selected',
+            value        : 'opencode/deepseek-v4.1-flash-free'
+        })
     });
 
     test('AC-2: process killed with SIGKILL at 20 random places and 20 mid-byte truncations stays readable, losing at most the open message', async () => {
         const
-            dir          = mkDir('ac2-crash'),
-            sessionId    = 'session-crash',
-            childSource  = `
+            dir         = mkDir('ac2-crash'),
+            sessionId   = 'session-crash',
+            childSource = `
 import {setup} from './test/playwright/setup.mjs';
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'TranscriptKillChild'}});
 import Neo        from 'neo.mjs/src/Neo.mjs';
@@ -915,9 +941,9 @@ loop();
         transcript.onTurnEnd({sessionId: 'session-A', stopReason: 'end_turn'});
 
         const
-            aAfterTurn1   = readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'}),
-            aToolEntry    = aAfterTurn1.entries.find(e => e.kind === 'tool_call'),
-            aSidecarPath  = path.join(dir, aToolEntry.rawOutput.artifact);
+            aAfterTurn1  = readTranscript({agentId: 'neo-ra1', dir, sessionId: 'session-A'}),
+            aToolEntry   = aAfterTurn1.entries.find(e => e.kind === 'tool_call'),
+            aSidecarPath = path.join(dir, aToolEntry.rawOutput.artifact);
 
         expect(aAfterTurn1.entries.map(e => e.seq)).toEqual([1, 2, 3]);
         expect(aAfterTurn1.entries.map(e => e.turn)).toEqual([1, 1, 1]);
@@ -1121,13 +1147,13 @@ loop();
                 turn     : 1
             },
             secondEntry = {
-                agentId  : 'neo-ra3',
-                kind     : 'turn_end',
-                seq      : 2,
-                sessionId: 'legacy-huge',
+                agentId   : 'neo-ra3',
+                kind      : 'turn_end',
+                seq       : 2,
+                sessionId : 'legacy-huge',
                 stopReason: 'end_turn',
-                ts       : '2026-12-27T00:00:02.000Z',
-                turn     : 1
+                ts        : '2026-12-27T00:00:02.000Z',
+                turn      : 1
             };
 
         fs.writeFileSync(oversizedPlain, `${JSON.stringify(oversizedEntry)}\n`, {mode: 0o600});

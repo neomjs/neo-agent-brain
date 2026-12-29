@@ -139,6 +139,11 @@ const
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
             role             : 'Cancels the running turn of an ACP agent, and bounds its hello, the opening of its session and the end of its process.'
         },
+        'services/fleet/acp/seatOptions.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Bounds ACP session/set_config_option RPCs and oversight-removing mode confirmation prompts.'
+        },
         'services/fleet/acp/Walk.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
@@ -1253,7 +1258,7 @@ test.describe('Probe mutation disposition census and mechanical guard', () => {
             .toBe(true);
         expect(liveModules, 'a module under ai/ added or removed new AbortController() / AbortSignal.timeout() without updating ABORT_DEADLINE_MODULE_CENSUS')
             .toEqual(censusModules);
-        expect(liveModules.length).toBe(39);
+        expect(liveModules.length).toBe(40);
 
         for (const item of liveScan) {
             const censusEntry = ABORT_DEADLINE_MODULE_CENSUS[item.module];

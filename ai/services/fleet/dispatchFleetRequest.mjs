@@ -20,7 +20,7 @@ export const SEAT_CREATING_METHODS = Object.freeze(['defineAgent']);
  */
 export const ADMISSION_BEARING_METHODS = Object.freeze([
     'defineAgent', 'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
-    'listPermissionRequests', 'answerPermission', 'startSeatLogin'
+    'listPermissionRequests', 'answerPermission', 'startSeatLogin', 'setSeatOption'
 ]);
 
 /**

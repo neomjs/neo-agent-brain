@@ -80,7 +80,8 @@ export const FLEET_S1_METHOD_POLICY = Object.freeze({
     readSeatUsage         : 'awaiting-s5',
     listPermissionRequests: 'ready',
     answerPermission      : 'ready',
-    startSeatLogin        : 'ready'
+    startSeatLogin        : 'ready',
+    setSeatOption         : 'ready'
 });
 
 /**
@@ -163,7 +164,8 @@ export const FLEET_METHOD_SCOPE_CLASSES = Object.freeze({
     readSeatUsage         : 'read-observe',
     listPermissionRequests: 'read-observe',
     answerPermission      : 'lifecycle-write',
-    startSeatLogin        : 'lifecycle-write'
+    startSeatLogin        : 'lifecycle-write',
+    setSeatOption         : 'lifecycle-write'
 });
 
 const SLICE_LABELS = Object.freeze({
