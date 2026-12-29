@@ -403,8 +403,10 @@ test.describe('checkChromaIntegrity maintenance helpers', () => {
                 return {stdout: JSON.stringify(['persisted', 'persisted-del-then-upd'])};
             }
 
-            const sql = args[2];
+            const sql = args.at(-1);
             if (sql.includes('from collections c')) {
+                expect(cmd).toBe('sqlite3');
+                expect(args.slice(0, 2)).toEqual(['-readonly', '-json']);
                 return {
                     stdout: JSON.stringify([{
                         collectionName   : 'neo-knowledge-base',

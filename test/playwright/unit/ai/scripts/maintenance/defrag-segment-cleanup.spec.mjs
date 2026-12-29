@@ -15,12 +15,12 @@ setup({
     }
 });
 
-import {test, expect}                                  from '@playwright/test';
-import Neo                                             from 'neo.mjs/src/Neo.mjs';
-import * as core                                       from 'neo.mjs/src/core/_export.mjs';
-import {execSync}                                      from 'child_process';
-import fs                                              from 'fs-extra';
-import path                                            from 'path';
+import {test, expect}                                                              from '@playwright/test';
+import Neo                                                                         from 'neo.mjs/src/Neo.mjs';
+import * as core                                                                   from 'neo.mjs/src/core/_export.mjs';
+import {execFileSync}                                                              from 'child_process';
+import fs                                                                          from 'fs-extra';
+import path                                                                        from 'path';
 import {getEmbeddingFunction, knownEmbeddingFunctions, serializeEmbeddingFunction} from 'chromadb';
 
 /**
@@ -41,39 +41,19 @@ import {getEmbeddingFunction, knownEmbeddingFunctions, serializeEmbeddingFunctio
 test.describe.configure({mode: 'serial'});
 
 test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#12140)', () => {
-    let TARGETS;
-    let assertDefragTargetSupported;
-    let assertNoIncompleteDefragState;
-    let clearDefragState;
-    let createSwapCollectionName;
-    let discardAbortedShadow;
-    let resolveLiveSegmentIds;
-    let rewriteCollectionViaShadowPromotion;
-    let cleanOrphanedSegmentDirs;
-    let writeDefragState;
-    let tmpRoot;
-    let nudge            = 0;
-    let sqlite3Available = false;
+    let TARGETS, assertDefragTargetSupported, assertNoIncompleteDefragState, clearDefragState, createSwapCollectionName,
+        discardAbortedShadow, resolveLiveSegmentIds, rewriteCollectionViaShadowPromotion, cleanOrphanedSegmentDirs,
+        writeDefragState, inspectDefragStore, tmpRoot, nudge = 0, sqlite3Available = false;
 
     test.beforeAll(async () => {
-        const mod = await import('../../../../../../ai/scripts/maintenance/defragChromaDB.mjs');
-        TARGETS                             = mod.TARGETS;
-        assertDefragTargetSupported         = mod.assertDefragTargetSupported;
-        assertNoIncompleteDefragState       = mod.assertNoIncompleteDefragState;
-        clearDefragState                    = mod.clearDefragState;
-        createSwapCollectionName            = mod.createSwapCollectionName;
-        discardAbortedShadow                = mod.discardAbortedShadow;
-        resolveLiveSegmentIds               = mod.resolveLiveSegmentIds;
-        rewriteCollectionViaShadowPromotion = mod.rewriteCollectionViaShadowPromotion;
-        cleanOrphanedSegmentDirs            = mod.cleanOrphanedSegmentDirs;
-        writeDefragState                    = mod.writeDefragState;
-
+        ({TARGETS, assertDefragTargetSupported, assertNoIncompleteDefragState, clearDefragState, createSwapCollectionName,
+            discardAbortedShadow, resolveLiveSegmentIds, rewriteCollectionViaShadowPromotion, cleanOrphanedSegmentDirs,
+            writeDefragState} = await import('../../../../../../ai/scripts/maintenance/defragChromaDB.mjs'));
+        ({inspectDefragStore} = await import('../../../../../../ai/scripts/maintenance/checkChromaIntegrity.mjs'));
         try {
-            execSync('sqlite3 --version', {stdio: 'ignore'});
+            execFileSync('sqlite3', ['--version'], {stdio: 'ignore'});
             sqlite3Available = true;
-        } catch (e) {
-            sqlite3Available = false;
-        }
+        } catch {}
     });
 
     test.beforeEach(async () => {
@@ -195,17 +175,12 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         const thisTargetLive = '11111111-1111-4111-8111-111111111111';
         const siblingLive    = '22222222-2222-4222-8222-222222222222';
         const trueOrphan     = '33333333-3333-4333-8333-333333333333';
-        // Non-segment dirs that must survive the heuristic guard:
-        //   - short name fails the 36-char branch
-        //   - 36-char-no-hyphen fails the `includes('-')` branch
-        const shortDir   = 'system-cache';
-        const noHyphen36 = 'abcdefabcdefabcdefabcdefabcdef123456';
+        const unrelated      = ['system-cache', 'abcdefabcdefabcdefabcdefabcdef123456', 'manual-backup'.padEnd(36, 'X')];
 
         await seedSegmentDir(thisTargetLive);
         await seedSegmentDir(siblingLive);
         await seedSegmentDir(trueOrphan);
-        await fs.ensureDir(path.join(tmpRoot, shortDir));
-        await fs.ensureDir(path.join(tmpRoot, noHyphen36));
+        for (const name of unrelated) await fs.ensureDir(path.join(tmpRoot, name));
         // A real persist dir always contains chroma.sqlite3 (a FILE) — the isDirectory guard
         // must leave it untouched.
         await fs.writeFile(path.join(tmpRoot, 'chroma.sqlite3'), 'sqlite-marker');
@@ -221,9 +196,8 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         // Negative-mutation: both live segment dirs survive on disk.
         expect(await fs.pathExists(path.join(tmpRoot, thisTargetLive))).toBe(true);
         expect(await fs.pathExists(path.join(tmpRoot, siblingLive))).toBe(true);
-        // Non-segment entries survive (heuristic + isDirectory guards).
-        expect(await fs.pathExists(path.join(tmpRoot, shortDir))).toBe(true);
-        expect(await fs.pathExists(path.join(tmpRoot, noHyphen36))).toBe(true);
+        // A 36-character name containing a hyphen need not be a segment.
+        for (const name of unrelated) expect(await fs.pathExists(path.join(tmpRoot, name))).toBe(true);
         expect(await fs.pathExists(path.join(tmpRoot, 'chroma.sqlite3'))).toBe(true);
         // Only the true orphan is physically removed.
         expect(await fs.pathExists(path.join(tmpRoot, trueOrphan))).toBe(false);
@@ -234,37 +208,11 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
     });
 
     test('target adapters share one unified store path while scoping collections per group', () => {
-        const unifiedPath = path.join(tmpRoot, 'chroma', 'unified');
-
-        // Both adapters now read the same Tier-1 shape: the Knowledge Base target lost its flat
-        // `host` / `port` / `path` children to `engines.chroma.*`, so the two mocks below are
-        // deliberately identical in shape and differ only in the collection set — which is the
-        // whole claim this arm makes.
-        const kbConfig = TARGETS['knowledge-base'].adapt({
-            collectionName: 'neo-knowledge-base',
-            engines       : {
-                chroma: {
-                    dataDir: unifiedPath,
-                    host   : 'localhost',
-                    port   : 8000
-                }
-            }
-        });
-
-        const mcConfig = TARGETS['memory-core'].adapt({
-            collections: {
-                graph  : 'neo-native-graph',
-                memory : 'neo-agent-memory',
-                session: 'neo-agent-sessions'
-            },
-            engines: {
-                chroma: {
-                    dataDir: unifiedPath,
-                    host   : 'localhost',
-                    port   : 8000
-                }
-            }
-        });
+        const unifiedPath = path.join(tmpRoot, 'chroma', 'unified'),
+              engines     = {chroma: {dataDir: unifiedPath, host: 'localhost', port: 8000}},
+              kbConfig    = TARGETS['knowledge-base'].adapt({collectionName: 'neo-knowledge-base', engines}),
+              collections = {graph: 'neo-native-graph', memory: 'neo-agent-memory', session: 'neo-agent-sessions'},
+              mcConfig    = TARGETS['memory-core'].adapt({collections, engines});
 
         expect(kbConfig.path).toBe(unifiedPath);
         expect(mcConfig.path).toBe(unifiedPath);
@@ -338,26 +286,24 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         });
     });
 
-    test('shadow promotion loads replacement before parking live and never deletes canonical', async () => {
-        const registry       = new Map();
-        const collectionName = 'neo-knowledge-base';
-        const live           = createRegistryBackedCollection({name: collectionName, registry});
-        const client         = createRegistryBackedClient({registry});
-        const data           = createCollectionData();
-        const statePath      = path.join(tmpRoot, 'defrag-state.json');
-        let   uuid           = 0;
-
-        const result = await rewriteCollectionViaShadowPromotion({
-            client,
-            collectionName,
-            data,
-            embeddingFunction: {name: 'dummy'},
-            statePath,
-            timestamp        : 123,
-            uuidFactory      : () => `uuid-${++uuid}`,
-            log              : () => {},
-            writeProgress    : () => {}
+    function promotion(timestamp, {failShadow = false, failLive = false} = {}) {
+        const registry    = new Map(), collectionName = 'neo-knowledge-base',
+              statePath   = path.join(tmpRoot, 'defrag-state.json'),
+              live        = createRegistryBackedCollection({name: collectionName, registry, failModifyTo: failLive ? collectionName : null}),
+              client      = createRegistryBackedClient({registry, shadowFailModifyTo: failShadow ? collectionName : null}),
+              parkingName = createSwapCollectionName(collectionName, 'parking', {timestamp, uuid: 'uuid-2'});
+        let   uuid = 0;
+        const run  = () => rewriteCollectionViaShadowPromotion({
+            client, collectionName, statePath, timestamp,
+            data: createCollectionData(), embeddingFunction: {name: 'dummy'}, uuidFactory: () => `uuid-${++uuid}`,
+            log : () => {}, warn: () => {}, writeProgress: () => {}
         });
+        return {client, collectionName, live, parkingName, registry, run, statePath}
+    }
+
+    test('shadow promotion loads replacement before parking live and never deletes canonical', async () => {
+        const {client, collectionName, live, registry, run, statePath} = promotion(123),
+              result                                                   = await run();
 
         expect(result.shadowName).toBe('neo-knowledge-base-shadow-123-uuid-1');
         expect(result.parkingName).toBe('neo-knowledge-base-parking-123-uuid-2');
@@ -378,33 +324,8 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
     });
 
     test('shadow promotion rolls live collection back when promotion fails after parking', async () => {
-        const registry       = new Map();
-        const collectionName = 'neo-knowledge-base';
-        const data           = createCollectionData();
-        const statePath      = path.join(tmpRoot, 'defrag-state.json');
-        const parkingName    = createSwapCollectionName(collectionName, 'parking', {
-            timestamp: 456,
-            uuid     : 'uuid-2'
-        });
-        const live   = createRegistryBackedCollection({name: collectionName, registry});
-        const client = createRegistryBackedClient({
-            registry,
-            shadowFailModifyTo: collectionName
-        });
-        let uuid = 0;
-
-        await expect(rewriteCollectionViaShadowPromotion({
-            client,
-            collectionName,
-            data,
-            embeddingFunction: {name: 'dummy'},
-            statePath,
-            timestamp        : 456,
-            uuidFactory      : () => `uuid-${++uuid}`,
-            log              : () => {},
-            warn             : () => {},
-            writeProgress    : () => {}
-        })).rejects.toThrow(`forced modify failure for ${collectionName}`);
+        const {live, collectionName, parkingName, registry, run, statePath} = promotion(456, {failShadow: true});
+        await expect(run()).rejects.toThrow(`forced modify failure for ${collectionName}`);
 
         expect(registry.get(collectionName)).toBe(live);
         expect(live.calls.modify).toEqual([
@@ -417,25 +338,8 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
     });
 
     test('a failed rollback keeps the shadow and the marker that names the parked original', async () => {
-        const registry       = new Map();
-        const collectionName = 'neo-knowledge-base';
-        const statePath      = path.join(tmpRoot, 'defrag-state.json');
-        const live           = createRegistryBackedCollection({name: collectionName, registry, failModifyTo: collectionName});
-        const client         = createRegistryBackedClient({registry, shadowFailModifyTo: collectionName});
-        let   uuid           = 0;
-
-        await expect(rewriteCollectionViaShadowPromotion({
-            client,
-            collectionName,
-            data             : createCollectionData(),
-            embeddingFunction: {name: 'dummy'},
-            statePath,
-            timestamp        : 789,
-            uuidFactory      : () => `uuid-${++uuid}`,
-            log              : () => {},
-            warn             : () => {},
-            writeProgress    : () => {}
-        })).rejects.toThrow(`forced modify failure for ${collectionName}`);
+        const {client, collectionName, live, registry, run, statePath} = promotion(789, {failShadow: true, failLive: true});
+        await expect(run()).rejects.toThrow(`forced modify failure for ${collectionName}`);
 
         expect(client.calls.deleteCollection).toEqual([]);
         expect(registry.get('neo-knowledge-base-parking-789-uuid-2')).toBe(live);
@@ -446,31 +350,15 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
     });
 
     test('a rename that lands although its response is lost costs neither the shadow nor the marker', async () => {
-        const registry       = new Map();
-        const collectionName = 'neo-knowledge-base';
-        const statePath      = path.join(tmpRoot, 'defrag-state.json');
-        const live           = createRegistryBackedCollection({name: collectionName, registry});
-        const client         = createRegistryBackedClient({registry});
-        const rename         = live.modify;
-        let   uuid           = 0;
+        const {client, live, registry, run, statePath} = promotion(901),
+              rename                                   = live.modify;
 
         live.modify = async options => {
             await rename.call(live, options);
             throw new Error('response lost');
         };
 
-        await expect(rewriteCollectionViaShadowPromotion({
-            client,
-            collectionName,
-            data             : createCollectionData(),
-            embeddingFunction: {name: 'dummy'},
-            statePath,
-            timestamp        : 901,
-            uuidFactory      : () => `uuid-${++uuid}`,
-            log              : () => {},
-            warn             : () => {},
-            writeProgress    : () => {}
-        })).rejects.toThrow('response lost');
+        await expect(run()).rejects.toThrow('response lost');
 
         expect(client.calls.deleteCollection).toEqual([]);
         expect([...registry.keys()].sort()).toEqual([
@@ -571,6 +459,69 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         expect(kept).toEqual([liveSeg]);
     });
 
+    test('an empty segment set never permits even one directory removal', async () => {
+        const id = await seedSegmentDir('10000000-1111-4111-8111-111111111111');
+        for (const liveSegmentIds of [resolveLiveSegmentIds({dbPath: tmpRoot}), new Set()]) {
+            await expect(cleanOrphanedSegmentDirs({dbPath: tmpRoot, liveSegmentIds})).rejects.toThrow(/empty.*segment/i);
+            expect(await fs.pathExists(path.join(tmpRoot, id))).toBe(true);
+        }
+    });
+
+    test('a reachable client cannot substitute for usable physical storage', async () => {
+        const file   = path.join(tmpRoot, 'chroma.sqlite3'), calls = [],
+              client = {getCollection: async () => { calls.push('get'); return {id: 'p'} }},
+              check  = () => inspectDefragStore({dbPath: tmpRoot, client, collectionNames: ['kb']});
+        await expect(check()).rejects.toThrow();
+        expect(await fs.pathExists(file)).toBe(false);
+        await fs.ensureFile(file);
+        await expect(check()).rejects.toThrow(/registry/);
+        await fs.remove(file);
+        await fs.ensureDir(file);
+        await expect(check()).rejects.toThrow(/registry/);
+        await fs.remove(file);
+        await fs.writeFile(path.join(tmpRoot, 'other'), 'fixture');
+        await fs.symlink(path.join(tmpRoot, 'other'), file);
+        await expect(check()).rejects.toThrow(/registry/);
+        expect(calls).toEqual([]);
+    });
+
+    test('checks the endpoint and sibling segments again after promotion', async () => {
+        test.skip(!sqlite3Available, 'requires sqlite3');
+        const file   = path.join(tmpRoot, 'chroma.sqlite3'),
+              sql    = statement => execFileSync('sqlite3', [file, statement]),
+              target = {name: 'kb', id: 'old'},
+              client = {getCollection: async ({name}) => name === 'kb' ? target : {id: 'absent'}},
+              check  = options => inspectDefragStore({dbPath: tmpRoot, client, collectionNames: ['kb'], ...options});
+        sql('CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT, database_id TEXT, dimension INTEGER);' +
+            'CREATE TABLE segments (id TEXT PRIMARY KEY, scope TEXT, collection TEXT);');
+        await expect(check()).rejects.toThrow(/registry/);
+        sql(`INSERT INTO collections VALUES ('old','kb','main',3), ('sibling','kb','other',3);
+             INSERT INTO segments VALUES ('v','VECTOR','old'), ('m','METADATA','old'),
+                ('other-v','VECTOR','sibling'), ('other-m','METADATA','sibling');`);
+        await expect(check({collectionNames: []})).rejects.toThrow(/target/i);
+        await expect(check({collectionNames: ['kb','mc']})).rejects.toThrow(/registry/);
+        const previous = await check(), before = resolveLiveSegmentIds({dbPath: tmpRoot});
+        target.id = 'new';
+        await expect(check({previous, liveSegmentIds: before})).rejects.toThrow(/registry/);
+        sql(`UPDATE collections SET id='new' WHERE id='old';
+             UPDATE segments SET collection='new', id='v2' WHERE id='v';`);
+        await expect(check()).rejects.toThrow(/registry/);
+        sql("UPDATE segments SET collection='new', id='m2' WHERE id='m';");
+        await expect(check({previous, liveSegmentIds: before})).rejects.toThrow(/segment/i);
+        const current = resolveLiveSegmentIds({dbPath: tmpRoot});
+        await check({previous, liveSegmentIds: current});
+        await fs.rename(file, file + '.original');
+        await fs.copyFile(file + '.original', file);
+        await expect(check({previous, liveSegmentIds: current})).rejects.toThrow(/file changed/);
+        await fs.remove(file);
+        await fs.rename(file + '.original', file);
+        expect([...current].sort()).toEqual(['m2','other-m','other-v','v2']);
+        sql("DELETE FROM segments WHERE collection='sibling';");
+        await expect(check()).rejects.toThrow(/incomplete collection/i);
+        sql("DELETE FROM collections WHERE id='sibling';");
+        await expect(check({previous, liveSegmentIds: resolveLiveSegmentIds({dbPath: tmpRoot})})).rejects.toThrow(/sibling/i);
+    });
+
     test('resolveLiveSegmentIds parses multiline sqlite output, trimming blanks and whitespace', async () => {
         // Existence guard requires a real chroma.sqlite3 file present before execFn runs.
         await fs.writeFile(path.join(tmpRoot, 'chroma.sqlite3'), 'sqlite-marker');
@@ -606,10 +557,8 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
 
         // Build a minimal real segments table — exercises the production SELECT against the
         // actual sqlite3 CLI output shape (stub-drift guard: the default execFn is used).
-        execSync(
-            `sqlite3 "${sqlitePath}" "CREATE TABLE segments (id TEXT PRIMARY KEY); INSERT INTO segments (id) VALUES ('${idA}'), ('${idB}');"`,
-            {stdio: 'ignore'}
-        );
+        execFileSync('sqlite3', [sqlitePath, `CREATE TABLE segments (id TEXT PRIMARY KEY);
+            INSERT INTO segments (id) VALUES ('${idA}'), ('${idB}');`]);
 
         const result = resolveLiveSegmentIds({dbPath: tmpRoot});
 
