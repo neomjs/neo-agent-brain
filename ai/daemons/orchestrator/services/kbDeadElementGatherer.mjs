@@ -475,7 +475,7 @@ export async function readLiveKbDeadElements({
  * `kbConfig` leaves directly at the call site without threading config through `Orchestrator`.
  *
  * Never throws into the shared sweep on store/Chroma unavailability: settles as `{status: 'probe-unavailable'}`
- * when an unexpected I/O or transport error occurs, `{status: 'unverified'}` on a hot rollback journal,
+ * on an unreadable recovery marker or unexpected I/O error, `{status: 'unverified'}` on a hot rollback journal,
  * `{status: 'unknown'}` on version/identity/checkpoint incoherence, `{status: 'clean', diagnosis: null}` at or
  * below `gcDefragThreshold`, and `{status: 'bloated', diagnosis}` above threshold (or when a persisted
  * unverified post-promotion defrag attempt still awaits post-restart reconciliation).
@@ -500,7 +500,7 @@ export function createLiveKbDeadElementGatherer({
         try {
             pendingAttempt = await readPendingDefragAttempt();
         } catch {
-            pendingAttempt = null;
+            return {status: 'probe-unavailable', probeError: 'KB defrag marker unreadable', diagnosis: null};
         }
 
         const buildPendingReconciliationOutcome = fallbackObservation => {

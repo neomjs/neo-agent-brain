@@ -9,6 +9,7 @@ import AiConfig                        from '../../../../../../../ai/config.temp
 import kbConfig                        from '../../../../../../../ai/mcp/server/knowledge-base/config.template.mjs';
 import {Orchestrator}                  from '../../../../../../../ai/daemons/orchestrator/Orchestrator.mjs';
 import {DataIntegrityDiagnosisService} from '../../../../../../../ai/daemons/orchestrator/services/DataIntegrityDiagnosisService.mjs';
+import {auditChromaVectorCoverage}     from '../../../../../../../ai/scripts/maintenance/checkChromaIntegrity.mjs';
 import {
     CHROMA_159_MIGRATIONS,
     HNSW_HEADER_BYTE_LENGTH,
@@ -78,7 +79,8 @@ async function seedChroma159Store(rootDir, {
             CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT NOT NULL, dimension INTEGER, database_id TEXT NOT NULL);
             CREATE TABLE segments (id TEXT PRIMARY KEY, type TEXT NOT NULL, scope TEXT NOT NULL, collection TEXT NOT NULL);
             CREATE TABLE max_seq_id (segment_id TEXT PRIMARY KEY, seq_id BLOB NOT NULL);
-            CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, topic TEXT NOT NULL, id TEXT NOT NULL);
+            CREATE TABLE embeddings_queue (seq_id INTEGER PRIMARY KEY, topic TEXT NOT NULL, id TEXT NOT NULL, operation INTEGER DEFAULT 0, vector BLOB DEFAULT x'01');
+            CREATE TABLE embeddings (segment_id TEXT, embedding_id TEXT);
         `);
 
         const insertMig = db.prepare('INSERT INTO migrations (dir, version) VALUES (?, ?)');
@@ -402,6 +404,155 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
         const missingRuntime = await inspectChromaStoreRuntimeBinding({runtimeAccessService: null, dataDir: tmpDir});
         expect(missingRuntime).toEqual({readOnlyMountVerified: false, reason: 'runtime-access-unavailable'});
     });
+
+    test('only an absent marker allows a fresh observation after a failed state read', async () => {
+        const marker = path.join(tmpDir, 'attempt.json');
+        let   reads  = 0;
+        const gather = statePath => createLiveKbDeadElementGatherer({
+            serviceId               : 'mc-server',
+            readPendingDefragAttempt: () => Orchestrator.prototype.readKbDefragHealState.call({kbDefragHealStatePath: statePath}),
+            readObservationFn       : async () => {
+                reads++;
+                return {status: 'ok', collection: kbConfig.collectionName, liveCount: 100, deadFraction: 0};
+            }
+        })(OBSERVED_AT);
+
+        expect(await gather(marker)).toMatchObject({status: 'clean', diagnosis: null});
+        for (const contents of ['{"phase":', 'null', '{}', '{"phase":"  "}']) {
+            await fs.writeFile(marker, contents);
+            expect(await gather(marker)).toMatchObject({status: 'probe-unavailable', diagnosis: null});
+        }
+        for (const source of [tmpDir, path.join(marker, 'child')]) {
+            const result = await gather(source);
+            expect(result).toMatchObject({status: 'probe-unavailable', diagnosis: null});
+            expect(result.probeError).not.toContain(tmpDir);
+        }
+        expect(reads).toBe(1);
+
+        await fs.writeFile(marker, JSON.stringify({phase: 'chroma-restarting'}));
+        expect((await gather(marker)).diagnosis.evidenceFacts[0].signal).toBe('unverified-defrag-attempt');
+    });
+
+    test('incomplete evidence cannot lift a serving fence or close a half-open trial', async () => {
+        const collection = 'neo-agent-memory',
+              extra      = {name: collection, ok: false, missingFromVectorCount: 0, extraInVectorCount: 1},
+              clean      = {name: collection, ok: true},
+              events     = [],
+              lifts      = [],
+              actions    = [];
+        let   collections = [clean],
+              observation = {status: 'clean', diagnosis: null},
+              gate        = 'half-open-probe';
+        const evidenceGatherer = Object.getOwnPropertyDescriptor(Orchestrator.prototype, 'dataIntegrityEvidenceGatherer').get.call({
+                  dataIntegrityServiceId            : 'mc-server',
+                  dataIntegrityKbDeadElementGatherer: async () => observation,
+                  dataIntegrityCoverageGatherer     : async () => {
+                      if (!collections) throw new Error('coverage unavailable');
+                      return {collections};
+                  }
+              }),
+              service          = Neo.create(DataIntegrityDiagnosisService, {
+                  serviceId          : 'mc-server',
+                  evidenceGatherer,
+                  systemicCircuitGate: async () => ({open: false, status: gate}),
+                  recordCircuitEvent : async event => events.push(event.type),
+                  liftQuarantine     : async name => { lifts.push(name); return true; },
+                  recoveryActuator   : {
+                      async applyHeal({action}) {
+                          actions.push(action);
+                          return {status: 'deferred'};
+                      }
+                  }
+              });
+
+        try {
+            for (const row of [
+                extra,
+                {...extra, extraInVectorCount: 0, error: 'failed index read'},
+                {...extra, missingFromVectorCount: 4, error: 'spawn python3 ENOENT'}
+            ]) {
+                collections = [row];
+                const result = await service.gatherAndDiagnose();
+                expect(lifts).toEqual([]);
+                expect(actions).toEqual([]);
+                expect(events).toEqual([]);
+                expect(result.probes.coverage.status).toBe('probe-unavailable');
+                expect(result.status).toBe('probe-unavailable');
+            }
+
+            collections = null;
+            gate        = 'closed';
+            expect(await service.gatherAndDiagnose()).toMatchObject({
+                status: 'clean', probes: {coverage: {status: 'probe-unavailable'}, kbDeadElements: {status: 'clean'}}
+            });
+            gate = 'half-open-probe';
+            expect((await service.gatherAndDiagnose()).status).toBe('probe-unavailable');
+            observation = {status: 'unverified', reason: 'hot-rollback-journal'};
+            expect((await service.gatherAndDiagnose()).status).toBe('probe-unavailable');
+            expect(events).toEqual([]);
+
+            collections = [clean];
+            observation = {status: 'clean', diagnosis: null};
+            expect((await service.gatherAndDiagnose()).status).toBe('clean');
+            expect(events).toEqual(['circuit-close']);
+
+            collections = [extra, {name: 'neo-agent-sessions', ok: false, missingFromVectorCount: 1}];
+            observation = {status: 'probe-unavailable', probeError: 'KB unavailable'};
+            await service.gatherAndDiagnose();
+            expect(lifts).toEqual([]);
+            expect(actions).toEqual(['quarantine']);
+            expect(events).toEqual(['circuit-close']);
+        } finally {
+            service.destroy();
+        }
+    });
+
+    for (const [state, queuedTailRows, expected] of [
+        ['absent with a gap', 1, 'quarantine'],
+        ['absent with complete queue', 2, 'circuit-close'],
+        ['unreadable', 1, 'probe-unavailable']
+    ]) {
+        test(`index metadata ${state} reaches the sweep through the coverage audit`, async () => {
+            const {sqlitePath, segmentDir} = await seedChroma159Store(tmpDir, {collectionName: 'neo-agent-memory', queuedTailRows}),
+                  db                       = new Database(sqlitePath);
+
+            try {
+                db.exec("INSERT INTO embeddings VALUES ('meta-seg-1', 'doc-1'), ('meta-seg-1', 'doc-2')");
+            } finally {
+                db.close();
+            }
+            if (state === 'unreadable') await fs.writeFile(path.join(segmentDir, 'index_metadata.pickle'), 'truncated');
+
+            const events = [],
+                  gather = Object.getOwnPropertyDescriptor(Orchestrator.prototype, 'dataIntegrityEvidenceGatherer').get.call({
+                      dataIntegrityServiceId            : 'mc-server',
+                      dataIntegrityCoverageGatherer     : () => auditChromaVectorCoverage({snapshotPath: sqlitePath, persistDir: tmpDir}),
+                      dataIntegrityKbDeadElementGatherer: async () => ({status: 'clean'})
+                  }),
+                  service = Neo.create(DataIntegrityDiagnosisService, {
+                      serviceId          : 'mc-server',
+                      evidenceGatherer   : gather,
+                      systemicCircuitGate: async () => ({open: false, status: 'half-open-probe'}),
+                      recordCircuitEvent : async event => events.push(event.type),
+                      liftQuarantine     : async () => events.push('lift'),
+                      recoveryActuator   : {
+                          async applyHeal({action}) {
+                              events.push(action);
+                              return {status: 'deferred'};
+                          }
+                      }
+                  });
+
+            try {
+                const result = await service.gatherAndDiagnose();
+                expect(result.probes.coverage.status).toBe(expected === 'probe-unavailable' ? expected : 'ok');
+                expect(events).toEqual(expected === 'probe-unavailable' ? [] : [expected]);
+                expect(result.classifications.map(row => row.collection)).toEqual(expected === 'quarantine' ? ['neo-agent-memory'] : []);
+            } finally {
+                service.destroy();
+            }
+        });
+    }
 
     test('AC-5: coverage probe failure (sqlite3 ENOENT) does not block KB dead-element defrag classification and runs zero coverage-class heals', async () => {
         await seedChroma159Store(tmpDir, {curElementCount: 253_743n});

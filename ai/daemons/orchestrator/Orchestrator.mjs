@@ -1328,13 +1328,16 @@ export class Orchestrator extends OrchestratorBase {
     get kbDefragHealStatePath() {
         return path.join(this.dataDir, 'defrag-state', 'knowledge-base-heal.json');
     }
-    /** @summary Reads persisted autonomous KB `defrag` heal attempt state when present on disk. */
+    /** @summary Returns null only for an absent KB defrag marker. Other read failures must reach the observer. */
     async readKbDefragHealState() {
-        const statePath = this.kbDefragHealStatePath;
-        if (!await fs.pathExists(statePath)) {
-            return null;
+        try {
+            const state = await fs.readJson(this.kbDefragHealStatePath);
+            if (typeof state?.phase !== 'string' || !state.phase.trim()) throw new Error('Invalid KB defrag marker');
+            return state;
+        } catch (error) {
+            if (error.code === 'ENOENT') return null;
+            throw error;
         }
-        return fs.readJson(statePath);
     }
     /**
      * @summary Builds the read-only KB dead-element gatherer bound to the read-only store-observation scope.
@@ -1352,6 +1355,7 @@ export class Orchestrator extends OrchestratorBase {
      * @summary Builds the data-integrity EVIDENCE gatherer: isolates coverage from dimension and KB dead-element
      * gatherers so a failed coverage probe (`sqlite3` unavailable) yields `probe-unavailable` for coverage alone
      * (running zero coverage heals) while KB dead-element diagnoses still reach the classifier.
+     * An absent index has only the queue. An unreadable one leaves coverage unknown.
      * @returns {Function} `async () => Promise<{rows: Object[], probes: Object}>`
      */
     get dataIntegrityEvidenceGatherer() {
@@ -1367,8 +1371,19 @@ export class Orchestrator extends OrchestratorBase {
                   coverageProbe     = {status: 'ok'};
 
             try {
-                const coverageResult = await this.dataIntegrityCoverageGatherer();
-                coverageDiagnosis    = buildDataIntegrityCoverageDiagnosis({coverageResult, observedAt, serviceId});
+                const {collections} = await this.dataIntegrityCoverageGatherer(),
+                      measured      = collections.filter(({ok, error, indexFileAbsent, missingFromVectorCount: count, extraInVectorCount: extra}) => {
+                          if (ok === true) return error == null;
+                          if (ok !== false || (error != null && indexFileAbsent !== true)) return false;
+                          return (Number.isSafeInteger(count) && count > 0) || (indexFileAbsent === true && count === 0 && extra === 0);
+                      }),
+                      gaps          = measured.filter(row => row.missingFromVectorCount > 0);
+
+                // An unreadable index or extra vectors alone cannot prove missing rows or a clean re-audit.
+                if (measured.length !== collections.length) {
+                    coverageProbe = {status: 'probe-unavailable', probeError: 'Unresolved vector coverage'};
+                }
+                coverageDiagnosis = buildDataIntegrityCoverageDiagnosis({coverageResult: {collections: gaps}, observedAt, serviceId});
             } catch (error) {
                 coverageProbe = {status: 'probe-unavailable', probeError: error?.message ?? String(error)};
             }
@@ -1378,20 +1393,18 @@ export class Orchestrator extends OrchestratorBase {
                 this.dataIntegrityKbDeadElementGatherer(observedAt)
             ]);
 
-            const {diagnosis: kbDiagnosis = null, ...kbProbeSummary} = kbOutcome || {},
-                  kbProbe = kbOutcome
-                      ? kbProbeSummary
-                      : {status: 'probe-unavailable', probeError: 'kb dead-element gatherer returned no outcome'};
+            const {diagnosis: kbDiagnosis = null, ...kbProbe} = kbOutcome || {
+                status: 'probe-unavailable', probeError: 'kb dead-element gatherer returned no outcome'
+            };
 
-            if (coverageProbe.status === 'probe-unavailable' && kbProbe.status === 'probe-unavailable' && !dimensionDiagnosis) {
-                throw new Error(`${coverageProbe.probeError}; kbDeadElements: ${kbProbe.probeError}`);
+            const diagnoses = [coverageDiagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean);
+
+            if (!diagnoses.length && coverageProbe.status !== 'ok' && kbProbe.status !== 'clean') {
+                throw new Error(`${coverageProbe.probeError}; kbDeadElements: ${kbProbe.probeError || kbProbe.reason || kbProbe.status}`);
             }
 
             return {
-                rows  : assembleDataIntegrityEvidence({
-                    diagnoses: [coverageDiagnosis, dimensionDiagnosis, kbDiagnosis].filter(Boolean),
-                    serviceId
-                }),
+                rows  : assembleDataIntegrityEvidence({diagnoses, serviceId}),
                 probes: {coverage: coverageProbe, kbDeadElements: kbProbe}
             };
         };
