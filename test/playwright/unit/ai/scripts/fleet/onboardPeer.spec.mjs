@@ -154,7 +154,7 @@ test.describe('onboardPeer — intent construction (pure half)', () => {
     test('only curated harness families are accepted, with a named refusal', () => {
         // The curated set IS the launch-templated subset — one derived truth, widened in lockstep
         // with deriveHarnessLaunchSpec. `native-neo` stays registered-but-unlaunchable.
-        expect(CURATED_HARNESS_TYPES).toEqual(['antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode', 'opencode-desktop']);
+        expect(CURATED_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code', 'opencode', 'opencode-desktop']);
         expect(CURATED_HARNESS_TYPES).not.toContain('native-neo');
 
         const built = buildOnboardingIntent({...BASE_OPTIONS, harnessType: 'gemini-cli'});
@@ -174,6 +174,95 @@ test.describe('onboardPeer — intent construction (pure half)', () => {
         expect(parseOnboardArgs(['--model', 'gpt-6']).valid).toBe(false);
         expect(parseOnboardArgs(['--social-name', 'Minerva']).valid).toBe(false);
         expect(parseOnboardArgs(['--resident-id']).valid).toBe(false);   // missing value refuses too
+    });
+
+    test('ACP onboarding carries --acp-agent, --acp-version, and --family truthfully through the real registry boundary', () => {
+        // Non-ACP harness refuses --acp-agent; ACP harness refuses missing --acp-agent.
+        expect(buildOnboardingIntent({...BASE_OPTIONS, acpAgent: 'opencode'}).valid).toBe(false);
+        expect(buildOnboardingIntent({...BASE_OPTIONS, harnessType: 'acp'}).valid).toBe(false);
+
+        // Missing --family on ACP refuses the roster segment instead of printing `--family undefined`.
+        const withoutFamily = buildOnboardingIntent({
+            acpAgent      : 'fake-acp',
+            credentialEnv : 'NEO_ONBOARD_PAT',
+            githubUsername: 'neo-acp-new',
+            harnessType   : 'acp',
+            residentId    : 'neo-acp-new',
+            ...REPO_OPTIONS
+        });
+        expect(withoutFamily.valid).toBe(true);
+
+        const refusedPlan = planOnboarding({
+            facts : {agent: null, credentialPresent: true, rosterHasResident: false},
+            intent: withoutFamily.intent
+        });
+        expect(refusedPlan.segments.find(segment => segment.key === 'roster')).toMatchObject({action: 'REFUSE'});
+        expect(renderPlan(withoutFamily.intent, refusedPlan).join('\n')).not.toContain('undefined');
+
+        // Full ACP CLI flags parse cleanly, plan CREATE + valid roster command, and succeed on real FleetRegistryService.defineAgent.
+        const parsed = parseOnboardArgs([
+            '--resident-id',     'neo-acp-new',
+            '--github-username', 'neo-acp-new',
+            '--harness-type',    'acp',
+            '--acp-agent',       'fake-acp',
+            '--acp-version',     '1.0.0',
+            '--family',          'gpt',
+            '--credential-env',  'NEO_ONBOARD_PAT',
+            '--clone-url',       REPO_OPTIONS.cloneUrl,
+            '--repo-slug',       REPO_OPTIONS.repoSlug
+        ]);
+        expect(parsed.valid).toBe(true);
+
+        const built = buildOnboardingIntent(parsed.options);
+        expect(built.valid).toBe(true);
+
+        const plan = planOnboarding({
+            facts : {agent: null, credentialPresent: true, rosterHasResident: false},
+            intent: built.intent
+        });
+        expect(plan.segments.map(segment => [segment.key, segment.action])).toEqual([
+            ['define', 'CREATE'],
+            ['repo',   'CREATE'],
+            ['roster', 'PRINT']
+        ]);
+        expect(plan.segments[2].detail).toContain('--family gpt');
+        expect(parseGenerateArgs(['--handle', 'neo-acp-new', '--github-username', 'neo-acp-new', '--family', 'gpt']).valid).toBe(true);
+
+        const
+            tmpRoot     = fs.mkdtempSync(path.join(os.tmpdir(), 'onboard-acp-define-')),
+            origDataDir = FleetRegistryService.dataDir,
+            origAgents  = FleetRegistryService.agentsRoot,
+            origAcpReg  = FleetRegistryService.acpRegistry;
+
+        try {
+            FleetRegistryService.dataDir     = path.join(tmpRoot, 'data');
+            FleetRegistryService.agentsRoot  = path.join(tmpRoot, 'agents');
+            FleetRegistryService.loadedDir   = null;
+            FleetRegistryService.agents.clear();
+            FleetRegistryService.acpRegistry = {
+                getAgent  : id => id === 'fake-acp' ? {id: 'fake-acp', name: 'Fake ACP', version: '1.0.0'} : null,
+                listAgents: () => ({agents: [{id: 'fake-acp', name: 'Fake ACP', version: '1.0.0'}]})
+            };
+
+            const created = FleetRegistryService.defineAgent(
+                defineRequestOf(built.intent, {NEO_ONBOARD_PAT: 'ghp_acp_onboard_test'})
+            );
+
+            expect(created).toMatchObject({
+                acpAgent      : 'fake-acp',
+                acpVersion    : '1.0.0',
+                githubUsername: 'neo-acp-new',
+                harnessType   : 'acp',
+                id            : 'neo-acp-new'
+            });
+        } finally {
+            FleetRegistryService.dataDir     = origDataDir;
+            FleetRegistryService.agentsRoot  = origAgents;
+            FleetRegistryService.acpRegistry = origAcpReg;
+            FleetRegistryService.loadedDir   = null;
+            FleetRegistryService.agents.clear();
+            fs.rmSync(tmpRoot, {force: true, recursive: true})
+        }
     });
 });
 

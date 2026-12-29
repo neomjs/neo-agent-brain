@@ -5,6 +5,7 @@ import path                        from 'node:path';
 import {fileURLToPath}             from 'node:url';
 import {createFleetRegistryBridge} from '../../services/fleet/createFleetRegistryBridge.mjs';
 
+import {isSelfOwningHarness}                          from '../../../src/fleet/contract/harnessTypes.mjs';
 import {LAUNCHABLE_HARNESS_TYPES, getHarnessAuthMode} from '../../services/fleet/deriveHarnessLaunchSpec.mjs';
 import {normalizeAgentIdentityNodeId}                 from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {normalizeMemoryImport}                        from '../../services/fleet/seatMemoryImport.mjs';
@@ -279,6 +280,10 @@ export function normalizeToken(value, label) {
  * @param {String} options.residentId Durable resident handle (also the Fleet agent id)
  * @param {String} options.githubUsername GitHub login the agent operates as
  * @param {String} options.harnessType One of {@link CURATED_HARNESS_TYPES}
+ * @param {String} [options.acpAgent] Selected ACP registry agent id (required when `harnessType === 'acp'`).
+ * @param {String} [options.acpVersion] Optional pinned ACP agent version (valid only when `harnessType === 'acp'`).
+ * @param {String} [options.family] Explicit model family for the roster ceremony (required for harnesses
+ *     without a fixed family, such as `'acp'`).
  * @param {String} [options.cloneUrl] Working-repo clone URL (with repoSlug ⇒ the repo segment)
  * @param {String} [options.repoSlug] Working-repo slug (e.g. 'neomjs/neo')
  * @param {String} [options.credentialEnv] NAME of the environment variable holding the agent's GitHub
@@ -296,6 +301,45 @@ export function buildOnboardingIntent(options = {}) {
 
     if (!CURATED_HARNESS_TYPES.includes(options.harnessType)) {
         return {valid: false, reason: `--harness-type must be one of: ${CURATED_HARNESS_TYPES.join(', ')} — received '${String(options.harnessType)}'`, intent: null};
+    }
+
+    const
+        selfOwning  = isSelfOwningHarness(options.harnessType),
+        fixedFamily = HARNESS_FAMILIES[options.harnessType] ?? null;
+
+    let acpAgent   = null,
+        acpVersion = null,
+        family     = fixedFamily;
+
+    if (selfOwning) {
+        if (typeof options.acpAgent !== 'string' || options.acpAgent.trim() === '' || CONTROL_CHARACTERS.test(options.acpAgent)) {
+            return {valid: false, reason: `--harness-type '${options.harnessType}' requires --acp-agent <id> naming the selected ACP registry agent`, intent: null};
+        }
+
+        acpAgent = options.acpAgent.trim();
+
+        if (options.acpVersion !== undefined) {
+            const version = typeof options.acpVersion === 'string' ? options.acpVersion.trim() : '';
+
+            if (!version || version === '.' || version === '..' || /[/\\\0\u0000-\u001f\u007f]/.test(version)) {
+                return {valid: false, reason: '--acp-version must be a non-empty version string without path separators', intent: null};
+            }
+
+            acpVersion = version
+        }
+    } else if (options.acpAgent !== undefined || options.acpVersion !== undefined) {
+        return {valid: false, reason: `--acp-agent and --acp-version apply only to self-owning ACP seats (--harness-type acp), not '${options.harnessType}'`, intent: null};
+    }
+
+    if (options.family !== undefined) {
+        const parsedFamily = normalizeToken(options.family, '--family');
+        if (!parsedFamily.valid) return {valid: false, reason: parsedFamily.reason, intent: null};
+
+        if (fixedFamily && parsedFamily.token !== fixedFamily) {
+            return {valid: false, reason: `--family '${parsedFamily.token}' disagrees with harnessType '${options.harnessType}' (fixed family '${fixedFamily}')`, intent: null};
+        }
+
+        family = parsedFamily.token
     }
 
     const hasCloneUrl = typeof options.cloneUrl === 'string' && options.cloneUrl.trim() !== '',
@@ -348,15 +392,18 @@ export function buildOnboardingIntent(options = {}) {
         valid : true,
         reason: null,
         intent: Object.freeze({
-            residentId    : resident.token,
+            acpAgent,
+            acpVersion,
             agentId       : resident.token,
+            credentialEnv : options.credentialEnv ?? null,
+            family,
             githubUsername: github.token,
             harnessType   : options.harnessType,
-            credentialEnv : options.credentialEnv ?? null,
             memoryImport,
             repo          : hasCloneUrl
                 ? Object.freeze({cloneUrl: options.cloneUrl.trim(), repoSlug: options.repoSlug.trim()})
-                : null
+                : null,
+            residentId    : resident.token
         })
     }
 }
@@ -374,6 +421,8 @@ export function defineRequestOf(intent, env = process.env) {
         githubUsername: intent.githubUsername,
         harnessType   : intent.harnessType,
         credential    : intent.credentialEnv ? env[intent.credentialEnv] : undefined,
+        ...(intent.acpAgent ? {acpAgent: intent.acpAgent} : {}),
+        ...(intent.acpVersion ? {acpVersion: intent.acpVersion} : {}),
         ...(intent.memoryImport ? {memoryImport: intent.memoryImport} : {})
     }
 }
@@ -421,21 +470,30 @@ export function planOnboarding({intent, facts = {}} = {}) {
     // --- Phase A segments (always evaluated: re-runs report EXISTS honestly) -----------------
     // A new agent is defined with its GitHub PAT or not at all: the plan names the variable that
     // holds it and whether it is set, never the value.
-    if (!agent && !intent.credentialEnv) {
+    const selfOwning = isSelfOwningHarness(intent.harnessType);
+
+    if (!agent && selfOwning && !intent.acpAgent) {
+        push('define', 'REFUSE',
+            `fleet agent '${intent.agentId}' with harnessType '${intent.harnessType}' requires --acp-agent <id> naming the selected ACP registry agent`);
+    } else if (!agent && !intent.credentialEnv) {
         push('define', 'REFUSE',
             `fleet agent '${intent.agentId}' needs its GitHub PAT — pass --credential-env <NAME> naming the environment variable that holds it`);
     } else if (!agent && facts.credentialPresent !== true) {
         push('define', 'REFUSE',
             `fleet agent '${intent.agentId}' needs its GitHub PAT — the environment variable '${intent.credentialEnv}' is unset or empty`);
     } else if (!agent) {
+        const acpDetail = intent.acpAgent
+            ? `, acpAgent '${intent.acpAgent}'${intent.acpVersion ? `@${intent.acpVersion}` : ''}`
+            : '';
+
         push('define', 'CREATE',
-            `fleet agent '${intent.agentId}' (githubUsername '${intent.githubUsername}', harnessType '${intent.harnessType}', PAT from '${intent.credentialEnv}')`);
-    } else if (agent.githubUsername === intent.githubUsername && agent.harnessType === intent.harnessType) {
+            `fleet agent '${intent.agentId}' (githubUsername '${intent.githubUsername}', harnessType '${intent.harnessType}'${acpDetail}, PAT from '${intent.credentialEnv}')`);
+    } else if (agent.githubUsername === intent.githubUsername && agent.harnessType === intent.harnessType && (!selfOwning || agent.acpAgent === intent.acpAgent)) {
         push('define', 'EXISTS',
-            `fleet agent '${intent.agentId}' matches githubUsername '${intent.githubUsername}' + harnessType '${intent.harnessType}'`);
+            `fleet agent '${intent.agentId}' matches githubUsername '${intent.githubUsername}' + harnessType '${intent.harnessType}'${intent.acpAgent ? ` + acpAgent '${intent.acpAgent}'` : ''}`);
     } else {
         push('define', 'REFUSE',
-            `fleet agent '${intent.agentId}' exists with a different githubUsername or harnessType — reconcile the occupied definition through the Fleet registry owner before onboarding`);
+            `fleet agent '${intent.agentId}' exists with a different githubUsername, harnessType, or acpAgent — reconcile the occupied definition through the Fleet registry owner before onboarding`);
     }
 
     const existingRepo = agent?.metadata?.repo ?? null;
@@ -458,8 +516,17 @@ export function planOnboarding({intent, facts = {}} = {}) {
 
     // --- The gate: the roster ceremony decides which phase we are in --------------------------
     if (!facts.rosterHasResident) {
+        const rosterFamily = intent.family ?? HARNESS_FAMILIES[intent.harnessType] ?? null;
+
+        if (!rosterFamily) {
+            push('roster', 'REFUSE',
+                `harnessType '${intent.harnessType}' has no fixed roster model family — pass --family <family> so the roster ceremony command carries an explicit family`);
+
+            return {phase: 'A', segments, gateMessage: null}
+        }
+
         push('roster', 'PRINT',
-            `node ai/scripts/setup/generateRosterOnboarding.mjs --handle ${intent.residentId} --github-username ${intent.githubUsername} --family ${HARNESS_FAMILIES[intent.harnessType]}`);
+            `node ai/scripts/setup/generateRosterOnboarding.mjs --handle ${intent.residentId} --github-username ${intent.githubUsername} --family ${rosterFamily}`);
 
         return {
             phase      : 'A',
@@ -514,11 +581,13 @@ export function planOnboarding({intent, facts = {}} = {}) {
             ? 'in-app sign-in inside the Fleet-launched window (operator-owned; if closed, restart through this command --commit or Fleet cockpit Start)'
             : getHarnessAuthMode(intent.harnessType) === 'env-key'
                 ? 'auth rides the spawned env (provider API key in the seat env) — no per-home login step; verify the key is provisioned before start'
-                : facts.authRequired === false
-                    ? 'per-home credentials already present — no login step required'
-                    : facts.authRequired === true
-                        ? 'per-home login required once (surfaced via status().authRequired after launch)'
-                        : 'auth state UNKNOWN until the long-lived owner returns live launch status');
+                : getHarnessAuthMode(intent.harnessType) === 'protocol'
+                    ? 'protocol-driven login — the started agent announces its own auth methods if sign-in is required'
+                    : facts.authRequired === false
+                        ? 'per-home credentials already present — no login step required'
+                        : facts.authRequired === true
+                            ? 'per-home login required once (surfaced via status().authRequired after launch)'
+                            : 'auth state UNKNOWN until the long-lived owner returns live launch status');
 
     return {phase: 'B', segments, gateMessage: null}
 }
@@ -625,6 +694,15 @@ export function deriveAuthHandoff({harnessType, status} = {}) {
         };
     }
 
+    if (getHarnessAuthMode(harnessType) === 'protocol') {
+        return status.authRequired === true
+            ? {
+                kind : 'login-required',
+                lines: ['  LOGIN REQUIRED — start the agent login flow in the Fleet cockpit (startSeatLogin) using one of its advertised auth methods.']
+            }
+            : {kind: 'done', lines: ['  [DONE] auth — protocol-managed seat requires no separate per-home login command']};
+    }
+
     if (status.authRequired === true) {
         return {
             kind : 'login-required',
@@ -650,8 +728,11 @@ export function deriveAuthHandoff({harnessType, status} = {}) {
  */
 export function parseOnboardArgs(argv = []) {
     const valueFlags = {
+        '--acp-agent'      : 'acpAgent',
+        '--acp-version'    : 'acpVersion',
         '--clone-url'      : 'cloneUrl',
         '--credential-env' : 'credentialEnv',
+        '--family'         : 'family',
         '--github-username': 'githubUsername',
         '--harness-type'   : 'harnessType',
         '--memory-import'  : 'memoryImport',
@@ -698,11 +779,14 @@ export function parseOnboardArgs(argv = []) {
  */
 function printUsage() {
     console.log('Usage: node ai/scripts/fleet/onboardPeer.mjs --resident-id <s> --github-username <s>');
-    console.log(`           --harness-type <${CURATED_HARNESS_TYPES.join('|')}> [--credential-env <NAME>] [--clone-url <s> --repo-slug <s>]`);
-    console.log('           [--memory-import <folder|none>] [--commit]');
+    console.log(`           --harness-type <${CURATED_HARNESS_TYPES.join('|')}> [--acp-agent <id>] [--acp-version <v>] [--family <family>]`);
+    console.log('           [--credential-env <NAME>] [--clone-url <s> --repo-slug <s>] [--memory-import <folder|none>] [--commit]');
     console.log('');
     console.log('  (no flags)        Dry-run — print the two-phase segment delta without touching anything.');
     console.log('  --commit          Execute the CURRENT phase\'s delta through the owning fleet services.');
+    console.log('  --acp-agent       Selected ACP registry agent id; required when --harness-type is acp.');
+    console.log('  --acp-version     Optional pinned ACP agent version; valid only when --harness-type is acp.');
+    console.log('  --family          Explicit roster model family; required for harnesses without a fixed family (such as acp).');
     console.log('  --credential-env  NAME of the environment variable holding the agent\'s GitHub PAT; required');
     console.log('                    for a new resident. The token is read from the env, never from argv or printed.');
     console.log('  repo pair         Required for a new resident; omission reuses an existing metadata.repo only.');

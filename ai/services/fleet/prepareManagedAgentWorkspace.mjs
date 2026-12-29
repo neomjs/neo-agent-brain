@@ -1,13 +1,13 @@
-import {constants as fsConstants}                     from 'node:fs';
-import fs                                             from 'node:fs/promises';
-import {writeFileAtomic}                              from '../shared/atomicFileWrite.mjs';
-import {verifyAgentRepoTrust}                         from './ensureAgentRepo.mjs';
-import path                                           from 'node:path';
-import os                                             from 'node:os';
-import {isDeepStrictEqual}                            from 'node:util';
-import {parse as parseToml}                           from 'smol-toml';
-import {hydrateCurrentWorktree}                       from '../../scripts/migrations/bootstrapWorktree.mjs';
-import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix} from '../../../src/fleet/contract/mcpServers.mjs';
+import {constants as fsConstants}                                          from 'node:fs';
+import fs                                                                  from 'node:fs/promises';
+import {writeFileAtomic}                                                   from '../shared/atomicFileWrite.mjs';
+import {verifyAgentRepoTrust}                                              from './ensureAgentRepo.mjs';
+import path                                                                from 'node:path';
+import os                                                                  from 'node:os';
+import {isDeepStrictEqual}                                                 from 'node:util';
+import {parse as parseToml}                                                from 'smol-toml';
+import {hydrateCurrentWorktree}                                            from '../../scripts/migrations/bootstrapWorktree.mjs';
+import {MCP_SERVERS, isSelfOwningHarness, mcpCatalogFor, resolveMcpMatrix} from '../../../src/fleet/contract/index.mjs';
 import {
     CODEX_HOME_CONFIG,
     CODEX_REMOTE_TRUST_BEGIN,
@@ -82,10 +82,7 @@ import {KIMI_SEAT_SERVERS, generateKimiSeatConfig}                              
 import {ANTIGRAVITY_MEMORY_FILE, ANTIGRAVITY_MCP_WORKSPACE_FILE, generateAntigravityMcpFiles} from './generateAntigravityMcpFiles.mjs';
 import {registerAntigravityProject}                                                           from './antigravityProjectRegistry.mjs';
 import {classifyAntigravityRuntimeFingerprint}                                                from './probeAntigravityRuntime.mjs';
-import {
-    deriveAgentInstanceHome,
-    deriveAgentMemoryDir
-} from './deriveAgentInstanceHome.mjs';
+import {deriveAgentInstanceHome, deriveAgentMemoryDir}                                        from './deriveAgentInstanceHome.mjs';
 import {
     LAUNCHER_ENTRYPOINT,
     MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS as MCP_SERVER_DESCRIPTORS,
@@ -581,6 +578,8 @@ async function assertExecutablePlan({plan, nodePath, fileSystem}) {
  */
 async function prepareHarnessArtifacts(params) {
     const {agent, targetRepoRoot, instanceRoot, instanceHome, launchAdmission, antigravityStart, fileSystem} = params;
+
+    if (isSelfOwningHarness(agent.harnessType)) return {artifacts: [await ensureDirectoryArtifact(instanceHome, instanceRoot, fileSystem, {mode: 0o700})]};
 
     switch (agent.harnessType) {
         case 'codex':

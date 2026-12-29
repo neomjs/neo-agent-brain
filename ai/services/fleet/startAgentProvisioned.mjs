@@ -7,6 +7,7 @@ import {LAUNCH_ADMISSION_REASONS}                         from '../../../src/fle
 import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, servedPlaneBinding, tenantProvesSeat}
     from './launchCredentialOwners.mjs';
 import {launchRefusalOf}                      from '../../../src/fleet/contract/launchAuthority.mjs';
+import {isSelfOwningHarness}                  from '../../../src/fleet/contract/harnessTypes.mjs';
 import {mcpCatalogFor, resolveMcpMatrix}      from '../../../src/fleet/contract/mcpServers.mjs';
 import {prepareManagedAgentWorkspace}         from './prepareManagedAgentWorkspace.mjs';
 import {resolveSeatPlaneTarget}               from './resolveSeatPlaneTarget.mjs';
@@ -1084,6 +1085,11 @@ async function provisionAgent({
                     ? {resolvedMcpCredential, resolvedMcpEndpoint: remotePlan.endpoint, remoteMcpCapability: remoteCapability}
                     : antigravityStartContext ? {remoteMcpCapability: remoteCapability} : {}),
                 ...(resolvedMcpTarget ? {resolvedMcpTarget} : {}),
+                ...(isSelfOwningHarness(agent.harnessType) ? {
+                    acpServerPlan     : prepared.mcpPlan,
+                    agentosRuntimeRoot: prepared.agentosRuntimeRoot,
+                    ...(nodePath ? {nodePath} : {})
+                } : {}),
                 ...(antigravityStartContext ? {resolvedProcessEnvironment: antigravityStartContext.processEnvironment} : {}),
                 ...(bindProjectCallback ? {bindAntigravityProject: bindProjectCallback} : {}),
                 ...(reservation ? {launchAdmission: {

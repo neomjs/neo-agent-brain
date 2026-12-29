@@ -1,22 +1,23 @@
-import crypto                                                   from 'crypto';
-import fs                                                       from 'fs';
-import path                                                     from 'path';
-import {isDeepStrictEqual}                                      from 'node:util';
-import AiConfig                                                 from '../../config.mjs';
-import Base                                                     from 'neo.mjs/src/core/Base.mjs';
-import Observable                                               from 'neo.mjs/src/core/Observable.mjs';
-import {HARNESS_TYPES}                                          from '../../../src/fleet/contract/harnessTypes.mjs';
-import {holdFileLease}                                          from '../../daemons/shared/fileLease.mjs';
-import {writeFileAtomicSync}                                    from '../shared/atomicFileWrite.mjs';
-import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix} from '../../../src/fleet/contract/mcpServers.mjs';
-import {REPO_FORGES, assertSeatSegment}                         from './deriveAgentRepoPath.mjs';
-import {isSeatFamilyIdentifier}                                 from './familyManualAct.mjs';
-import {mcpDeclarationRefusal}                                  from './managedAgentWorkspacePlan.mjs';
-import {normalizeMcpTarget}                                     from './mcpServers.mjs';
-import {normalizeMemoryImport}                                  from './seatMemoryImport.mjs';
-import {normalizeGitIdentityDeclaration, readSeatForgeSubject}  from './seatGitIdentity.mjs';
-import {SEAT_DECLARATION_FIELDS, normalizeSeatModelDeclaration} from './seatModelDeclaration.mjs';
-import SeatOperatorRegistryService, {isOwnerPrincipal}          from './SeatOperatorRegistryService.mjs';
+import crypto                                                                                                            from 'crypto';
+import fs                                                                                                                from 'fs';
+import path                                                                                                              from 'path';
+import {isDeepStrictEqual}                                                                                               from 'node:util';
+import AiConfig                                                                                                          from '../../config.mjs';
+import Base                                                                                                              from 'neo.mjs/src/core/Base.mjs';
+import Observable                                                                                                        from 'neo.mjs/src/core/Observable.mjs';
+import {HARNESS_TYPES, isSelfOwningHarness}                                                                              from '../../../src/fleet/contract/harnessTypes.mjs';
+import AcpRegistryService                                                                                                from './acp/RegistryService.mjs';
+import {holdFileLease}                                                                                                   from '../../daemons/shared/fileLease.mjs';
+import {writeFileAtomicSync}                                                                                             from '../shared/atomicFileWrite.mjs';
+import {mcpCatalogFor, normalizeMcpOverrides, resolveMcpMatrix}                                                          from '../../../src/fleet/contract/mcpServers.mjs';
+import {REPO_FORGES, assertSeatSegment}                                                                                  from './deriveAgentRepoPath.mjs';
+import {isSeatFamilyIdentifier}                                                                                          from './familyManualAct.mjs';
+import {mcpDeclarationRefusal}                                                                                           from './managedAgentWorkspacePlan.mjs';
+import {normalizeMcpTarget}                                                                                              from './mcpServers.mjs';
+import {normalizeMemoryImport}                                                                                           from './seatMemoryImport.mjs';
+import {normalizeGitIdentityDeclaration, readSeatForgeSubject}                                                           from './seatGitIdentity.mjs';
+import {SEAT_DECLARATION_FIELDS, applyAcpSeatConfigureFields, normalizeSeatModelDeclaration, validateAcpSeatDeclaration} from './seatModelDeclaration.mjs';
+import SeatOperatorRegistryService, {isOwnerPrincipal}                                                                   from './SeatOperatorRegistryService.mjs';
 
 const
     REGISTRY_STAMP_FIELDS   = Object.freeze(['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']),
@@ -376,6 +377,21 @@ class FleetRegistryService extends Base {
     }
 
     /**
+     * Optional ACP agent registry collaborator override for isolated offline tests.
+     * Defaults via {@link getAcpRegistry} to {@link Neo.ai.services.fleet.acp.RegistryService}.
+     * @member {Object|null} acpRegistry=null
+     */
+    acpRegistry = null
+
+    /**
+     * @summary Returns the injected ACP agent registry collaborator or the singleton default.
+     * @returns {Object}
+     */
+    getAcpRegistry() {
+        return this.acpRegistry || AcpRegistryService
+    }
+
+    /**
      * Whitelist of supported harness types an agent definition may declare — derived from the ONE
      * client contract (`src/fleet/contract/harnessTypes.mjs`): adding a harness there updates this
      * validation set and the catalog exposed to installed-package consumers.
@@ -473,6 +489,8 @@ class FleetRegistryService extends Base {
         }
 
         const {
+            acpAgent,
+            acpVersion,
             githubUsername,
             harnessType,
             credential,
@@ -512,7 +530,14 @@ class FleetRegistryService extends Base {
 
         const
             account     = forgeAccount(forge ?? 'github', forgeHost),
-            declaration = gitIdentityDeclaration('defineAgent', {gitName, gitEmail});
+            declaration = gitIdentityDeclaration('defineAgent', {gitName, gitEmail}),
+            acpFields   = validateAcpSeatDeclaration({
+                method     : 'defineAgent',
+                harnessType,
+                acpAgent,
+                acpVersion,
+                acpRegistry: this.getAcpRegistry()
+            });
 
         // SECURITY STOP-LINE (mechanical): `metadata.launch` is executed with Brain credentials by
         // the lifecycle service, and `defineAgent` is a wire-allowlisted verb — accepting a launch
@@ -601,6 +626,8 @@ class FleetRegistryService extends Base {
                 ...((options || {}).launchOwner != null ? {launchOwnerSince: now} : {}),
                 // an adoption is recorded with the seat's birth; no consent means a fresh seat
                 ...(consent ? {memoryImport: consent} : {}),
+                ...(acpFields.acpAgent ? {acpAgent: acpFields.acpAgent} : {}),
+                ...(acpFields.acpVersion ? {acpVersion: acpFields.acpVersion} : {}),
                 ...declaration,
                 createdAt: now,
                 updatedAt: now
@@ -714,12 +741,13 @@ class FleetRegistryService extends Base {
         }
 
         const
-            allowed                                  = new Set(['id', 'harnessType', 'mcpServers', 'mcpTarget', 'gitName', 'gitEmail', ...SEAT_DECLARATION_FIELDS, 'memoryImport']),
+            allowed                                  = new Set(['id', 'harnessType', 'acpAgent', 'acpVersion', 'mcpServers', 'mcpTarget', 'gitName', 'gitEmail', ...SEAT_DECLARATION_FIELDS, 'memoryImport']),
             unknown                                  = Object.keys(intent).find(key => !allowed.has(key)),
             {id, harnessType, mcpServers, mcpTarget} = intent,
             declaring                                = Object.hasOwn(intent, 'gitName') || Object.hasOwn(intent, 'gitEmail'),
             seating                                  = SEAT_DECLARATION_FIELDS.some(key => Object.hasOwn(intent, key)),
-            consenting                               = Object.hasOwn(intent, 'memoryImport');
+            consenting                               = Object.hasOwn(intent, 'memoryImport'),
+            acpConfiguring                           = Object.hasOwn(intent, 'acpAgent') || Object.hasOwn(intent, 'acpVersion');
 
         if (unknown) {
             reject(`unsupported field '${unknown}'.`)
@@ -732,7 +760,8 @@ class FleetRegistryService extends Base {
             !Object.hasOwn(intent, 'mcpTarget') &&
             !declaring &&
             !seating &&
-            !consenting) {
+            !consenting &&
+            !acpConfiguring) {
             reject('at least one configuration field is required.')
         }
 
@@ -785,6 +814,15 @@ class FleetRegistryService extends Base {
 
         const seat = seatModelDeclaration('configureAgent', nextHarnessType, intent);
 
+        const acpFields = validateAcpSeatDeclaration({
+            method     : 'configureAgent',
+            harnessType: nextHarnessType,
+            acpAgent   : Object.hasOwn(intent, 'acpAgent') ? intent.acpAgent : undefined,
+            acpVersion : Object.hasOwn(intent, 'acpVersion') ? intent.acpVersion : undefined,
+            acpRegistry: this.getAcpRegistry(),
+            existing
+        });
+
         const refusal = mcpDeclarationRefusal({harnessType: nextHarnessType, mcpMatrix: resolveMcpMatrix(matrix, catalog), tenant: !!target, forge: existing.forge});
 
         if (refusal) {
@@ -825,6 +863,8 @@ class FleetRegistryService extends Base {
             consent === null ? delete def.memoryImport : def.memoryImport = consent
         }
 
+        applyAcpSeatConfigureFields(def, {acpFields, existing, nextHarnessType});
+
         const nextAgents = new Map(this.agents);
         nextAgents.set(id, def);
         this.writeRegistry(nextAgents, mutation);
@@ -832,6 +872,60 @@ class FleetRegistryService extends Base {
         this.announceDefinition(id, existing, def);
 
         return this.toPublic(def);
+    }
+
+    /**
+     * @summary Persists the live session identifier of a self-owning seat onto its registry row so
+     * the next Start continues the conversation. Passing `null` clears the saved session identifier.
+     * When `expectedAcpAgent` is supplied, the write is ignored if the seat has since switched to a
+     * different harness or ACP agent so a superseded process cannot overwrite its replacement.
+     * @param {String}      id
+     * @param {String|null} sessionId
+     * @param {Object}     [options={}]
+     * @param {String|null}[options.expectedAcpAgent=null]
+     * @returns {Object|null} The updated public definition, or `null` when `id` is unknown.
+     */
+    setSessionId(id, sessionId, {expectedAcpAgent = null} = {}) {
+        if (typeof id !== 'string' || !id.trim()) {
+            throw new TypeError("FleetRegistryService.setSessionId: 'id' must be a non-empty string.")
+        }
+
+        if (sessionId !== null && (typeof sessionId !== 'string' || !sessionId.trim())) {
+            throw new TypeError("FleetRegistryService.setSessionId: 'sessionId' must be a non-empty string or null.")
+        }
+
+        if (expectedAcpAgent !== null && (typeof expectedAcpAgent !== 'string' || !expectedAcpAgent.trim())) {
+            throw new TypeError("FleetRegistryService.setSessionId: 'expectedAcpAgent' must be a non-empty string or null.")
+        }
+
+        using mutation = this.acquireRegistryMutation('setSessionId');
+
+        const existing = this.agents.get(id);
+        if (!existing) return null;
+
+        if (expectedAcpAgent !== null) {
+            if (!isSelfOwningHarness(existing.harnessType) || existing.acpAgent !== expectedAcpAgent.trim()) {
+                return this.toPublic(existing)
+            }
+        }
+
+        const normalized = sessionId === null ? null : sessionId.trim();
+
+        if ((existing.sessionId ?? null) === normalized) {
+            return this.toPublic(existing)
+        }
+
+        const def = {...existing, updatedAt: new Date().toISOString()};
+
+        normalized === null ? delete def.sessionId : (def.sessionId = normalized);
+
+        const nextAgents = new Map(this.agents);
+        nextAgents.set(id, def);
+        this.writeRegistry(nextAgents, mutation);
+        this.agents = nextAgents;
+        this.announceDefinition(id, existing, def);
+
+        return this.toPublic(def)
     }
 
     /**

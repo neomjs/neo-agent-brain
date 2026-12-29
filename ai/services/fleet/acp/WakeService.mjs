@@ -191,6 +191,14 @@ class WakeService extends Base {
      */
     seats = new Map()
     /**
+     * Terminal stop/failure markers keyed by `seatId` after explicit unregister on stop or crash,
+     * cleared on the next {@link #registerSeat}. Distinguishes explicitly stopped seats (`409 refused`)
+     * from not-yet-registered seats during host startup (`202 deferred`).
+     * @member {Map<String, {reason: String, state: String}>} stoppedSeats
+     * @protected
+     */
+    stoppedSeats = new Map()
+    /**
      * True once the host service has entered shutdown; refuses new deliveries with `503 deferred`.
      * @member {Boolean} stopping=false
      */
@@ -339,6 +347,12 @@ class WakeService extends Base {
         const seat = isNonEmptyString(seatId) ? me.seats.get(seatId.trim()) : null;
 
         if (!seat) {
+            const stopped = isNonEmptyString(seatId) ? me.stoppedSeats.get(seatId.trim()) : null;
+
+            if (stopped) {
+                return {accepted: false, reason: stopped.reason, state: stopped.state, status: 'refused'}
+            }
+
             return {accepted: false, reason: 'seat-not-registered', state: 'starting', status: 'deferred'}
         }
 
@@ -362,6 +376,7 @@ class WakeService extends Base {
         this.beginShutdown();
         this.routes.clear();
         this.seats.clear();
+        this.stoppedSeats.clear();
         super.destroy(...args)
     }
 
@@ -406,7 +421,10 @@ class WakeService extends Base {
             throw new TypeError('WakeService#registerSeat requires a non-empty seatId and Seat instance')
         }
 
-        this.seats.set(seatId.trim(), seat)
+        const key = seatId.trim();
+
+        this.stoppedSeats.delete(key);
+        this.seats.set(key, seat)
     }
 
     /**
@@ -417,7 +435,8 @@ class WakeService extends Base {
         this.stopping     = false;
         this.resolveRoute = null;
         this.routes.clear();
-        this.seats.clear()
+        this.seats.clear();
+        this.stoppedSeats.clear()
     }
 
     /**
@@ -437,19 +456,33 @@ class WakeService extends Base {
     }
 
     /**
-     * @summary Removes a registered seat, optionally only when it matches `seat`.
+     * @summary Removes a registered seat, optionally only when it matches `seat`. When `state` is
+     * `'stopped'` or `'failed'`, records the terminal refusal state so subsequent wakes are refused
+     * until the seat registers again.
      * @param {String}                              seatId
      * @param {Neo.ai.services.fleet.acp.Seat|null} [seat=null]
+     * @param {Object}                              [options={}]
+     * @param {String|null}                         [options.reason=null]
+     * @param {'failed'|'stopped'|null}             [options.state=null]
      * @returns {Boolean}
      */
-    unregisterSeat(seatId, seat=null) {
+    unregisterSeat(seatId, seat=null, {reason=null, state=null}={}) {
         if (!isNonEmptyString(seatId)) return false;
 
         const key = seatId.trim();
 
         if (seat && this.seats.get(key) !== seat) return false;
 
-        return this.seats.delete(key)
+        const removed = this.seats.delete(key);
+
+        if (removed && (state === 'stopped' || state === 'failed')) {
+            this.stoppedSeats.set(key, Object.freeze({
+                reason: isNonEmptyString(reason) ? reason.trim() : (state === 'failed' ? 'seat-failed' : 'seat-stopped'),
+                state
+            }))
+        }
+
+        return removed
     }
 }
 

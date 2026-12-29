@@ -39,8 +39,15 @@ import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
 //   per-home auth step exists at all: no marker to check (`authRequired` stays `null`), no window
 //   to sign in through (the supervised mode is headless) — the handoff names the provisioning
 //   assumption instead of inventing a login.
+//   `'protocol'` = auth is negotiated inside the agent protocol itself (`ownsProcess: true`),
+//   advertising login methods after connect and driving `authRequired` from live seat state.
 // Per-field declaration support is shared with the Body through `resolveHarnessSeatSetting`.
 const HARNESS_LAUNCH_CONTRACTS = {
+    'acp': {
+        authMode        : 'protocol',
+        ownsProcess     : true,
+        versionProbeArgs: null
+    },
     'antigravity': {
         authMode        : 'in-app',
         homeArgFlag     : '--user-data-dir',
@@ -127,7 +134,7 @@ export const LAUNCHABLE_HARNESS_TYPES = Object.freeze(Object.keys(HARNESS_LAUNCH
  * no per-home step exists, `authRequired` stays `null`, and the handoff names the provisioning
  * assumption). `null` for unlaunchable/unknown families — consumers fail closed.
  * @param {String} harnessType
- * @returns {'marker'|'in-app'|'env-key'|null}
+ * @returns {'marker'|'in-app'|'env-key'|'protocol'|null}
  */
 export function getHarnessAuthMode(harnessType) {
     return HARNESS_LAUNCH_CONTRACTS[harnessType]?.authMode ?? null;
@@ -291,6 +298,16 @@ export function deriveHarnessLaunchSpec({harnessType, instanceHome, binaryPath, 
     if (!contract) {
         const supported = LAUNCHABLE_HARNESS_TYPES.map(type => `'${type}'`).join(', ');
         throw new Error(`deriveHarnessLaunchSpec: unsupported harnessType '${harnessType}'. Supported: ${supported}.`);
+    }
+
+    if (contract.ownsProcess) {
+        return {
+            command         : binaryPath,
+            args            : [],
+            env             : {},
+            versionProbeArgs: null,
+            ownsProcess     : true
+        };
     }
 
     if (harnessType === 'codex-desktop') {

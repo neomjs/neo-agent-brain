@@ -1009,6 +1009,7 @@ class FleetManager extends Base {
         const armArgs = (routePrimarySession, extra = {}) => ({
             agent, startSignal, instanceHome: status?.instanceHome, planeBase: this.planeBase,
             receiverBase  : options.wakeReceiverBase, manifestPath: options.wakeReceiverManifestPath,
+            ...(options.acpWakeHostUrl ? {acpWakeHostUrl: options.acpWakeHostUrl} : {}),
             primarySession: routePrimarySession, tenantService, ...extra
         });
         const armRoute = async (label, fn) => {

@@ -753,8 +753,8 @@ async function boot() {
     // singleton leaves activitySource unwired.
     // Each seat's lane outlives the held page and this process: its record lives beside the registry,
     // saved for the mailbox it was read from, so a restart against another plane never shows this one's.
-    const laneClaimStore     = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
-          laneClaimSource    = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
+    const laneClaimStore  = fileStore(path.join(FleetRegistryService.getDataDir(), 'lane-claims.json')),
+          laneClaimSource = planeClient ? `plane:${planeBase.replace(/\/+$/, '')}` : 'host',
           // the rotation slot reads only the subscription-backed rotation rows from wake-routes,
           // keeping one projection without pulling `who_is_online` into every `fleetActivity` read
           readWakeRoutes     = wakeRoutes ? () => (wakeRoutes.readRotationRoutes ?? wakeRoutes.readWakeRoutes)() : null,
@@ -1004,6 +1004,7 @@ async function boot() {
 
         // Claim the transport before starting an observer that can persist or send. A rejected
         // second boot must never compete with the incumbent's ledger or automatic wake path.
+        lifecycle.seatStreamHub = seatStreamHub;
         server = await startFleetBridgeServer({
             port,
             bearerToken,
@@ -1024,6 +1025,10 @@ async function boot() {
             readPlaneAdmission,
             runInContext   : (context, fn) => RequestContextService.run(context, fn)
         });
+        const acpWakePort = server.address?.()?.port;
+        if (FleetManager.wakeStateOptions && acpWakePort) {
+            FleetManager.wakeStateOptions.acpWakeHostUrl = `http://127.0.0.1:${acpWakePort}/wake/acp`
+        }
 
         if (FleetManager.wakeStateOptions.wakeReceiverManifestPath && FleetManager.wakeStateOptions.wakeReceiverStateDir) {
             nativeWakePump = startFleetPrimaryWakePump({
@@ -1144,6 +1149,7 @@ async function boot() {
                 remaining      = () => Math.max(0, budgetMs - elapsed());
             console.log(`[fleet] received ${signal}; stopping.`);
             AcpWakeService.beginShutdown();
+            await lifecycle.stopSelfOwningSeats?.();
             bridgeSupervisor?.stop();
             // no new harness run starts; one in flight dies with the process, and its family's next run sweeps its staging
             harnessAcquisition?.stop();
@@ -1270,6 +1276,7 @@ async function boot() {
         // wake-stream consumer stops on the same paths: its reconnect loop must not outlive boot.
         const ownedServer = server;
         try {
+            await lifecycle.stopSelfOwningSeats?.();
             const prefetch = retainedPrefetch;
             retainedPrefetch = null;
             await prefetch?.release();
