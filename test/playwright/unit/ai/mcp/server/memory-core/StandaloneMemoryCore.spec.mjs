@@ -1190,4 +1190,202 @@ test.describe('Standalone Memory Core MCP Server', () => {
             fs.rmSync(dataRoot, {recursive: true, force: true});
         }
     });
+
+    test('AC-6: projection redaction matrix across query_raw_memories and query_recent_turns omits private thought/decisionContext on public and summary cells while preserving non-private metadata', async () => {
+        const dataRoot       = makeTempDir('mc-standalone-ac6-stdio-');
+        const directWalRoot  = makeTempDir('mc-standalone-ac6-wal-');
+        const workspace      = 'org/redaction-matrix';
+        const sessionId      = 'session-redaction-1';
+        const promptAnchor   = 'zephyr-public-prompt-anchor-9182';
+        const responseAnchor = 'cobalt-public-response-anchor-4417';
+        const canary         = 'CANARY_PRIVATE_DECISION_CONTEXT_7f3c91a0';
+
+        try {
+            // (a) Live stdio MCP 8-cell matrix: {query_raw_memories, query_recent_turns} x {summary, full} x {public, private}
+            const session = await connectStandaloneStdioClient({
+                dataRoot,
+                workspace,
+                sessionId,
+                clientInfo: {name: 'claude-code', version: '2.1.212'}
+            });
+
+            try {
+                const writeRes = await session.client.callTool({
+                    name     : 'add_memory',
+                    arguments: {
+                        prompt         : `Summarize ${promptAnchor} deployment checklist.`,
+                        decisionContext: `Internal reasoning containing ${canary} must never leak into public or summary projections.`,
+                        response       : `Completed ${responseAnchor} verification.`,
+                        agent          : '@redaction-tester',
+                        model          : 'test-model-v1',
+                        amountToolCalls: 2,
+                        toolsUsed      : ['read_file', 'grep_search'],
+                        decisions      : ['Keep non-private metadata intact'],
+                        failures       : ['None'],
+                        artifacts      : ['ai/services/memory-core/helpers/standaloneSqliteIndex.mjs']
+                    }
+                });
+                expect(writeRes.isError).toBeFalsy();
+                const writtenId = writeRes.structuredContent.id;
+
+                const details     = ['summary', 'full'];
+                const projections = ['public', 'private'];
+
+                for (const detail of details) {
+                    for (const projection of projections) {
+                        const rawRes = (await session.client.callTool({
+                            name     : 'query_raw_memories',
+                            arguments: {
+                                query   : promptAnchor,
+                                nResults: 5,
+                                detail,
+                                projection
+                            }
+                        })).structuredContent;
+
+                        expect(rawRes.count).toBe(1);
+                        const rawItem       = rawRes.results[0];
+                        const rawSerialized = JSON.stringify(rawRes);
+                        expect(rawItem.id).toBe(writtenId);
+
+                        const recentRes = (await session.client.callTool({
+                            name     : 'query_recent_turns',
+                            arguments: {
+                                limit: 5,
+                                detail,
+                                projection
+                            }
+                        })).structuredContent;
+
+                        expect(recentRes.count).toBe(1);
+                        const recentTurn       = recentRes.turns[0];
+                        const recentSerialized = JSON.stringify(recentRes);
+                        expect(recentTurn.id).toBe(writtenId);
+
+                        if (detail === 'summary' || projection === 'public') {
+                            expect(rawSerialized).not.toContain(canary);
+                            expect(recentSerialized).not.toContain(canary);
+                            expect('decisionContext' in rawItem).toBe(false);
+                            expect('thought' in rawItem).toBe(false);
+                            expect('decisionContext' in recentTurn).toBe(false);
+                            expect('thought' in recentTurn).toBe(false);
+
+                            if (detail === 'full' && projection === 'public') {
+                                expect(rawItem.prompt).toContain(promptAnchor);
+                                expect(rawItem.response).toContain(responseAnchor);
+                                expect(rawItem.metadata).toBeTruthy();
+                                expect('thought' in rawItem.metadata).toBe(false);
+                                expect('decisionContext' in rawItem.metadata).toBe(false);
+                                expect(rawItem.metadata.workspace).toBe(workspace);
+                                expect(rawItem.metadata.sessionId).toBe(sessionId);
+                                expect(rawItem.metadata.agent).toBe('@redaction-tester');
+                                expect(rawItem.metadata.harness).toBe('claude-code');
+                                expect(rawItem.metadata.model).toBe('test-model-v1');
+                                expect(rawItem.metadata.prompt).toContain(promptAnchor);
+                                expect(rawItem.metadata.response).toContain(responseAnchor);
+                                expect(rawItem.metadata.amountToolCalls).toBe(2);
+                                expect(rawItem.metadata.decisions).toEqual(['Keep non-private metadata intact']);
+                                expect(rawItem.metadata.failures).toEqual(['None']);
+                                expect(rawItem.metadata.artifacts).toEqual(['ai/services/memory-core/helpers/standaloneSqliteIndex.mjs']);
+                            } else {
+                                expect('metadata' in rawItem).toBe(false);
+                            }
+                        } else {
+                            // detail === 'full' && projection === 'private'
+                            expect(rawItem.decisionContext).toContain(canary);
+                            expect(rawItem.thought).toContain(canary);
+                            expect(rawItem.metadata?.thought).toContain(canary);
+                            expect(recentTurn.decisionContext).toContain(canary);
+                            expect(recentTurn.thought).toContain(canary);
+                        }
+                    }
+                }
+            } finally {
+                await session.close();
+            }
+
+            // (b) Direct WAL record containing BOTH metadata.thought and metadata.decisionContext,
+            //     plus non-object/null/array metadata safety checks on StandaloneSqliteIndex#queryRawMemories.
+            const walDir        = path.join(directWalRoot, 'wal');
+            const indexPath     = path.join(directWalRoot, 'index.sqlite');
+            const thoughtCanary = 'CANARY_WAL_THOUGHT_8a11e2b4';
+            const contextCanary = 'CANARY_WAL_DECISION_CONTEXT_9d44f0c7';
+            const walAnchor     = 'obsidian-dual-alias-anchor-5521';
+
+            await appendWalMemory({
+                id             : 'dual-alias-wal-record-1',
+                timestamp      : Date.now(),
+                workspace,
+                workspaceSource: 'explicit-slug',
+                metadata       : {
+                    prompt         : `Inspect ${walAnchor} dual alias record.`,
+                    response       : 'Verified dual alias redaction.',
+                    thought        : `Private thought alias ${thoughtCanary}.`,
+                    decisionContext: `Private decisionContext alias ${contextCanary}.`,
+                    sessionId      : 'session-wal-dual',
+                    timestamp      : Date.now(),
+                    type           : 'agent-interaction',
+                    workspace,
+                    workspaceSource: 'explicit-slug',
+                    agent          : 'direct-wal-agent',
+                    harness        : 'codex',
+                    model          : 'gpt-5',
+                    amountToolCalls: 3,
+                    toolsUsed      : JSON.stringify(['read_file']),
+                    decisions      : ['Strip both aliases on public projection']
+                },
+                document              : `Inspect ${walAnchor} dual alias record.`,
+                graphProjectionVersion: 1
+            }, {
+                dir    : walDir,
+                planeId: DEFAULT_STANDALONE_PLANE_ID
+            });
+
+            const directIndex = new StandaloneSqliteIndex({indexPath, walDir});
+            try {
+                const publicRes = directIndex.queryRawMemories({
+                    query     : walAnchor,
+                    workspace,
+                    detail    : 'full',
+                    projection: 'public'
+                });
+                expect(publicRes.count).toBe(1);
+                const publicItem       = publicRes.results[0];
+                const publicSerialized = JSON.stringify(publicRes);
+
+                expect(publicSerialized).not.toContain(thoughtCanary);
+                expect(publicSerialized).not.toContain(contextCanary);
+                expect('thought' in publicItem).toBe(false);
+                expect('decisionContext' in publicItem).toBe(false);
+                expect('thought' in publicItem.metadata).toBe(false);
+                expect('decisionContext' in publicItem.metadata).toBe(false);
+                expect(publicItem.metadata.workspace).toBe(workspace);
+                expect(publicItem.metadata.workspaceSource).toBe('explicit-slug');
+                expect(publicItem.metadata.sessionId).toBe('session-wal-dual');
+                expect(publicItem.metadata.agent).toBe('direct-wal-agent');
+                expect(publicItem.metadata.harness).toBe('codex');
+                expect(publicItem.metadata.model).toBe('gpt-5');
+                expect(publicItem.metadata.prompt).toContain(walAnchor);
+                expect(publicItem.metadata.response).toBe('Verified dual alias redaction.');
+                expect(publicItem.metadata.amountToolCalls).toBe(3);
+                expect(publicItem.metadata.decisions).toEqual(['Strip both aliases on public projection']);
+
+                for (const opts of [{detail: 'full', projection: 'private'}, {detail: 'full'}]) {
+                    const privateRes  = directIndex.queryRawMemories({query: walAnchor, workspace, ...opts});
+                    expect(privateRes.count).toBe(1);
+                    const privateItem = privateRes.results[0];
+
+                    expect(privateItem.thought).toContain(thoughtCanary);
+                    expect(privateItem.decisionContext).toContain(thoughtCanary);
+                    expect(privateItem.metadata.thought).toContain(thoughtCanary);
+                    expect(privateItem.metadata.decisionContext).toContain(contextCanary);
+                }
+            } finally {
+                directIndex.close();
+            }
+        } finally {
+            fs.rmSync(dataRoot, {recursive: true, force: true});
+            fs.rmSync(directWalRoot, {recursive: true, force: true});
+        }
+    });
 });
