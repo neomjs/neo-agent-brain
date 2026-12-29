@@ -147,6 +147,13 @@ class CoalescingEngineService extends Base {
     resolveDeliveryHold = null
 
     /**
+     * @summary Injected durable AgentIdentity participation reader. Stale activity is not a bench.
+     * @member {Function|null} resolveParticipation
+     * @protected
+     */
+    resolveParticipation = null
+
+    /**
      * @member {Function|null} resolveOpenWork=null
      * @protected
      * @summary Entrypoint-injected `(recipient, {now}) => openWorkSnapshot` reader for flush-time
@@ -285,6 +292,7 @@ class CoalescingEngineService extends Base {
      * @param {Object}          [collaborators]                          Wiring, not configuration.
      * @param {Function|null}   [collaborators.resolveDeliveryReadState] `(messageId, recipient) => {readAt?}`
      * @param {Function|null}   [collaborators.resolveDeliveryHold]      `(recipient) => Boolean`
+     * @param {Function|null}   [collaborators.resolveParticipation]     `(recipient) => String|undefined`
      * @param {Function|null}   [collaborators.resolveOpenWork]          `(recipient, {now}) => Object`
      * @param {Function|null}   [collaborators.nowFn]                    `() => Number`
      * @param {Function|null}   [collaborators.setTimerFn]               `(fn, delayMs) => TimerId`
@@ -292,11 +300,11 @@ class CoalescingEngineService extends Base {
      * @param {Function|null}   [collaborators.trackJob]                 `(name, fn) => Promise`
      */
     configure({coalesceWindowSeconds, flushRefractorySeconds, flushHardCapSeconds, urgentCoalesceWindowMs, urgentFlushRefractorySeconds} = {},
-        {resolveDeliveryReadState = null, resolveDeliveryHold = null, resolveOpenWork = null, nowFn = null, setTimerFn = null, clearTimerFn = null, trackJob = null} = {}
+        {resolveDeliveryReadState = null, resolveDeliveryHold = null, resolveParticipation = null, resolveOpenWork = null, nowFn = null, setTimerFn = null, clearTimerFn = null, trackJob = null} = {}
     ) {
         const values = {coalesceWindowSeconds, flushRefractorySeconds, flushHardCapSeconds, urgentCoalesceWindowMs, urgentFlushRefractorySeconds};
 
-        for (const [name, collaborator] of Object.entries({resolveDeliveryReadState, resolveDeliveryHold, resolveOpenWork, nowFn, setTimerFn, clearTimerFn, trackJob})) {
+        for (const [name, collaborator] of Object.entries({resolveDeliveryReadState, resolveDeliveryHold, resolveParticipation, resolveOpenWork, nowFn, setTimerFn, clearTimerFn, trackJob})) {
             if (collaborator !== null && typeof collaborator !== 'function') {
                 throw new Error(`CoalescingEngineService.configure requires '${name}' to be a function or null`);
             }
@@ -318,6 +326,7 @@ class CoalescingEngineService extends Base {
         this.urgentRefractoryMs       = urgentFlushRefractorySeconds * 1000;
         this.resolveDeliveryReadState = resolveDeliveryReadState;
         this.resolveDeliveryHold      = resolveDeliveryHold;
+        this.resolveParticipation     = resolveParticipation;
         this.resolveOpenWork          = resolveOpenWork;
         this.nowFn                    = nowFn || (() => Date.now());
         this.setTimerFn               = setTimerFn || ((fn, ms) => setTimeout(fn, ms));
@@ -384,16 +393,17 @@ class CoalescingEngineService extends Base {
         }
 
         const target = subscription.harnessTarget;
+        if (target === 'disabled' || target === 'none') return;
 
-        if (target === 'mcp-notifications') {
-            // Direct MCP clients expect raw event payloads, not the `wake/digest` envelope.
-            this._dispatchRaw(subscription, event).catch(e => {
-                logger.error(`[CoalescingEngine] _dispatchRaw failed: ${e.message}`);
-            });
+        let   state = this.coalesceState.get(subId);
+        const block = this.wakeBlockReason(subscription.agentIdentity);
+        if (block === 'operator_benched') {
+            if (state?.timer) this.clearTimerFn(state.timer);
+            this.coalesceState.delete(subId);
             return;
         }
-
-        if (target === 'disabled' || target === 'none') {
+        if (target === 'mcp-notifications' && !block && !state) {
+            void this._dispatch(subscription, event);
             return;
         }
 
@@ -403,7 +413,6 @@ class CoalescingEngineService extends Base {
             now               = this.nowFn(),
             isUrgent          = this._isUrgentQueuedEvent(subscription, event, now),
             canExtendOrdinary = this._canExtendOrdinaryWindow(subscription, event, now);
-        let state = this.coalesceState.get(subId);
 
         if (!state) {
             state = {
@@ -434,6 +443,11 @@ class CoalescingEngineService extends Base {
             }
         }
 
+        if (block) return this._deferWake(state);
+        if (target === 'mcp-notifications') {
+            void this._flush(subId);
+            return;
+        }
         const windowMs = this._resolveWindowMs(subscription);
 
         if (windowMs === 0) {
@@ -612,7 +626,35 @@ class CoalescingEngineService extends Base {
     }
 
     /**
-     * @summary Whether {@link #resolveDeliveryHold} keeps a subscription's digest queued. A hold that
+     * @summary Checks the current operator decision for push, retry and pull. A missing node
+     * is eligible. A failed read cannot authorize delivery, unlike the courtesy hold below.
+     * @param {String} identity Canonical recipient.
+     * @returns {'operator_benched'|'participation_unavailable'|null}
+     */
+    wakeBlockReason(identity) {
+        try {
+            return this.resolveParticipation?.(identity) === 'operator_benched' ? 'operator_benched' : null;
+        } catch (error) {
+            logger.warn(`[CoalescingEngine] Cannot read participation for ${identity}, deferring wake: ${error.message}`);
+            return 'participation_unavailable';
+        }
+    }
+
+    /**
+     * @summary Rechecks a held queue at the hard cap. Preserve a timer already armed by new arrivals.
+     * @param {Object} state Pending coalescer state.
+     * @protected
+     */
+    _deferWake(state) {
+        if (state.timer) return;
+        state.scheduledAt = this.nowFn() + this.hardCapMs;
+        state.timer = this.setTimerFn(() => {
+            void this._flushFromTimer(state.subscription.id);
+        }, this.hardCapMs);
+    }
+
+    /**
+     * @summary Whether the courtesy hold keeps a digest queued after participation admission. A hold that
      * throws delivers: a withheld wake must never be the cost of an unreadable hold.
      * @param {Object} subscription
      * @returns {Boolean}
@@ -660,13 +702,13 @@ class CoalescingEngineService extends Base {
     }
 
     /**
-     * Timer-fire callback: build digest envelope from queued events, dispatch via the
-     * subscription's `harnessTarget` routing, clear state.
+     * @summary Recheck queued work before dispatch. A bench retires the push without touching
+     * mail. An unavailable participation read always retains and re-arms, even on forced flush.
      *
      * @protected
      * @param {String} subscriptionId
      * @param {Object} [options]
-     * @param {Boolean} [options.force=false] Bypass the policy hold for graceful shutdown/tests.
+     * @param {Boolean} [options.force=false] Skip timing delays during shutdown or tests.
      * @returns {Promise<void>}
      */
     async _flush(subscriptionId, {force = false} = {}) {
@@ -683,28 +725,29 @@ class CoalescingEngineService extends Base {
                 state.timer       = null;
                 state.scheduledAt = null;
             }
-            await activeDispatch;
+            if (await activeDispatch === 'deferred') return;
             return this._flush(subscriptionId, {force});
         }
 
-        const {queue, subscription, firstQueuedAt} = state;
+        const {queue, subscription} = state;
         if (state.timer) {
             this.clearTimerFn(state.timer);
             state.timer       = null;
             state.scheduledAt = null;
         }
 
+        const block = this.wakeBlockReason(subscription.agentIdentity);
+        if (block === 'operator_benched') {
+            this.coalesceState.delete(subscriptionId);
+            return;
+        }
+        if (block) return this._deferWake(state);
+
         // A held seat keeps its queue, and the flush is tried again at the hard cap. On release the
         // read-state reconciliation below drops what a fresh session read meanwhile. A forced flush
         // leaves the queue as well: the messages stay unread in the mailbox either way.
-        if (this._holdsDelivery(subscription)) {
-            if (!force) {
-                const nowHold = this.nowFn();
-                state.scheduledAt = nowHold + this.hardCapMs;
-                state.timer       = this.setTimerFn(() => {
-                    void this._flushFromTimer(subscriptionId);
-                }, this.hardCapMs);
-            }
+        if (subscription.harnessTarget !== 'mcp-notifications' && this._holdsDelivery(subscription)) {
+            if (!force) this._deferWake(state);
             return;
         }
 
@@ -747,6 +790,12 @@ class CoalescingEngineService extends Base {
 
         if (surviving.length === 0) {
             this.coalesceState.delete(subscriptionId);
+            return;
+        }
+
+        if (subscription.harnessTarget === 'mcp-notifications') {
+            this.coalesceState.delete(subscriptionId);
+            await Promise.all(surviving.map(event => this._dispatch(subscription, event)));
             return;
         }
 
@@ -816,9 +865,26 @@ class CoalescingEngineService extends Base {
                 now,
                 urgent: hasSurvivingUrgent
             }),
-            dispatchPromise = this._dispatchDigest(subscription, digest)
+            dispatchPromise = this._dispatch(subscription, digest)
             .then(outcome => {
-                if (outcome === 'delivered') {
+                if (outcome === 'deferred') {
+                    // New events may have arrived while the webhook was backing off. Keep their
+                    // timer and route, and prepend the older work before the next reconciliation.
+                    const next = this.coalesceState.get(subscriptionId);
+                    if (next) {
+                        next.queue = surviving.concat(next.queue);
+                        next.queuedMeta = new Map([...state.queuedMeta, ...next.queuedMeta]);
+                        next.firstQueuedAt = effectiveFirstQueuedAt;
+                        next.firstUrgentQueuedAt = effectiveFirstUrgentQueuedAt ?? next.firstUrgentQueuedAt;
+                    } else {
+                        state.queue = surviving;
+                        state.firstQueuedAt = effectiveFirstQueuedAt;
+                        state.firstUrgentQueuedAt = effectiveFirstUrgentQueuedAt;
+                        state.lastOrdinaryQueuedAt = effectiveLastOrdinaryAt;
+                        this.coalesceState.set(subscriptionId, state);
+                    }
+                    this._deferWake(next ?? state);
+                } else if (outcome === 'delivered') {
                     const settledAt = this.nowFn();
                     this.lastFlushAtBySub.set(subscriptionId, settledAt);
                     if (hasSurvivingUrgent) {
@@ -1199,14 +1265,14 @@ class CoalescingEngineService extends Base {
     }
 
     /**
-     * Dispatches the digest envelope via the channel matching `subscription.harnessTarget`.
+     * @summary Dispatches a webhook digest or a raw MCP event after participation admission.
      *
      * @protected
      * @param {Object} subscription
-     * @param {Object} digest Envelope produced by `_buildDigestEnvelope`
-     * @returns {Promise<'delivered'|'skipped'|'failed'>}
+     * @param {Object} envelope Raw event for MCP, digest for webhook delivery.
+     * @returns {Promise<'delivered'|'skipped'|'deferred'|'failed'>}
      */
-    async _dispatchDigest(subscription, digest) {
+    async _dispatch(subscription, envelope) {
         const target = subscription.harnessTarget;
 
         if (target === 'a2a-webhook') {
@@ -1217,7 +1283,8 @@ class CoalescingEngineService extends Base {
                 }
             };
             try {
-                return await WebhookDeliveryService.deliver(subscriptionForDelivery, digest);
+                return await WebhookDeliveryService.deliver(subscriptionForDelivery, envelope,
+                    () => this.wakeBlockReason(subscription.agentIdentity));
             } catch (e) {
                 logger.error(`[CoalescingEngine] WebhookDeliveryService.deliver failed for ${subscription.id}: ${e.message}`);
                 return 'failed';
@@ -1226,7 +1293,7 @@ class CoalescingEngineService extends Base {
 
         if (target === 'mcp-notifications') {
             if (this.mcpServers.size === 0) {
-                logger.warn(`[CoalescingEngine] mcp-notifications digest dropped — no mcpServers registered: ${subscription.id}`);
+                logger.warn(`[CoalescingEngine] mcp-notifications event dropped — no mcpServers registered: ${subscription.id}`);
                 return 'skipped';
             }
 
@@ -1235,7 +1302,7 @@ class CoalescingEngineService extends Base {
                 try {
                     await server.notification({
                         method: 'notifications/message',
-                        params: digest
+                        params: envelope
                     });
                     delivered = true;
                 } catch (e) {
@@ -1252,65 +1319,7 @@ class CoalescingEngineService extends Base {
             return 'skipped';
         }
 
-        logger.warn(`[CoalescingEngine] Unknown harnessTarget '${target}' for ${subscription.id}; dropping digest.`);
-        return 'skipped';
-    }
-
-    /**
-     * Dispatches a raw event envelope via the channel matching `subscription.harnessTarget`.
-     * Used exclusively for the `rawDelivery` bypass.
-     *
-     * @protected
-     * @param {Object} subscription
-     * @param {Object} event
-     * @returns {Promise<'delivered'|'skipped'|'failed'>}
-     */
-    async _dispatchRaw(subscription, event) {
-        const target = subscription.harnessTarget;
-
-        if (target === 'a2a-webhook') {
-            const subscriptionForDelivery = {
-                id        : subscription.id,
-                properties: {
-                    harnessTargetMetadata: subscription.harnessTargetMetadata || {}
-                }
-            };
-            try {
-                return await WebhookDeliveryService.deliver(subscriptionForDelivery, event);
-            } catch (e) {
-                logger.error(`[CoalescingEngine] WebhookDeliveryService.deliver failed for ${subscription.id} (raw): ${e.message}`);
-                return 'failed';
-            }
-        }
-
-        if (target === 'mcp-notifications') {
-            if (this.mcpServers.size === 0) {
-                logger.warn(`[CoalescingEngine] mcp-notifications raw dropped — no mcpServers registered: ${subscription.id}`);
-                return 'skipped';
-            }
-
-            let delivered = false;
-            for (const server of this.mcpServers) {
-                try {
-                    // Direct MCP consumers expect raw events over MCP.
-                    // We deliberately bypass the `wake/digest` wire-contract here.
-                    await server.notification({
-                        method: 'notifications/message',
-                        params: event
-                    });
-                    delivered = true;
-                } catch (e) {
-                    logger.error(`[CoalescingEngine] mcp-notifications raw dispatch failed for ${subscription.id} on server: ${e.message}`);
-                }
-            }
-            return delivered ? 'delivered' : 'failed';
-        }
-
-        if (target === 'bridge-daemon' || target === 'disabled' || target === 'none') {
-            return 'skipped';
-        }
-
-        logger.warn(`[CoalescingEngine] Unknown harnessTarget '${target}' for ${subscription.id}; dropping raw event.`);
+        logger.warn(`[CoalescingEngine] Unknown harnessTarget '${target}' for ${subscription.id}, dropping event.`);
         return 'skipped';
     }
 }

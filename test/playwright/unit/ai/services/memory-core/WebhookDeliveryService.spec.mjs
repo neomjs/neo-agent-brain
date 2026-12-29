@@ -208,6 +208,21 @@ test.describe('WebhookDeliveryService', () => {
         test.expect(updatedNodes[0].properties.status).toBe('degraded');
     });
 
+    for (const [block, outcome] of [['operator_benched', 'skipped'], ['participation_unavailable', 'deferred'], [null, 'delivered']]) {
+        test('rechecks wake participation during backoff before the next request: ' + outcome, async () => {
+            const subscription = GraphService.getNode({id: 'WAKE_SUB:123'}),
+                  service      = WebhookDeliveryService;
+            global.mockFetchResponse = () => fetchCalls.length === 1 ? {ok: false, status: 503} : {ok: true, status: 202};
+            service.consecutiveFailures.set(subscription.id, 2);
+            const result = await service.deliver(subscription, {eventId: 'retry'}, () => fetchCalls.length ? block : null);
+            expect(result).toBe(outcome);
+            expect(fetchCalls).toHaveLength(block ? 1 : 2);
+            expect(service.consecutiveFailures.get(subscription.id)).toBe(block ? 2 : 0);
+            expect(service.degradedSubscriptions.has(subscription.id)).toBe(false);
+            expect(updatedNodes).toEqual([])
+        });
+    }
+
     test('retries on 5xx response and degrades after 3 failures', async () => {
         const subscription = GraphService.getNode({ id: 'WAKE_SUB:123' });
         const eventData    = { eventId: '01HXXX' };

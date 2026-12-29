@@ -1691,7 +1691,8 @@ class WakeSubscriptionService extends Base {
      * per delivery shape, so a wake for an already-read message never matches — and the
      * survivors pass through the daemon's own `buildWakeDigest`. Nothing is queued server-side:
      * a missed poll re-includes anything still unread on the next call, the self-healing
-     * property the push path documents. An empty answer is a CLOSED state carrying its reason,
+     * property the push path documents. A bench or unavailable participation read returns no
+     * digest and advances neither the watermark nor digest clocks. An empty answer carries its reason,
      * always distinguishable from a transport failure — absence of signal, never a verdict.
      *
      * Per ADR 0002 [not-ticket-ref: decision-record authority] §6.1.6 + §6.6.2 (resync's authority) + ADR 0038 [not-ticket-ref: decision-record authority] §2.5.1 row 6.
@@ -1712,10 +1713,9 @@ class WakeSubscriptionService extends Base {
         // must never cost the caller its digest.
         this._stampSubscriptionTelemetry(subscription, {lastPollAt: new Date().toISOString()}, 'lastPollAt');
 
-        // A seat whose sunset handover waits for its fresh session gets no wakes in the session that
-        // ended. The watermark stays where the caller holds it, so the fresh session, which inherits
-        // it, receives everything the hold kept.
-        const holdReason = this.describeWakeHold(caller);
+        // A bench or an unanswered permission read leaves the same watermark for the next eligible
+        // poll. Unlike the courtesy hold, a failed participation read must never authorize a wake.
+        const holdReason = CoalescingEngineService.wakeBlockReason(caller) || this.describeWakeHold(caller);
         if (holdReason) return {subscriptionId, pending: 0, reason: holdReason, watermark: sinceLogId};
 
         // A WATERMARK-LESS poll walks no log. `sinceLogId` defaults to 0, and 0 is the "I have no

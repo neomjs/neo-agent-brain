@@ -1039,6 +1039,110 @@ test.describe('CoalescingEngineService', () => {
         }
     }
 
+    for (const harnessTarget of ['a2a-webhook', 'mcp-notifications']) {
+        test(harnessTarget + ' respects a bench, retries an unavailable participation read and delivers exactly once', async () => {
+            const engine = CoalescingEngineService, clock = createFakeClock(), raw = [],
+                  sub    = buildSubscription({harnessTarget}),
+                  event  = id => buildEnvelope('wake/sent_to_me', {messageId: id, sentAt: clock.iso(), priority: 'high'}),
+                  calls  = () => raw.length + deliverCalls.length;
+            let participation = 'active';
+            engine.configure({
+                coalesceWindowSeconds : 1, flushRefractorySeconds: 10, flushHardCapSeconds: 5,
+                urgentCoalesceWindowMs: 50, urgentFlushRefractorySeconds: 5
+            }, {
+                nowFn               : clock.now, setTimerFn: clock.setTimer, clearTimerFn: clock.clearTimer,
+                resolveDeliveryHold : () => { throw new Error('unreadable courtesy hold') },
+                resolveParticipation: identity => {
+                    if (identity !== '@alice') throw new Error('unexpected recipient');
+                    if (participation === 'unavailable') throw new Error('store unavailable');
+                    return participation
+                }
+            });
+            const sink = {notification: async ({params}) => raw.push(params)};
+            engine.addMcpServer(sink);
+            try {
+                if (harnessTarget === 'a2a-webhook') {
+                    engine.enqueue(sub, event('queued'));
+                    expect(engine.coalesceState.has(sub.id)).toBe(true);
+                }
+                participation = 'operator_benched';
+                await engine.flushAll();
+                expect(engine.coalesceState.has(sub.id)).toBe(false);
+                engine.enqueue(sub, event('benched'));
+                expect(engine.coalesceState.has(sub.id)).toBe(false);
+                await engine.flushAll();
+                expect(calls()).toBe(0);
+                expect(engine.coalesceState.has(sub.id)).toBe(false);
+                expect(engine.lastFlushAtBySub.has(sub.id)).toBe(false);
+                expect(engine.lastUrgentFlushAtBySub.has(sub.id)).toBe(false);
+
+                participation = 'unavailable';
+                const retained = event('retained');
+                engine.enqueue(sub, retained);
+                await engine.flushAll();
+                expect(calls()).toBe(0);
+                expect(clock.pendingSize()).toBe(1);
+                expect(engine.coalesceState.get(sub.id).queue).toEqual([retained]);
+                await clock.advanceBy(5000);
+                expect(calls()).toBe(0);
+                expect(clock.pendingSize()).toBe(1);
+
+                participation = undefined;
+                await clock.advanceBy(5000);
+                expect(calls()).toBe(1);
+                if (harnessTarget === 'mcp-notifications') expect(raw).toEqual([retained]);
+                else expect(deliverCalls[0].eventData.payload.sourceEventIds).toEqual(['retained']);
+                expect(clock.pendingSize()).toBe(0);
+            } finally {
+                engine.removeMcpServer(sink)
+            }
+        });
+    }
+
+    test('a deferred webhook retry preserves arrivals during dispatch and reconciles the combined queue', async () => {
+        const engine = CoalescingEngineService, clock = createFakeClock(), sub = buildSubscription({id: 'WAKE_SUB:retry-arrival'}),
+              event  = id => buildEnvelope('wake/sent_to_me', {messageId: id, sentAt: clock.iso()});
+        engine.configure({
+            coalesceWindowSeconds : 1, flushRefractorySeconds: 10, flushHardCapSeconds: 5,
+            urgentCoalesceWindowMs: 50, urgentFlushRefractorySeconds: 5
+        }, {
+            nowFn               : clock.now, setTimerFn: clock.setTimer, clearTimerFn: clock.clearTimer,
+            resolveParticipation: () => 'active'
+        });
+        const savedFetch   = globalThis.fetch, savedTimeout = WebhookDeliveryService.attemptTimeoutMs,
+              savedDeliver = WebhookDeliveryService.deliver, attempts = [];
+        try {
+            WebhookDeliveryService.configure({attemptTimeoutSeconds: 30});
+            WebhookDeliveryService.deliver = originalDeliver;
+            globalThis.fetch = async (url, {body}) => {
+                attempts.push(JSON.parse(body).payload.sourceEventIds);
+                if (attempts.length === 1) {
+                    await Promise.resolve();
+                    engine.enqueue(sub, event('during'));
+                    engine.resolveParticipation = () => { throw new Error('lost during backoff') };
+                    return {ok: false, status: 503}
+                }
+                return {ok: true, status: 202}
+            };
+            engine.enqueue(sub, event('before'));
+            await engine.flushAll();
+            expect(attempts).toEqual([['before']]);
+            expect(engine.lastFlushAtBySub.has(sub.id)).toBe(false);
+            expect(clock.pendingSize()).toBe(1);
+
+            engine.resolveParticipation = () => 'active';
+            await clock.advanceBy(5000);
+            await engine.dispatchInFlight.get(sub.id);
+            expect(attempts).toEqual([['before'], ['before', 'during']]);
+            expect(clock.pendingSize()).toBe(0)
+        } finally {
+            globalThis.fetch = savedFetch;
+            WebhookDeliveryService.attemptTimeoutMs = savedTimeout;
+            WebhookDeliveryService.deliver = savedDeliver;
+            WebhookDeliveryService.consecutiveFailures.delete(sub.id);
+        }
+    });
+
     test.describe('Urgent A2A coalescing & refractory bypass (fake-clock controls)', () => {
 
         test('a timer-fired flush runs as the host job wake-digest-flush (#1955)', async () => {
