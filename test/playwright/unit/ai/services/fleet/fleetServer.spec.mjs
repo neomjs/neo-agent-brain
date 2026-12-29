@@ -1045,7 +1045,8 @@ test.describe('Fleet S1 wire policy', () => {
             'defineAgent', 'getBootIdentity', 'fleetDeploymentState',
             'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
             'listPermissionRequests', 'answerPermission',
-            'startSeatLogin', 'setSeatOption'
+            'startSeatLogin', 'setSeatOption',
+            'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon'
         ]);
 
         for (const scopeClass of Object.values(FLEET_METHOD_SCOPE_CLASSES)) {
@@ -1319,6 +1320,109 @@ test.describe('composed deployment-state path', () => {
             }
         } finally {
             await rm(root, {recursive: true, force: true})
+        }
+    });
+
+    test('GET /fleet/acp/registry/icons/:id.svg enforces ingress auth and returns 400 / 404 / 200 with sandboxed SVG headers', async () => {
+        const cleanSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>';
+        const started  = await startApp({
+            authMiddleware: (req, res, next) => {
+                if (req.headers.authorization === 'Bearer valid-viewer-token') {
+                    req.auth = {userId: 'u-1', username: 'viewer', source: 'custom'};
+                    next();
+                    return
+                }
+                res.status(401).json({error: 'unauthorized'})
+            },
+            serverOptions: {
+                galleryService: {
+                    getCleanedIcon: async agentId => agentId === 'amp-acp'
+                        ? {available: true, agentId, cached: true, contentType: 'image/svg+xml', svg: cleanSvg}
+                        : {available: false, agentId, reason: 'unknown-agent'}
+                }
+            }
+        });
+
+        try {
+            // 1. Unauthenticated request refused at ingress (401)
+            const anon = await nativeFetch(`${started.baseUrl}/fleet/acp/registry/icons/amp-acp.svg`);
+            expect(anon.status).toBe(401);
+
+            // 2. Invalid agent ID (path traversal / bad characters) -> 400
+            for (const badPath of [
+                '/fleet/acp/registry/icons/..%2Fsecret.svg',
+                '/fleet/acp/registry/icons/bad..id.svg',
+                '/fleet/acp/registry/icons/bad%20id.svg'
+            ]) {
+                const bad = await nativeFetch(`${started.baseUrl}${badPath}`, {
+                    headers: {Authorization: 'Bearer valid-viewer-token'}
+                });
+                expect(bad.status, `expected 400 for ${badPath}`).toBe(400)
+            }
+
+            // 3. Absent/rejected icon -> 404
+            const missing = await nativeFetch(`${started.baseUrl}/fleet/acp/registry/icons/missing-agent.svg`, {
+                headers: {Authorization: 'Bearer valid-viewer-token'}
+            });
+            expect(missing.status).toBe(404);
+
+            // 4. Valid cleaned icon -> 200 with exact security headers
+            const ok = await nativeFetch(`${started.baseUrl}/fleet/acp/registry/icons/amp-acp.svg`, {
+                headers: {Authorization: 'Bearer valid-viewer-token'}
+            });
+            expect(ok.status).toBe(200);
+            expect(ok.headers.get('content-type')).toBe('image/svg+xml; charset=utf-8');
+            expect(ok.headers.get('x-content-type-options')).toBe('nosniff');
+            expect(ok.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+            expect(ok.headers.get('cache-control')).toBe('private, max-age=3600');
+            expect(await ok.text()).toBe(cleanSvg)
+        } finally {
+            await started.close()
+        }
+    });
+
+    test('admits and executes listAcpRegistryAgents, inspectAcpRegistryAgent, and getAcpRegistryIcon as read-observe wire verbs', async () => {
+        const cleanSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>';
+        const started  = await startApp({
+            authMiddleware: (req, res, next) => {
+                req.auth = {userId: 'u-1', username: 'viewer', source: 'custom'};
+                next()
+            }
+        });
+
+        const prevGallery = FleetControlBridge.galleryService;
+
+        FleetControlBridge.galleryService = {
+            listGalleryAgents  : async params => ({agents: [{id: 'amp-acp', group: 'free', hasIcon: true, iconPath: '/fleet/acp/registry/icons/amp-acp.svg'}], source: 'bundled', stale: false, version: '1.0.0', fetchedAt: '2026-12-29T00:00:00.000Z', lastError: null, rejected: [], echo: params}),
+            inspectGalleryAgent: async params => ({found: true, agentId: params.agentId, license: 'Apache-2.0', sizeKnown: false, sizeBytes: null}),
+            getCleanedIcon     : async params => ({available: true, agentId: params.agentId, contentType: 'image/svg+xml', svg: cleanSvg, cached: true})
+        };
+
+        try {
+            const call = async (method, params) => {
+                const res = await nativeFetch(`${started.baseUrl}/fleet`, {
+                    method : 'POST',
+                    headers: {'content-type': 'application/json'},
+                    body   : wireBody(method, params)
+                });
+                expect(res.status).toBe(200);
+                return res.json()
+            };
+
+            const listed = await call('listAcpRegistryAgents', {arch: 'arm64', platform: 'darwin'});
+            expect(listed.ok).toBe(true);
+            expect(listed.result.agents[0].id).toBe('amp-acp');
+
+            const inspected = await call('inspectAcpRegistryAgent', {agentId: 'amp-acp'});
+            expect(inspected.ok).toBe(true);
+            expect(inspected.result).toMatchObject({found: true, agentId: 'amp-acp', license: 'Apache-2.0'});
+
+            const icon = await call('getAcpRegistryIcon', {agentId: 'amp-acp'});
+            expect(icon.ok).toBe(true);
+            expect(icon.result).toMatchObject({available: true, agentId: 'amp-acp', svg: cleanSvg})
+        } finally {
+            FleetControlBridge.galleryService = prevGallery;
+            await started.close()
         }
     })
 });

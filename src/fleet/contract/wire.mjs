@@ -20,7 +20,8 @@ export const FLEET_WIRE_METHODS = Object.freeze([
     'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
     'readTranscript', 'listTranscripts', 'readSeatUsage',
     'listPermissionRequests', 'answerPermission',
-    'startSeatLogin', 'setSeatOption'
+    'startSeatLogin', 'setSeatOption',
+    'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon'
 ]);
 
 /**

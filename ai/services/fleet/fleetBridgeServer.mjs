@@ -6,6 +6,7 @@ import {
     createFleetWireResponse,
     FLEET_WIRE_RESPONSE_STATES
 } from '../../../src/fleet/contract/wire.mjs';
+import GalleryService, {isSafeAgentId} from './acp/GalleryService.mjs';
 import {
     parseSeatStreamAfter,
     SAFE_SEAT_ID_RE,
@@ -83,6 +84,8 @@ import {isLocalBearerToken}         from '../../mcp/server/shared/helpers/localB
  * @param {Function|null} [opts.readPlaneAdmission=null] Optional `() => Promise<{ok, identity, fleetDataDir}|null>`
  *     hook forwarding the attached plane's admission identity (`ownerPrincipal` or `ownerResolution`)
  *     and `fleetDataDir` onto `GET /fleet/probe` without altering the local `200 OK` launch receipt on absence or failure.
+ * @param {Object|null} [opts.galleryService=null] Optional ACP {@link GalleryService} collaborator
+ *     serving `GET /fleet/acp/registry/icons/:id.svg` behind the ingress guard; defaults to the singleton.
  * @returns {Promise<http.Server>} resolves once the server is listening.
  * @throws {TypeError} When the bearer, viewer binding, or context runner is missing/invalid — the
  *     fail-closed startup contract of the ingress trust boundary.
@@ -103,7 +106,8 @@ export function startFleetBridgeServer({
     eventFanout         = null,
     seatStreamHub       = null,
     authorizeSeatStream = null,
-    readPlaneAdmission  = null
+    readPlaneAdmission  = null,
+    galleryService      = null
 } = {}) {
     if (!isLocalBearerToken(bearerToken)) {
         throw new TypeError('[fleet] startup refused: a canonical 32-byte unpadded-base64url bearerToken is required (fail-closed ingress)')
@@ -127,6 +131,10 @@ export function startFleetBridgeServer({
 
     if (readPlaneAdmission !== null && typeof readPlaneAdmission !== 'function') {
         throw new TypeError('[fleet] startup refused: readPlaneAdmission must be null or a function')
+    }
+
+    if (galleryService !== null && typeof galleryService?.getCleanedIcon !== 'function') {
+        throw new TypeError('[fleet] startup refused: galleryService must be null or expose getCleanedIcon')
     }
 
     if (mcAuthorization !== null && (typeof mcAuthorization !== 'string' || !mcAuthorization.trim())) {
@@ -428,6 +436,71 @@ export function startFleetBridgeServer({
                     decision.corsOrigin
                 )
             }
+            return
+        }
+
+        const acpIconMatch = req.method === 'GET'
+            ? pathname.match(/^\/fleet\/acp\/registry\/icons\/([^/]+)\.svg$/)
+            : null;
+
+        if (acpIconMatch) {
+            let agentId = null;
+
+            try {
+                agentId = decodeURIComponent(acpIconMatch[1])
+            } catch {
+                agentId = null
+            }
+
+            if (!isSafeAgentId(agentId)) {
+                return respond(
+                    res,
+                    400,
+                    createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: invalid ACP agent icon id'}),
+                    decision.corsOrigin
+                )
+            }
+
+            const turnAway = () => draining(req, res, decision.corsOrigin);
+
+            reads.add(turnAway);
+
+            Promise.resolve().then(() => (galleryService ?? GalleryService).getCleanedIcon(agentId)).then(icon => {
+                if (res.writableEnded || res.destroyed) return;
+
+                if (!icon?.available || typeof icon.svg !== 'string') {
+                    return respond(
+                        res,
+                        404,
+                        createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: ACP agent icon unavailable'}),
+                        decision.corsOrigin
+                    )
+                }
+
+                const headers = {
+                    'Cache-Control'          : 'private, max-age=3600',
+                    'Content-Security-Policy': "default-src 'none'; sandbox",
+                    'Content-Type'           : 'image/svg+xml; charset=utf-8',
+                    'X-Content-Type-Options' : 'nosniff'
+                };
+
+                if (decision.corsOrigin) {
+                    headers['Access-Control-Allow-Origin'] = decision.corsOrigin;
+                    headers['Vary']                        = 'Origin'
+                }
+
+                res.writeHead(200, headers);
+                res.end(icon.svg, 'utf8')
+            }, () => {
+                if (!res.writableEnded && !res.destroyed) {
+                    respond(
+                        res,
+                        404,
+                        createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: ACP agent icon unavailable'}),
+                        decision.corsOrigin
+                    )
+                }
+            }).finally(() => reads.delete(turnAway));
             return
         }
 

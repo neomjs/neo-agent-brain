@@ -157,7 +157,7 @@ test.describe('fleetBridgeServer — the authenticated Fleet ingress', () => {
     /** Sends every request at once on one connection, and resolves with the answers' status codes when the server closes it. */
     const pipeline = methods => new Promise((resolve, reject) => {
         const socket = net.connect(server.address().port, '127.0.0.1');
-        let text = '';
+        let   text   = '';
         socket.on('error', reject);
         socket.on('data', chunk => text += chunk);
         socket.on('end', () => resolve(Array.from(text.matchAll(/HTTP\/1\.1 (\d+)/g), ([, status]) => Number(status))));
@@ -726,5 +726,68 @@ test.describe('fleetBridgeServer — the authenticated Fleet ingress', () => {
                 startedAt          : expect.any(String)
             })
         }
+    });
+
+    test('GET /fleet/acp/registry/icons/:id.svg enforces bearer ingress and serves 400 / 404 / 200 with sandboxed SVG headers', async () => {
+        const cleanSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 1h14v14H1z"/></svg>';
+
+        expect(() => startFleetBridgeServer({
+            port          : 0,
+            bearerToken   : generateLocalBearerToken(),
+            viewerContext : viewer,
+            runInContext  : (c, fn) => fn(),
+            galleryService: 'not-a-service'
+        })).toThrow(/galleryService/);
+
+        await startServer({
+            galleryService: {
+                getCleanedIcon: async agentId => agentId === 'amp-acp'
+                    ? {available: true, agentId, cached: false, contentType: 'image/svg+xml', svg: cleanSvg}
+                    : {available: false, agentId, reason: 'no-icon'}
+            }
+        });
+
+        // 1. Missing bearer refused at ingress (401)
+        const unauth = await rawRequest({method: 'GET', path: '/fleet/acp/registry/icons/amp-acp.svg'});
+        expect(unauth.status).toBe(401);
+
+        // 2. Invalid agent IDs -> 400
+        for (const badPath of [
+            '/fleet/acp/registry/icons/..%2Fsecret.svg',
+            '/fleet/acp/registry/icons/bad..id.svg',
+            '/fleet/acp/registry/icons/bad%20id.svg'
+        ]) {
+            const bad = await rawRequest({
+                method : 'GET',
+                path   : badPath,
+                headers: {Authorization: `Bearer ${bearer}`}
+            });
+            expect(bad.status, `expected 400 for ${badPath}`).toBe(400)
+        }
+
+        // 3. Unavailable/rejected icon -> 404
+        const missing = await rawRequest({
+            method : 'GET',
+            path   : '/fleet/acp/registry/icons/unknown-agent.svg',
+            headers: {Authorization: `Bearer ${bearer}`}
+        });
+        expect(missing.status).toBe(404);
+
+        // 4. Valid cleaned icon -> 200 with exact security + CORS headers
+        const ok = await rawRequest({
+            method : 'GET',
+            path   : '/fleet/acp/registry/icons/amp-acp.svg',
+            headers: {
+                Authorization: `Bearer ${bearer}`,
+                Origin       : 'http://localhost:8080'
+            }
+        });
+        expect(ok.status).toBe(200);
+        expect(ok.headers['content-type']).toBe('image/svg+xml; charset=utf-8');
+        expect(ok.headers['x-content-type-options']).toBe('nosniff');
+        expect(ok.headers['content-security-policy']).toBe("default-src 'none'; sandbox");
+        expect(ok.headers['cache-control']).toBe('private, max-age=3600');
+        expect(ok.headers['access-control-allow-origin']).toBe('http://localhost:8080');
+        expect(ok.body).toBe(cleanSvg)
     })
 });

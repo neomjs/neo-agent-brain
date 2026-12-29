@@ -36,6 +36,7 @@ import {isEntryModule}                                      from '../shared/isEn
 import {resolveFleetViewerClaim}                            from './fleetLaunchContract.mjs';
 import {dispatchFleetS1Request, FLEET_METHOD_SCOPE_CLASSES} from './fleetServerPolicy.mjs';
 import {wireDeploymentStateReadSource}                      from './wireDeploymentStateReadSource.mjs';
+import GalleryService, {isSafeAgentId}                      from './acp/GalleryService.mjs';
 import SeatStreamHub, {
     parseSeatStreamAfter,
     SAFE_SEAT_ID_RE,
@@ -301,6 +302,8 @@ function adaptFleetWireErrorResponse(req, res, next) {
  *     exposed as `app.seatStreamHub`.
  * @param {Function|null} [options.authorizeSeatStream=null] Optional `(fleetRequestContext, seatId) => Boolean`
  *     seat authorization predicate override (tests); defaults to `FleetRegistryService.operatesSeat`.
+ * @param {Object|null} [options.galleryService=null] Optional ACP {@link GalleryService} override
+ *     serving `GET /fleet/acp/registry/icons/:id.svg` behind the full admission chain; defaults to the singleton.
  * @returns {Promise<Object>} Configured Express application.
  */
 export async function createFleetServerApp({
@@ -314,7 +317,8 @@ export async function createFleetServerApp({
     maxBodyBytes        = 1024 * 1024,
     wakeFanout          = null,
     seatStreamHub       = null,
-    authorizeSeatStream = null
+    authorizeSeatStream = null,
+    galleryService      = null
 }={}) {
     const observedPlane = planeGuard({aiConfig});
 
@@ -642,6 +646,45 @@ export async function createFleetServerApp({
                 error: `fleet: ${admitted.reason}`
             }))
         }
+    });
+
+    const acpIconLimiter = rateLimit({
+        windowMs       : 60_000,
+        limit          : 240,
+        standardHeaders: false,
+        legacyHeaders  : false,
+        validate       : {xForwardedForHeader: false},
+        keyGenerator   : req => resolveViewerStreamKey(req.fleetRequestContext, app.fleetWakeArming?.provenIdentity?.() ?? null) ?? 'unidentified',
+        handler        : (req, res) => res.status(429).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: too many icon requests'}))
+    });
+
+    app.get(/^\/fleet\/acp\/registry\/icons\/([^/]+)\.svg$/, acpIconLimiter, async (req, res) => {
+        let agentId = null;
+
+        try { agentId = decodeURIComponent(req.params[0]) } catch { agentId = null }
+
+        if (!isSafeAgentId(agentId)) {
+            res.status(400).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: invalid ACP agent icon id'}));
+            return
+        }
+
+        let icon = null;
+
+        try { icon = await (galleryService ?? GalleryService).getCleanedIcon(agentId) } catch { icon = null }
+
+        if (!icon?.available || typeof icon.svg !== 'string') {
+            res.status(404).json(createFleetWireResponse(FLEET_WIRE_RESPONSE_STATES.refused, {error: 'fleet: ACP agent icon unavailable'}));
+            return
+        }
+
+        res.status(200)
+            .set({
+                'Cache-Control'          : 'private, max-age=3600',
+                'Content-Security-Policy': "default-src 'none'; sandbox",
+                'Content-Type'           : 'image/svg+xml; charset=utf-8',
+                'X-Content-Type-Options' : 'nosniff'
+            })
+            .send(icon.svg)
     });
 
     app.post('/fleet', async (req, res) => {
