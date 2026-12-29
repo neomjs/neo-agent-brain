@@ -839,7 +839,7 @@ export class Orchestrator extends OrchestratorBase {
      */
     beforeSetDataRecoveryActuatorService(value) {
         const reEmbedMissing = createReEmbedMissingHeal({
-            embedFn          : documents => this.dataIntegrityEmbedFn(documents),
+            embedFn          : documents => TextEmbeddingService.embedTexts(documents, AiConfig.embeddingProvider),
             auditCoverage    : ({evidence}) => ({missingVectorIds: Array.isArray(evidence?.missingVectorIds) ? evidence.missingVectorIds : []}),
             expectedDimension: AiConfig.vectorDimension
         });
@@ -904,10 +904,11 @@ export class Orchestrator extends OrchestratorBase {
                 // unit-tested against mocked collaborators rather than only the live stack.
                 're-embed-missing': createReEmbedMissingHealOperation({
                     reEmbedMissing,
-                    ready                  : () => (this.dataIntegrityStorageRouter ?? StorageRouter).ready(),
-                    getMemoryCollection    : () => (this.dataIntegrityStorageRouter ?? StorageRouter).getMemoryCollection(),
+                    ready                  : () => StorageRouter.ready(),
+                    getMemoryCollection    : () => StorageRouter.getMemoryCollection(),
                     resolveMissingVectorIds: async collectionName => {
-                        const coverage = await this.dataIntegrityCoverageGatherer({
+                        const coverage = await auditChromaVectorCoverage({
+                                  persistDir     : AiConfig.engines.chroma.dataDir,
                                   collectionNames: [collectionName],
                                   includeFullIds : true
                               }),
@@ -1338,21 +1339,12 @@ export class Orchestrator extends OrchestratorBase {
      */
     get dataIntegrityCoverageGatherer() {
         const dataDir = AiConfig.engines.chroma.dataDir;
-        return ({
-            collectionNames = [memoryCoreConfig.collections.memory, memoryCoreConfig.collections.session],
-            sampleSize      = DEFAULT_DOCUMENT_PRESENCE_SAMPLE_SIZE,
-            includeFullIds  = false
-        } = {}) => auditChromaVectorCoverage({
-            snapshotPath: path.join(dataDir, 'chroma.sqlite3'),
-            persistDir  : dataDir,
-            collectionNames,
-            sampleSize,
-            includeFullIds
+        return () => auditChromaVectorCoverage({
+            snapshotPath   : path.join(dataDir, 'chroma.sqlite3'),
+            persistDir     : dataDir,
+            collectionNames: [memoryCoreConfig.collections.memory, memoryCoreConfig.collections.session],
+            sampleSize     : DEFAULT_DOCUMENT_PRESENCE_SAMPLE_SIZE
         });
-    }
-    /** @summary Embedding seam for the data-integrity re-embed repair (overridable in unit tests). */
-    get dataIntegrityEmbedFn() {
-        return documents => TextEmbeddingService.embedTexts(documents, AiConfig.embeddingProvider);
     }
     /** @summary Storage router seam for the data-integrity sweep probes (overridable in unit tests). */
     get dataIntegrityStorageRouter() { return StorageRouter; }
