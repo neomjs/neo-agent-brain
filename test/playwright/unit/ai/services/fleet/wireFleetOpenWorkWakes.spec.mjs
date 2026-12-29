@@ -1720,6 +1720,10 @@ test.describe('wireFleetOpenWorkWakes — persisted rotation respond-comment slo
 
         expect(reviewLoadOf(null)).toBeNull();
         expect(reviewLoadOf({})).toBeNull();
+        expect(reviewLoadOf({
+            axes  : {load: {capability: {signal: 'fleet-open-work'}}},
+            agents: [{identity: SEAT, reviewLoad: {open: 1, returned: 0, loops: [{pr: 901}]}}]
+        })).toBeNull();
         expect(reviewLoadOf({agents: [{identity: SEAT, reviewLoad: null}]})).toBeNull();
         expect(reviewLoadOf({agents: [{identity: SEAT, reviewLoad: {open: -1}}]})).toBeNull();
         expect(reviewLoadOf({agents: [

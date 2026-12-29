@@ -1,5 +1,5 @@
 import {expect, test}                                                     from '@playwright/test';
-import {deriveReviewLoad, projectActiveReviewLoad}                          from '../../../../../../ai/services/memory-core/helpers/reviewLoadProjection.mjs';
+import {projectActiveReviewLoad}                          from '../../../../../../ai/services/memory-core/helpers/reviewLoadProjection.mjs';
 import {completeOutsideRepair}                                              from '../../helpers/outsideRepairFixtures.mjs';
 
 const
@@ -27,23 +27,14 @@ const
         ...overrides
     });
 
-test.describe('reviewLoadProjection — A2A deriveReviewLoad backward compatibility', () => {
-    test('tracks open CHANGES_REQUESTED loops, marks re-review returns, retires on own APPROVED, and respects horizonMs', () => {
-        const load = deriveReviewLoad([
-            {from: DOROTHY, to: ADA, subject: '[review-posted] PR #101 CHANGES_REQUESTED', sentAt: iso(-60)},
-            {from: ADA, to: DOROTHY, subject: '[re-review] PR #101 fixed all findings', sentAt: iso(-30)},
-            {from: DOROTHY, to: ADA, subject: '[review-posted] PR #102 CHANGES_REQUESTED', sentAt: iso(-50)},
-            {from: DOROTHY, to: ADA, subject: '[review-posted] PR #102 APPROVED — all CHANGES_REQUESTED items verified', sentAt: iso(-10)},
-            {from: JULIA, to: ADA, subject: '[review-posted] PR #99 CHANGES_REQUESTED', sentAt: new Date(NOW - 40 * 24 * 60 * 60 * 1000).toISOString()}
-        ], {now: NOW});
+test('standing change requests remain load until the opinion clears', () => {
+    const standing = row({opinions: [{reviewer: JULIA, state: 'CHANGES_REQUESTED', onHead: true}]}),
+          count    = input => projectActiveReviewLoad([input]).get(JULIA)?.open ?? 0;
 
-        expect(load.has(JULIA)).toBe(false);
-        expect(load.get(DOROTHY)).toEqual({
-            open    : 1,
-            returned: 1,
-            loops   : [{pr: 101, returned: true, reviewer: DOROTHY, since: iso(-60)}]
-        })
-    })
+    expect(count(standing)).toBe(1);
+    expect(count({...standing, requested: [JULIA]})).toBe(1);
+    expect(count({...standing, opinions: [{reviewer: JULIA, state: 'APPROVED', onHead: true}]})).toBe(0);
+    expect(count({...standing, draft: true})).toBe(0)
 });
 
 test.describe('reviewLoadProjection — projectActiveReviewLoad (#2576)', () => {

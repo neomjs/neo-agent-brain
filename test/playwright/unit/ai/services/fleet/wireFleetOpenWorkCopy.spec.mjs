@@ -39,6 +39,41 @@ test.describe('wireFleetOpenWorkCopy', () => {
         })
     });
 
+    test('a missed reviewer or evidence over the copy budget never suppresses the ordinary digest', () => {
+        const reviewer = '@neo-gpt',
+              rc       = {reviewer, state: 'CHANGES_REQUESTED', onHead: true, at: OBSERVED},
+              measure  = (size, reviewers = [reviewer], missedReviewers = []) => {
+                  const rows = Array.from({length: size}, (_, i) => ({
+                      ...row, number: i + 1, key: 'acme/app#' + (i + 1),
+                      owner: {kind: 'seat', seat: i % 2 ? '@author-a' : '@author-b'},
+                      requested: [], requestsComplete: true, opinionsComplete: true,
+                      opinions: reviewers.map(id => ({...rc, reviewer: id}))
+                  }));
+                  return openWorkPublicationOf(state({
+                      seatReads: Object.fromEntries(reviewers.map(id => [id, {observedAt: OBSERVED}])),
+                      snapshot: reduceOpenWork({
+                          previous: null, id: OBSERVED, since: null, terminal: {rows: [], complete: true},
+                          observed: {rows, complete: true, searches: {missedReviewers}}
+                      })
+                  }), {now})
+              };
+
+        expect(measure(1).seats[reviewer].reviewEvidence).toHaveLength(1);
+        expect(measure(1, [reviewer], [reviewer]).seats[reviewer]).not.toHaveProperty('reviewEvidence');
+        const many = [reviewer, ...Array.from({length: 35}, (_, i) => '@reviewer-' + i)];
+
+        for (const pulse of [measure(101), measure(100, many)]) {
+            expect(pulse.seats[reviewer]).not.toHaveProperty('reviewEvidence');
+            expect(pulse.seats['@author-a'].authored).toHaveLength(50);
+            expect(pulse.seats[reviewer].reviewing).toEqual([]);
+            try {
+                writeOpenWorkCopy('@operator', pulse, {isAgent: () => true, now: now()})
+            } finally {
+                resetOpenWorkCopy()
+            }
+        }
+    });
+
     test('end-to-end reducer -> publication -> copy -> supersession keeps wakes on stale/aged retained rows and incomplete searches, and drops genuinely superseded ones (#2162)', () => {
         resetOpenWorkCopy();
 

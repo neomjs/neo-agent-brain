@@ -630,13 +630,14 @@ export function undeliverableOf(presence) {
 }
 
 /**
- * @summary The round's per-seat A2A review load from the Fleet's verbose presence answer: each native seat
- * carrying a valid `reviewLoad` object (`{open, returned, loops}` with finite non-negative `open`), or `null`
- * when no row holds a readable `reviewLoad` (honest absence, distinct from counted zero).
+ * @summary Reads independent load from older planes only. Merging the Fleet's own previous
+ * publication into the current pulse would revive reviews that just cleared.
  * @param {Object|null} presence A verbose `who_is_online` payload: `{agents: [{identity, reviewLoad}]}`.
  * @returns {Object<String, {open: Number, returned: Number, loops: Object[]}>|null}
  */
 export function reviewLoadOf(presence) {
+    if (presence?.axes?.load?.capability?.signal === 'fleet-open-work') return null;
+
     const rows = Array.isArray(presence?.agents) ? presence.agents : [];
     const entries = [];
 

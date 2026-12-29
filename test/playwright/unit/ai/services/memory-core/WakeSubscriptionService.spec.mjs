@@ -4543,111 +4543,93 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             }
         });
 
-        // AC4 fixture: a MESSAGE node of the review-lifecycle trail — `from`/`to`/`subject`/`sentAt`
-        // ride the node properties exactly as MailboxService writes them; the subject is the
-        // protocol surface the disposition classifier reads. Ids carry the production `MESSAGE:`
-        // prefix because the service read pre-filters on it.
-        function seedReviewPing({id, from, subject, sentAt, to = 'AGENT:*'}) {
-            GraphService.upsertNode({
-                id        : `MESSAGE:${id}`,
-                type      : 'MESSAGE',
-                name      : subject,
-                properties: {from, to, subject, sentAt}
-            });
-        }
+        test('the roster counts standing changes and requests once, while the digest stays request-only', async () => {
+            const {openWorkPublicationOf} = await import('../../../../../../ai/services/fleet/wireFleetOpenWorkCopy.mjs'),
+                  {ownOpenWorkOf, resetOpenWorkCopy, writeOpenWorkCopy} = await import('../../../../../../ai/services/memory-core/openWorkCopyStore.mjs'),
+                  reviewer = '@neo-reviewer',
+                  quiet    = '@neo-quiet',
+                  outside  = '@neo-untracked',
+                  now      = () => T0ms,
+                  read     = (verbose = true, elapsed = 0) => WakeSubscriptionService.whoIsOnline({verbose, now: new Date(T0ms + elapsed)}),
+                  load     = async (id = reviewer, elapsed = 0) => (await read(true, elapsed)).agents.find(row => row.identity === id).reviewLoad,
+                  pr       = (repo, fields = {}) => ({
+                      repo, key: repo + '#7', number: 7, head: 'a1', ci: 'green', mergeable: 'MERGEABLE', draft: false,
+                      owner: {kind: 'seat', seat: '@neo-author'}, requested: [], requestsComplete: true, opinionsComplete: true,
+                      observedAt: T0, partial: false, targetsComplete: true, blockedTargets: [], reviews: [],
+                      opinions: [{reviewer, state: 'CHANGES_REQUESTED', onHead: true, at: iso(T0ms - 60000)}],
+                      ...fields
+                  }),
+                  publish = (rows, overrides = {}) => {
+                      const payload = openWorkPublicationOf({
+                          observedAt: T0, coverage: 'complete',
+                          seatReads : {[reviewer]: {observedAt: T0}, [quiet]: {observedAt: T0}},
+                          snapshot  : {complete: true, rows: Object.fromEntries(rows.map(row => [row.key, row]))},
+                          ...overrides
+                      }, {now});
 
-        test('#17225 AC4 — the load axis counts open re-review loops: a peer holding N reads N, a zero peer reads zero', async () => {
-            seedAgent('@neo-ac4-reviewer');
-            seedActivity('@neo-ac4-reviewer', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-            seedAgent('@neo-ac4-quiet');
-            seedActivity('@neo-ac4-quiet', {timestamp: iso(T0ms - 2 * 60 * 1000)});
+                      writeOpenWorkCopy('@operator', payload, {isAgent: () => true, now: now()})
+                  };
 
-            // Two OPEN loops: a CHANGES_REQUESTED review-ping per PR, no later disposition.
-            seedReviewPing({id: 'AC4-CR-1', from: '@neo-ac4-reviewer', sentAt: iso(T0ms - 60 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #101 @ aaa1111111] two edits'});
-            seedReviewPing({id: 'AC4-CR-2', from: '@neo-ac4-reviewer', sentAt: iso(T0ms - 30 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #102 @ bbb2222222] one edit'});
-            // One CLOSED loop: the same reviewer's later APPROVED ping retires the CR.
-            seedReviewPing({id: 'AC4-CR-3', from: '@neo-ac4-reviewer', sentAt: iso(T0ms - 2 * 60 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #103 @ ccc3333333] nits'});
-            seedReviewPing({id: 'AC4-OK-3', from: '@neo-ac4-reviewer', sentAt: iso(T0ms - 45 * 60 * 1000),
-                subject: '[APPROVED][PR #103 @ ddd4444444] all addressed'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-ac4-reviewer');
-            const quiet    = agents.find(a => a.identity === '@neo-ac4-quiet');
-
-            expect(reviewer.reviewLoad.open).toBe(2);
-            expect(reviewer.reviewLoad.loops.map(loop => loop.pr).sort()).toEqual([101, 102]);
-            // The ticket's positive control: a peer whose load is genuinely zero reads ZERO —
-            // a counted absence, never an unknown axis.
-            expect(quiet.reviewLoad.open).toBe(0);
-            expect(quiet.reviewLoad.loops).toEqual([]);
-        });
-
-        test('#17225 AC4 — a returned ball reads as the re-review obligation it is', async () => {
-            seedAgent('@neo-ac4-returned');
-            seedActivity('@neo-ac4-returned', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            seedReviewPing({id: 'AC4-CR-4', from: '@neo-ac4-returned', sentAt: iso(T0ms - 60 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #201 @ eee5555555] three actions'});
-            // The author returns the ball: a re-review request ADDRESSED to the reviewer.
-            seedReviewPing({id: 'AC4-RR-4', from: '@neo-ac4-author', to: '@neo-ac4-returned', sentAt: iso(T0ms - 10 * 60 * 1000),
-                subject: '[re-review request][PR #201 @ fff6666666] all RAs discharged'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-ac4-returned');
-
-            expect(reviewer.reviewLoad.open).toBe(1);
-            expect(reviewer.reviewLoad.returned).toBe(1);
-            expect(reviewer.reviewLoad.loops[0]).toMatchObject({pr: 201, returned: true});
-        });
-
-        test('#552 — the trail read is bound to its horizon: a ping older than the window is not an open loop, one inside it is', async () => {
-            const DAY = 24 * 60 * 60 * 1000;
-
-            seedAgent('@neo-h-reviewer');
-            seedActivity('@neo-h-reviewer', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            // Outside the 30-day window: the derivation never saw it before, the read never fetches it now.
-            seedReviewPing({id: 'H-OLD', from: '@neo-h-reviewer', sentAt: iso(T0ms - 31 * DAY),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #301 @ aaa0000001] stale trail'});
-            // Inside the window: the one open loop.
-            seedReviewPing({id: 'H-NEW', from: '@neo-h-reviewer', sentAt: iso(T0ms - 29 * DAY),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #302 @ bbb0000002] live trail'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-h-reviewer');
-
-            expect(reviewer.reviewLoad.open).toBe(1);
-            expect(reviewer.reviewLoad.loops.map(loop => loop.pr)).toEqual([302]);
-        });
-
-        test('#552 — the trail read and the label reads ride indexes the storage declares', async () => {
-            const sqlite = GraphService.db.storage.db;
-            const names  = sqlite.prepare(`
-                SELECT name FROM sqlite_master
-                WHERE type = 'index' AND name IN ('idx_nodes_label', 'idx_nodes_review_trail')
-                ORDER BY name
-            `).all().map(row => row.name);
-
-            expect(names).toEqual(['idx_nodes_label', 'idx_nodes_review_trail']);
-
-            // The service's own query reads the horizon's range of the trail index
-            const {prepare} = sqlite;
-            let   sql;
-
-            sqlite.prepare = query => {sql = query; return prepare.call(sqlite, query)};
-
+            resetOpenWorkCopy();
             try {
-                expect(WakeSubscriptionService._readReviewLifecycleLoad(T0ms).available).toBe(true)
+                for (const id of [reviewer, quiet, outside]) seedAgent(id);
+                expect(await load()).toBeNull();
+                expect(await read(false)).not.toHaveProperty('reviewLoad');
+
+                publish([pr('acme/one')]);
+                expect(await load()).toMatchObject({open: 1, returned: 0});
+                expect(await load(quiet)).toMatchObject({open: 0, loops: []});
+                expect(await load(outside)).toBeNull();
+                expect(ownOpenWorkOf(reviewer, {now: T0ms}).reviewing).toEqual([]);
+
+                const requested = pr('acme/one', {requested: [reviewer]});
+                publish([requested]);
+                expect(await load()).toMatchObject({open: 1, returned: 1});
+                expect(ownOpenWorkOf(reviewer, {now: T0ms}).reviewing).toHaveLength(1);
+                publish([requested, pr('acme/two'), pr('acme/draft', {draft: true})]);
+                const terse = await read(false);
+                expect(terse.reviewLoad).toEqual({[reviewer]: 2, [quiet]: 0});
+                expect(terse.axes.load.capability.signal).toBe('fleet-open-work');
+                expect(await load()).toMatchObject({open: 2, returned: 1});
+                expect(JSON.stringify(await load())).not.toContain('acme/');
+
+                publish([pr('acme/one', {opinions: [{reviewer, state: 'APPROVED', onHead: true}]})]);
+                expect((await load()).open).toBe(0);
+                publish([pr('acme/one', {opinions: [], requested: [reviewer]})]);
+                expect(await load()).toMatchObject({open: 1, returned: 0});
+                publish([]);
+                expect((await load()).open).toBe(0);
+                expect(await load(reviewer, 6 * 60000)).toBeNull();
+
+                for (const field of ['requestsComplete', 'opinionsComplete']) {
+                    publish([pr('acme/one', {[field]: false})]);
+                    expect(await load()).toBeNull()
+                }
+                publish([pr('acme/one', {observedAt: iso(T0ms - 60000)})]);
+                expect(await load()).toBeNull();
+                publish([], {coverage: 'partial'});
+                expect((await read(false)).axes.load.capability.state).toBe('degraded');
+                expect(await load()).toBeNull();
+
+                writeOpenWorkCopy('@operator', {tracked: [reviewer], seats: {[reviewer]: {reviewing: []}},
+                    observedAt: T0, coverage: 'complete', unobserved: 0}, {isAgent: () => true, now: T0ms});
+                expect(await load()).toBeNull();
+                expect(ownOpenWorkOf(reviewer, {now: T0ms}).state).toBe('ok')
             } finally {
-                sqlite.prepare = prepare
+                resetOpenWorkCopy()
             }
+        });
 
-            const plan = prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all(iso(T0ms)).map(row => row.detail);
-
-            expect(plan).toEqual(['SEARCH Nodes USING INDEX idx_nodes_review_trail (<expr>>?)']);
+        test('the roster still has its label index and does not read review subjects', async () => {
+            const sqlite = GraphService.db.storage.db;
+            expect(sqlite.prepare("SELECT name FROM sqlite_master WHERE name='idx_nodes_label'").get()).toBeTruthy();
+            seedAgent('@neo-ac4-reviewer');
+            GraphService.upsertNode({
+                id: 'MESSAGE:old-ping', type: 'MESSAGE', name: 'review',
+                properties: {from: '@neo-ac4-reviewer', to: 'AGENT:*', subject: '[review-posted] PR #101 CHANGES_REQUESTED', sentAt: T0}
+            });
+            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
+            expect(agents.find(row => row.identity === '@neo-ac4-reviewer').reviewLoad).toBeNull()
         });
 
         test('#555 — the activity-recency read rides the AGENT_MEMORY index the storage declares', async () => {
@@ -4718,144 +4700,6 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             expect(plan).not.toContain('TEMP B-TREE')
         });
 
-        test('#17225 AC4 — non-disposition mentions of the magic words neither open nor close a loop', async () => {
-            seedAgent('@neo-ac4-robust');
-            seedActivity('@neo-ac4-robust', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-            // The author is rostered TOO, so a phantom loop opened for the sender is observable —
-            // an unrostered author would make this assertion vacuous.
-            seedAgent('@neo-ac4-author');
-            seedActivity('@neo-ac4-author', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            // A stale-approval WARNING names APPROVED but is not a disposition ping.
-            seedReviewPing({id: 'AC4-STALE', from: '@neo-ac4-robust', sentAt: iso(T0ms - 20 * 60 * 1000),
-                subject: '[approval STALE — do not merge on it][PR #301 @ 999aaaaaaa] GitHub still shows APPROVED from the dead head'});
-            // An author's re-review request may QUOTE the RC vocabulary; the first tag is not a disposition.
-            seedReviewPing({id: 'AC4-QUOTE', from: '@neo-ac4-author', to: '@neo-ac4-robust', sentAt: iso(T0ms - 15 * 60 * 1000),
-                subject: '[re-review request][PR #302 @ 888bbbbbbb] your CHANGES_REQUESTED items are all discharged'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-ac4-robust');
-            const author   = agents.find(a => a.identity === '@neo-ac4-author');
-
-            expect(reviewer.reviewLoad.open).toBe(0);
-            // The author never reviewed: quoting the vocabulary opens nothing for the sender either.
-            expect(author.reviewLoad.open).toBe(0);
-        });
-
-        test('#17225 AC4 — terse carries the sparse reviewLoad map plus the wired container-plane load envelope', async () => {
-            seedAgent('@neo-ac4-terse');
-            seedActivity('@neo-ac4-terse', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-            seedAgent('@neo-ac4-terse-quiet');
-            seedActivity('@neo-ac4-terse-quiet', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            seedReviewPing({id: 'AC4-CR-5', from: '@neo-ac4-terse', sentAt: iso(T0ms - 30 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #401 @ 123abcdef0] one blocking edit'});
-
-            const terse = await WakeSubscriptionService.whoIsOnline({now: new Date(T0)});
-
-            // Sparse by construction: a zero-load peer pays no entry — absent IS zero.
-            expect(terse.reviewLoad['@neo-ac4-terse']).toBe(1);
-            expect(terse.reviewLoad['@neo-ac4-terse-quiet']).toBeUndefined();
-
-            const load = terse.axes?.load?.capability;
-            expect(load).toBeTruthy();
-            expect(load.plane).toBe('container');
-            expect(load.signal).toBe('a2a-review-lifecycle');
-            expect(load.state).toBe('wired');
-            expect(load.confidence).toBe('observed');
-            expect(load.capturedAt).toBe(terse.generatedAt);
-            // The envelope names its own blind class: a review that never pinged is invisible here.
-            expect(load.reason).toContain('ping');
-        });
-
-        test('#17225 AC4 — a loop older than the trail horizon ages out, declared not hidden', async () => {
-            seedAgent('@neo-ac4-horizon');
-            seedActivity('@neo-ac4-horizon', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            seedReviewPing({id: 'AC4-OLD', from: '@neo-ac4-horizon', sentAt: iso(T0ms - 31 * 24 * 60 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #501 @ 000fffffff1] ancient loop'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-ac4-horizon');
-
-            expect(reviewer.reviewLoad.open).toBe(0);
-        });
-
-        test('#17267 review — an UNREADABLE trail degrades the load envelope; it never serves a counted zero over absence', async () => {
-            seedAgent('@neo-ac4-degraded');
-            seedActivity('@neo-ac4-degraded', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            const realDb = GraphService.db;
-
-            try {
-                // Branch 1: the store handle is absent entirely — the answer still returns (an
-                // empty roster is the bigger outage's truth, not this axis's concern), the load
-                // envelope degrades, and the sparse map is OMITTED rather than present-but-empty
-                // (which would read as "everyone is zero" over absence of observation).
-                GraphService.db = {storage: {db: null}};
-
-                const terse = await WakeSubscriptionService.whoIsOnline({now: new Date(T0)});
-
-                expect(terse.axes.load.capability.state).toBe('degraded');
-                expect(terse.axes.load.capability.confidence).toBe('none');
-                expect(typeof terse.axes.load.capability.reason).toBe('string');
-                expect('reviewLoad' in terse).toBe(false);
-
-                // Branch 2: the trail read ALONE throws (a contended store) — the roster answer
-                // must survive its axis failing. The stub kills only the MESSAGE query.
-                const realSqlite = realDb.storage.db;
-
-                GraphService.db = {storage: {db: {
-                    prepare: sql => {
-                        if (sql.includes('MESSAGE')) throw new Error('disk i/o error');
-                        return realSqlite.prepare(sql)
-                    }
-                }}};
-
-                const thrown = await WakeSubscriptionService.whoIsOnline({now: new Date(T0)});
-
-                expect(thrown.axes.load.capability.state).toBe('degraded');
-                expect(thrown.axes.load.capability.reason).toContain('disk i/o error');
-                expect(thrown.online).toContain('@neo-ac4-degraded');
-
-                const verbose = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-                const entry   = verbose.agents.find(a => a.identity === '@neo-ac4-degraded');
-
-                expect(entry.reviewLoad).toBeNull(); // honest absence, distinct from the counted zero
-            } finally {
-                GraphService.db = realDb
-            }
-        });
-
-        test('#17267 review — a dual-mention subject RETIRES the loop: the first disposition word wins', async () => {
-            seedAgent('@neo-ac4-dual');
-            seedActivity('@neo-ac4-dual', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            seedReviewPing({id: 'AC4-D1', from: '@neo-ac4-dual', sentAt: iso(T0ms - 60 * 60 * 1000),
-                subject: '[review-posted][CHANGES_REQUESTED][PR #601 @ aaaa0000001] two edits'});
-            // The approval names the prior RC vocabulary — the disposition it IS beats the one it QUOTES.
-            seedReviewPing({id: 'AC4-D2', from: '@neo-ac4-dual', sentAt: iso(T0ms - 30 * 60 * 1000),
-                subject: '[review-posted][PR #601 @ bbbb0000002] APPROVED — all CHANGES_REQUESTED items verified'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-ac4-dual');
-
-            expect(reviewer.reviewLoad.open).toBe(0);
-        });
-
-        test('#17267 review — a REQUEST_CHANGES-tagged ping opens a loop (the tag-set and word-set agree)', async () => {
-            seedAgent('@neo-ac4-rcform');
-            seedActivity('@neo-ac4-rcform', {timestamp: iso(T0ms - 2 * 60 * 1000)});
-
-            seedReviewPing({id: 'AC4-RC', from: '@neo-ac4-rcform', sentAt: iso(T0ms - 30 * 60 * 1000),
-                subject: '[REQUEST_CHANGES][PR #701 @ cccc0000003] two edits'});
-
-            const {agents} = await WakeSubscriptionService.whoIsOnline({verbose: true, now: new Date(T0)});
-            const reviewer = agents.find(a => a.identity === '@neo-ac4-rcform');
-
-            expect(reviewer.reviewLoad.open).toBe(1);
-            expect(reviewer.reviewLoad.loops[0].pr).toBe(701);
-        });
     });
 
     test.describe('rotateKey — the repair door for a row that lost its signing key', () => {

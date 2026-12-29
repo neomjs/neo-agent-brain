@@ -63,7 +63,7 @@ function rowOf(row) {
 
 /**
  * @summary One seat's lists and authored-search completeness, or the reason they are refused.
- * @param {Object} work `{authored, reviewing, authoredComplete?}`.
+ * @param {Object} work `{authored, reviewing, authoredComplete?, reviewEvidence?}`.
  * @returns {{work?: Object, error?: String}}
  * @private
  */
@@ -78,12 +78,46 @@ function workOf(work) {
         if (lists[name].includes(null)) return {error: `${name} holds a row without a repository and number`}
     }
 
+    if (work?.reviewEvidence !== undefined) {
+        const facts = work.reviewEvidence, seen = new Set();
+
+        if (!Array.isArray(facts) || facts.length > MAX_ROWS) return {error: `reviewEvidence must be at most ${MAX_ROWS} rows`};
+
+        lists.reviewEvidence = [];
+        for (const fact of facts) {
+            const {repo, number, requested, standing, since} = fact ?? {};
+
+            if (typeof repo !== 'string' || !REPO.test(repo) || !Number.isSafeInteger(number) || number < 1 ||
+                typeof requested !== 'boolean' || typeof standing !== 'boolean' || !(requested || standing) ||
+                !(since === null || typeof since === 'string' && Number.isFinite(Date.parse(since)))) {
+                return {error: 'invalid review evidence'}
+            }
+
+            const key = `${repo.toLowerCase()}#${number}`;
+
+            if (seen.has(key)) return {error: 'duplicate review evidence'};
+            seen.add(key);
+            lists.reviewEvidence.push({repo, number, requested, standing, since})
+        }
+    }
+
     return {
         work: {
             ...lists,
             authoredComplete: typeof work?.authoredComplete === 'boolean' ? work.authoredComplete : null
         }
     }
+}
+
+/**
+ * @summary The publisher can omit optional evidence before it would displace a valid digest.
+ * The receiver enforces the same budget independently of the publisher.
+ * @param {Object} publication
+ * @returns {Boolean}
+ */
+export function fitsOpenWorkCopy({seats, runway}) {
+    return Object.values(seats).every(work => !(work?.reviewEvidence?.length > MAX_ROWS)) &&
+        JSON.stringify(runway ? {seats, runway} : seats).length <= MAX_BYTES
 }
 
 /**
@@ -97,7 +131,7 @@ function workOf(work) {
  * @param {String|null} [args.reason]   The producer's reason for a partial or stale pulse.
  * @param {Number|null} [args.unobserved] Count of retained rows omitted by projection aging, or null when unstated.
  * @param {String[]}    args.tracked    Every seat the publication covers; one without rows reads empty.
- * @param {Object}      [args.seats]    `{[seat]: {authored, reviewing, authoredComplete?}}` for tracked seats.
+ * @param {Object}      [args.seats]    `{[seat]: {authored, reviewing, authoredComplete?, reviewEvidence?}}` for tracked seats.
  * @param {Object}   options
  * @param {Function} options.isAgent `seat → Boolean`: whether the plane knows the seat as an agent identity.
  * @param {Number}   [options.now=Date.now()]
@@ -120,8 +154,7 @@ export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = nul
     const {runway: sanitizedRunway, error: runwayError} = sanitizeRunwayForCopy(runway);
     runwayError && refuse(runwayError);
 
-    JSON.stringify(sanitizedRunway ? {seats, runway: sanitizedRunway} : seats).length <= MAX_BYTES
-                                                                  || refuse(`seats must hold at most ${MAX_BYTES} bytes`);
+    fitsOpenWorkCopy({seats, runway: sanitizedRunway}) || refuse(`seats must hold at most ${MAX_BYTES} bytes and ${MAX_ROWS} review evidence rows per seat`);
 
     const entries = new Map(), refused = [];
 
@@ -149,6 +182,57 @@ export function writeOpenWorkCopy(publisher, {observedAt, coverage, reason = nul
 }
 
 /**
+ * @summary Select the latest observation of one identity across publishers, even if incomplete.
+ * @param {String} identity
+ * @returns {Object|null}
+ * @private
+ */
+function latestEntry(identity) {
+    let newest = null;
+
+    for (const publication of publications.values()) {
+        const work = publication.entries.get(identity);
+
+        if (work && (!newest || Date.parse(publication.observedAt) > Date.parse(newest.publication.observedAt))) {
+            newest = {publication, work}
+        }
+    }
+
+    return newest
+}
+
+/**
+ * @summary Only current, complete Fleet evidence can measure zero. Project the supplied roster
+ * alone, keeping repository names, titles and the rest of each seat's work out of the roster.
+ * @param {String[]} identities Roster members in scope for this read.
+ * @param {Number} now Observation cut in epoch milliseconds.
+ * @returns {Object} Load by measured reviewer and the oldest contributing observation.
+ */
+export function readReviewLoad(identities, now) {
+    const byReviewer = new Map();
+    let capturedAt = null;
+
+    for (const reviewer of identities) {
+        const entry = latestEntry(reviewer);
+
+        if (!entry?.work.reviewEvidence) continue;
+
+        const {coverage, observedAt, unobserved} = entry.publication;
+
+        if (coverage !== 'complete' || unobserved !== 0 || openWorkFreshness(observedAt, {now}) !== 'ok') continue;
+
+        const loops = entry.work.reviewEvidence.map(({number, requested, standing, since}) =>
+            ({pr: number, returned: requested && standing, reviewer, since}));
+
+        loops.sort((a, b) => (a.since ? Date.parse(a.since) : Infinity) - (b.since ? Date.parse(b.since) : Infinity));
+        byReviewer.set(reviewer, {open: loops.length, returned: loops.filter(loop => loop.returned).length, loops, observedAt});
+        if (!capturedAt || Date.parse(observedAt) < Date.parse(capturedAt)) capturedAt = observedAt
+    }
+
+    return {byReviewer, capturedAt, complete: byReviewer.size > 0 && byReviewer.size === identities.length}
+}
+
+/**
  * @summary One identity's open work from the copy, with its freshness. When two publishers track the identity, the
  * entry with the newer observation answers. Past the unavailable bound, the rows are withheld rather than shown as
  * current work.
@@ -163,15 +247,7 @@ export function ownOpenWorkOf(identity, {now = Date.now()} = {}) {
         return {state: 'unavailable', observedAt: null, reason: 'no open-work copy has reached this plane yet'}
     }
 
-    let newest = null;
-
-    for (const publication of publications.values()) {
-        const work = publication.entries.get(identity);
-
-        if (work && (!newest || Date.parse(publication.observedAt) > Date.parse(newest.publication.observedAt))) {
-            newest = {publication, work}
-        }
-    }
+    const newest = latestEntry(identity);
 
     if (!newest) {
         return {state: 'untracked', observedAt: null, reason: `the open-work copy does not track ${identity}`}
@@ -195,7 +271,7 @@ export function ownOpenWorkOf(identity, {now = Date.now()} = {}) {
         reason     : publication.reason,
         unobserved : publication.unobserved,
         ...(publication.runway ? {runway: projectRunwaySummary(publication.runway, {now, producerState: projectedState})} : {}),
-        ...structuredClone(work)
+        ...structuredClone({authored: work.authored, reviewing: work.reviewing, authoredComplete: work.authoredComplete})
     }
 }
 

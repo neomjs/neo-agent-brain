@@ -797,65 +797,7 @@ paths:
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
-      description: >
-        Reports per-maintainer recent ACTIVITY for review-routing, lane-handoff, lead-baton, and
-        wake-targeting — who is completing turns recently, not whether the process is up, and NOT
-        an availability verdict. Advisory liveness: surfaces probably-dark maintainers so a request
-        to a dark agent fails loud instead of stalling the merge gate silently.
-
-
-        Plane declaration: the presence signal is add_memory-recency, a CONTAINER-side proxy
-        observed at turn boundaries. A long turn (the definition of working) is structurally
-        indistinguishable from absence on this signal, and a fresh write says a turn ENDED
-        recently — not that the seat is free. Every response carries an axes surface (a declared
-        superset of the Fleet's capability-envelope grammar, adding plane/signal because this tool
-        serves axes it cannot own): terse holds the presence envelope (wired/observed, proxy
-        declared) plus a compact unobserved marker naming the host-originated axes (throttle,
-        lifecycle, liveness); verbose serves each as its full degraded/none envelope until the
-        fleet publishes, and each verbose row carries them as unknown. An unknown axis never ranks
-        a seat top and never renders as fine.
-
-
-        Load axis: the second owned axis, also container-plane — re-review obligations counted from
-        the plane-resident A2A review-lifecycle ping trail (a reviewer holding N open
-        CHANGES_REQUESTED loops reads N, never 0). Terse carries the sparse reviewLoad map
-        (identity → open loop count; absent IS the counted zero); verbose rows carry {open,
-        returned, loops[]} oldest-first. A review that never pinged is invisible to this trail —
-        the envelope's reason says so.
-
-
-        Wake axis: whether a wake can reach each seat, from the wake receiver's own dispatch records
-        (host truth, the reader healthcheck uses) joined to each identity's wake routes —
-        one route that lands makes a seat reachable, and undeliverable needs every active route
-        concluded failing (a route the receiver never concluded keeps the seat unknown). A seat whose
-        every route the sender withdrew reads withdrawn until its owner resumes one; a route the
-        receiver refused as unknown carries not-in-receiver-manifest, which its owner re-arms. Terse
-        carries the sparse undeliverable and withdrawn maps (identity → reason);
-        verbose rows carry {state, reason?, consecutiveFailures?}. Unreadable records degrade the
-        wake envelope and omit the map, so they never read as reachable.
-
-
-        Operator presence: both answers carry operatorPresence, the operator's mode, which only the
-        operator sets (set_operator_presence). Peers drive in both modes; away means an operator-only
-        ask (org admin, credentials, merges) waits for the return.
-
-
-        Sleeping seats: both answers carry asleep, the seats sleeping on purpose via set_seat_sleep
-        or a sunset handover whose wake time still lies ahead. Such a seat reads idle or dark on
-        purpose: route around it until then. Verbose rows also carry sleep metadata.
-
-
-        Terse by default: {summary, windows, online[], idle[], dark[], neverConnected[], benched[]}
-        (identity arrays). Buckets separate liveness from membership: idle is stale but within the
-        configured cutoff, dark is stale beyond it, neverConnected has no activity on this deployment
-        at all. windows carries the applied freshness/cutoff values, and the summary states them.
-        Pass verbose:true
-        for the full per-agent projection + signal description. Signal (precedence): (1) participationStatus
-        hard gate — operator_benched / temporarily_unreachable report offline; (2) a fresh turn-presence
-        beacon, which decides online before any absence verdict, because add_memory lands at turn
-        boundaries and a first or long turn is present without a recent write; (3) add_memory-recency —
-        the deployment-agnostic fallback where no beacon is emitted, roster-scoped and graph-backed
-        (survives an embed-drain).
+      description: "Use for handoffs and review routing. Activity is a container-side proxy, never a process or availability verdict. Participation gates first, then a fresh turn beacon, then add_memory recency. Terse buckets use the returned windows. Route around sleeping or unreachable seats and respect operatorPresence. The Fleet open-work copy counts each non-draft PR once per reviewer across requests and standing changes. Zero is measured. Missing load means unknown. Pass verbose:true for per-identity activity, review obligations, wake evidence, capacity, sleep and managed seats. A missing host observation cannot establish readiness."
       tags: [Health]
       requestBody:
         required: false
@@ -909,8 +851,8 @@ paths:
                       The composed-axes honesty surface — a declared superset of the Fleet's
                       capability-envelope grammar (adds plane/signal: this tool serves axes it
                       cannot own, so the plane travels on the envelope). Terse: the presence
-                      envelope (wired/observed, proxy declared), the load envelope (wired/observed,
-                      the A2A review-lifecycle trail's blind class named), the wake envelope (the
+                      envelope (wired/observed, proxy declared), the load envelope (Fleet
+                      open-work coverage and observation time), the wake envelope (the
                       receiver's dispatch records, degraded when unreadable), the seats envelope
                       (host-published managed-seat harness metadata via publish_host_axes;
                       wired/observed when fresh within whoIsOnline.hostAxesTtlMs, stale/none when
@@ -922,10 +864,8 @@ paths:
                     type: object
                     additionalProperties: {type: integer}
                     description: >
-                      Terse default — the sparse load map: identity → open re-review loop count,
-                      only seats holding at least one. Absent IS the counted zero. Derived from the
-                      plane-resident A2A review-lifecycle ping trail; a review that never pinged is
-                      invisible to it.
+                      Measured identity to open review count, including zero. Missing identities
+                      lack current, complete Fleet evidence. Omitted when no count is available.
                   undeliverable:
                     type: object
                     additionalProperties: {type: string, nullable: true}
@@ -1051,10 +991,12 @@ paths:
                               harnessType: {type: string}
                         reviewLoad:
                           type: object
+                          nullable: true
                           description: >
-                            Per-row re-review load from the A2A review-lifecycle trail: {open,
-                            returned, loops[]} with loops oldest-first (the stalest obligation at
-                            the head). A seat with no open loops reads the counted zero.
+                            Fresh Fleet evidence with observedAt, open, returned and loops.
+                            Returned counts standing changes with a new request. Loops show
+                            PR number and original change time when known, without titles
+                            or repository names. Null means unknown.
                         wake:
                           type: object
                           description: >
@@ -3945,7 +3887,7 @@ paths:
                   description: "Every `@identity` the publication covers. A tracked seat without rows reads as no open work, an untracked one as `untracked`."
                 seats:
                   type: object
-                  description: "`{[@identity]: {authored, reviewing, authoredComplete?}}` for tracked seats: rows `{repo, number, title, ci, verdict, stale, observedAt?, holder: {role, kind}}`, at most 100 per list."
+                  description: "Per tracked seat, authored and reviewing digest rows, optional authoredComplete and optional reviewEvidence rows {repo, number, requested, standing, since}. At most 100 per list. Omitted evidence means unknown. Only a fresh complete pulse can report an empty review load."
                 runway:
                   type: object
                   nullable: true
