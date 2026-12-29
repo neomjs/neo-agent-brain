@@ -38,7 +38,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
     let BRIDGE_CWD_MISSING_SCRIPT, BRIDGE_NPM_SCRIPT, ConnectionService, getBridgeStdioLogPath, logBridgePayload,
         normalizeBridgePayloadDebugMaxChars, stringifyBridgePayloadForDebug,
         TARGET_DISCONNECTED_ERROR_CODE, BRIDGE_CLOSED_ERROR_CODE,
-        originalBridgeTokenEnv, originalConnectToBridge, originalCreateBridgeUrl, originalCwd,
+        originalAgentId, originalBridgeTokenEnv, originalConnectToBridge, originalCreateBridgeUrl, originalCwd,
         originalOpenBridgeLogFile, originalReconnectDelayMs, originalRefreshEnvFn,
         originalSpawnBridge, originalSpawnBridgeProcess, originalStopBridgeProcess;
     const localBridgeServers = new Set();
@@ -58,6 +58,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
     });
 
     test.beforeEach(() => {
+        originalAgentId            = ConnectionService.agentId;
         originalBridgeTokenEnv     = process.env.NEO_FLEET_BRIDGE_TOKEN;
         originalConnectToBridge    = ConnectionService.connectToBridge;
         originalCreateBridgeUrl    = ConnectionService.createBridgeUrl;
@@ -74,6 +75,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
         ConnectionService.bridgeProcess              = null;
         ConnectionService.spawnedBridgePort          = null;
         ConnectionService.bridgeToken                = null;
+        ConnectionService.registeredAgentId          = null;
         ConnectionService.hasAttemptedInitialConnect = false;
         ConnectionService.manualDisconnect           = false;
         ConnectionService.activeAgents.clear();
@@ -97,8 +99,10 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
         ConnectionService.bridgeProcess              = null;
         ConnectionService.spawnedBridgePort          = null;
         ConnectionService.bridgeToken                = null;
+        ConnectionService.registeredAgentId          = null;
         ConnectionService.hasAttemptedInitialConnect = false;
         ConnectionService.manualDisconnect           = false;
+        ConnectionService.agentId                    = originalAgentId;
         ConnectionService.connectToBridge            = originalConnectToBridge;
         ConnectionService.createBridgeUrl            = originalCreateBridgeUrl;
         ConnectionService.cwd                        = originalCwd;
@@ -140,14 +144,17 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
         return client;
     }
 
-    /** @summary Starts a fresh in-process Bridge endpoint; this never spawns the managed Bridge. */
-    async function startLocalBridge() {
+    /**
+     * @summary Starts a fresh in-process Bridge endpoint; this never spawns the managed Bridge.
+     * The handshake registers the nth connection under `names[n - 1]`, and names nobody past the list.
+     */
+    async function startLocalBridge(...names) {
         const sockets = [],
             server    = new WebSocketServer({host: '127.0.0.1', port: 0});
 
         server.on('connection', socket => {
             sockets.push(socket);
-            socket.send(JSON.stringify(createBridgeInfoPayload()))
+            socket.send(JSON.stringify(createBridgeInfoPayload({agentId: names[sockets.length - 1]})))
         });
 
         await once(server, 'listening');
@@ -184,7 +191,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
     }
 
     test('adds a target execution window to the gesture RPC only', async () => {
-        const client = createRpcClient(), delays = [],
+        const client             = createRpcClient(), delays = [],
               originalSetTimeout = globalThis.setTimeout;
         let ordinary, gesture;
 
@@ -366,7 +373,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
     });
 
     test('a retired socket close cannot reject calls on its replacement socket', async () => {
-        const bridge             = await startLocalBridge(),
+        const bridge             = await startLocalBridge('seat-a', 'seat-b'),
             originalSetTimeout   = globalThis.setTimeout,
             originalClearTimeout = globalThis.clearTimeout,
             cleared              = new Set(),
@@ -413,6 +420,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
             await oldSocketClosed;
 
             expect(ConnectionService.bridgeSocket).toBe(secondSocket);
+            expect(ConnectionService.registeredAgentId).toBe('seat-b');
             expect(ConnectionService.pendingRequests.has(bId)).toBe(true);
             await expect(a).resolves.toMatchObject({error: {code: BRIDGE_CLOSED_ERROR_CODE}});
             expect(cleared.has(aTimer)).toBe(true);
@@ -775,8 +783,8 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
     });
 
     test('ensureBridgeAndConnect polls across cold-start ECONNREFUSED until the spawned Bridge listens and exposes bridgeConnecting (#2428)', async () => {
-        const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8081'), {code: 'ECONNREFUSED'});
-        let   attempts              = 0,
+        const refused  = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8081'), {code: 'ECONNREFUSED'});
+        let   attempts = 0,
               sawConnectingInFlight = false;
 
         ConnectionService.lastSpawnFailure = null;
@@ -810,7 +818,7 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
     });
 
     test('ensureBridgeAndConnect aborts readiness retries immediately when a spawned Bridge records exit failure (#2428)', async () => {
-        const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8081'), {code: 'ECONNREFUSED'});
+        const refused  = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8081'), {code: 'ECONNREFUSED'});
         let   attempts = 0;
 
         ConnectionService.cwd              = '/some/workspace';
@@ -921,6 +929,71 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
             .toEqual({id: 'app-x', appName: 'avatarLab', lastAddressedBy: {agentId: me, at: 3_000}})
     });
 
+    test('addressedByMe and the peer list compare against the name the Bridge registered', async () => {
+        const bridge = await startLocalBridge('seat-a');
+
+        ConnectionService.agentId         = 'agent-x';
+        ConnectionService.createBridgeUrl = () => bridge.url;
+        await ConnectionService.connectToBridge();
+
+        ConnectionService.handleAppConnected('app-a');
+        ConnectionService.handleAppConnected('app-b');
+        ConnectionService.handleAppAddressed({appWorkerId: 'app-a', agentId: 'seat-a', at: 1_000});
+        ConnectionService.handleAppAddressed({appWorkerId: 'app-b', agentId: 'seat-b', at: 2_000});
+        ConnectionService.handleAgentConnected('seat-a');
+        ConnectionService.handleAgentConnected('seat-b');
+
+        const status = ConnectionService.getStatus();
+
+        expect(status.sessions.map(row => [row.id, row.addressedByMe])).toEqual([['app-a', true], ['app-b', false]]);
+        expect(status.agents).toEqual(['seat-b']);
+        expect(status).toMatchObject({agentId: 'agent-x', registeredAgentId: 'seat-a'})
+    });
+
+    test('a handshake that names nobody leaves the local id as the compared name', async () => {
+        const bridge = await startLocalBridge(),
+              me     = ConnectionService.agentId;
+
+        // a name left over from an earlier handshake must not survive this one
+        ConnectionService.registeredAgentId = 'seat-z';
+        ConnectionService.createBridgeUrl   = () => bridge.url;
+        await ConnectionService.connectToBridge();
+
+        ConnectionService.handleAppConnected('app-a');
+        ConnectionService.handleAppConnected('app-b');
+        ConnectionService.handleAppAddressed({appWorkerId: 'app-a', agentId: me,       at: 1_000});
+        ConnectionService.handleAppAddressed({appWorkerId: 'app-b', agentId: 'seat-z', at: 2_000});
+        ConnectionService.handleAgentConnected(me);
+
+        const status = ConnectionService.getStatus();
+
+        expect(status.sessions.map(row => row.addressedByMe)).toEqual([true, false]);
+        expect(status.agents).toEqual([]);
+        expect(status.registeredAgentId).toBeNull()
+    });
+
+    test('closing the active socket forgets the registered name, and the next handshake is the one compared', async () => {
+        const bridge = await startLocalBridge('seat-a', 'seat-c');
+
+        ConnectionService.createBridgeUrl = () => bridge.url;
+        await ConnectionService.connectToBridge();
+        expect(ConnectionService.registeredAgentId).toBe('seat-a');
+
+        const closed = new Promise(resolve => ConnectionService.bridgeSocket.once('close', resolve));
+        bridge.sockets[0].close(1000, 'Bridge restart');
+        await closed;
+        expect(ConnectionService.registeredAgentId).toBeNull();
+
+        await ConnectionService.connectToBridge();
+        ConnectionService.handleAppConnected('app-a');
+        ConnectionService.handleAppAddressed({appWorkerId: 'app-a', agentId: 'seat-c', at: 1_000});
+        expect(ConnectionService.getStatus().sessions[0].addressedByMe).toBe(true);
+
+        // stop() retires the socket before its close event, so it has to forget the name itself
+        ConnectionService.disconnectFromBridge();
+        expect(ConnectionService.registeredAgentId).toBeNull()
+    });
+
     /** @summary Starts an in-process keyed Bridge delegating to `Bridge.handleConnection` with an Ed25519 keypair. */
     async function startKeyedBridge() {
         const
@@ -942,6 +1015,23 @@ test.describe('Neo.ai.services.neural-link.ConnectionService — bridge freshnes
 
         return {port: server.address().port, server, signToken}
     }
+
+    test('against a keyed Bridge the server knows itself by the name signed into its token', async () => {
+        const
+            keyed = await startKeyedBridge(),
+            token = keyed.signToken('seat-a'),
+            appWs = {on() {}, readyState: 1, send() {}};
+
+        ConnectionService.createBridgeUrl = () => originalCreateBridgeUrl.call(ConnectionService, {port: keyed.port, token});
+        await ConnectionService.connectToBridge();
+
+        Bridge.registerApp('app-keyed', appWs, 'portal');
+        await expect.poll(() => ConnectionService.sessionData.has('app-keyed')).toBe(true);
+        ConnectionService.bridgeSocket.send(JSON.stringify({target: 'app-keyed', message: {id: 'drive', method: 'ping'}}));
+
+        await expect.poll(() => ConnectionService.getStatus().sessions[0].addressedByMe).toBe(true);
+        expect(ConnectionService.getStatus()).toMatchObject({agents: [], registeredAgentId: 'seat-a'})
+    });
 
     test('when a keyed Bridge restarts after the initial NEO_FLEET_BRIDGE_TOKEN has expired, ConnectionService refreshes its token, clears stale sessionData/activeAgents, and automatically reconnects (#1215)', async () => {
         const

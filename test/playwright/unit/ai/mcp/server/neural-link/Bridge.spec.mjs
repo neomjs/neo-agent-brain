@@ -143,6 +143,17 @@ test.describe('Bridge.handleConnection — agent handshake auth (#13172)', () =>
             expect(ws.closed).toBe(null);
         }
     });
+
+    test('the bridge_info frame names the signed id with a verify key, and the ?id= claim without one', () => {
+        const signed = makeWs(), claimed = makeWs();
+
+        Bridge.handleConnection(signed, makeReq(`role=agent&id=agent-b&token=${sign('agent-a')}`));
+        Bridge.bridgePublicKey = null;
+        Bridge.handleConnection(claimed, makeReq('role=agent&id=agent-b'));
+
+        expect(JSON.parse(signed.sent[0])).toMatchObject({type: BRIDGE_INFO_TYPE, agentId: 'agent-a'});
+        expect(JSON.parse(claimed.sent[0])).toMatchObject({type: BRIDGE_INFO_TYPE, agentId: 'agent-b'})
+    });
 });
 
 test.describe('Bridge protocol freshness stamp (#13299)', () => {
@@ -164,6 +175,8 @@ test.describe('Bridge protocol freshness stamp (#13299)', () => {
         expect(isBridgeInfoPayloadFresh({...payload, protocolVersion: 0})).toBe(false);
         expect(isBridgeInfoPayloadFresh({...payload, features: []})).toBe(false);
         expect(isBridgeInfoPayloadFresh({...payload, features: ['agent-message-sidecar']})).toBe(false);
+        expect(createBridgeInfoPayload({agentId: 'agent-a'})).toEqual({...payload, agentId: 'agent-a'});
+        expect(createBridgeInfoPayload({agentId: ''})).toEqual(payload);
     });
 
     test('registerAgent sends bridge_info before ordinary agent notifications', () => {
@@ -218,6 +231,13 @@ test.describe('Bridge read-only verifier (#980)', () => {
         expect(Bridge.apps).toEqual(new Map([['app-a', app]]));
         expect(existing.sent).toEqual([]);
         expect(app.sent).toEqual([]);
+    });
+
+    test('the verifier response names no agent: its keys are exactly the proof fields', () => {
+        for (const fingerprint of [null, 'a'.repeat(64)]) {
+            expect(Object.keys(createBridgeVerifierPayload(fingerprint)).sort())
+                .toEqual(['authMode', 'features', 'protocolVersion', 'publicKeySha256', 'type'])
+        }
     });
 
     test('legacy mode is explicit and extra request parameters cannot enter a registration path', () => {

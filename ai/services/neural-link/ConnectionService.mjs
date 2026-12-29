@@ -293,6 +293,12 @@ class ConnectionService extends Base {
      */
     bridgeToken = null
     /**
+     * The id the Bridge registered this connection under, from its `bridge_info` frame; null until a handshake
+     * carried one (an older Bridge sends none).
+     * @type {String|null}
+     */
+    registeredAgentId = null
+    /**
      * Whether this instance has already attempted its initial Bridge connection.
      * @type {Boolean}
      */
@@ -359,6 +365,14 @@ class ConnectionService extends Base {
         } else if (!Neo.config.unitTestMode && aiConfig.autoConnect) {
             logger.fileDebug('[ConnectionService] Bridge auto-connect deferred: awaiting entrypoint-supplied cwd.');
         }
+    }
+
+    /**
+     * @summary The name this server goes by on the Bridge: the registered one, or the local id while none is confirmed.
+     * @returns {String}
+     */
+    get bridgeIdentity() {
+        return this.registeredAgentId ?? this.agentId
     }
 
     /**
@@ -584,6 +598,8 @@ class ConnectionService extends Base {
                         return
                     }
 
+                    this.registeredAgentId = typeof payload.agentId === 'string' && payload.agentId ? payload.agentId : null;
+
                     logger.info(`Verified Neural Link Bridge freshness on port ${port}`);
                     resolveOnce();
                     return
@@ -599,7 +615,8 @@ class ConnectionService extends Base {
                 logger.warn(`Disconnected from Neural Link Bridge (code=${code ?? 'none'}, reason=${reasonText})`);
 
                 if (wasActiveSocket) {
-                    this.bridgeSocket = null;
+                    this.bridgeSocket      = null;
+                    this.registeredAgentId = null;
                     this.sessionData.clear();
                     this.activeAgents.clear();
                 }
@@ -836,10 +853,6 @@ class ConnectionService extends Base {
     }
 
     /**
-     * Returns the current status.
-     * @returns {Object}
-     */
-    /**
      * @summary Commits the connected-Bridge state transition: the live socket, and the retirement of
      * any prior spawn failure.
      *
@@ -862,6 +875,10 @@ class ConnectionService extends Base {
         this.lastSpawnFailure = null
     }
 
+    /**
+     * @summary The status `healthcheck` reads: sessions and who addressed them, windows, Bridge state and peers.
+     * @returns {Object}
+     */
     getStatus() {
         const
             sessions = [],
@@ -883,7 +900,7 @@ class ConnectionService extends Base {
                 firstAddressedBy: addressed?.first ?? null,
                 lastAddressedBy : addressed?.last ?? null,
                 addressedBy     : addressed ? addressed.agents.map(entry => entry.agentId) : [],
-                addressedByMe   : !!addressed?.agents.some(entry => entry.agentId === this.agentId)
+                addressedByMe   : !!addressed?.agents.some(entry => entry.agentId === this.bridgeIdentity)
             });
 
             if (meta.windows) {
@@ -903,19 +920,20 @@ class ConnectionService extends Base {
         return {
             sessions,
             windows,
-            bridgeConnected : !!this.bridgeSocket,
-            bridgeConnecting: Boolean(this.#ensureConnectPromise),
-            agentId         : this.agentId,
-            agents          : Array.from(this.activeAgents),
+            bridgeConnected  : !!this.bridgeSocket,
+            bridgeConnecting : Boolean(this.#ensureConnectPromise),
+            agentId          : this.agentId,
+            registeredAgentId: this.registeredAgentId,
+            agents           : Array.from(this.activeAgents),
             // Resolved at the use site from the SSOT, exactly like `createBridgeUrl()` and the spawn
             // path. Reporting a class-field default here is how healthcheck came to answer 8081 for
             // a server configured on another port — the operator then debugs the wrong socket.
-            port            : aiConfig.port,
+            port             : aiConfig.port,
             // Sanitized on capture, not here: an operator needs to know the Bridge failed to spawn
             // and why, without the payload carrying host paths or argv.
-            lastSpawnFailure: this.lastSpawnFailure,
+            lastSpawnFailure : this.lastSpawnFailure,
             // Known before any spawn is attempted, and a code for the same reason
-            cwdFinding      : this.getCwdFinding()
+            cwdFinding       : this.getCwdFinding()
         }
     }
 
@@ -924,7 +942,7 @@ class ConnectionService extends Base {
      */
     handleAgentConnected(agentId) {
         // Ignore self
-        if (agentId !== this.agentId) {
+        if (agentId !== this.bridgeIdentity) {
             logger.info(`Agent connected: ${agentId}`);
             this.activeAgents.add(agentId);
         }
@@ -1181,6 +1199,7 @@ class ConnectionService extends Base {
             this.bridgeSocket = null
         }
 
+        this.registeredAgentId = null;
         this.sessionData.clear();
         this.activeAgents.clear()
     }
@@ -1451,7 +1470,7 @@ class ConnectionService extends Base {
             // previous attempt outlives it and is still reported after a later attempt succeeds.
             this.lastSpawnFailure = null;
 
-            let startupTimer = null;
+            let   startupTimer  = null;
             const settleResolve = () => {
                 if (startupTimer) {
                     clearTimeout(startupTimer);

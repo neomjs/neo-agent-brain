@@ -37,13 +37,16 @@ export const STALE_BRIDGE_ERROR_CODE = 'NEURAL_LINK_STALE_BRIDGE';
 
 /**
  * @summary Creates the Bridge freshness payload emitted to newly-connected agents.
+ * @param {Object} [options={}]
+ * @param {String} [options.agentId] The id the receiving connection is registered under; omitted unless a non-empty string.
  * @returns {Object}
  */
-export function createBridgeInfoPayload() {
+export function createBridgeInfoPayload({agentId} = {}) {
     return {
         type           : BRIDGE_INFO_TYPE,
         protocolVersion: BRIDGE_PROTOCOL_VERSION,
-        features       : [...BRIDGE_PROTOCOL_FEATURES]
+        features       : [...BRIDGE_PROTOCOL_FEATURES],
+        ...(typeof agentId === 'string' && agentId ? {agentId} : {})
     };
 }
 
