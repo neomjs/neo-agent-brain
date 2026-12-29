@@ -145,6 +145,37 @@ the gap during a recovery rather than before one.
 
 Some recovery knobs only take effect when Compose creates a container. A diagnosis can identify that such a knob is relevant, but it does **not** choose a value or authorize a deployment change. The first producer is an explicit trusted host/operator action; the pipeline's narrower job is to validate and deliver that prescription without letting an append-only file become configuration authority.
 
+### Check a proposed heap ceiling
+
+A server can stop well below its container memory limit. Before raising its JavaScript
+heap, check which process failed and when. From the Brain checkout on the host, give the
+[existing command](../../../ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs)
+a fresh snapshot from the deployment you intend to change. You choose the value in whole
+MiB. The example uses a KB server with a declared ceiling of 768 MiB and a 1,536 MiB limit.
+
+```bash
+node ai/scripts/maintenance/materializeDeploymentPrescriptions.mjs propose-heap \
+  --snapshot "$SNAPSHOT" --target kb-server --heap-mb 1152
+```
+
+Set `SNAPSHOT` to the published deployment-state JSON file. The other supported target is
+`mc-server`. A successful check prints `status: "proposed"` and a proposal naming the
+diagnosis, observation time, service, knob, values and checked bounds. It writes nothing.
+A refusal exits with code 1 and a reason. Check that the inspection and logs refer
+to the same stopped container. The snapshot must include `inspect.memoryLimitBytes`,
+the configured limit from Docker’s `HostConfig.Memory`. An older snapshot without this
+field or an unlimited container cannot establish the bound. A kernel kill, a running
+replacement or a stale diagnosis cannot justify a change.
+
+Review the proposal before using the separate `append` command. Use one stable
+`--id` for retries of the same approved intent. Copy `diagnosisId` to `--diagnosis-id`,
+`targetIdentity.id` to `--target`, and `knob` and `values` to their corresponding flags.
+The proposal’s `validatedAgainst` supplies `--context` and `--observed-at`.
+Delivery checks the live bounds again. Only the next authorized container create
+can apply the ceiling. Check the resulting command and health before claiming it worked.
+
+### Deliver an approved prescription
+
 The reference script keeps this state outside the checkout under `NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT`, which defaults to `${HOME}/.neo-ai/deployment-prescriptions`. `prescriptions.jsonl` is the append sink, while `active.env` is the persistent carrier Compose consumes. The deployment project's `.env` points to that carrier. Adopting an existing regular `.env` is explicit: unrelated variables, comments, and other operator-owned content are preserved before the project path is replaced by the carrier symlink. This keeps a later checkout or redeploy from silently reverting the delivered values.
 
 Materialization runs after the redeploy-survivability preflight and before `docker compose up`. Every candidate is revalidated against the current recovery-knob registry **and fresh runtime context from the exact Compose target**; a formerly valid raise cannot become a lowering instruction after the live ceiling moves. Equality is treated separately as an already-applied desired state, so the first successful raise does not brick later redeploys; the actuator's strict raise-only admission remains unchanged. An invalid or conflicted active prescription, a missing/ambiguous target, or an unreadable live bound aborts before Docker mutates the plane instead of falling back to a stale carrier. Operator overrides for deployment-owned keys stay byte-for-byte in the carrier unless replaced by an active prescription for that key; only lines previously written by the materializer (tracked in the carrier-bound `active.env.delivered.json` sidecar) are removed when their prescription retires, returning Compose to its declared defaults.

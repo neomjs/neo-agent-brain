@@ -11,6 +11,7 @@ import {
     isNodeCommand,
     isObjectRecord,
     parseDeclaredHeapCeilingMb,
+    resolveContainerMemoryLimitBytes,
     toSafeBoolean,
     toSafeNumber,
     toSafeString
@@ -504,14 +505,9 @@ export function summarizeInspect(inspect, summarizeProbeReliability) {
         name        : inspect.Name || null,
         image       : inspect.Config?.Image || inspect.Image || null,
         restartCount: toSafeNumber(inspect.RestartCount),
-        // Admitted by this ticket's Contract Ledger. Paired with `stats.memoryLimitBytes`, which is
-        // already published, it lets a reader see a ceiling declared BELOW the container's own
-        // allowance — the shape that aborts Node while the cgroup still looks half-idle.
-        //
-        // `nodeCommand` travels WITH it because the two are only meaningful together: a null ceiling
-        // is a finding on a Node service and a non-event on anything else. Publishing the ceiling
-        // alone would make every reader re-derive the qualifier, and re-derivation is where the
-        // image-name proxy gets invented.
+        // Docker can return empty stats after exit. Read the limit and command from one inspection.
+        memoryLimitBytes     : resolveContainerMemoryLimitBytes({inspect, proved: true}),
+        // A missing ceiling is meaningful only on a Node service.
         declaredHeapCeilingMb: parseDeclaredHeapCeilingMb(inspect.Config?.Cmd),
         nodeCommand          : isNodeCommand(inspect.Config?.Cmd),
         // Named `currentRun`, not `state`. A

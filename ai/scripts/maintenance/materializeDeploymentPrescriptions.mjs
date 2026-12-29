@@ -32,16 +32,19 @@ import {
     readDeploymentPrescriptions,
     validateDeploymentPrescriptionLedger
 } from '../../services/memory-core/helpers/deploymentPrescriptionStore.mjs';
+import {
+    HEAP_CEILING_KNOB_SERVICES, proposeDeploymentHeap
+} from '../../services/memory-core/helpers/deploymentHeapProposal.mjs';
 import {parseDeclaredHeapCeilingMb}      from '../../daemons/orchestrator/services/containerHealthEvaluators.mjs';
 import {knobEnvBindings, RECOVERY_KNOBS} from '../../services/memory-core/helpers/recoveryKnobRegistry.mjs';
 import {isEntryModule}                   from '../../services/shared/isEntryModule.mjs';
 
 /**
  * @module ai/scripts/maintenance/materializeDeploymentPrescriptions
- * @summary Trusted host-side delivery entrypoint for deployment prescriptions: `append` stamps an
- * operator-authored intent into the guarded JSONL store; `materialize` re-admits the ledger against
- * the current recovery-knob registry and atomically merges only registry-owned environment keys into
- * the persistent Compose carrier; `receipt` records what the health-gated deploy actually consumed.
+ * @summary Trusted host-side delivery entrypoint. `propose-heap` reads a snapshot and checks
+ * an operator's value without touching the ledger. Only `append` records operator intent.
+ * `materialize` rechecks the registry and merges only its environment keys into the persistent
+ * Compose carrier. `receipt` records what the health-gated deploy actually consumed.
  *
  * This module deliberately has no Neo or AiConfig bootstrap. It runs on the deployment host before
  * the containers are recreated, while the configuration inside those containers may be the thing
@@ -56,14 +59,10 @@ import {isEntryModule}                   from '../../services/shared/isEntryModu
  */
 
 const
-    execFileAsync              = promisify(execFile),
-    SCHEMA_VERSION             = OWNERSHIP_SCHEMA_VERSION,
-    RUN_ID_PATTERN             = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
-    HEAP_CEILING_KNOB_SERVICES = Object.freeze({
-        'kb-server-heap-ceiling': 'kb-server',
-        'mc-server-heap-ceiling': 'mc-server'
-    }),
-    DEFAULT_ROOT               = process.env.NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT
+    execFileAsync  = promisify(execFile),
+    SCHEMA_VERSION = OWNERSHIP_SCHEMA_VERSION,
+    RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    DEFAULT_ROOT   = process.env.NEO_HOST_DEPLOYMENT_PRESCRIPTION_ROOT
         || path.join(os.homedir(), '.neo-ai', 'deployment-prescriptions');
 
 /**
@@ -879,21 +878,31 @@ export async function writeDeploymentPrescriptionReceipt({
 }
 
 /**
- * @summary Parses the three CLI modes with strict known-flag handling.
+ * @summary Parse delivery modes and the isolated read-only proposal flags.
  * @param {String[]} argv
  * @returns {Object}
  */
 export function parseArgs(argv) {
     const [mode, ...rest] = argv,
-          knownModes      = new Set(['append', 'materialize', 'receipt']),
+          knownModes      = new Set(['propose-heap', 'append', 'materialize', 'receipt']),
           flags           = {};
 
     if (!knownModes.has(mode)) {
-        throw new Error(`first argument must be append, materialize, or receipt (received ${mode || '<none>'})`)
+        throw new Error(`first argument must be propose-heap, append, materialize, or receipt (received ${mode || '<none>'})`)
     }
 
     for (let index = 0; index < rest.length; index++) {
         const flag = rest[index];
+
+        if (mode === 'propose-heap') {
+            if (!['--snapshot', '--target', '--heap-mb'].includes(flag) || !rest[index + 1] || rest[index + 1].startsWith('--')) {
+                throw new Error('propose-heap requires --snapshot, --target and --heap-mb')
+            }
+            const key = flag === '--heap-mb' ? 'heapMb' : flag.slice(2);
+            if (Object.hasOwn(flags, key)) throw new Error('duplicate proposal argument');
+            flags[key] = rest[++index];
+            continue
+        }
 
         if (flag === '--adopt-existing-env') {
             flags.adoptExistingEnv = true;
@@ -951,8 +960,15 @@ function parseObject(raw, field) {
  */
 export async function main(argv = process.argv.slice(2)) {
     try {
-        const options         = parseArgs(argv),
-              ledgerPath      = options.ledger || path.join(DEFAULT_ROOT, 'prescriptions.jsonl'),
+        const options = parseArgs(argv);
+
+        if (options.mode === 'propose-heap') {
+            const result = await proposeDeploymentHeap(options);
+            console.log(JSON.stringify(result));
+            return result.status === 'proposed' ? 0 : 1
+        }
+
+        const ledgerPath      = options.ledger || path.join(DEFAULT_ROOT, 'prescriptions.jsonl'),
               envPath         = options.env    || path.join(DEFAULT_ROOT, 'active.env'),
               deploymentRunId = options.runId,
               statePath       = options.state || (deploymentRunId
@@ -1054,6 +1070,10 @@ export async function main(argv = process.argv.slice(2)) {
 
         return 0
     } catch (error) {
+        if (argv[0] === 'propose-heap') {
+            console.log(JSON.stringify({status: 'refused', reason: 'invalid-proposal-input'}));
+            return 1
+        }
         console.error(`[deployment-prescriptions] FATAL: ${error.message}`);
         return 1
     }
