@@ -132,13 +132,14 @@ function scoreConceptKeyMatch(key, fullKey, bigrams, tokens) {
  * @param {Object} options
  * @param {Object} options.graphService Bound GraphService instance (or seam-compatible adapter).
  * @param {String} options.query Caller query.
+ * @param {Function|null} [options.admitConcept=null] Checks CONCEPT properties before alias grouping and scoring.
  * @param {Number} [options.limit=5] Max clusters returned.
  * @param {Number} [options.scanLimit=25000] CONCEPT/CLASS rows scanned per label.
  * @param {String|null} [options.tenantId=null] Optional explicit tenant boundary.
  * @param {Boolean} [options.includeShared=true] Whether the shared core tenant is eligible alongside `tenantId`.
  * @returns {Object[]} `[{clusterKey, members: String[], matchType, score}]` best-first.
  */
-export function resolveConcepts({graphService, query, limit = 5, scanLimit = 25000, tenantId = null, includeShared = true}) {
+export function resolveConcepts({graphService, query, limit = 5, scanLimit = 25000, tenantId = null, includeShared = true, admitConcept = null}) {
     const
         tokens   = tokenizeQuery(query),
         fullKey  = conceptClusterKey(String(query || '')),
@@ -173,6 +174,8 @@ export function resolveConcepts({graphService, query, limit = 5, scanLimit = 250
             if (hasVis && !(tenantId ? graphService.isNodeVisibleToRequester(id, {tenantId}) : graphService.isNodeVisibleToRequester(id))) {
                 continue;
             }
+
+            if (type === 'CONCEPT' && admitConcept && !admitConcept(record.properties)) continue;
 
             // consume the concept-spine canonical alias map: a node the defrag stamped with
             // `canonicalConceptId` clusters under ITS canonical, unifying true aliasOf synonyms the
@@ -299,6 +302,7 @@ export function buildConceptPath({rootConcept, nodeId, rootMemberId, parentHop})
  * @param {String} options.query The caller query, verbatim.
  * @param {Object[]} [options.candidates=[]] The flat embedding top-k — returned untouched AND first.
  * @param {Boolean} [options.conceptWalk=false] The opt-in flag. Falsy → pure pass-through.
+ * @param {Function|null} [options.admitConcept=null] Caller policy for both lexical matches and paths. Omit for unrestricted concept discovery within the visibility boundary.
  * @param {Function} [options.resolveCandidate] `async (nodeId, {neighborLabel, edgeType}) =>
  *     hydratedAuthorizedCandidate | null` — the caller's hydrate + RLS/tenant/trust gate for a
  *     walk-reached node. The hop's `neighborLabel`/`edgeType` ride along so the gate can reject a
@@ -334,6 +338,7 @@ export async function enrichWithConceptWalk({
     query,
     candidates     = [],
     conceptWalk    = false,
+    admitConcept   = null,
     resolveCandidate,
     getCandidateId = candidate => candidate?.id,
     emit,
@@ -358,7 +363,7 @@ export async function enrichWithConceptWalk({
 
     const
         walkStartedAt = now(),
-        resolved      = resolveConcepts({graphService, query, limit: conceptLimit, tenantId, includeShared});
+        resolved      = resolveConcepts({graphService, query, limit: conceptLimit, tenantId, includeShared, admitConcept});
 
     if (!resolved.length) {
         const event = {
@@ -420,7 +425,11 @@ export async function enrichWithConceptWalk({
             // candidates stand. augment-never-displace holds even when the graph is down.
             let walk;
             try {
-                walk = walkConceptNeighborhood({graphService, conceptId: memberId, maxHops, hopBudget: remainingHopBudget, traversableLabels, traversableEdgeTypes, edgeRlsPredicate: effectiveEdgeRlsPredicate, rlsPredicate: effectiveRlsPredicate})
+                walk = walkConceptNeighborhood({
+                    graphService, conceptId: memberId, maxHops, hopBudget: remainingHopBudget,
+                    traversableLabels, traversableEdgeTypes, admitConcept,
+                    edgeRlsPredicate: effectiveEdgeRlsPredicate, rlsPredicate: effectiveRlsPredicate
+                })
             } catch {
                 walk = {hops: [], truncated: false}
             }
