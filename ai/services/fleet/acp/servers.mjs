@@ -706,3 +706,78 @@ export function redactSecrets(value, secrets) {
 
     return walk(value)
 }
+
+/**
+ * @summary Returns a shallow copy of a canonical `item_delta` event whose `deltaText`, `item`,
+ * and `wireUpdate` text slots carry the redacted stream chunk `text`.
+ * @param {Object} templateEvent
+ * @param {String} text
+ * @returns {Object}
+ */
+export function replaceStreamEventText(templateEvent, text) {
+    const
+        wire = templateEvent.wireUpdate,
+        item = templateEvent.item;
+    let nextWire = wire,
+        nextItem = item;
+
+    if (wire && typeof wire === 'object') {
+        if (typeof wire.content === 'string') {
+            nextWire = {...wire, content: text}
+        } else if (wire.content && typeof wire.content === 'object' && !Array.isArray(wire.content) && typeof wire.content.text === 'string') {
+            nextWire = {...wire, content: {...wire.content, text}}
+        }
+    }
+
+    if (item && typeof item === 'object') {
+        let nextContent = item.content;
+
+        if (typeof nextContent === 'string') {
+            nextContent = text
+        } else if (nextContent && typeof nextContent === 'object' && !Array.isArray(nextContent) && typeof nextContent.text === 'string') {
+            nextContent = {...nextContent, text}
+        }
+
+        nextItem = {...item, content: nextContent, text}
+    }
+
+    return {...templateEvent, deltaText: text, ...(nextItem ? {item: nextItem} : {}), wireUpdate: nextWire}
+}
+
+/**
+ * @summary Reports whether a canonical protocol event is a plain incremental text delta eligible
+ * for streaming secret redaction across chunks.
+ * @param {Object}  event
+ * @param {Boolean} hasSecrets
+ * @returns {Boolean}
+ */
+export function isStreamableTextDelta(event, hasSecrets) {
+    return Boolean(
+        hasSecrets &&
+        (event.type === 'item_change' || event.type === 'item_appear') &&
+        (event.itemKind === 'message' || event.itemKind === 'thought') &&
+        typeof event.deltaText === 'string' &&
+        event.deltaText.length > 0 &&
+        !(event.blocks?.length) &&
+        !event.replace
+    )
+}
+
+/**
+ * @summary Reports whether `event` continues the active streaming redaction buffer `stream`.
+ * @param {Object|null} stream
+ * @param {Object}      event
+ * @param {String|null} sessionId
+ * @param {Boolean}     replay
+ * @returns {Boolean}
+ */
+export function isSameUpdateStream(stream, event, sessionId, replay) {
+    return Boolean(
+        stream &&
+        stream.itemKind === event.itemKind &&
+        stream.role === (event.role ?? null) &&
+        stream.id === (event.id ?? null) &&
+        stream.sessionId === sessionId &&
+        stream.replay === replay
+    )
+}

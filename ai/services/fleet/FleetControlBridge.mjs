@@ -1,17 +1,17 @@
-import crypto            from 'node:crypto';
-import Base              from 'neo.mjs/src/core/Base.mjs';
-import AiConfig          from '../../config.mjs';
-import LoginService      from './acp/LoginService.mjs';
-import PermissionService from './acp/PermissionService.mjs';
+import crypto                                                    from 'node:crypto';
+import Base                                                      from 'neo.mjs/src/core/Base.mjs';
+import AiConfig                                                  from '../../config.mjs';
+import LoginService                                              from './acp/LoginService.mjs';
+import PermissionService                                         from './acp/PermissionService.mjs';
 import {listSeatTranscriptsFromHost, readSeatTranscriptFromHost} from './acp/transcriptStore.mjs';
 import {readSeatUsageFromHost}                                   from './acp/usageStore.mjs';
-import boundRosterRead                           from './boundRosterRead.mjs';
-import FleetManager, {resolveBoundPlaneEndpoint} from './FleetManager.mjs';
-import FleetRegistryService                      from './FleetRegistryService.mjs';
-import FleetTenantService                        from './FleetTenantService.mjs';
-import {resolveIdentityDisplay}                  from './resolveIdentityDisplay.mjs';
-import {configureCompactWindow}                  from './seatCompactWindow.mjs';
-import {managedMemorySource, seatHoldsMemory}    from './seatMemoryImport.mjs';
+import boundRosterRead                                           from './boundRosterRead.mjs';
+import FleetManager, {resolveBoundPlaneEndpoint}                 from './FleetManager.mjs';
+import FleetRegistryService                                      from './FleetRegistryService.mjs';
+import FleetTenantService                                        from './FleetTenantService.mjs';
+import {resolveIdentityDisplay}                                  from './resolveIdentityDisplay.mjs';
+import {configureCompactWindow}                                  from './seatCompactWindow.mjs';
+import {managedMemorySource, seatHoldsMemory}                    from './seatMemoryImport.mjs';
 
 import {LAUNCHABLE_HARNESS_TYPES, getHarnessAuthMode} from './deriveHarnessLaunchSpec.mjs';
 import {launchRefusalOf}                              from '../../../src/fleet/contract/launchAuthority.mjs';
@@ -2409,9 +2409,7 @@ class FleetControlBridge extends Base {
      * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
      * @returns {Object}
      */
-    listPermissionRequests(params = {}, admission = null) {
-        return (this.permissionService ?? PermissionService).listPermissionRequests(params, admission, {registry: this.getRegistry()})
-    }
+    listPermissionRequests(params = {}, admission = null) { return (this.permissionService ?? PermissionService).listPermissionRequests(params, admission, {registry: this.getRegistry()}) }
 
     /**
      * @summary LIFECYCLE-WRITE: answers one waiting ACP permission request under server-stamped
@@ -2420,9 +2418,7 @@ class FleetControlBridge extends Base {
      * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
      * @returns {Object}
      */
-    answerPermission(params = {}, admission = null) {
-        return (this.permissionService ?? PermissionService).answerPermission(params, admission, {registry: this.getRegistry()})
-    }
+    answerPermission(params = {}, admission = null) { return (this.permissionService ?? PermissionService).answerPermission(params, admission, {registry: this.getRegistry()}) }
 
     /**
      * @summary LIFECYCLE-WRITE: begins one ACP seat login (`agent` or `terminal`) under server-stamped
@@ -2431,9 +2427,7 @@ class FleetControlBridge extends Base {
      * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
      * @returns {Promise<Object>}
      */
-    startSeatLogin(params = {}, admission = null) {
-        return (this.loginService ?? LoginService).startSeatLogin(params, admission, {registry: this.getRegistry()})
-    }
+    startSeatLogin(params = {}, admission = null) { return (this.loginService ?? LoginService).startSeatLogin(params, admission, {registry: this.getRegistry()}) }
 }
 
 export default Neo.setupClass(FleetControlBridge);

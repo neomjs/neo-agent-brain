@@ -278,10 +278,10 @@ test.describe('Neo.ai.services.fleet.acp.LoginService', () => {
 
         // Case 3: terminal-driven login (runs installed seat.command with frozen initialize args, ignores foreign command, reconnects automatically)
         const
-            seatHome     = path.join(cwd, 'home-term'),
-            spawned      = [],
-            termSeat     = createSeat(['--login-mode', 'terminal', '--login-home'], {agentId: 'seat-b', env: {HOME: seatHome}}),
-            termService  = createService({terminalLauncher: runChildLauncher({spawned})});
+            seatHome    = path.join(cwd, 'home-term'),
+            spawned     = [],
+            termSeat    = createSeat(['--login-mode', 'terminal', '--login-home'], {agentId: 'seat-b', env: {HOME: seatHome}}),
+            termService = createService({terminalLauncher: runChildLauncher({spawned})});
 
         termService.registerSeat('seat-b', termSeat);
         expect(await termSeat.start()).toBe('login');

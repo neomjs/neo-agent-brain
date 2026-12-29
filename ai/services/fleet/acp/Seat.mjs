@@ -9,22 +9,26 @@ import Transcript                   from './Transcript.mjs';
 import Usage                        from './Usage.mjs';
 import {ERROR_CODES, protocolError} from './framing.mjs';
 import {
-    buildLoginStateSnapshot,
+    buildSeatLoginState,
+    findAuthMethod,
     normalizeAuthMethods
 }                                                      from './loginHelpers.mjs';
 import {
-    formatPermissionPrompt,
-    normalizePermissionOptions
+    buildPermissionOutcome,
+    scrubPermissionRequest
 }                                                      from './permissionFormatting.mjs';
 import {
     buildWorkingRulesBlocks,
     collectSecretValues,
     createSecretStreamRedactor,
     describeHandedOverServers,
+    isSameUpdateStream,
+    isStreamableTextDelta,
     matchCalledMcpServer,
     normalizeServerPlanRows,
     planToAcpMcpServers,
     redactSecrets,
+    replaceStreamEventText,
     summarizeServerUsage
 }                                                      from './servers.mjs';
 import {
@@ -487,9 +491,7 @@ class Seat extends Base {
      * @returns {String}
      * @protected
      */
-    beforeSetState(value, oldValue) {
-        return this.beforeSetEnumValue(value, oldValue, 'state')
-    }
+    beforeSetState(value, oldValue) { return this.beforeSetEnumValue(value, oldValue, 'state') }
 
     /**
      * @summary Compose the current secret-free {@link #serverState} snapshot from active and pending server descriptors.
@@ -827,13 +829,7 @@ class Seat extends Base {
      * @param {String} methodId
      * @returns {Object|null}
      */
-    getAuthMethod(methodId) {
-        if (typeof methodId !== 'string' || !methodId.trim()) return null;
-
-        const target = methodId.trim();
-
-        return this.authMethodsSnapshot.find(item => item.id === target) ?? null
-    }
+    getAuthMethod(methodId) { return findAuthMethod(this.authMethodsSnapshot, methodId) }
 
     /**
      * @summary Says hello, negotiates the protocol version (falling back to version 1 when offered
@@ -984,11 +980,7 @@ class Seat extends Base {
      * An agent nobody can talk to any more ends as well.
      * @protected
      */
-    onConnectionClose() {
-        let me = this;
-
-        me.child && !me.isDestroying && me.shutDown().catch(Neo.emptyFn)
-    }
+    onConnectionClose() { this.child && !this.isDestroying && this.shutDown().catch(Neo.emptyFn) }
 
     /**
      * @summary The process is gone. The state says so first, then the waiting prompts and wake digests are rejected.
@@ -996,7 +988,7 @@ class Seat extends Base {
      * @protected
      */
     onExit(message) {
-        let me                                                                       = this,
+        let me                                                                         = this,
             {connection, exit, pendingReload, preservingForReconnect, queue, turnDone} = me;
 
         me.flushStderrStream();
@@ -1103,27 +1095,8 @@ class Seat extends Base {
             return
         }
 
-        const isTextDelta = Boolean(
-            me.activeSecrets.size > 0 &&
-            (event.type === 'item_change' || event.type === 'item_appear') &&
-            (event.itemKind === 'message' || event.itemKind === 'thought') &&
-            typeof event.deltaText === 'string' &&
-            event.deltaText.length > 0 &&
-            !(event.blocks?.length) &&
-            !event.replace
-        );
-
-        if (isTextDelta) {
-            const sameStream = Boolean(
-                me.updateStream &&
-                me.updateStream.itemKind === event.itemKind &&
-                me.updateStream.role === (event.role ?? null) &&
-                me.updateStream.id === (event.id ?? null) &&
-                me.updateStream.sessionId === sessionId &&
-                me.updateStream.replay === replay
-            );
-
-            if (!sameStream) {
+        if (isStreamableTextDelta(event, me.activeSecrets.size > 0)) {
+            if (!isSameUpdateStream(me.updateStream, event, sessionId, replay)) {
                 me.flushUpdateStream();
                 me.updateStream = {
                     event   : me.redact(event),
@@ -1144,14 +1117,7 @@ class Seat extends Base {
 
             const safeEvent = me.replaceStreamEventText(me.updateStream.event, emitted);
 
-            me.fire('update', {
-                event : safeEvent,
-                replay,
-                seat  : me,
-                seq   : ++me.seq,
-                sessionId,
-                update: safeEvent.wireUpdate ?? null
-            });
+            me.fire('update', {event: safeEvent, replay, seat: me, seq: ++me.seq, sessionId, update: safeEvent.wireUpdate ?? null});
             return
         }
 
@@ -1214,20 +1180,12 @@ class Seat extends Base {
             me.markActiveWakeAccepted(me.activeWakeTurn)
         }
 
-        const
-            scrubbedToolCall   = me.redact(toolCall),
-            scrubbedRawOptions = options.map(option => (
-                option && typeof option === 'object'
-                    ? {...option, ...(typeof option.name === 'string' ? {name: me.redact(option.name)} : {})}
-                    : option
-            )),
-            scrubbedParams     = hookParams && typeof hookParams === 'object'
-                ? {
-                    ...hookParams,
-                    ...(Object.hasOwn(hookParams, 'options')  || options.length ? {options : scrubbedRawOptions} : {}),
-                    ...(Object.hasOwn(hookParams, 'toolCall') || toolCall != null ? {toolCall: scrubbedToolCall} : {})
-                }
-                : hookParams;
+        const {scrubbedParams, scrubbedRawOptions, scrubbedToolCall} = scrubPermissionRequest({
+            hookParams,
+            options,
+            redact: value => me.redact(value),
+            toolCall
+        });
 
         signal = AbortSignal.any([signal, turnSignal].filter(Boolean));
         me.pendingPermissions++;
@@ -1274,40 +1232,21 @@ class Seat extends Base {
 
         const
             cancelledByTurn = Boolean(turnSignal?.aborted),
-            seatGone        = !cancelledByTurn && (!me.child || Boolean(me.ending) || Boolean(me.connection?.closeReason) || me.state === 'failed' || me.state === 'stopped');
+            seatGone        = !cancelledByTurn && (!me.child || Boolean(me.ending) || Boolean(me.connection?.closeReason) || me.state === 'failed' || me.state === 'stopped'),
+            {
+                asked, chosenOption, decidedAt, decidedBy, normalizedOptions,
+                publicOutcome, reason: resolvedReason, result, scrubbedOptionId
+            }               = buildPermissionOutcome({
+                aborted: signal.aborted,
+                chosen,
+                decisionObj,
+                redact : value => me.redact(value),
+                scrubbedRawOptions,
+                scrubbedToolCall,
+                seatGone
+            });
 
-        reason = signal.aborted
-            ? (decisionObj?.reason ?? (seatGone ? 'seat-exited' : 'turn-cancelled'))
-            : (decisionObj?.reason ?? (chosen ? null : 'cancelled'));
-
-        const
-            normalizedPairs   = normalizePermissionOptions(scrubbedRawOptions).map(option => ({
-                raw      : option.optionId,
-                sanitized: Object.freeze({
-                    kind    : option.kind,
-                    name    : me.redact(option.name),
-                    optionId: me.redact(option.optionId)
-                })
-            })),
-            normalizedOptions = Object.freeze(normalizedPairs.map(pair => pair.sanitized)),
-            chosenOption      = chosen
-                ? normalizedPairs.find(pair => pair.raw === chosen.optionId)?.sanitized ?? Object.freeze({
-                    kind    : typeof chosen.kind === 'string' && chosen.kind.trim() ? chosen.kind.trim() : null,
-                    name    : me.redact(typeof chosen.name === 'string' ? chosen.name : chosen.optionId),
-                    optionId: me.redact(chosen.optionId)
-                })
-                : null,
-            scrubbedOptionId  = chosen ? me.redact(chosen.optionId) : null,
-            asked             = decisionObj?.asked !== undefined && decisionObj?.asked !== null
-                ? me.redact(decisionObj.asked)
-                : formatPermissionPrompt(scrubbedToolCall),
-            decidedAt         = decisionObj?.decidedAt ?? new Date().toISOString(),
-            decidedBy         = signal.aborted
-                ? (decisionObj?.decidedBy ?? (seatGone ? 'system:seat-exit' : 'system:cancelled'))
-                : (decisionObj?.decidedBy ?? (chosen ? 'seat:default' : 'system:cancelled')),
-            outcome           = chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'},
-            publicOutcome     = chosen ? {optionId: scrubbedOptionId, outcome: 'selected'} : {outcome: 'cancelled'},
-            result            = reason === 'permission-timeout' ? {_meta: {reason}, outcome} : {outcome};
+        reason = resolvedReason;
 
         me.lastPermissionOutcome = Object.freeze({
             asked,
@@ -1483,43 +1422,21 @@ class Seat extends Base {
      * @param {Object} receipt
      * @protected
      */
-    recordDeliveredWake(deliveryId, receipt) {
-        recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes)
-    }
+    recordDeliveredWake(deliveryId, receipt) { recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes) }
 
     /**
      * @summary Applies or clears a transient login status override (e.g. `authenticating`, `cancelled`,
      * or surfaced `browserUrl`) and refreshes reactive {@link #loginState}.
      * @param {Object|null} override
      */
-    setLoginStatus(override=null) {
-        this.loginStatusOverride = override ? {...override} : null;
-        this.updateLoginState()
-    }
+    setLoginStatus(override=null) { this.loginStatusOverride = override ? {...override} : null; this.updateLoginState() }
 
     /**
      * @summary Refreshes reactive {@link #loginState} from the seat's current state, frozen `initialize`
      * `authMethods`, agent error fallback, and queued prompts/wakes.
      * @protected
      */
-    updateLoginState() {
-        let me       = this,
-            override = me.loginStatusOverride;
-
-        me.loginState = buildLoginStateSnapshot({
-            browserUrl     : override?.browserUrl ?? null,
-            error          : override?.error !== undefined ? override.error : me.lastAuthError,
-            inFlight       : Boolean(override?.inFlight),
-            logoutSupported: Boolean(me.agent?.supportsLogout),
-            methodId       : override?.methodId ?? null,
-            methods        : me.authMethodsSnapshot,
-            nextStep       : override?.nextStep ?? null,
-            overrideState  : override?.overrideState ?? null,
-            seatState      : me.state,
-            waitingPrompts : me.queue.length,
-            waitingWakes   : me.wakeQueue.length
-        })
-    }
+    updateLoginState() { this.loginState = buildSeatLoginState(this) }
 
     /**
      * @summary Refreshes reactive {@link #pendingWakes} and {@link #wakeState} from the seat's current
@@ -1559,9 +1476,7 @@ class Seat extends Base {
      * @returns {*}
      * @protected
      */
-    redact(value) {
-        return redactSecrets(value, this.activeSecrets)
-    }
+    redact(value) { return redactSecrets(value, this.activeSecrets) }
 
     /**
      * @summary Scrub secrets from an error's message without dropping its protocol error code or method metadata.
@@ -1599,35 +1514,7 @@ class Seat extends Base {
      * @returns {Object}
      * @protected
      */
-    replaceStreamEventText(templateEvent, text) {
-        const
-            wire = templateEvent.wireUpdate,
-            item = templateEvent.item;
-        let nextWire = wire,
-            nextItem = item;
-
-        if (wire && typeof wire === 'object') {
-            if (typeof wire.content === 'string') {
-                nextWire = {...wire, content: text}
-            } else if (wire.content && typeof wire.content === 'object' && !Array.isArray(wire.content) && typeof wire.content.text === 'string') {
-                nextWire = {...wire, content: {...wire.content, text}}
-            }
-        }
-
-        if (item && typeof item === 'object') {
-            let nextContent = item.content;
-
-            if (typeof nextContent === 'string') {
-                nextContent = text
-            } else if (nextContent && typeof nextContent === 'object' && !Array.isArray(nextContent) && typeof nextContent.text === 'string') {
-                nextContent = {...nextContent, text}
-            }
-
-            nextItem = {...item, content: nextContent, text}
-        }
-
-        return {...templateEvent, deltaText: text, ...(nextItem ? {item: nextItem} : {}), wireUpdate: nextWire}
-    }
+    replaceStreamEventText(templateEvent, text) { return replaceStreamEventText(templateEvent, text) }
 
     /**
      * @summary Resolve remote plane MCP resource URLs directly from `AiConfig.fleet.{planeBase,localPlaneBase}`
@@ -1830,9 +1717,7 @@ class Seat extends Base {
      * @returns {Promise<void>}
      * @protected
      */
-    shutDown() {
-        return this.ending ??= this.endProcess()
-    }
+    shutDown() { return this.ending ??= this.endProcess() }
 
     /**
      * @summary Sends a signal to the agent and all it started. Nothing happens if they are gone.

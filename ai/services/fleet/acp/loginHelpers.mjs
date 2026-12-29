@@ -341,3 +341,41 @@ export function buildLoginStateSnapshot({
         waitingWakes                  : Math.max(0, Number(waitingWakes) || 0)
     })
 }
+
+/**
+ * @summary Builds a seat's current {@link buildLoginStateSnapshot} from its reactive state,
+ * frozen `initialize` methods, active override, and queued prompt/wake counts.
+ * @param {Object} seat
+ * @returns {Readonly<Object>}
+ */
+export function buildSeatLoginState(seat) {
+    const override = seat.loginStatusOverride;
+
+    return buildLoginStateSnapshot({
+        browserUrl     : override?.browserUrl ?? null,
+        error          : override?.error !== undefined ? override.error : seat.lastAuthError,
+        inFlight       : Boolean(override?.inFlight),
+        logoutSupported: Boolean(seat.agent?.supportsLogout),
+        methodId       : override?.methodId ?? null,
+        methods        : seat.authMethodsSnapshot,
+        nextStep       : override?.nextStep ?? null,
+        overrideState  : override?.overrideState ?? null,
+        seatState      : seat.state,
+        waitingPrompts : seat.queue.length,
+        waitingWakes   : seat.wakeQueue.length
+    })
+}
+
+/**
+ * @summary Looks up one normalized auth method by trimmed `methodId` from a frozen method list.
+ * @param {ReadonlyArray<Object>} methods
+ * @param {String}                methodId
+ * @returns {Object|null}
+ */
+export function findAuthMethod(methods, methodId) {
+    if (typeof methodId !== 'string' || !methodId.trim()) return null;
+
+    const target = methodId.trim();
+
+    return (methods ?? []).find(item => item.id === target) ?? null
+}
