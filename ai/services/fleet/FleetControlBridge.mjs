@@ -1,6 +1,7 @@
 import crypto            from 'node:crypto';
 import Base              from 'neo.mjs/src/core/Base.mjs';
 import AiConfig          from '../../config.mjs';
+import LoginService      from './acp/LoginService.mjs';
 import PermissionService from './acp/PermissionService.mjs';
 import {listSeatTranscriptsFromHost, readSeatTranscriptFromHost} from './acp/transcriptStore.mjs';
 import {readSeatUsageFromHost}                                   from './acp/usageStore.mjs';
@@ -2421,6 +2422,17 @@ class FleetControlBridge extends Base {
      */
     answerPermission(params = {}, admission = null) {
         return (this.permissionService ?? PermissionService).answerPermission(params, admission, {registry: this.getRegistry()})
+    }
+
+    /**
+     * @summary LIFECYCLE-WRITE: begins one ACP seat login (`agent` or `terminal`) under server-stamped
+     * operator admission, refusing unauthorized callers, unknown methods, or concurrent logins.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @returns {Promise<Object>}
+     */
+    startSeatLogin(params = {}, admission = null) {
+        return (this.loginService ?? LoginService).startSeatLogin(params, admission, {registry: this.getRegistry()})
     }
 }
 

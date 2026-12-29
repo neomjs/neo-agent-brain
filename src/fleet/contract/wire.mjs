@@ -19,7 +19,8 @@ export const FLEET_WIRE_METHODS = Object.freeze([
     'fleetDeploymentState', 'fleetGoldenPath', 'fleetGraphScene', 'fleetOpenWork', 'fleetSeatGitIdentity', 'fleetSeatModelCatalog',
     'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
     'readTranscript', 'listTranscripts', 'readSeatUsage',
-    'listPermissionRequests', 'answerPermission'
+    'listPermissionRequests', 'answerPermission',
+    'startSeatLogin'
 ]);
 
 /**

@@ -9,6 +9,10 @@ import Transcript                   from './Transcript.mjs';
 import Usage                        from './Usage.mjs';
 import {ERROR_CODES, protocolError} from './framing.mjs';
 import {
+    buildLoginStateSnapshot,
+    normalizeAuthMethods
+}                                                      from './loginHelpers.mjs';
+import {
     formatPermissionPrompt,
     normalizePermissionOptions
 }                                                      from './permissionFormatting.mjs';
@@ -118,6 +122,13 @@ class Seat extends Base {
          * @member {Object<String, String>|null} env=null
          */
         env: null,
+        /**
+         * Secret-free summary of login requirements, advertised `authMethods`, browser URL status,
+         * and logout support for cards and observers.
+         * @member {Object|null} loginState_=null
+         * @reactive
+         */
+        loginState_: null,
         /**
          * Maximum recently delivered wake IDs kept in memory for retry deduplication on this seat.
          * @member {Number} maxDeliveredWakes=512
@@ -246,6 +257,12 @@ class Seat extends Base {
      */
     agent = null
     /**
+     * Normalized `authMethods` frozen at `initialize` time; mid-session messages never mutate this list.
+     * @member {ReadonlyArray<Object>} authMethodsSnapshot=[]
+     * @protected
+     */
+    authMethodsSnapshot = []
+    /**
      * Tool call IDs already counted toward server usage so update frames do not double-count one invocation.
      * @member {Set<String>} calledToolCallIds
      * @protected
@@ -297,10 +314,22 @@ class Seat extends Base {
      */
     handedOverServers = []
     /**
+     * Most recent `-32000` authentication error text reported by the agent.
+     * @member {String|null} lastAuthError=null
+     * @protected
+     */
+    lastAuthError = null
+    /**
      * Most recent settled permission outcome and reason observed by this seat.
      * @member {Object|null} lastPermissionOutcome=null
      */
     lastPermissionOutcome = null
+    /**
+     * Temporary login sub-state override (`authenticating` / `cancelled` / `browserUrl`) managed by `LoginService`.
+     * @member {Object|null} loginStatusOverride=null
+     * @protected
+     */
+    loginStatusOverride = null
     /**
      * Deferred server/token reload waiters queued while a turn or another reload is active.
      * @member {{waiters: Array<{reject: Function, resolve: Function}>}|null} pendingReload=null
@@ -313,6 +342,12 @@ class Seat extends Base {
      * @protected
      */
     pendingServers = null
+    /**
+     * True while {@link #reconnectAfterLogin} restarts the process so queued prompts and wakes stay intact.
+     * @member {Boolean} preservingForReconnect=false
+     * @protected
+     */
+    preservingForReconnect = false
     /**
      * Prompts that wait for their turn, `{content, reject, resolve}`.
      * @member {Object[]} queue=[]
@@ -392,33 +427,48 @@ class Seat extends Base {
 
     /**
      * @summary Runs the negotiated protocol's authentication RPC (`authenticate` or `auth/login`).
-     * @param {Object} [params={}]
+     * @param {Object}      [params={}]
+     * @param {Object}      [options={}]
+     * @param {AbortSignal} [options.signal=null]
      * @returns {Promise<*>}
      */
-    authenticate(params={}) {
+    authenticate(params={}, {signal=null}={}) {
         let me = this;
 
         if (!me.connection) {
             return Promise.reject(protocolError('authenticate', {message: `the seat is ${me.state}`}))
         }
 
-        const {method, params: wireParams} = me.connection.encodeAuthenticate(params);
+        const
+            {method, params: wireParams} = me.connection.encodeAuthenticate(params),
+            timeoutSignal                = AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs);
 
         return me.connection.request({
             method,
             params: wireParams,
-            signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
+            signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
         })
     }
 
     /**
      * An idle seat flushes any deferred server reload first, then queued prompts, then coalesced wake digests.
+     * Emits one `stateChange` event so roster cards, transcripts, and wake routes share one transition hook.
      * @param {String} value
      * @param {String} oldValue
      * @protected
      */
     afterSetState(value, oldValue) {
         this.updateWakeState();
+        this.updateLoginState();
+
+        if (oldValue !== undefined && !this.isDestroyed) {
+            this.fire('stateChange', {
+                loginState: this.loginState,
+                oldState  : oldValue,
+                seat      : this,
+                state     : value
+            })
+        }
 
         if (value === 'idle' && !this.reloading) {
             if (this.pendingReload) {
@@ -519,6 +569,7 @@ class Seat extends Base {
         this.rememberSecrets(this.mcpServers);
         this.serverState = this.buildServerState();
         this.updateWakeState();
+        this.updateLoginState();
 
         if (this.transcriptDir) {
             this.transcript = Neo.create(Transcript, {
@@ -772,6 +823,19 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Returns one normalized auth method frozen from `initialize` by `methodId`, or `null`.
+     * @param {String} methodId
+     * @returns {Object|null}
+     */
+    getAuthMethod(methodId) {
+        if (typeof methodId !== 'string' || !methodId.trim()) return null;
+
+        const target = methodId.trim();
+
+        return this.authMethodsSnapshot.find(item => item.id === target) ?? null
+    }
+
+    /**
      * @summary Says hello, negotiates the protocol version (falling back to version 1 when offered
      * version 2 is answered with version 1 or refused by a v1-only agent), and configures the
      * connection's translator.
@@ -789,7 +853,7 @@ class Seat extends Base {
                 version
             },
             send     = protocolVersion => me.connection.request({
-                ...me.connection.encodeInitialize({capabilities: {}, info, protocolVersion}),
+                ...me.connection.encodeInitialize({capabilities: {auth: {terminal: true}}, info, protocolVersion}),
                 signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
             }),
             answer;
@@ -814,7 +878,43 @@ class Seat extends Base {
 
         me.connection.protocolVersion = answer.protocolVersion;
         me.protocolVersion            = answer.protocolVersion;
-        me.agent                      = me.connection.decodeInitialize(answer)
+        me.agent                      = me.connection.decodeInitialize(answer);
+        me.authMethodsSnapshot        = normalizeAuthMethods(me.agent.authMethods);
+        me.updateLoginState()
+    }
+
+    /**
+     * @summary Runs the agent's advertised `logout` / `auth/logout` RPC, clears the active session,
+     * and transitions the seat back into `login` (`login-needed`). Refuses when the agent did not
+     * advertise `auth.logout`.
+     * @param {Object} [params={}]
+     * @returns {Promise<*>}
+     */
+    async logout(params={}) {
+        let me = this;
+
+        if (!me.connection) {
+            throw protocolError('logout', {message: `the seat is ${me.state}`})
+        }
+
+        if (!me.agent?.supportsLogout) {
+            throw protocolError('logout', {code: ERROR_CODES.methodNotFound, message: 'the agent does not advertise logout'})
+        }
+
+        const
+            {method, params: wireParams} = me.connection.encodeLogout(params),
+            result                       = await me.connection.request({
+                method,
+                params: wireParams,
+                signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
+            });
+
+        me.sessionId           = null;
+        me.lastAuthError       = 'Logged out; sign in again.';
+        me.loginStatusOverride = null;
+        me.state               = 'login';
+
+        return result
     }
 
     /**
@@ -896,8 +996,8 @@ class Seat extends Base {
      * @protected
      */
     onExit(message) {
-        let me                                                 = this,
-            {connection, exit, pendingReload, queue, turnDone} = me;
+        let me                                                                       = this,
+            {connection, exit, pendingReload, preservingForReconnect, queue, turnDone} = me;
 
         me.flushStderrStream();
         me.flushUpdateStream();
@@ -907,12 +1007,12 @@ class Seat extends Base {
             connection    : null,
             exitReason    : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
             pendingReload : null,
-            queue         : [],
+            queue         : preservingForReconnect ? queue : [],
             stderrRedactor: null,
             turn          : null,
             turnDone      : null,
             updateStream  : null,
-            wakeQueue     : []
+            wakeQueue     : preservingForReconnect ? me.wakeQueue : []
         });
 
         me.pendingPermissions = 0;
@@ -924,7 +1024,7 @@ class Seat extends Base {
         connection.destroy();
         exit.resolve(true);
         turnDone?.reject(protocolError('session/prompt', {message: me.exitReason}));
-        queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
+        preservingForReconnect || queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
         pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
     }
 
@@ -941,6 +1041,11 @@ class Seat extends Base {
         let me = this;
 
         if (!event) return;
+
+        if (event.type === 'auth_url') {
+            !replay && !me.isDestroyed && me.fire('authUrl', {seat: me, sessionId, url: event.url});
+            return
+        }
 
         const ownSession = sessionId == null || me.sessionId == null || sessionId === me.sessionId;
 
@@ -1268,19 +1373,26 @@ class Seat extends Base {
                 me.rulesDeliveredSessionId = null
             }
 
-            me.handedOverServers = describeHandedOverServers(mcpServers);
-            me.pendingServers    = null;
-            me.serverState       = me.buildServerState();
-            me.sessionId         = nextSessionId
+            me.handedOverServers   = describeHandedOverServers(mcpServers);
+            me.lastAuthError       = null;
+            me.loginStatusOverride = null;
+            me.pendingServers      = null;
+            me.serverState         = me.buildServerState();
+            me.sessionId           = nextSessionId
         } catch (error) {
             me.flushUpdateStream();
 
-            if (error.code !== ERROR_CODES.authRequired) throw me.redactError(error);
+            const scrubbed = me.redactError(error);
 
-            state = 'login'
+            if (scrubbed.code !== ERROR_CODES.authRequired) throw scrubbed;
+
+            me.lastAuthError       = scrubbed.message;
+            me.loginStatusOverride = null;
+            state                  = 'login'
         }
 
         me.state = state;
+        me.updateLoginState();
 
         return state
     }
@@ -1299,7 +1411,12 @@ class Seat extends Base {
         return me.trap(new Promise((resolve, reject) => {
             const turn = {content: typeof content === 'string' ? [{type: 'text', text: content}] : content, reject, resolve};
 
-            me.state === 'idle' && !me.reloading && !me.pendingReload ? me.runTurn(turn) : me.queue.push(turn)
+            if (me.state === 'idle' && !me.reloading && !me.pendingReload) {
+                me.runTurn(turn)
+            } else {
+                me.queue.push(turn);
+                me.updateLoginState()
+            }
         }))
     }
 
@@ -1338,6 +1455,29 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Restarts the agent process after an out-of-band `terminal` login while preserving
+     * queued prompts, queued wakes, and `sessionId`, then re-opens the waiting session automatically.
+     * @returns {Promise<String>} Resulting seat state (`idle` or `login`).
+     */
+    async reconnectAfterLogin() {
+        let me = this;
+
+        me.preservingForReconnect = true;
+
+        try {
+            if (me.child) {
+                me.endState = 'stopped';
+                await me.shutDown()
+            }
+
+            return await me.start()
+        } finally {
+            me.preservingForReconnect = false;
+            me.updateLoginState()
+        }
+    }
+
+    /**
      * @summary Records an accepted wake delivery id in the bounded in-memory deduplication map.
      * @param {String} deliveryId
      * @param {Object} receipt
@@ -1345,6 +1485,40 @@ class Seat extends Base {
      */
     recordDeliveredWake(deliveryId, receipt) {
         recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes)
+    }
+
+    /**
+     * @summary Applies or clears a transient login status override (e.g. `authenticating`, `cancelled`,
+     * or surfaced `browserUrl`) and refreshes reactive {@link #loginState}.
+     * @param {Object|null} override
+     */
+    setLoginStatus(override=null) {
+        this.loginStatusOverride = override ? {...override} : null;
+        this.updateLoginState()
+    }
+
+    /**
+     * @summary Refreshes reactive {@link #loginState} from the seat's current state, frozen `initialize`
+     * `authMethods`, agent error fallback, and queued prompts/wakes.
+     * @protected
+     */
+    updateLoginState() {
+        let me       = this,
+            override = me.loginStatusOverride;
+
+        me.loginState = buildLoginStateSnapshot({
+            browserUrl     : override?.browserUrl ?? null,
+            error          : override?.error !== undefined ? override.error : me.lastAuthError,
+            inFlight       : Boolean(override?.inFlight),
+            logoutSupported: Boolean(me.agent?.supportsLogout),
+            methodId       : override?.methodId ?? null,
+            methods        : me.authMethodsSnapshot,
+            nextStep       : override?.nextStep ?? null,
+            overrideState  : override?.overrideState ?? null,
+            seatState      : me.state,
+            waitingPrompts : me.queue.length,
+            waitingWakes   : me.wakeQueue.length
+        })
     }
 
     /**
@@ -1361,7 +1535,8 @@ class Seat extends Base {
             deliveredCount: me.deliveredWakes.size,
             pendingCount,
             seatState     : me.state
-        })
+        });
+        me.updateLoginState()
     }
 
     /**
@@ -1607,6 +1782,8 @@ class Seat extends Base {
 
             if (authRequired) {
                 requeueAuthRequiredWakeBatch(me.wakeQueue, wakeBatch);
+                me.lastAuthError       = scrubbed.message;
+                me.loginStatusOverride = null;
 
                 if (!me.isDestroyed && !me.ending && me.child) {
                     me.turn  = null;

@@ -58,6 +58,7 @@ export function decodeInitialize(answer) {
         protocolVersion: PROTOCOL_VERSION,
         supportsHttpMcp: Boolean(capabilities.mcpCapabilities?.http),
         supportsLoad   : Boolean(capabilities.loadSession),
+        supportsLogout : Boolean(capabilities.auth?.logout != null),
         supportsResume : Boolean(capabilities.sessionCapabilities?.resume)
     }
 }
@@ -87,6 +88,15 @@ export function encodeInitialize({capabilities={}, info}) {
  */
 export function encodeAuthenticate(params={}) {
     return {method: 'authenticate', params}
+}
+
+/**
+ * @summary Encodes a v1 logout call (`logout`).
+ * @param {Object} [params={}]
+ * @returns {{method: String, params: Object}}
+ */
+export function encodeLogout(params={}) {
+    return {method: 'logout', params}
 }
 
 /**
@@ -153,6 +163,14 @@ export function isReplayNotification(connection) {
  * @returns {Object[]}
  */
 export function translateNotification({method, params}) {
+    if (method === 'auth/url' || method === 'authenticate/url') {
+        const url = params?.url ?? params?.verificationUriComplete ?? params?.verificationUri ?? null;
+
+        return typeof url === 'string' && url.trim()
+            ? [{sessionId: params?.sessionId ?? null, type: 'auth_url', url: url.trim()}]
+            : []
+    }
+
     if (method !== 'session/update' || !params?.update || typeof params.update !== 'object') {
         return []
     }

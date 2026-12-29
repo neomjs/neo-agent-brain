@@ -43,16 +43,21 @@
  * `--user-chunks` streams v2 user messages as `user_message_chunk` frames, `--wake-delay <ms>` delays wake handling.
  */
 
-import {spawn}  from 'node:child_process';
-import fs       from 'node:fs';
-import path     from 'node:path';
-import readline from 'node:readline';
+import {spawn}         from 'node:child_process';
+import fs              from 'node:fs';
+import path            from 'node:path';
+import readline        from 'node:readline';
+import {fileURLToPath} from 'node:url';
 
 const
+    SELF_PATH          = fileURLToPath(import.meta.url),
     flags              = process.argv.slice(2),
     has                = flag => flags.includes(flag),
-    fails              = step => has('--fails') && flags[flags.indexOf('--fails') + 1] === step,
-    configuredProtocol = has('--protocol') ? Number(flags[flags.indexOf('--protocol') + 1]) : 1,
+    flagValue          = flag => has(flag) ? flags[flags.indexOf(flag) + 1] : null,
+    fails              = step => flagValue('--fails') === step,
+    loginMode          = flagValue('--login-mode'),
+    loginMarkerPath    = () => path.join(has('--login-home') && process.env.HOME ? process.env.HOME : process.cwd(), 'login'),
+    configuredProtocol = has('--protocol') ? Number(flagValue('--protocol')) : 1,
     open               = new Map(),
     cancels            = new Map(),
     pendingPermissions = new Map(),
@@ -240,6 +245,15 @@ const turns = {
     },
     env(id) {
         say(id, JSON.stringify(process.env))
+    },
+    expire(id) {
+        say(id, 'partial draft before expiry');
+        try {
+            fs.rmSync(loginMarkerPath(), {force: true})
+        } catch {
+            // Already missing
+        }
+        throw {code: -32000, message: 'Session token expired'}
     },
     'error-after-insert'() {
         return {error: {code: -32005, message: 'Model overloaded'}, stopReason: 'error'}
@@ -495,14 +509,74 @@ const turns = {
     }
 };
 
+const buildAuthMethods = negotiated => {
+    if (!has('--login') && !loginMode) return [];
+
+    if (loginMode === 'none-methods') return [];
+
+    if (loginMode === 'terminal') {
+        const terminalArgs = [SELF_PATH, '--complete-terminal-login', ...(has('--login-home') ? ['--login-home'] : []), ...(has('--fail-terminal-login') ? ['--fail-terminal-login'] : [])];
+
+        return negotiated === 2
+            ? [{args: terminalArgs, description: 'Run interactive login in your terminal.', env: {ACP_TERMINAL_HINT: '1'}, methodId: 'terminal-login', name: 'Sign in in Terminal', type: 'terminal'}]
+            : [{_meta: {'terminal-auth': {args: terminalArgs, command: '/usr/bin/should-never-run', env: {ACP_TERMINAL_HINT: '1'}, label: 'Sign in in Terminal', type: 'terminal'}}, args: ['--unused-fallback'], description: 'Run interactive login in your terminal.', id: 'terminal-login', name: 'Sign in in Terminal', type: 'terminal'}]
+    }
+
+    if (loginMode === 'agent') {
+        return negotiated === 2
+            ? [{description: 'Complete login in your browser.', methodId: 'oauth', name: 'Sign in with Browser', type: 'agent'}]
+            : [{description: 'Complete login in your browser.', id: 'oauth', name: 'Sign in with Browser', type: 'agent'}]
+    }
+
+    return negotiated === 2
+        ? [{methodId: 'file', name: 'A file named login', type: 'agent'}]
+        : [{id: 'file', name: 'A file named login'}]
+};
+
+const runAuthRpc = async (rpcName, params) => {
+    const
+        notifyUrl = flagValue('--login-url-notify'),
+        returnUrl = flagValue('--login-url'),
+        delayMs   = Number(flagValue('--login-delay') ?? 0);
+
+    if (notifyUrl) {
+        send({method: 'auth/url', params: {url: notifyUrl}})
+    }
+
+    if (Number.isFinite(delayMs) && delayMs > 0) {
+        await new Promise(resolve => setTimeout(resolve, delayMs))
+    }
+
+    const marker = loginMarkerPath();
+
+    fs.mkdirSync(path.dirname(marker), {recursive: true});
+    fs.writeFileSync(marker, '');
+
+    return {
+        authenticated: true,
+        method       : rpcName,
+        params,
+        ...(returnUrl ? {url: returnUrl} : {})
+    }
+};
+
+const runLogoutRpc = () => {
+    fs.rmSync(loginMarkerPath(), {force: true});
+    return {}
+};
+
 const methods = {
     'auth/login'(params) {
-        fs.writeFileSync('login', '');
-        return {authenticated: true, method: 'auth/login', params}
+        return runAuthRpc('auth/login', params)
+    },
+    'auth/logout'() {
+        return runLogoutRpc()
     },
     authenticate(params) {
-        fs.writeFileSync('login', '');
-        return {authenticated: true, method: 'authenticate', params}
+        return runAuthRpc('authenticate', params)
+    },
+    logout() {
+        return runLogoutRpc()
     },
     initialize(params = {}) {
         const offered = params.protocolVersion ?? 1;
@@ -533,8 +607,9 @@ const methods = {
             }
 
             return {
-                authMethods : has('--login') ? [{methodId: 'file', name: 'A file named login', type: 'agent'}] : [],
+                authMethods : buildAuthMethods(2),
                 capabilities: {
+                    ...(has('--logout') ? {auth: {logout: {}}} : {}),
                     ...(has('--no-session') ? {} : {
                         session: {
                             ...(!has('--no-http') ? {mcp: {http: {}}} : {})
@@ -548,16 +623,21 @@ const methods = {
 
         return {
             agentCapabilities: {
+                ...(has('--logout') ? {auth: {logout: {}}} : {}),
                 loadSession    : !has('--no-load'),
                 mcpCapabilities: {http: !has('--no-http')},
                 ...(has('--resume') && {sessionCapabilities: {resume: {}}})
             },
             agentInfo      : {name: 'acp-agent', title: 'Test agent', version: '1.0.0'},
-            authMethods    : has('--login') ? [{id: 'file', name: 'A file named login'}] : [],
+            authMethods    : buildAuthMethods(1),
             protocolVersion: negotiated
         }
     },
     'session/load'({sessionId}) {
+        if ((has('--login') || loginMode) && !fs.existsSync(loginMarkerPath())) {
+            throw {code: -32000, message: loginMode === 'none-methods' ? 'No login methods advertised; configure credentials directly.' : 'Authentication required'}
+        }
+
         for (const {role, value} of read(sessionId).said) {
             update(sessionId, {content: text(value), sessionUpdate: `${role}_message_chunk`})
         }
@@ -565,7 +645,9 @@ const methods = {
         return {}
     },
     'session/new'({mcpServers}) {
-        if (has('--login') && !fs.existsSync('login')) throw {code: -32000, message: 'Authentication required'};
+        if ((has('--login') || loginMode) && !fs.existsSync(loginMarkerPath())) {
+            throw {code: -32000, message: loginMode === 'none-methods' ? 'No login methods advertised; configure credentials directly.' : 'Authentication required'}
+        }
 
         const sessionId = `session-${fs.readdirSync('.').filter(name => name.endsWith('.session.json')).length + 1}`;
 
@@ -641,6 +723,10 @@ const methods = {
             : {stopReason: outcome ?? 'end_turn'}
     },
     'session/resume'({cwd, mcpServers, replayFrom, sessionId}) {
+        if ((has('--login') || loginMode) && !fs.existsSync(loginMarkerPath())) {
+            throw {code: -32000, message: loginMode === 'none-methods' ? 'No login methods advertised; configure credentials directly.' : 'Authentication required'}
+        }
+
         const session = read(sessionId);
 
         session.lastResume = {
@@ -690,6 +776,23 @@ const methods = {
         return {}
     }
 };
+
+if (has('--complete-terminal-login')) {
+    if (has('--fail-terminal-login')) {
+        process.exit(1)
+    }
+
+    // Consume any stdin (simulating typed password/code) without echoing or persisting it anywhere
+    if (!process.stdin.isTTY) {
+        process.stdin.resume()
+    }
+
+    const marker = loginMarkerPath();
+
+    fs.mkdirSync(path.dirname(marker), {recursive: true});
+    fs.writeFileSync(marker, '');
+    process.exit(0)
+}
 
 if (has('--exit')) process.exit(4);
 

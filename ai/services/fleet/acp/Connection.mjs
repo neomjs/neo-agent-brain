@@ -199,6 +199,15 @@ class Connection extends Base {
     }
 
     /**
+     * @summary Encodes a logout call using the negotiated protocol translator.
+     * @param {Object} [params={}]
+     * @returns {{method: String, params: Object}}
+     */
+    encodeLogout(params={}) {
+        return this.translator.encodeLogout(params)
+    }
+
+    /**
      * @summary Encodes a prompt turn using the negotiated protocol translator.
      * @param {Object} options
      * @returns {{completesOnResponse: Boolean, method: String, params: Object}}
