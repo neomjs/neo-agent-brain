@@ -4,6 +4,8 @@ import {projectRuntimeRevision}                             from '../shared/proj
 import {throttleStateFromCapacity, withPoolWindows}         from './capacityThrottleState.mjs';
 import {participationOf, presenceIdentityForAgent, sleepOf} from './fleetPresenceStateAdapter.mjs';
 import {UPDATE_COMPONENTS}                                  from './openWorkWakeMessage.mjs';
+import {isReservedRoutineSeat}                              from './openWorkHolder.mjs';
+import {pickRotationSeat}                                   from './openWorkWakes.mjs';
 
 const HOUR = 3600000, DAY = 24 * HOUR, SHA = /^[0-9a-f]{40}$/, MESSAGE = /^MESSAGE:[\w-]{1,100}$/;
 
@@ -43,7 +45,7 @@ function planeReading(snapshot, component, now) {
 function eligibleSeats(agents, presence, now) {
     const local = new Set(agents.filter(agent => !agent.suspended && agent.enabled !== false && !agent.disabled).map(presenceIdentityForAgent));
     return (presence?.agents ?? []).filter(row =>
-        local.has(row.identity) && participationOf(row).status === 'active' && !row.suspended &&
+        local.has(row.identity) && !isReservedRoutineSeat(row.identity) && participationOf(row).status === 'active' && !row.suspended &&
         ['online', 'idle'].includes(row.state) && row.wake?.state === 'reachable' && !sleepOf(row, presence.asleep, row.identity) &&
         throttleStateFromCapacity(withPoolWindows(row.capacity, presence.pools?.[row.capacity?.poolKey]), now) !== 'rate-limited'
     ).map(row => row.identity).sort()
@@ -58,18 +60,37 @@ function eligibleSeats(agents, presence, now) {
 class DeploymentUpdateService extends Base {
     static config = {
         /** @member {String} className='Neo.ai.services.fleet.DeploymentUpdateService' */
-        className     : 'Neo.ai.services.fleet.DeploymentUpdateService',
-        admitWake     : null,
-        compare       : compareBrainRevisionsWithFetch,
-        isEnabled     : null,
-        listAgents    : null,
-        now           : Date.now,
-        readDelivery  : null,
+        className: 'Neo.ai.services.fleet.DeploymentUpdateService',
+        /** @member {Function} admitWake Submit a bounded observation to the verified operator plane. */
+        admitWake: null,
+        /** @member {Function} compare Compare two public revisions on the owning repository. */
+        compare: compareBrainRevisionsWithFetch,
+        /** @member {Function} isEnabled Read the live open-work wake switch before each send. */
+        isEnabled: null,
+        /** @member {Function} listAgents Locally managed seats from the host registry. */
+        listAgents: null,
+        /** @member {Function} now Clock in epoch milliseconds. */
+        now: Date.now,
+        /** @member {Function} readDelivery Read dispatch and recipient-read evidence by message id. */
+        readDelivery: null,
+        /** @member {Function} readDeployment Project the current plane snapshot. */
         readDeployment: null,
+        /** @member {Function} readGeneration Read the package verified by this Fleet process. */
         readGeneration: null,
-        readPresence  : null,
-        store         : null
+        /** @member {Function} readPresence Read the current verbose roster with capacity and sleep. */
+        readPresence: null,
+        /** @member {Object} store Atomic host ledger with synchronous load and fsynced save. */
+        store: null,
+        /** @member {Function} warn Report a change in delivery or admission blockers to the host log. */
+        warn: message => console.warn(message)
     }
+
+    /** @member {Promise|null} flight The current observation joined by concurrent pulses and shutdown. */
+    flight = null
+    /** @member {Number} nextRead Earliest next observation, in epoch milliseconds. */
+    nextRead = 0
+    /** @member {Boolean} stopped Prevent new submissions while the plane drains. */
+    stopped = false
 
     /**
      * @summary Join a running observation. Contain failed reads or writes inside this advisory.
@@ -81,7 +102,7 @@ class DeploymentUpdateService extends Base {
         if (this.stopped || !this.isEnabled() || now < this.nextRead) return;
         this.nextRead = now + HOUR;
         return this.flight = this.observe(now).catch(() => {
-            console.warn('[fleet] deployment reminder observation or persistence failed')
+            this.warn('[fleet] deployment reminder observation or persistence failed')
         }).finally(() => { this.flight = null })
     }
 
@@ -158,8 +179,12 @@ class DeploymentUpdateService extends Base {
         if (state.notice && !state.notice.members.some(({component, since}) => state.clocks[component]?.since === since)) {
             state.notice = null
         }
+        const previous = state.reason;
         state.reason = updates.length ? await this.remind(state, updates, now) : state.notice ? 'awaiting-fresh-reading' : null;
         this.store.save(state)
+        if (state.reason && state.reason !== previous) {
+            this.warn(`[fleet] deployment reminder held (${state.reason}). Check deployment-update-episode.json and live versions.`)
+        }
     }
 
     /**
@@ -176,11 +201,13 @@ class DeploymentUpdateService extends Base {
         if (prior?.messageId) {
             if (!prior.deliveredAt) {
                 const report = await observeOrNull(() => this.readDelivery([prior.messageId])),
-                      result = report?.deliveryReadable && report.messages?.[prior.messageId];
-                if (result?.state === 'delivered') {
-                    const at = Date.parse(result.at);
-                    prior.deliveredAt = at >= prior.sentAt && at <= now ? at : now
-                } else if (result?.state === 'failed') {
+                      result = report?.messages?.[prior.messageId],
+                      read   = Date.parse(result?.readAt),
+                      sent   = report?.deliveryReadable && result?.state === 'delivered',
+                      times  = [read, sent ? Date.parse(result.at) : NaN].filter(at => at >= prior.sentAt && at <= now);
+                if (sent || times.length) {
+                    prior.deliveredAt = times.length ? Math.min(...times) : now
+                } else if (report?.deliveryReadable && result?.state === 'failed') {
                     if (prior.handedOff) return 'handoff-failed';
                     handoff = true
                 } else return 'delivery-unknown'
@@ -192,11 +219,14 @@ class DeploymentUpdateService extends Base {
               seats    = eligibleSeats(this.listAgents(), presence, now);
         if (this.stopped || !this.isEnabled()) return 'disabled';
         if (!prior || prior.messageId) {
-            const to = handoff ? seats.find(seat => seat !== prior.to) : seats.includes(prior?.to) ? prior.to : seats[0];
+            const episode  = prior?.episode ?? new Date(now).toISOString(),
+                  reminder = prior ? prior.reminder + (handoff ? 0 : 1) : 0,
+                  to       = !handoff && seats.includes(prior?.to) ? prior.to : pickRotationSeat(
+                      {head: episode, number: reminder}, 'deployment-update', seats, () => 'reachable', handoff ? [prior.to] : []
+                  );
             if (!to) return 'no-eligible-seat';
             state.notice = {
-                episode  : prior?.episode ?? new Date(now).toISOString(),
-                reminder : prior ? prior.reminder + (handoff ? 0 : 1) : 0,
+                episode, reminder,
                 members  : updates.map(({component}) => ({component, since: state.clocks[component].since})),
                 handedOff: handoff || Boolean(prior?.handedOff),
                 attempts : 0, to

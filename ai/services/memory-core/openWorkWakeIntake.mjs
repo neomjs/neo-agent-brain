@@ -1,14 +1,16 @@
-import {createHash}                                                                                from 'node:crypto';
-import {withFileMutex}                                                                             from '../shared/fileMutex.mjs';
-import RequestContextService                                                                       from '../../mcp/server/shared/services/RequestContextService.mjs';
-import GraphService                                                                                from './GraphService.mjs';
-import MailboxService, {acceptedMessageProperties, isHumanOperatorIdentity, resolvePrincipalClass} from './MailboxService.mjs';
-import WakeSubscriptionService                                                                     from './WakeSubscriptionService.mjs';
-import {SYSTEM_SENDER}                                                                             from '../../graph/mailboxRoots.mjs';
-import {normalizeAgentIdentityNodeId}                                                              from '../../graph/normalizeAgentIdentityNodeId.mjs';
-import {composeOpenWorkWake, validateOpenWorkObservation}                                          from '../fleet/openWorkWakeMessage.mjs';
-import {ownOpenWorkOf, writeOpenWorkCopy}                                                          from './openWorkCopyStore.mjs';
-import {writeHostAxes}                                                                             from './hostAxesStore.mjs';
+import {createHash}          from 'node:crypto';
+import {withFileMutex}       from '../shared/fileMutex.mjs';
+import RequestContextService from '../../mcp/server/shared/services/RequestContextService.mjs';
+import GraphService          from './GraphService.mjs';
+import MailboxService, {
+    acceptedMessageProperties, isHumanOperatorIdentity, readBackgroundDeliveryState, resolvePrincipalClass
+} from './MailboxService.mjs';
+import WakeSubscriptionService                                              from './WakeSubscriptionService.mjs';
+import {SYSTEM_SENDER}                                                      from '../../graph/mailboxRoots.mjs';
+import {normalizeAgentIdentityNodeId}                                       from '../../graph/normalizeAgentIdentityNodeId.mjs';
+import {composeOpenWorkWake, deploymentTaskId, validateOpenWorkObservation} from '../fleet/openWorkWakeMessage.mjs';
+import {ownOpenWorkOf, writeOpenWorkCopy}                                   from './openWorkCopyStore.mjs';
+import {writeHostAxes}                                                      from './hostAxesStore.mjs';
 
 /**
  * @module ai/services/memory-core/openWorkWakeIntake
@@ -68,13 +70,22 @@ function operatorOf(surface, action, admitted = 'open-work wakes are') {
 }
 
 /**
+ * @summary The same planned id identifies both receipt replays and recipient-read lookups.
+ * @param {String} taskId
+ * @returns {String}
+ */
+function deploymentMessageId(taskId) {
+    return 'MESSAGE:' + createHash('sha256').update(taskId).digest('hex')
+}
+
+/**
  * @summary A lost answer can outlive both processes. Bind the planned id to the original, verified envelope.
  * @param {Object} message The plane-composed deployment reminder.
  * @returns {Promise<Object>} The admission receipt, without redelivery on replay.
  */
 async function admitDeploymentUpdate(message) {
     const {to, task} = message,
-          messageId  = 'MESSAGE:' + createHash('sha256').update(task.id).digest('hex'),
+          messageId  = deploymentMessageId(task.id),
           previous   = await acceptedMessageProperties(messageId);
 
     if (!previous) return MailboxService.addMessage(message, {deferProjection: true, messageId});
@@ -137,21 +148,34 @@ export async function admitOpenWorkWake(args) {
 
 /**
  * @summary Answers, to the Fleet's human operator, whether each admitted wake arrived: one verdict per message from
- * the wake receiver's own dispatch records (`WakeSubscriptionService#readMessageDelivery`).
+ * the wake receiver's own dispatch records (`WakeSubscriptionService#readMessageDelivery`). A recipient can read
+ * a deployment reminder before dispatch, suppressing the wake. Keep that evidence separate from the receiver verdict.
  * @param {Object}  args
  * @param {String[]} args.messageIds 1 to 100 wake message ids, as {@link admitOpenWorkWake}'s receipt names them.
  * @param {Boolean} [args.includeStages=false] When `true`, also returns `messageStages` joining in-memory coalescing queue snapshots with receiver spool records.
  * @returns {Promise<{deliveryReadable: Boolean, deliveryReadReason: String, messages: Object, messageStages?: Object}>}
  */
 export async function readOpenWorkWakeDelivery({messageIds, includeStages = false} = {}) {
-    operatorOf('readOpenWorkWakeDelivery', 'read open-work wake delivery');
+    const {db, operator} = operatorOf('readOpenWorkWakeDelivery', 'read open-work wake delivery');
 
     if (!Array.isArray(messageIds) || messageIds.length < 1 || messageIds.length > MAX_MESSAGE_IDS ||
         messageIds.some(id => typeof id !== 'string' || !/^MESSAGE:[\w-]{1,100}$/.test(id))) {
         throw new Error(`Refused: messageIds must be 1 to ${MAX_MESSAGE_IDS} wake message ids.`)
     }
 
-    return WakeSubscriptionService.readMessageDelivery(messageIds, includeStages ? {includeStages: true} : undefined)
+    const report = await WakeSubscriptionService.readMessageDelivery(messageIds, includeStages ? {includeStages: true} : undefined);
+    for (const id of messageIds) {
+        if (!/^MESSAGE:[0-9a-f]{64}$/.test(id) || !report.messages?.[id]) continue;
+        const row = db.storage.db.prepare('SELECT data FROM Nodes WHERE id = ?').get(id);
+        if (!row) continue;
+        const {from, to, task} = JSON.parse(row.data).properties ?? {};
+        if (from !== SYSTEM_SENDER.id || task?.kind !== 'deployment-update' || task.observedBy !== operator ||
+            typeof task.id !== 'string' || task.id !== deploymentTaskId({to, episode: task.episode, reminder: task.reminder}) ||
+            deploymentMessageId(task.id) !== id) continue;
+        const {readAt} = readBackgroundDeliveryState(id, to);
+        if (readAt) report.messages[id] = {...report.messages[id], readAt}
+    }
+    return report
 }
 
 /**

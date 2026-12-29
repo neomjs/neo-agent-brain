@@ -3912,7 +3912,7 @@ paths:
                   description: "Include lifecycle stage projections joining coalescing queues and receiver spool records."
       responses:
         '200':
-          description: "`{deliveryReadable, deliveryReadReason, messages}` keyed by message id (`{state, at}`), plus optional `messageStages`."
+          description: "Dispatch verdicts keyed by message id in messages. Deployment reminders also carry readAt when the recipient read them, independently of dispatch. Optional messageStages."
           content:
             application/json:
               schema:

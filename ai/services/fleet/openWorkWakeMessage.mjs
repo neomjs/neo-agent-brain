@@ -297,6 +297,15 @@ function validEpisode({repo, number, head, kind, episode, unblocks}) {
 export const UPDATE_COMPONENTS = Object.freeze(['mc-server', 'kb-server', 'fm-brain', 'fm-product']);
 
 /**
+ * @summary Bind an admission and its read receipt to the same intended peer and daily reminder.
+ * @param {Object} observation
+ * @returns {String}
+ */
+export function deploymentTaskId({to, episode, reminder}) {
+    return `deployment-update:${JSON.stringify([to, episode, reminder])}`
+}
+
+/**
  * @summary Accept one bounded reading per component. Sparse arrays and extra fields carry no evidence.
  * @param {Object[]} updates
  * @returns {Boolean}
@@ -489,7 +498,7 @@ export function composeOpenWorkWake(observation) {
             taggedConcepts: [kind],
             priority      : 'normal',
             wakeSuppressed: false,
-            task          : {id: `${kind}:${JSON.stringify([to, episode, reminder])}`, state: 'Submitted', producerRole: 'fleet-host', kind, episode, reminder}
+            task          : {id: deploymentTaskId(observation), state: 'Submitted', producerRole: 'fleet-host', kind, episode, reminder}
         }
     }
 

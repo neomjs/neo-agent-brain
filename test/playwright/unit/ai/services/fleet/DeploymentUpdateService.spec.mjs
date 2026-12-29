@@ -17,13 +17,14 @@ function fixture(info) {
           seat  = (identity, rest = {}) => ({identity, state: 'idle', participationStatus: 'active', wake: {state: 'reachable'}, ...rest}),
           f     = {
               store, seat, sends: [], enabled: true, now: START, state: 'ok', drift: {'mc-server': [A, 2]},
-              agents: [seat('@one'), seat('@two')], deliveries: {}, versions: {}, progress: 'ahead'
+              agents: [seat('@one')], deliveries: {}, versions: {}, progress: 'ahead', warnings: []
           };
     const options = {
         store,
         now           : () => f.now,
         isEnabled     : () => f.enabled,
-        listAgents    : () => [{id: 'one'}, {id: 'two'}],
+        listAgents    : () => [{id: 'one'}, {id: 'two'}, {id: 'neo-fable-held'}],
+        warn          : message => f.warnings.push(message),
         readPresence  : async () => ({agents: f.agents, asleep: f.asleep, pools: f.pools}),
         readGeneration: () => f.generation,
         readDeployment: async () => ({
@@ -163,13 +164,17 @@ test.describe('Fleet deployment reminders', () => {
         f.lost = true;
         await f.tick(24);
         f.start();
+        f.agents.push(f.seat('@two'));
         f.asleep = {'@one': 'operator'};
         expect((await f.tick(25)).reason).toBe('recipient-unavailable');
         f.asleep = {};
         for (let hour = 26; hour <= 30; hour++) await f.tick(hour);
         expect(f.sends.map(s => s.notice.attempts)).toEqual([1, 2, 3, 4, 5]);
         for (const {args} of f.sends) expect(args).toMatchObject({to: '@one', episode: f.sends[0].args.episode, reminder: 0});
-        expect(f.store.load().reason).toBe('attempt-limit')
+        expect(f.store.load().reason).toBe('attempt-limit');
+        await f.tick(31);
+        expect(f.warnings.filter(row => row.includes('attempt-limit'))).toHaveLength(1);
+        expect(f.warnings.filter(row => row.includes('recipient-unavailable'))).toHaveLength(1)
     });
 
     test('only positive failure permits a single handoff and a lost answer can recover', async () => {
@@ -184,10 +189,44 @@ test.describe('Fleet deployment reminders', () => {
             expect((await f.tick(49 + i)).reason).toBe('delivery-unknown')
         }
         f.deliveries['MESSAGE:2'] = {state: 'failed'};
+        f.agents.push(f.seat('@two'));
         await f.tick(53);
         expect(f.sends.map(s => s.args.to)).toEqual(['@one', '@one', '@two']);
         f.deliveries['MESSAGE:3'] = {state: 'failed'};
-        expect((await f.tick(80)).reason).toBe('handoff-failed')
+        expect((await f.tick(80)).reason).toBe('handoff-failed');
+        expect(f.warnings.filter(row => row.includes('delivery-unknown'))).toHaveLength(1);
+        expect(f.warnings.filter(row => row.includes('handoff-failed'))).toHaveLength(1)
+    });
+
+    for (const state of ['undelivered', 'skipped']) {
+        test(`a committed read renews an overdue reminder after a day when dispatch is ${state}`, async () => {
+            await f.tick(0);
+            await f.tick(24);
+            f.deliveries['MESSAGE:1'] = {state, readAt: new Date(START + 25 * HOUR).toISOString()};
+            await f.tick(25);
+            f.start();
+            await f.tick(48);
+            expect(f.sends).toHaveLength(1);
+            await f.tick(49);
+            expect(f.sends[1].args).toMatchObject({to: '@one', reminder: 1, episode: f.sends[0].args.episode});
+            expect(f.store.load().clocks['mc-server'].since).toBe(START)
+        })
+    }
+
+    test('rotate independent episodes over eligible peers while excluding reserved seats', async () => {
+        f.agents = [f.seat('@neo-fable-held')];
+        await f.tick(0);
+        expect((await f.tick(24)).reason).toBe('no-eligible-seat');
+        f.agents.push(f.seat('@one'), f.seat('@two'));
+        for (let hour = 25; hour < 25 + 8 * 26; hour += 26) {
+            await f.tick(hour);
+            f.drift['mc-server'][1] = 0;
+            await f.tick(hour + 1);
+            f.drift['mc-server'][1] = 2;
+            await f.tick(hour + 2)
+        }
+        expect(f.sends).toHaveLength(8);
+        expect(new Set(f.sends.map(s => s.args.to))).toEqual(new Set(['@one', '@two']))
     });
 
     test('product-only drift waits for an eligible locally managed peer', async () => {
