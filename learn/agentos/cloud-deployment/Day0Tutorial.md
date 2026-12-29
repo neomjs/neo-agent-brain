@@ -128,6 +128,7 @@ import {readFileSync} from 'node:fs';
 import Neo from 'neo.mjs/src/Neo.mjs';
 import 'neo.mjs/src/core/_export.mjs';
 import Client from './ai/mcp/client/Client.mjs';
+import {decodeToolResult, hasIngestFailure} from './ai/scripts/maintenance/kbPushClient.mjs';
 
 const [port, identity, tool, file] = process.argv.slice(2);
 if (!['13000', '13001'].includes(port)) throw new Error('Use a Day 0 fixture port');
@@ -145,7 +146,8 @@ try {
   const text = result.content?.find(item => item.type === 'text')?.text;
   const payload = result.structuredContent ?? text ?? result.content;
   console.log(typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2));
-  if (result.isError) process.exitCode = 1;
+  const failedImport = tool === 'ingest_source_files' && hasIngestFailure(result.structuredContent ?? decodeToolResult(result));
+  if (result.isError || failedImport) process.exitCode = 1;
 } finally {
   await client.close();
 }
@@ -360,7 +362,9 @@ export NEO_KB_REPO_SLUG="neomjs/create-app"
 export NEO_KB_INGEST_TOKEN="<repo-push-automation-token>"
 ```
 
-Create a small content-bearing envelope:
+Start with one file. This first import has no previous revision to compare.
+On later pushes, list removed paths in `deleted` so the server can apply
+those deletions without deriving them from a revision range.
 
 ```bash
 cat > /tmp/day0-envelope.json <<'JSON'
@@ -373,9 +377,7 @@ cat > /tmp/day0-envelope.json <<'JSON'
       "content": "# Hello from the tenant repo\n\nThis chunk proves day-0 tenant ingestion."
     }
   ],
-  "deleted": [],
-  "baseRevision": "day0-base",
-  "headRevision": "day0-head"
+  "deleted": []
 }
 JSON
 ```
@@ -432,7 +434,7 @@ Failure signatures:
 | HTTP `401` / `Unauthorized` | Missing, expired, or wrong-audience repo-push token. | Refresh the automation identity token and verify the audience/resource matches the public KB MCP URL. |
 | `KB_INGEST_TENANT_MISMATCH` | Payload tenant claim conflicts with authenticated tenant context. | Fix the token/identity mapping or remove the client-side tenant claim. |
 | `KB_INGEST_VOLUME_EXCEEDED` | The payload exceeded `mcpSyncMaxChunks`. | Split the envelope or use Milestone 5's bulk path. |
-| `errors` is non-empty | One or more files failed validation or parsing. | Fail the hook/CI job and surface the structured `{code, message}` entries. |
+| `errors` is non-empty | The import reported a failure even if some files were stored. | Check each `{code, message}` before retrying. For `KB_REVISION_BOUNDARY_UNAVAILABLE`, omit revision bounds on the first upload. |
 
 ## Milestone 4 - One Client-Side Parser
 
