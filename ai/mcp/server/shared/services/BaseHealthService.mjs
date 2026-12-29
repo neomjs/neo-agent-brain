@@ -28,7 +28,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
  *   for GitHub Workflow's degraded identity-drift contract).
  *
  * Optional subclass hooks: `getRuntimeFreshnessOptions()`, `refreshCachedHealth(cached, now, options)`,
- * `finalizeHealthResponse(payload, options)`, `onHealthCheckError(error)`, and
+ * `applyEmbeddingState(payload)`, `finalizeHealthResponse(payload, options)`, `onHealthCheckError(error)`, and
  * `getHealthErrorDetails(health)`. Subclasses MUST override `performHealthCheck(options)`.
  *
  * @class Neo.ai.mcp.server.shared.services.BaseHealthService
@@ -226,6 +226,17 @@ class BaseHealthService extends Base {
     }
 
     /**
+     * @summary Lays the embedding model's last test over a storage answer. The default knows no model.
+     * The payload may be shared or cached, so an override returns a copy.
+     * @param {Object} payload What the storage check found.
+     * @returns {Object}
+     * @protected
+     */
+    applyEmbeddingState(payload) {
+        return payload;
+    }
+
+    /**
      * @summary Refreshes request-time fields on a cached healthy payload without mutating the cache.
      * Returning `null` invalidates the cache and falls through to a fresh `performHealthCheck()`.
      * @param {Object} cached Cached healthy payload.
@@ -298,11 +309,17 @@ class BaseHealthService extends Base {
      * immediately. Cache fields are written inside `.then()` before `.finally()` clears
      * `healthCheckPromise` so resuming callers never observe an empty gap between dedup and cache.
      *
+     * The cached and shared payload is the storage's answer alone. The embedding model's state is laid
+     * over it here, per caller, so a busy model neither empties the cache nor reaches a caller that
+     * asked without it.
+     *
      * @param {Object} [options] Optional service-specific options.
+     * @param {Boolean} [options.needsEmbedding=true] `false` leaves the embedding model's state out.
      * @returns {Promise<Object>} Health status payload.
      */
     async healthcheck(options) {
-        const finalize = payload => this.finalizeHealthResponse ? this.finalizeHealthResponse(payload, options) : payload;
+        const overlay  = payload => options?.needsEmbedding === false ? payload : this.applyEmbeddingState(payload),
+              finalize = payload => this.finalizeHealthResponse ? this.finalizeHealthResponse(overlay(payload), options) : overlay(payload);
 
         try {
             if (!this.cacheHealthyResponses) {
@@ -345,7 +362,7 @@ class BaseHealthService extends Base {
 
             return await finalize(await this.healthCheckPromise);
         } catch (error) {
-            if (this.onHealthCheckError) return this.onHealthCheckError(error);
+            if (this.onHealthCheckError) return overlay(this.onHealthCheckError(error));
             throw error;
         }
     }
@@ -353,11 +370,13 @@ class BaseHealthService extends Base {
     /**
      * @summary Gatekeeper ensuring the service is healthy before allowing an operation to proceed.
      * Fails closed whenever `health?.status` is not listed in `ensureHealthyAcceptStatuses`.
+     * @param {Object}  [options]
+     * @param {Boolean} [options.needsEmbedding=true] `false` for an operation that works without the embedding model.
      * @throws {Error} When `health?.status` is not accepted by `ensureHealthyAcceptStatuses`.
      * @returns {Promise<void>}
      */
-    async ensureHealthy() {
-        const health = await this.healthcheck(this.ensureHealthyOptions ?? undefined);
+    async ensureHealthy({needsEmbedding = true} = {}) {
+        const health = await this.healthcheck({...this.ensureHealthyOptions, needsEmbedding});
 
         if (!this.ensureHealthyAcceptStatuses.includes(health?.status)) {
             const details   = this.getHealthErrorDetails ? this.getHealthErrorDetails(health) : (health?.details || []),

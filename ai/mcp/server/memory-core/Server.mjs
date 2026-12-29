@@ -195,21 +195,23 @@ class Server extends BaseServer {
     }
 
     /**
+     * @summary The searches by meaning: they embed the query. `explore_memory_history` searches too, but
+     * only as an extra with its own time limit.
+     * @returns {Array<String>}
+     */
+    getEmbeddingTools() {
+        return ['query_messages', 'query_raw_memories', 'query_summaries'];
+    }
+
+    /**
      * @summary Tools allowed without the healthcheck gate. The A2A
      * mailbox/permission surface is graph/SQLite-scoped and must remain reachable during
      * summarization/vector-provider incidents so agents can coordinate the recovery — as is
      * add_memory, whose never-fail WAL write is local-disk-scoped with the embed deferred to the
      * drain, so memory capture never blocks on an embedder/vector-provider outage.
      *
-     * The non-embedding reads are exempt for the same reason. The gate trips on the embedder canary
-     * (a live `embedText` probe), but `get_session_memories` (a Chroma metadata `.get()` by
-     * sessionId), `query_recent_turns` (a SQLite recency read over the `AGENT_MEMORY` graph, with a
-     * WAL-overlay fallback for its optional Chroma content join), and `who_is_online` (a SQLite
-     * `AgentIdentity`-roster liveness projection — graph-backed, survives an embed-drain) call no
-     * embedder — they serve fine while it is down, so gating them only denied a read the outage
-     * never touched. NOT exempt:
-     * `query_raw_memories` / `query_summaries`, which embed the query and genuinely cannot serve
-     * during an embedder outage — exempting them would trade a clean gate-reject for an embed-timeout.
+     * A tool that merely embeds nothing needs no entry: the embedding model's state counts only for
+     * {@link #getEmbeddingTools}. An entry is for a tool that must run whatever the health check says.
      * @returns {Array<String>}
      */
     getHealthExemptTools() {
@@ -243,9 +245,7 @@ class Server extends BaseServer {
             'get_session_memories',
             'query_recent_turns',
             'who_is_online',
-            // Read-only diagnostics that never embed — exempt so a slow/down embedder cannot block the
-            // very tools an agent needs to SEE the degradation (the embed-canary catch-22). They read
-            // state/files/metrics only; none embed a query (unlike `query_raw_memories`/`query_summaries`).
+            // read-only diagnostics: the tools an agent needs to see what is wrong
             'get_rem_pipeline_state',
             'get_sqlite_holder_diagnostics',
             'get_deployment_state_snapshot',

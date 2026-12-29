@@ -182,13 +182,21 @@ class Server extends BaseServer {
     }
 
     /**
+     * @summary The searches by meaning, and the ingestion that embeds what it stores.
+     * @returns {Array<String>}
+     */
+    getEmbeddingTools() {
+        return ['ask_knowledge_base', 'ingest_source_files', 'query_documents'];
+    }
+
+    /**
      * @summary Tools allowed without the aggregate health gate.
      *
      * Recovery reads stay available when only the embedding provider is degraded. The deployment
      * snapshot readers touch one orchestrator-written file, while `list_documents` performs a
      * tenant-scoped Chroma metadata/document read; none embeds request input. Their own storage
-     * failures still surface from the handlers. Semantic queries remain gated because they require
-     * a live embedding provider to serve a result.
+     * failures still surface from the handlers. A tool that merely embeds nothing needs no entry: the
+     * embedding provider's state counts only for {@link #getEmbeddingTools}.
      * @returns {Array<String>}
      */
     getHealthExemptTools() {

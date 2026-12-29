@@ -238,15 +238,13 @@ class HealthService extends BaseHealthService {
      * @summary Projects the lifecycle producer's latest embedding observation onto health truth.
      *
      * A healthy vector is the only state that publishes `features.embedding: true`. A settled
-     * failure degrades immediately, while no observation publishes `null` and fails closed. The
-     * input payload is never mutated, which keeps cached-green database truth reusable while a
-     * later producer failure changes the outward health verdict immediately.
+     * failure degrades immediately, while no observation publishes `null` and fails closed.
      *
-     * @param {Object} payload Database/corpus health payload under construction or from cache.
-     * @returns {Object} Health payload carrying current embedding observation truth.
-     * @private
+     * @param {Object} payload What the storage check found, possibly shared or cached.
+     * @returns {Object} A copy carrying current embedding observation truth.
+     * @protected
      */
-    #applyEmbeddingProbe(payload) {
+    applyEmbeddingState(payload) {
         return applyEmbeddingProbeOverlay(payload, this.#embeddingProbeProducer.readState(), {
             prefix                 : 'Knowledge Base embedding probe',
             degradeOnUnobserved    : true,
@@ -368,7 +366,7 @@ class HealthService extends BaseHealthService {
         if (!connectionCheck.running) {
             payload.status = 'unhealthy';
             payload.details.push(connectionCheck.error);
-            return this.#applyEmbeddingProbe(payload);
+            return payload;
         }
 
         // Step 2: Check collections
@@ -388,17 +386,7 @@ class HealthService extends BaseHealthService {
             payload.details.push('All features are operational');
         }
 
-        return this.#applyEmbeddingProbe(payload);
-    }
-
-    /**
-     * @summary Overlays live runtime freshness and embedding-probe state onto a cached healthy payload.
-     * @param {Object} cached Cached healthy payload.
-     * @returns {Promise<Object>}
-     * @protected
-     */
-    async refreshCachedHealth(cached) {
-        return this.#applyEmbeddingProbe(await super.refreshCachedHealth(cached));
+        return payload;
     }
 
     /**
