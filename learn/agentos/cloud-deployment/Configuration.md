@@ -74,6 +74,28 @@ Each key is also bindable via an environment variable (`NEO_KB_DEFAULT_TENANT_ID
 > recreate the affected MCP servers together with the Neo upgrade. This does not
 > change the MCP client's separate `transportType: 'sse'` legacy capability.
 
+### Memory Core program traffic
+
+Keep `publicUrl` at the canonical resource, for example `https://plane.example.org/mc/mcp`.
+Forward both `/mc/mcp` and `/mc/service` to the same Memory Core listener, stripping the
+`/mc` prefix. Both routes use the same OIDC audience and viewer permissions. The agent,
+CLI and generated seat configurations keep `/mc/mcp`.
+
+The Fleet client, turn hook, community batch connector and Neural Link archive use
+`/mc/service`. An older plane can still serve them. Only HTTP 404 on an initial
+`initialize` without a session selects `/mc/mcp`. A 404 during a session allows one
+reconnect at the chosen address. Keep the whole session on that route, including the
+event stream and teardown.
+
+During the [migration](../decisions/0045-memory-core-program-and-agent-audiences.md),
+a working Fleet display alone cannot tell you whether the proxy forwards the new route.
+Read `get_memory_core_tool_metrics` with `sinceMs` set to `691200000` and inspect
+`programToolDays`. A graph read through the new route increases `programCallsAtService`.
+If `programCallsAtMcp` increases instead, check the program version and proxy routing.
+Keep the existing tool lists until seven consecutive complete UTC days after rollout
+show `observed` coverage and zero `programCallsAtMcp`. Exclude today. A missing day,
+unclassified rows or a known gap in logging restarts the count.
+
 ### Persistent graph-store upgrade: legacy issue-edge weights
 
 Deployments upgrading an existing persistent `memory-core-graph.sqlite` volume

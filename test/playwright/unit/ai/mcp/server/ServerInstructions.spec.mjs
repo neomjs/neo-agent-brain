@@ -264,6 +264,33 @@ test.describe('Neo.ai.mcp.server.BaseServer — MCP initialize instructions for 
         }
     });
 
+    test('Memory Core pages keep the Phase 1 schemas and Knowledge Base retains its catalog at both HTTP routes', () => {
+        const mc = createTransportVisibleToolFacade({resolveTransport: () => 'streamable-http'}),
+              kb = KnowledgeBaseServer.prototype.getToolService();
+
+        for (const [mode, count] of [[null, 62], ['harness-embedded', 36], ['standalone', 7]]) {
+            const original = mc.listTools({toolProjection: mode}).tools;
+            expect(original).toHaveLength(count);
+            for (const door of ['agent', 'service']) {
+                const tools = [];
+                let cursor;
+                do {
+                    const page = mc.listTools({cursor, limit: 7, toolProjection: {door, mode}});
+                    tools.push(...page.tools);
+                    cursor = page.nextCursor;
+                    expect(tools.length).toBeLessThanOrEqual(count);
+                } while (cursor);
+                expect(tools).toEqual(original);
+            }
+        }
+
+        const original = kb.listTools().tools;
+        expect(original).toHaveLength(13);
+        for (const door of ['agent', 'service']) {
+            expect(kb.listTools({toolProjection: {door, mode: null}}).tools).toEqual(original);
+        }
+    });
+
     test('narrowed and fail-closed projections never name withheld tools or handbook when unlisted (AC-1)', () => {
         for (const spec of SERVER_SPECS) {
             const allOpIds = readAllOperationIds(spec.openApiRel);
@@ -328,6 +355,9 @@ test.describe('Neo.ai.mcp.server.BaseServer — MCP initialize instructions for 
 
             expect(fullSet.size).toBeGreaterThan(embeddedSet.size);
             assertInstructionsWithinBudget(instructions, 'neural-link (unforced intersection)');
+            for (const door of ['agent', 'service']) {
+                expect(server.getServerInstructions({toolProjection: {door, mode: null}})).toBe(instructions);
+            }
             expect(namedTools.length).toBeGreaterThan(0);
 
             for (const namedTool of namedTools) {

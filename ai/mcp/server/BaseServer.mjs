@@ -23,6 +23,21 @@ const canonicalDataRoot = resolvePlaneDataRoot({
 });
 
 /**
+ * @summary Keep the HTTP audience and server ceiling when a request or instruction
+ * catalog narrows the visible set. Only an absent hint selects the whole session.
+ * @param {Object} [session] Fixed HTTP projection. Absent for stdio.
+ * @param {Object|String|null} requested Server hook's projection.
+ * @returns {Object|String|null}
+ */
+function bindSessionProjection(session, requested) {
+    if (!session) return requested;
+    if (session.mode != null || requested == null) return session;
+
+    const hint = typeof requested === 'string' ? {mode: requested} : requested;
+    return {...hint, door: session.door, mode: hint.mode ?? ''};
+}
+
+/**
  * @summary Common base class for all Neo MCP servers.
  *
  * Standardizes the per-server bootstrap pattern across Neo MCP servers by
@@ -248,9 +263,9 @@ class BaseServer extends Base {
             return handbookLine;
         }
 
-        const projections = toolProjection !== undefined
-            ? [toolProjection]
-            : this.getAcceptedInstructionProjections();
+        const projections = toolProjection === undefined || toolProjection?.door
+            ? this.getAcceptedInstructionProjections().map(hint => bindSessionProjection(toolProjection, hint))
+            : [toolProjection];
 
         let listedToolNames = null;
 
@@ -424,13 +439,16 @@ class BaseServer extends Base {
      * the standard ListTools / CallTool request handlers via `setupRequestHandlers()`.
      * Used both at boot and per-request (Streamable HTTP mode) to provision dedicated server objects
      * and avoid SDK lifecycle collisions.
+     * @param {Object} [options] Transport-owned session settings.
+     * @param {'agent'|'service'} [options.door] HTTP audience, independent of viewer permissions.
      * @returns {McpServer}
      * @protected
      */
-    createMcpServer() {
-        const metadata     = this.getServerMetadata();
-        const instructions = this.getServerInstructions();
-        const mcpServer    = new McpServer({
+    createMcpServer({door} = {}) {
+        const toolProjection = door ? Object.freeze({door, mode: this.toolProjectionMode ?? null}) : undefined,
+              metadata       = this.getServerMetadata(),
+              instructions   = this.getServerInstructions({toolProjection});
+        const mcpServer = new McpServer({
             name   : metadata.name,
             version: metadata.version || process.env.npm_package_version || '1.0.0'
         }, {
@@ -438,7 +456,7 @@ class BaseServer extends Base {
             ...(instructions ? {instructions} : {})
         });
 
-        this.setupRequestHandlers(mcpServer);
+        this.setupRequestHandlers(mcpServer, toolProjection);
 
         return mcpServer;
     }
@@ -448,20 +466,24 @@ class BaseServer extends Base {
      * given `mcpServer`. Health-gate, dispatch-context-wrap, and result-formatting are all
      * applied uniformly via per-server override hooks.
      * @param {McpServer} mcpServer The target MCP server instance.
+     * @param {Object} [sessionProjection] Immutable HTTP audience and server ceiling.
      * @protected
      */
-    setupRequestHandlers(mcpServer) {
+    setupRequestHandlers(mcpServer, sessionProjection) {
         if (!mcpServer) return;
 
         const toolService   = this.getToolService();
         const healthService = this.getHealthService();
         const exemptTools   = this.getHealthExemptTools();
 
+        const projectionFor = async context =>
+            bindSessionProjection(sessionProjection, await this.buildToolProjectionContext(context));
+
         // ListTools handler
         mcpServer.server.setRequestHandler(ListToolsRequestSchema, async (request) => {
             try {
                 const {cursor, limit}     = request.params || {};
-                const toolProjection      = await this.buildToolProjectionContext({request, phase: 'listTools'});
+                const toolProjection      = await projectionFor({request, phase: 'listTools'});
                 const {tools, nextCursor} = toolService.listTools({cursor, limit, toolProjection});
 
                 const mcpTools = tools.map(tool => ({
@@ -491,7 +513,7 @@ class BaseServer extends Base {
 
             try {
                 this.logger?.debug?.(`[MCP] Calling tool: ${name} with args:`, JSON.stringify(args));
-                const toolProjection = await this.buildToolProjectionContext({request, phase: 'callTool', toolName: name, args});
+                const toolProjection = await projectionFor({request, phase: 'callTool', toolName: name, args});
 
                 // Pre-dispatch validation hook (e.g., memory-core's identity-spoof guard).
                 // Throws bubble to the outer catch and route to formatToolError.

@@ -47,9 +47,11 @@ tags:
 # Harness tool-projection policy (mirrors neural-link / knowledge-base / github-workflow). A maintainer
 # harness spawned with `--tool-projection-mode harness-embedded` loads the read + write (core-maintainer)
 # tiers; the `extended` (on-demand diagnostics / session-lifecycle / frontier / wake) + `admin` (destructive /
-# permission) tiers are withheld, reachable on demand via `get_mcp_tool_handbook`. mc's visible set includes
+# permission) tiers are withheld. HTTP handbook lookups share the session's ceiling. MC includes
 # `write` because a maintainer's core writes (A2A add_message/mark_read, add_memory, record_turn_presence) are
 # constant — like gh, unlike kb. Operations marked `x-neo-tool-catalog: true` expand their `summary` in `initialize` instructions.
+# During program migration, service operations keep their former embedded visibility via
+# x-neo-phase1-tier. Remove these compatibility fields only after the measured cutover.
 x-neo-harness-tool-projection:
   defaultVisibleTiers:
     - read
@@ -197,7 +199,8 @@ paths:
     post:
       summary: "Ingest a bounded community event batch over streamable-http; use when a hosted connector pushes new source events."
       operationId: admit_community_batch
-      x-neo-tool-tier: write
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: write
       x-pass-as-object: true
       description: |
         Hosted Streamable HTTP connector ingress. The authenticated request context supplies tenant
@@ -223,7 +226,8 @@ paths:
     post:
       summary: "Read lifecycle, epoch, and receipt readiness for a community source; use when checking hosted connector health."
       operationId: get_community_source_health
-      x-neo-tool-tier: read
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
@@ -304,7 +308,8 @@ paths:
     post:
       summary: "Mark one community activity handle seen for the current viewer; use when dismissing an event in UI presentation only."
       operationId: mark_community_activity_seen
-      x-neo-tool-tier: write
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: write
       x-pass-as-object: true
       description: |
         Records a per-viewer presentation marker only. It never changes admission, counts, tasks,
@@ -354,7 +359,8 @@ paths:
     post:
       summary: "Read unclaimed community-attention counts, oldest age, and watermarks; use when polling source triage backlog badges."
       operationId: get_community_activity_attention_counts
-      x-neo-tool-tier: read
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
@@ -702,7 +708,8 @@ paths:
     post:
       summary: "Read the validated computed-route.json Golden Path sidecar; use when a UI or caller needs structured route admission."
       operationId: get_computed_route
-      x-neo-tool-tier: read
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
@@ -720,7 +727,8 @@ paths:
     post:
       summary: "Read PR, issue, lane-claim, and stall events from the materialized corpus; use when feeding the Fleet activity view."
       operationId: get_pr_lane_activity
-      x-neo-tool-tier: read
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
@@ -2580,7 +2588,8 @@ paths:
     post:
       summary: "Bulk-read the full columnar graph scene; use when rendering Observatory/Cockpit views (never in routine agent turns)."
       operationId: get_graph_scene
-      x-neo-tool-tier: read
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: read
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
@@ -3634,7 +3643,8 @@ paths:
     post:
       summary: "Admit one Fleet open-work observation and send its wake as @system; use when the Fleet host submits a holder action."
       operationId: admit_open_work_wake
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "Admitted only from the Fleet's human operator. Takes tokens, never text: the plane composes the subject and body from them and sends the wake as `@system` at normal priority with its wake on. The caller is recorded as `task.observedBy`. Unknown fields, a malformed token, or a recipient that is not a registered agent or human identity is refused."
       tags: [Mailbox]
@@ -3857,7 +3867,8 @@ paths:
     post:
       summary: "Read whether each admitted open-work wake arrived; use when the Fleet host checks a holder wake before escalating it."
       operationId: read_open_work_wake_delivery
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "Admitted only from the Fleet's human operator. Answers each message from the wake receiver's own dispatch records: `delivered` with the first delivery time, `failed`, `skipped`, `unknown` while its fate is open or the records cannot be read, or `undelivered` when no record carries it."
       tags: [Mailbox]
@@ -3898,7 +3909,8 @@ paths:
     post:
       summary: "Write host-edge managed-seat harness metadata to the plane; use when Fleet publishes configured seats."
       operationId: publish_host_axes
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "Admitted only from the Fleet's verified human operator (matching publish_open_work_copy; managed-seat callers, unbound callers, and Bridge tokens are refused, with zero class-9 governance authority). Each publication replaces the publisher's copy whole in process memory; a malformed publication writes nothing so the prior copy stays and ages by Memory Core's receipt clock (receivedAt) against whoIsOnline.hostAxesTtlMs. harnessType values validate against the closed canonical HARNESS_TYPES vocabulary."
       tags: [Presence]
@@ -3952,7 +3964,8 @@ paths:
     post:
       summary: "Publish the Fleet's open-work copy that seats' wake digests read; use when the Fleet host finishes a pulse."
       operationId: publish_open_work_copy
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "Admitted only from the Fleet's human operator. The verified caller is the publisher: the publication replaces that publisher's entries whole and leaves every other publisher's untouched. A tracked identity the plane does not hold as an agent is refused and named in the answer. A malformed publication writes nothing, so the previous copy stays and ages by its own `observedAt`. The copy lives in the plane's process; a restart empties it until the next pulse."
       tags: [Mailbox]
@@ -4044,7 +4057,8 @@ paths:
     post:
       summary: "Write a start, progress, or terminal turn-presence heartbeat; use when hooks or seats report active session liveness."
       operationId: record_turn_presence
-      x-neo-tool-tier: write
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: write
       x-pass-as-object: true
       description: |
         Records a bounded `AGENT_TURN_PRESENCE` interval for the request-bound AgentIdentity.
@@ -4092,7 +4106,8 @@ paths:
     post:
       summary: "Set whether the operator is present or away; use when the operator toggles Nightshift Mode."
       operationId: set_operator_presence
-      x-neo-tool-tier: admin
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: admin
       x-pass-as-object: true
       description: |
         Writes the plane-wide record who_is_online carries as operatorPresence. Peers drive in both
@@ -4178,7 +4193,8 @@ paths:
     post:
       summary: "Register, update, list, or rotate agent wake-event subscriptions; use when Fleet or daemons wire seat wake delivery."
       operationId: manage_wake_subscription
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: Subscribe / unsubscribe / update / list / resync / resume / rotate-key agent wake-event subscriptions with trigger types (SENT_TO_ME, TASK_STATE_CHANGED, PERMISSION_GRANTED), optional AND-conjunctive filters, and harness target routing. `fleet-identities` is the fleet-telemetry read — the deduplicated identities holding an ACTIVE subscription for any authenticated caller (the `who_is_online` disclosure class), answering `identities` plus redacted per-identity `observations` rows of `identity`, `lastPollAt` (the most recent authenticated-poll stamp, null until one lands) and `pullRoute` (`{lastPollAt}` over the identity's active `SENT_TO_ME` routes on `none`, null when it holds none) — never owner-only endpoint, filter, or key material. `poll-digest` derives the caller's wake digest at read time over the same trigger/filter evaluation — the pull half of wake delivery for clients without host-reachable listeners; an empty answer is a closed state carrying its reason, never a verdict. Every authenticated poll additionally stamps observational `lastPollAt` on the subscription row (surfaced owner-side by `list`, fleet-wide by `fleet-identities`), so pull-route health can derive recency — a timestamp only, never the client-held watermark, and the plane stays cursor-stateless. `list` rows additionally carry route-delivery truth — `routeDeliverable` is always present; a deliverable row names its `routeDelivery`, `push` (the receiver carries it; only `a2a-webhook` builds one) or `pull` (an active `none` route its seat polls through `poll-digest`), and `routeWithdrawalReason` names why any other row delivers nothing — a row's `status` describes its lifecycle, never its delivery.
       tags: [WakeSubscriptions]
@@ -4281,7 +4297,8 @@ paths:
     post:
       summary: "Archive one committed Neural Link transaction to the graph store; use when persisting a completed live UI edit batch."
       operationId: save_nl_transaction
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "Requires status committed, at least one op, and an originWriter carrying agentId and sessionId. The container mints archiveId. A refusal answers saved false with a named reason."
       tags: [NeuralLink]
@@ -4303,7 +4320,8 @@ paths:
     post:
       summary: "Fetch one archived Neural Link transaction by archiveId; use when inspecting or preparing a saved UI edit for replay."
       operationId: get_nl_transaction
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "The record travels flat on the found arm. not-found means the store answered and held no such record; unavailable means it could not be read, and carries a reason."
       tags: [NeuralLink]
@@ -4325,7 +4343,8 @@ paths:
     post:
       summary: "Increment replayCount and stamp lastReplayedAt on a Neural Link archive; use when a saved UI transaction replays."
       operationId: mark_nl_transaction_replayed
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "Increments replayCount and stamps lastReplayedAt. updated false carries status not-found or unavailable; an unknown archiveId is never created."
       tags: [NeuralLink]
@@ -4347,7 +4366,8 @@ paths:
     post:
       summary: "Record write-only Neural Link tool-action telemetry rows; use when the host bridge flushes bounded UI call metadata."
       operationId: admit_nl_actions
-      x-neo-tool-tier: extended
+      x-neo-tool-tier: service
+      x-neo-phase1-tier: extended
       x-pass-as-object: true
       description: "The CALLER mints sequenceId as a bare-UUID correlation token; the container mints the storage row id. Admits only sequenceId, sessionId, timestamp, tool, success, durationMs, appName and targets of classNames plus componentIds. A row that cannot be stored is counted as refused, never thrown. No read companion exists."
       tags: [NeuralLink]
@@ -4533,6 +4553,37 @@ components:
           minimum: 1
           description: Effective completed-call duration threshold in milliseconds.
           example: 60000
+        programToolDays:
+          type: array
+          description: |
+            UTC days in the requested lookback, bounded to the seven preceding calendar days and today.
+            Counts include failed and unfinished attempts for tools marked service. Use sinceMs 691200000
+            to include seven complete days. Only observed days have full time bounds and attributed rows.
+            A partial day or unknown coverage cannot establish a zero-use day. Empty when disabled or unavailable.
+          items:
+            type: object
+            required: [date, coverage, recorded, unclassified, programCallsAtMcp, programCallsAtService]
+            properties:
+              date:
+                type: string
+                description: UTC date in YYYY-MM-DD format.
+              coverage:
+                type: string
+                enum: [observed, partial, unknown]
+              recorded:
+                type: integer
+                description: Attempts recorded across all tools.
+              unclassified:
+                type: integer
+                description: Rows without an observed HTTP route, including historical rows.
+              programCallsAtMcp:
+                type: integer
+                nullable: true
+                description: Calls to service tools via the agent address, null without route evidence.
+              programCallsAtService:
+                type: integer
+                nullable: true
+                description: Calls to service tools via the program address, null without route evidence.
         totalCalls:
           type: integer
           description: Total matching completed tool calls across all tools.

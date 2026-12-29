@@ -611,6 +611,22 @@ export async function readMemoryCoreHealthcheck(args) {
     })
 }
 
+/**
+ * @summary Classifies the recorder's daily counts from the same catalog used for dispatch.
+ * @param {Object} options Redacted aggregate options.
+ * @returns {Object}
+ */
+function readToolMetrics(options) {
+    const metrics = MemoryCoreRecorderService.getMemoryCoreToolMetrics(options);
+
+    metrics.programToolDays = metrics.status === 'ok' ? MemoryCoreRecorderService.getProgramToolDays({
+        sinceMs      : metrics.sinceMs,
+        isProgramTool: name => toolService.toolMapping[toolService.resolveEffectiveToolName(name)]?.toolTier === 'service'
+    }) : [];
+
+    return metrics;
+}
+
 const serviceMapping = {
     add_memory           : MemoryService          .addMemory               .bind(MemoryService),
     get_mcp_tool_handbook: toolId => toolService.getToolHandbook(toolId),
@@ -648,8 +664,8 @@ const serviceMapping = {
     explore_memory_history      : exploreMemoryHistoryOp,
     explore_pull_request_history: explorePullRequestHistoryOp,
     search_nodes                : GraphService           .searchNodes             .bind(GraphService),
-    get_memory_core_tool_metrics:
-                              MemoryCoreRecorderService.getMemoryCoreToolMetrics.bind(MemoryCoreRecorderService),
+    get_memory_core_tool_metrics: readToolMetrics,
+
     add_message                            : addMessageTool,
     admit_open_work_wake                   : admitOpenWorkWake,
     read_open_work_wake_delivery           : readOpenWorkWakeDelivery,
@@ -707,6 +723,9 @@ const toolService = Neo.create(ToolService, {
 });
 
 const _callTool = toolService.callTool.bind(toolService);
+
+export const describeAdvertisedSurface = toolService.describeAdvertisedSurface.bind(toolService),
+             surfaceDigestCarrierTool  = toolService.surfaceDigestCarrierTool;
 
 /**
  * @summary Creates the internal Memory Core facade around one call-time transport resolver.

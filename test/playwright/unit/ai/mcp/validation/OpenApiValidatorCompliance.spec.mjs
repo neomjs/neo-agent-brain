@@ -258,27 +258,40 @@ const githubWorkflowDangerousReadForbidden = [
     'signal_state_transition'
 ];
 
-const memoryCoreToolTiers = ['read', 'write', 'extended', 'admin'];
+const memoryCoreToolTiers = ['read', 'write', 'extended', 'admin', 'service'];
 
-const expectedMemoryCoreToolTiers = {
-    admit_community_batch        : 'write',
-    // Neural Link data relocated onto the one graph. The archive's read is `read` because a
-    // response carrying archive data is host-initiated round-trip data, not container-initiated access;
-    // the three writers are `write` rather than `admin` because a constrained tier beats a broad one.
-    // `extended`, not read/write: these four are internal NL-client capabilities, so they are withheld
-    // from the default loaded surface rather than advertised to every agent. For the telemetry operation
-    // that access control is the only custody lever available, because storing identity in a telemetry row
-    // is forbidden; the archive additionally stamps an authenticated custodian.
-    save_nl_transaction         : 'extended',
-    get_nl_transaction          : 'extended',
-    mark_nl_transaction_replayed: 'extended',
-    admit_nl_actions            : 'extended',
-    // The Fleet host's open-work intake, its delivery read-back, host-axes publication, and open-work copy, not agent tools.
-    admit_open_work_wake        : 'extended',
-    read_open_work_wake_delivery: 'extended',
-    publish_host_axes           : 'extended',
-    publish_open_work_copy      : 'extended',
-    // a seat's read of its own entry in that copy
+// Pin both the service inventory and every operation's pre-migration visibility independently.
+const programTools = [
+    'get_graph_scene',
+    'get_computed_route',
+    'get_pr_lane_activity',
+    'admit_open_work_wake',
+    'read_open_work_wake_delivery',
+    'publish_host_axes',
+    'publish_open_work_copy',
+    'set_operator_presence',
+    'manage_wake_subscription',
+    'record_turn_presence',
+    'save_nl_transaction',
+    'get_nl_transaction',
+    'mark_nl_transaction_replayed',
+    'admit_nl_actions',
+    'admit_community_batch',
+    'get_community_source_health',
+    'mark_community_activity_seen',
+    'get_community_activity_attention_counts'
+];
+
+const originalMemoryCoreTiers = {
+    admit_community_batch                  : 'write',
+    save_nl_transaction                    : 'extended',
+    get_nl_transaction                     : 'extended',
+    mark_nl_transaction_replayed           : 'extended',
+    admit_nl_actions                       : 'extended',
+    admit_open_work_wake                   : 'extended',
+    read_open_work_wake_delivery           : 'extended',
+    publish_host_axes                      : 'extended',
+    publish_open_work_copy                 : 'extended',
     read_own_open_work                     : 'read',
     healthcheck                            : 'read',
     get_community_source_health            : 'read',
@@ -334,9 +347,6 @@ const expectedMemoryCoreToolTiers = {
     manage_wake_subscription               : 'extended'
 };
 
-// Every mutating mc op must NOT be tiered `read`. The destructive and operator-only ops (purge_session,
-// delete_message, grant/revoke_permission, set_operator_presence) are `admin`; the constant maintainer-writes (add_message/add_memory/mark_read/
-// record_turn_presence) are visible `write`; the rest of the mutations are withheld `extended`.
 const memoryCoreDangerousReadForbidden = [
     'admit_community_batch',
     'claim_community_activity_task',
@@ -1162,7 +1172,14 @@ test.describe('OpenApiValidator: strict-client JSON-Schema compliance', () => {
 
         expect(missing, `memory-core operations missing x-neo-tool-tier:\n${missing.join('\n')}`).toEqual([]);
         expect(invalid, `Invalid memory-core x-neo-tool-tier values:\n${invalid.map(([id, tier]) => `${id}: ${tier}`).join('\n')}`).toEqual([]);
-        expect(tiers).toEqual(expectedMemoryCoreToolTiers);
+        const names = Object.keys(operations);
+        expect(names).toHaveLength(62);
+        expect(names.filter(id => tiers[id] === 'service').sort()).toEqual([...programTools].sort());
+        const effective = Object.fromEntries(names.map(id => [
+            id, tiers[id] === 'service' ? operations[id]['x-neo-phase1-tier'] : tiers[id]
+        ]));
+        expect(effective).toEqual(originalMemoryCoreTiers);
+        expect(names.filter(id => ['read', 'write'].includes(effective[id]))).toHaveLength(36);
     });
 
     test('memory-core mutating operations cannot be tiered as read (#14164)', () => {

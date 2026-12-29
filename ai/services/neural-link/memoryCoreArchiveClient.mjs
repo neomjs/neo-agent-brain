@@ -41,8 +41,8 @@ import logger from '../../mcp/server/neural-link/logger.mjs';
 export const CONNECT_DEADLINE_MS = 5000;
 
 /**
- * The Memory Core server key in `ai/mcp/client/config.mjs`, which owns both the endpoint and the list of
- * environment variables a client for it requires.
+ * The Memory Core entry supplies the endpoint prefix and required variables. Only the archive
+ * client uses its sibling program address. Agents and the CLI keep the original entry.
  * @type {String}
  */
 const SERVER_NAME = 'memory-core';
@@ -119,7 +119,9 @@ async function createRealClient() {
     // access was dynamic for the same class of reason.
     const {default: ArchiveMcpClient} = await import('./ArchiveMcpClient.mjs'),
           {default: ClientConfig}     = await import('../../mcp/client/config.mjs'),
-          missingEnv                  = (ClientConfig.mcpServers?.[SERVER_NAME]?.requiredEnv ?? [])
+          {programMcpUrl}             = await import('../shared/programMcpTransport.mjs'),
+          resource                    = ClientConfig.mcpServers[SERVER_NAME],
+          missingEnv                  = (resource.requiredEnv ?? [])
               .filter(key => !process.env[key]);
 
     // PRE-FLIGHT THE CREDENTIAL, and this is not belt-and-braces for the guard below. `Client.initAsync`
@@ -142,9 +144,10 @@ async function createRealClient() {
     // archive refusal. `ArchiveMcpClient` catches its own `initAsync` throw instead, so the outcome is a
     // property to READ and no other subsystem's failure is ever in scope.
     return Neo.create(ArchiveMcpClient, {
-        clientName: 'Neo.ai.NeuralLink.ArchiveClient',
-        serverName: SERVER_NAME,
-        env       : process.env
+        clientName      : 'Neo.ai.NeuralLink.ArchiveClient',
+        serverName      : SERVER_NAME,
+        connectionConfig: {...resource, program: true, url: programMcpUrl(resource.url).href},
+        env             : process.env
     })
 }
 

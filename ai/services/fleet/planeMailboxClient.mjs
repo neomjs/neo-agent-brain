@@ -1,5 +1,6 @@
-import {Client}                        from '@modelcontextprotocol/sdk/client/index.js';
-import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {Client}                                                 from '@modelcontextprotocol/sdk/client/index.js';
+import {StreamableHTTPClientTransport}                          from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import {createProgramTransportFactory, isExpiredProgramSession} from '../shared/programMcpTransport.mjs';
 import {
     normalizeAgentIdentity,
     normalizeExpectedPlaneTarget,
@@ -57,7 +58,8 @@ import {
  * passive — no request leaves before `init()`.
  * @param {Object} options
  * @param {String} options.baseUrl Full MCP resource URL (`<planeBase>/mc/mcp`), derived by the
- *     entry per the connected-tenant resource contract.
+ *     entry per the connected-tenant resource contract. Use its sibling program address for
+ *     this client only. Re-prove the viewer at the selected address on session expiry.
  * @param {String} [options.credential] Plane bearer; empty omits the Authorization header
  *     (tokenless planes decide admission themselves, fail-closed).
  * @param {Function} [options.fetchImpl] Injection seam for tests — forwarded to the SDK transport's
@@ -100,11 +102,12 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         )
     }
 
-    const buildSession = createSession || (presented => {
+    const programTransport = createProgramTransportFactory(endpoint);
+    const buildSession     = createSession || (presented => {
         const headers = presented ? {Authorization: `Bearer ${presented}`} : {};
 
         return {
-            transport: new StreamableHTTPClientTransport(new URL(endpoint), {
+            transport: programTransport(StreamableHTTPClientTransport, {
                 requestInit: {headers},
                 ...(fetchImpl ? {fetch: fetchImpl} : {})
             }),
@@ -351,17 +354,6 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
     }
 
     /**
-     * @summary Positively identified session-invalid failure — the SDK's proven 404 class (the
-     * streamable-HTTP server answers 404 for a stale/unknown `mcp-session-id`). ONLY this class is
-     * replay-eligible: a timeout, network error, or 5xx is AMBIGUOUS — the server may have already
-     * committed the call — and an ambiguous mutating replay double-sends (MC assigns a fresh
-     * message id per `add_message` invocation, so a replay is a second durable message, never a
-     * dedupe).
-     * @param {*} error
-     * @returns {Boolean}
-     * @private
-     */
-    /**
      * @summary Build the session-lost throw, carrying the readmission's typed blocker code
      * verbatim when the refusal site stamped one — the refusal site already classified; the
      * throw only CARRIES the type, never derives it.
@@ -378,10 +370,6 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
         }
 
         return failure
-    }
-
-    function isSessionInvalid(error) {
-        return error?.code === 404 || /\bHTTP 404\b/.test(error?.message ?? '')
     }
 
     /**
@@ -598,7 +586,9 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
                 recovered = true
             }
 
-            const mine = session;
+            // A concurrent recovery can terminate this transport before the slower call rejects.
+            const mine      = session,
+                  sessionId = mine.transport.sessionId;
 
             let result;
 
@@ -620,7 +610,7 @@ export function createPlaneMailboxClient({baseUrl, credential = '', fetchImpl = 
                     throw new Error(`plane ${name} failed: ${refusal.reason}`)
                 }
 
-                if (!isSessionInvalid(error)) {
+                if (!isExpiredProgramSession(error, sessionId)) {
                     throw new Error(`plane ${name} failed: ${error?.name ?? 'call failure'} (ambiguous — not replayed)`)
                 }
 

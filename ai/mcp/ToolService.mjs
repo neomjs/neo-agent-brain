@@ -138,6 +138,11 @@ class ToolService_tmp extends Base {
         const projectionSchema = this.getProjectionInputZodSchema(effectiveToolName, options.toolProjection),
               validatedArgs    = (projectionSchema || tool.zodSchema).parse(args);
 
+        if (effectiveToolName === 'get_mcp_tool_handbook' && options.toolProjection?.door) {
+            const target = this.resolveEffectiveToolName(validatedArgs.toolId);
+            if (this.toolMapping[target]) this.assertToolProjectionAllows(target, options.toolProjection, validatedArgs.toolId);
+        }
+
         if (tool.passAsObject) {
             return tool.handler(validatedArgs);
         }
@@ -216,7 +221,9 @@ class ToolService_tmp extends Base {
                         passAsObject: operation['x-pass-as-object'] === true
                     };
                     me.toolMapping[toolName] = tool;
-                    me.toolProjectionTiers[toolName] = toolTier;
+                    // Until the program migration is measured, preserve the previous embedded
+                    // visibility for service operations. No other tier can opt into this bridge.
+                    me.toolProjectionTiers[toolName] = toolTier === 'service' ? operation['x-neo-phase1-tier'] : toolTier;
                     me.toolCatalogEntries.push({
                         family   : (Array.isArray(operation.tags) && operation.tags[0]) || 'General',
                         name     : toolName,
@@ -835,6 +842,8 @@ class ToolService_tmp extends Base {
      */
     isToolAllowedForProjection(toolName, context, requestedToolName=toolName) {
         const me = this;
+
+        if (context.mode === null && (context.door === 'agent' || context.door === 'service')) return true;
 
         if (context.mode === 'harness-embedded') {
             const visibleTiers = me.harnessToolProjection?.defaultVisibleTiers || [],

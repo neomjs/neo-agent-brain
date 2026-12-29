@@ -5,6 +5,10 @@ import {StreamableHTTPClientTransport} from '@modelcontextprotocol/sdk/client/st
 import Base                            from 'neo.mjs/src/core/Base.mjs';
 import ClientConfig                    from './config.mjs';
 import ToolService                     from '../ToolService.mjs';
+import {
+    createProgramTransportFactory,
+    isExpiredProgramSession
+} from '../../services/shared/programMcpTransport.mjs';
 
 /**
  * @summary A generic MCP Client that can connect to local or remote MCP servers.
@@ -137,6 +141,12 @@ class Client extends Base {
      */
     transport = null
 
+    /** @member {Function|null} programTransport Factory scoped to an opt-in program connection. */
+    programTransport = null
+
+    /** @member {Promise|null} programReconnect Shared recovery for simultaneous expired-session responses. */
+    programReconnect = null
+
     /**
      * @protected
      * @param {String} value
@@ -179,11 +189,15 @@ class Client extends Base {
                 me.createRemoteTransportOptions()
             );
 
-        case 'streamable-http':
-            return new StreamableHTTPClientTransport(
-                me.createTransportUrl(transportType),
-                me.createRemoteTransportOptions()
-            );
+        case 'streamable-http': {
+            const url     = me.createTransportUrl(transportType),
+                  options = me.createRemoteTransportOptions();
+
+            if (!me.connectionConfig?.program) return new StreamableHTTPClientTransport(url, options);
+
+            me.programTransport ??= createProgramTransportFactory(url);
+            return me.programTransport(StreamableHTTPClientTransport, options);
+        }
 
         default:
             throw new Error(`MCP Client: Unsupported transport type '${me.transportType}' for '${me.serverName}'. Expected 'stdio', 'sse', or 'streamable-http'.`);
@@ -278,10 +292,65 @@ class Client extends Base {
         // Use the instance-specific ToolService for validation
         me.toolService.validateToolInput(name, args, schema);
 
-        return await me.client.callTool({
-            name,
-            arguments: args
-        });
+        return me.requestWithSession(client => client.callTool({name, arguments: args}));
+    }
+
+    /**
+     * @summary Retry once on an established program session's transport 404. Concurrent
+     * readers share one reconnect and a terminal close wins over an in-flight recovery.
+     * @param {Function} request One SDK request.
+     * @returns {Promise<Object>}
+     * @protected
+     */
+    async requestWithSession(request) {
+        const {client, transport} = this,
+              sessionId           = transport?.sessionId;
+
+        try {
+            return await request(client);
+        } catch (error) {
+            if (!this.programTransport || !this.connected || !isExpiredProgramSession(error, sessionId)) throw error;
+
+            if (client === this.client) {
+                this.programReconnect ??= this.reconnectProgram(client).finally(() => this.programReconnect = null);
+                await this.programReconnect;
+            }
+            if (!this.connected) throw error;
+
+            return request(this.client);
+        }
+    }
+
+    /**
+     * @summary Replace an expired SDK pair without repeating route negotiation.
+     * @param {Object} previous SDK client that received the session 404.
+     * @returns {Promise<void>}
+     * @protected
+     */
+    async reconnectProgram(previous) {
+        const transport = this.createTransport(),
+              next      = this.createSdkClient();
+
+        try {
+            await next.connect(transport);
+            if (!this.connected || this.client !== previous) throw new Error('MCP client closed during reconnect');
+        } catch (error) {
+            await next.close().catch(() => {});
+            throw error;
+        }
+
+        this.client    = next;
+        this.transport = transport;
+        await previous.close().catch(() => {});
+    }
+
+    /**
+     * @summary Creates the SDK peer for the first connection or its replacement.
+     * @returns {McpSdkClient}
+     * @protected
+     */
+    createSdkClient() {
+        return new McpSdkClient({name: this.clientName, version: this.clientVersion}, {capabilities: {}});
     }
 
     /**
@@ -354,12 +423,7 @@ class Client extends Base {
         try {
             me.transport = me.createTransport();
 
-            me.client = new McpSdkClient({
-                name   : me.clientName,
-                version: me.clientVersion
-            }, {
-                capabilities: {}
-            });
+            me.client = me.createSdkClient();
 
             await me.client.connect(me.transport);
             me.connected = true;
@@ -393,7 +457,7 @@ class Client extends Base {
         const me = this;
 
         if (!me.client || !me.connected) throw new Error("MCP Client: Client not connected");
-        const result = await me.client.listTools();
+        const result = await me.requestWithSession(client => client.listTools());
         // Store schemas in the toolService instance for fallback validation
         if (result.tools) {
             // Manually populate the fallback map if needed, but toolService.validateToolInput

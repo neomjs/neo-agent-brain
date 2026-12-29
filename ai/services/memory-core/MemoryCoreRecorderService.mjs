@@ -28,6 +28,20 @@ import {
     inspectProviderActivityStatus
 }                            from '../shared/providerActivityStatusStore.mjs';
 
+const DAY_MS           = 86_400_000;
+const INSERT_TOOL_CALL = `
+    INSERT INTO mc_tool_call_log (
+        id, agent_id, user_id, session_id, sequence_id, timestamp, door,
+        tool, success, duration_ms, completed_at, failure_stage, error_code,
+        error_name, error_message, args_bytes, result_bytes, args_shape
+    )
+    VALUES (
+        @id, @agent_id, @user_id, @session_id, @sequence_id, @timestamp, @door,
+        @tool, @success, @duration_ms, @completed_at, @failure_stage, @error_code,
+        @error_name, @error_message, @args_bytes, @result_bytes, @args_shape
+    )
+`;
+
 const PROVIDER_ACTIVITY_RECORDER_CONTEXT = Object.freeze({
     logger,
     logPrefix: '[MemoryCoreRecorderService]',
@@ -304,6 +318,7 @@ class MemoryCoreRecorderService extends Base {
                 session_id    TEXT,
                 sequence_id   TEXT NOT NULL,
                 timestamp     INTEGER NOT NULL,
+                door          TEXT,
                 tool          TEXT NOT NULL,
                 success       INTEGER DEFAULT 0,
                 duration_ms   INTEGER,
@@ -337,6 +352,10 @@ class MemoryCoreRecorderService extends Base {
 
         if (!columns.has('completed_at')) {
             this.db.exec('ALTER TABLE mc_tool_call_log ADD COLUMN completed_at INTEGER;');
+        }
+
+        if (!columns.has('door')) {
+            this.db.exec('ALTER TABLE mc_tool_call_log ADD COLUMN door TEXT;');
         }
 
         if (!columns.has('args_shape')) {
@@ -457,6 +476,7 @@ class MemoryCoreRecorderService extends Base {
             agent_id     : agentId,
             user_id      : userId,
             session_id   : sessionId,
+            door         : context.door === 'agent' || context.door === 'service' ? context.door : null,
             sequence_id  : sequence,
             timestamp,
             tool,
@@ -491,18 +511,7 @@ class MemoryCoreRecorderService extends Base {
         try {
             const record = this.buildToolCallRecord(entry);
 
-            this.db.prepare(`
-                INSERT INTO mc_tool_call_log (
-                    id, agent_id, user_id, session_id, sequence_id, timestamp,
-                    tool, success, duration_ms, completed_at, failure_stage, error_code,
-                    error_name, error_message, args_bytes, result_bytes, args_shape
-                )
-                VALUES (
-                    @id, @agent_id, @user_id, @session_id, @sequence_id, @timestamp,
-                    @tool, @success, @duration_ms, @completed_at, @failure_stage, @error_code,
-                    @error_name, @error_message, @args_bytes, @result_bytes, @args_shape
-                )
-            `).run(record);
+            this.db.prepare(INSERT_TOOL_CALL).run(record);
 
             this.blockProbe?.callStarted(record.id);
             return record.id;
@@ -526,17 +535,7 @@ class MemoryCoreRecorderService extends Base {
         try {
             const record = this.buildToolCallRecord(entry, Date.now());
 
-            this.db.prepare(`
-                INSERT INTO mc_tool_call_log (
-                    id, agent_id, user_id, session_id, sequence_id, timestamp,
-                    tool, success, duration_ms, completed_at, failure_stage, error_code,
-                    error_name, error_message, args_bytes, result_bytes, args_shape
-                )
-                VALUES (
-                    @id, @agent_id, @user_id, @session_id, @sequence_id, @timestamp,
-                    @tool, @success, @duration_ms, @completed_at, @failure_stage, @error_code,
-                    @error_name, @error_message, @args_bytes, @result_bytes, @args_shape
-                )
+            this.db.prepare(`${INSERT_TOOL_CALL}
                 ON CONFLICT(id) DO UPDATE SET
                     success       = excluded.success,
                     duration_ms   = excluded.duration_ms,
@@ -715,6 +714,54 @@ class MemoryCoreRecorderService extends Base {
      */
     async flushProviderActivityStatus() {
         await this.providerActivityStatusWriter?.flush();
+    }
+
+    /**
+     * @summary Counts program-tool attempts by HTTP route over at most seven prior UTC days and
+     * today. Empty or unclassified days cannot prove zero use. Include failed and unfinished
+     * attempts because those callers also depend on the old address.
+     * @param {Object} options
+     * @param {Number} options.sinceMs Effective telemetry window.
+     * @param {Function} options.isProgramTool Classifier from the serving OpenAPI catalog.
+     * @param {Number} [options.now] End of the observation window.
+     * @returns {Object[]}
+     */
+    getProgramToolDays({sinceMs, isProgramTool, now = Date.now()}) {
+        const today = Math.floor(now / DAY_MS),
+              since = Math.max(now - sinceMs, (today - 7) * DAY_MS),
+              first = Math.floor(since / DAY_MS),
+              days  = Array.from({length: today - first + 1}, (_, i) => ({
+                  date                 : new Date((first + i) * DAY_MS).toISOString().slice(0, 10),
+                  recorded             : 0,
+                  unclassified         : 0,
+                  programCallsAtMcp    : 0,
+                  programCallsAtService: 0
+              }));
+
+        for (const {day, door, tool, calls} of this.db.prepare(`
+            SELECT CAST(timestamp / ? AS INTEGER) AS day, door, tool, COUNT(*) AS calls
+              FROM mc_tool_call_log
+             WHERE timestamp >= ? AND timestamp <= ?
+             GROUP BY day, door, tool
+        `).iterate(DAY_MS, since, now)) {
+            const row = days[day - first];
+
+            row.recorded += calls;
+            if (door !== 'agent' && door !== 'service') row.unclassified += calls;
+            else if (isProgramTool(tool)) {
+                if (door === 'agent') row.programCallsAtMcp += calls;
+                else row.programCallsAtService += calls;
+            }
+        }
+
+        return days.map((row, i) => {
+            const start = (first + i) * DAY_MS;
+
+            if (!row.recorded || row.unclassified) {
+                return {...row, coverage: 'unknown', programCallsAtMcp: null, programCallsAtService: null};
+            }
+            return {...row, coverage: start < since || start + DAY_MS > now ? 'partial' : 'observed'};
+        });
     }
 
     /**

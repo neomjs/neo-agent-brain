@@ -1,4 +1,5 @@
-import {test, expect} from '@playwright/test';
+import {test, expect}        from '@playwright/test';
+import {StreamableHTTPError} from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
 import {
     recordTurnPresenceOverMcp,
@@ -54,7 +55,7 @@ test.describe('recordTurnPresenceOverMcp', () => {
             TransportClass
         });
 
-        expect(state.url).toBe(BASE_URL);
+        expect(state.url).toBe('http://plane.test/mc/service');
         expect(state.calls).toHaveLength(1);
         expect(state.calls[0].name).toBe('record_turn_presence');
         expect(state.calls[0].arguments).toEqual({
@@ -136,6 +137,33 @@ test.describe('recordTurnPresenceOverMcp', () => {
             ClientClass,
             TransportClass
         })).rejects.toThrow(/isError=true/)
+    });
+
+    test('a session expiry cannot renew a spent hook deadline', async () => {
+        const {ClientClass, TransportClass} = createClientSeam(),
+              now                           = Date.now;
+        let elapsed = 0, connections = 0;
+
+        class ExpiringClient extends ClientClass {
+            async connect(transport) {
+                connections++;
+                transport.sessionId = 'presence-fixture';
+            }
+            async callTool() {
+                elapsed += 1500;
+                throw new StreamableHTTPError(404, 'session expired');
+            }
+        }
+
+        try {
+            Date.now = () => elapsed;
+            await expect(recordTurnPresenceOverMcp({
+                baseUrl: BASE_URL, identity: '@test-seat', deadlineMs: 1500, ClientClass: ExpiringClient, TransportClass
+            })).rejects.toThrow('deadline was already spent');
+            expect(connections).toBe(1);
+        } finally {
+            Date.now = now;
+        }
     });
 
     test('a no-op result carries no identity to disagree with and passes through', async () => {
