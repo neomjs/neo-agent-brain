@@ -363,6 +363,33 @@ export class TaskStateService extends Base {
     }
 
     /**
+     * @summary Marks a task whose child exited 0 but whose structured completion outcome could not
+     * be read — unparseable, missing, or over the capture bound.
+     *
+     * The terminal edge is recorded (running/pid clear, the completion record is empty and its
+     * clock advances), but NO success evidence is written: `lastSuccessAt` keeps its previous
+     * value and an open `failureStreakStartedAt` keeps its anchor, because an unreadable outcome
+     * proves nothing about what the child did. `lastExitCode` stays null for the same reason —
+     * the code would certify an outcome this mark explicitly does not verify. The health event
+     * still reports the completion with its read diagnostic; this mark is the state-write half of
+     * that separation, so an unreadable result can never manufacture a success or retire a retry
+     * streak.
+     * @param {String} taskName
+     * @returns {void}
+     */
+    markUnreadableCompletion(taskName) {
+        const state = this.taskState[taskName],
+              now   = new Date().toISOString();
+
+        state.running          = false;
+        state.pid              = null;
+        state.lastExitCode     = null;
+        state.lastCompletion   = null;
+        state.lastCompletionAt = now;
+        this.writeState();
+    }
+
+    /**
      * @summary Records that a task was DEFERRED, opening its durable deferral streak.
      *
      * Separate from {@link TaskStateService#markSkipped} because a skip and a deferral are different

@@ -188,6 +188,43 @@ test.describe('Neo.ai.daemons.services.TaskStateService', () => {
         expect(skipped.lastErrorAt).toBe(failed.lastErrorAt);
     });
 
+    test('markUnreadableCompletion records the terminal edge without success evidence and keeps an open streak anchored', () => {
+        const { service, stateFile } = createTestService();
+        const persisted = () => JSON.parse(fs.readFileSync(stateFile, 'utf8')).mockTask;
+
+        // A failed run opens the streak; no success exists yet.
+        service.markStarted('mockTask', 'failed-run');
+        service.markFailed('mockTask', 1);
+        const afterFailure = persisted();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+        expect(afterFailure.lastSuccessAt).toBeNull();
+
+        // The unreadable exit-0 records the terminal edge but no success and no streak retirement.
+        service.markStarted('mockTask', 'unreadable-run');
+        service.markUnreadableCompletion('mockTask');
+        const unreadable = persisted();
+
+        expect(unreadable.running).toBe(false);
+        expect(unreadable.pid).toBeNull();
+        expect(unreadable.lastExitCode).toBeNull();
+        expect(unreadable.lastCompletion).toBeNull();
+        expect(unreadable.lastSuccessAt).toBe(afterFailure.lastSuccessAt);
+        expect(unreadable.failureStreakStartedAt).toBe(afterFailure.failureStreakStartedAt);
+        expect(unreadable.lastErrorAt).toBe(afterFailure.lastErrorAt);
+        expect(Date.parse(unreadable.lastCompletionAt)).toBeGreaterThanOrEqual(Date.parse(afterFailure.lastCompletionAt));
+
+        // A prior success is equally preserved: the mark never writes success evidence in either
+        // direction.
+        service.markCompleted('mockTask', {status: 'completed'});
+        const completed = persisted();
+        service.markStarted('mockTask', 'another-unreadable-run');
+        service.markUnreadableCompletion('mockTask');
+        const afterSuccess = persisted();
+
+        expect(afterSuccess.lastSuccessAt).toBe(completed.lastSuccessAt);
+        expect(afterSuccess.failureStreakStartedAt).toBeNull();
+    });
+
     test('adoptRunning sets state without immediately writing to disk', () => {
         const { service, stateFile } = createTestService();
 

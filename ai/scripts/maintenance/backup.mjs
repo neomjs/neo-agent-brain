@@ -22,7 +22,7 @@ import {
     Memory_LifecycleService
 } from '../../services.mjs';
 
-import {RECOVERY_SUBSTRATES}                                        from '../../services/memory-core/helpers/bundleIntegrity.mjs';
+import {isBundleRestorable, RECOVERY_SUBSTRATES}                    from '../../services/memory-core/helpers/bundleIntegrity.mjs';
 import {BUNDLE_EXPORT_ENCODING, isBundlePayload, openBundlePayload} from '../../services/shared/bundlePayload.mjs';
 import {buildSourceReceipt}                                         from '../../services/shared/captureReceipt.mjs';
 import {
@@ -166,6 +166,25 @@ export function reportBackupTerminalFailure(error, logger=console) {
     } else {
         logger.error('❌ Backup failed:', error)
     }
+}
+
+/**
+ * @summary Resolves the required-sync terminal policy from the entry module's argv.
+ *
+ * The scheduled completion is an EXPLICIT choice of the backup task definition
+ * (ai/daemons/orchestrator/taskDefinitions.mjs), which passes
+ * `--required-sync-policy=complete-local` in the task's args. The shared CLI entry is STRICT by
+ * default: a manual `node backup.mjs` invocation carries no flag, resolves to `'refuse'`, and
+ * exits non-zero with the typed `BACKUP_REQUIRED_OFFHOST_SYNC_UNMET` refusal when a required sync
+ * is unmet (AC-5). Only the exact flag token selects the exception; unknown, malformed, or
+ * missing values all refuse.
+ * @param {String[]} argv The entry module's process.argv.
+ * @returns {String} `'complete-local'` when the explicit flag is present, `'refuse'` otherwise.
+ */
+export function resolveRequiredSyncPolicyFromArgv(argv) {
+    const flag = '--required-sync-policy=complete-local';
+
+    return Array.isArray(argv) && argv.includes(flag) ? 'complete-local' : 'refuse'
 }
 
 /**
@@ -1637,8 +1656,13 @@ export async function noticeLegacyBackupRoot({currentRoot, legacyRoot, logger = 
  * Lease semantics: the sync lifetime extends the exclusive-heavy backup lease; the lease remains
  * held through the bounded-size receipt fsync/rename and releases afterward (no exact wall-clock
  * bound — local filesystem completion is not a hard real-time guarantee). When the deployment
- * requires off-host durability, a non-success sync rejects only AFTER that truthful receipt attempt;
- * the completed local bundle remains `backup.status: 'success'`.
+ * requires off-host durability, a non-success sync rejects only AFTER that truthful receipt
+ * attempt. The one accepted exception is opt-in via `requiredSyncPolicy: 'complete-local'` — the
+ * scheduled run's policy: a required sync that was `disabled` or `validation-failed` completes the
+ * local task when THIS attempt produced a restorable bundle and persisted its own receipt,
+ * because retrying the identical configuration cannot create an off-host copy. Programmatic
+ * callers keep the typed refusal unless they explicitly select that policy. The completed
+ * local bundle remains `backup.status: 'success'` in every case.
  *
  * @param {Object} [options]
  * @param {Function} [options.runBackupImpl=runBackup] Local bundle primitive.
@@ -1648,7 +1672,15 @@ export async function noticeLegacyBackupRoot({currentRoot, legacyRoot, logger = 
  * @param {Function} [options.runOffHostSyncImpl=runOffHostSync] Sync runner seam.
  * @param {Boolean} [options.offHostBackupRequired] Resolved requirement override; omitted reads
  * AiConfig through the canonical cloud-only resolver.
- * @returns {Promise<Object>} the lease outcome (same shape as `withHeavyMaintenanceLease`'s)
+ * @param {String} [options.requiredSyncPolicy='refuse'] Terminal policy when a REQUIRED sync is
+ * unmet. `'refuse'` (the default) throws the typed `BACKUP_REQUIRED_OFFHOST_SYNC_UNMET` refusal —
+ * the contract for callers that require end-to-end remote durability. `'complete-local'` lets the
+ * scheduled run complete the local task with the bounded `{offHostSync, durability}` payload when
+ * THIS attempt produced a restorable bundle and persisted its own receipt for a `disabled` or
+ * `validation-failed` sync. Any other value refuses.
+ * @returns {Promise<Object>} the lease outcome (same shape as `withHeavyMaintenanceLease`'s), plus
+ * an additive `completion` field — `{offHostSync, durability}` — when the policy-unmet completion
+ * applied, so the entry module can emit it as the child's stdout outcome.
  */
 export async function runBackupWithOffHostSync({
     runBackupImpl          = runBackup,
@@ -1656,11 +1688,14 @@ export async function runBackupWithOffHostSync({
     backupRoot             = null,
     syncConfig             = undefined,
     runOffHostSyncImpl     = runOffHostSync,
-    offHostBackupRequired  = undefined
+    offHostBackupRequired  = undefined,
+    requiredSyncPolicy     = 'refuse'
 } = {}) {
     // The sync + BOTH receipts live INSIDE the self-acquired lease: success receipts and the
     // truthful not-run failure receipt are persisted before the lease releases.
-    return (withLeaseImpl ?? withHeavyMaintenanceLease)(async () => {
+    let completion = null;
+
+    const outcome = await (withLeaseImpl ?? withHeavyMaintenanceLease)(async () => {
         const backupStartedAt = Date.now();
 
         // Validation precedes ANY subtree read: a malformed subtree never reaches the allowlist
@@ -1745,6 +1780,8 @@ export async function runBackupWithOffHostSync({
             }
         }
 
+        let receiptPersisted = false;
+
         try {
             await writeBackupReceipt({
                 filePath: receiptPath,
@@ -1764,6 +1801,7 @@ export async function runBackupWithOffHostSync({
                     syncStatus
                 })
             });
+            receiptPersisted = true;
         } catch (receiptError) {
             // A receipt write failure degrades observability, never the successful backup's truth.
             console.warn(`[Backup] failed to write the receipt after a successful backup: ${receiptError.message}`)
@@ -1772,6 +1810,24 @@ export async function runBackupWithOffHostSync({
         const observedSyncStatus = syncOutcome?.status ?? syncStatus;
 
         if (required && observedSyncStatus !== 'success') {
+            // A required sync that was never configured (`disabled`) or failed config validation
+            // (`validation-failed`) cannot be fixed by retrying the identical configuration, so the
+            // refusal would only burn retry budget on a configuration fact. ONLY the scheduled
+            // policy (`requiredSyncPolicy: 'complete-local'`) completes the local task for that
+            // shape, and only when THIS attempt produced a restorable bundle and persisted its own
+            // receipt; the typed sync status and `durability: 'unmet'` ride along and the unmet
+            // posture stays visible on its own axis. Every other caller keeps the typed refusal,
+            // and so does anything unproved — a failed receipt write (an older receipt must never
+            // look current), an unproved integrity verdict, or a configured sync that failed or
+            // timed out.
+            if (requiredSyncPolicy === 'complete-local'
+                && receiptPersisted
+                && isBundleRestorable(meta?.integrity) === true
+                && (observedSyncStatus === 'disabled' || observedSyncStatus === 'validation-failed')) {
+                completion = {durability: 'unmet', offHostSync: observedSyncStatus};
+                return result;
+            }
+
             throw createRequiredOffHostBackupError(observedSyncStatus)
         }
 
@@ -1783,6 +1839,14 @@ export async function runBackupWithOffHostSync({
         staleAfterMs: AiConfig.orchestrator.heavyMaintenanceLease.staleAfterMs,
         metadata    : {script: 'ai/scripts/maintenance/backup.mjs'}
     });
+
+    // The bounded completion payload rides beside the lease result so the entry module can emit it
+    // as the child's single stdout outcome document; it is additive for programmatic callers.
+    if (completion) {
+        outcome.completion = completion;
+    }
+
+    return outcome;
     // Held: no backup ran — no receipt. Completed: sync + receipt already ran inside the lease.
 }
 
@@ -1807,15 +1871,37 @@ if (isEntryModule(import.meta.url)) {
         console.warn(`[Backup] legacy-root notice failed: ${noticeError.message}`)
     });
 
-    runBackupWithOffHostSync()
+    // A supervised run parses this process's stdout as ONE JSON document (the orchestrator's
+    // stdout-JSON capture contract), so progress and human-readable diagnostics go to stderr and
+    // stdout carries only the bounded outcome envelope: the structured deferral when the lease is
+    // held, the completion payload when a required sync is unmet, the full result otherwise.
+    // This entry is SHARED by the manual CLI and the scheduled task definition. The required-sync
+    // policy resolves from argv: the manual invocation carries no flag and stays STRICT (the typed
+    // refusal, non-zero exit — AC-5); only the scheduled task definition passes the explicit
+    // --required-sync-policy=complete-local flag that selects the exception. Every programmatic
+    // caller of the exported wrapper keeps the typed refusal by default.
+    const stderrLogger = {
+        log : (...args) => console.error(...args),
+        warn: (...args) => console.warn(...args)
+    };
+
+    runBackupWithOffHostSync({
+        requiredSyncPolicy: resolveRequiredSyncPolicyFromArgv(process.argv),
+        runBackupImpl     : () => runBackup({logger: stderrLogger})
+    })
         .then(outcome => {
             if (outcome.status === 'held') {
                 const held = outcome.lease;
-                console.log(`⏸️  Deferred: heavy-maintenance lease held by '${held.owner}' (reason='${held.reason}', pid=${held.pid}, acquiredAt=${held.acquiredAt}).`);
-                console.log('   This script will not run while another heavy-maintenance task is active. Re-invoke once the active owner completes.');
+                console.error(`⏸️  Deferred: heavy-maintenance lease held by '${held.owner}' (reason='${held.reason}', pid=${held.pid}, acquiredAt=${held.acquiredAt}).`);
+                console.error('   This script will not run while another heavy-maintenance task is active. Re-invoke once the active owner completes.');
+                console.log(JSON.stringify({deferred: true, reason: 'heavy-maintenance-lease-held'}));
                 process.exit(0);
             }
-            console.log(JSON.stringify(outcome.result, null, 2));
+            if (outcome.completion) {
+                console.log(JSON.stringify(outcome.completion));
+            } else {
+                console.log(JSON.stringify(outcome.result, null, 2));
+            }
             process.exit(0);
         })
         .catch(error => {

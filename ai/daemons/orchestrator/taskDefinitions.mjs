@@ -1,7 +1,7 @@
-import path                  from 'path';
-import net                   from 'net';
-import {fileURLToPath}       from 'url';
-import {attachTaskAuthority} from './taskAuthority.mjs';
+import path                     from 'path';
+import net                      from 'net';
+import {fileURLToPath}          from 'url';
+import {attachTaskAuthority}    from './taskAuthority.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -401,11 +401,27 @@ export function buildTaskDefinitions({
             captureStdoutJson: true
         },
         backup: {
-            label          : 'agent OS backup',
-            command        : nodeBin,
-            args           : [path.join(scriptDir, 'maintenance', 'backup.mjs')],
-            pidFileName    : 'backup.pid',
-            expectedCommand: 'backup.mjs'
+            label                  : 'agent OS backup',
+            command                : nodeBin,
+            // The explicit opt-in flag selects the complete-local policy for the scheduled run
+            // only. The shared CLI entry resolves the policy from argv: a manual invocation
+            // carries no flag and stays strict (typed refusal, non-zero exit — AC-5).
+            args                   : [path.join(scriptDir, 'maintenance', 'backup.mjs'), '--required-sync-policy=complete-local'],
+            pidFileName            : 'backup.pid',
+            expectedCommand        : 'backup.mjs',
+            // The driver emits one bounded JSON document on stdout: the structured deferral when the
+            // lease is held, the completion payload when a required sync is unmet, the full result
+            // otherwise. Only the declared fields reach the ledger's lastCompletion, and a present
+            // value outside its declared vocabulary invalidates the whole record rather than
+            // persisting an untyped value beside a valid sibling. The offHostSync vocabulary is
+            // narrowed to the two qualifying policy statuses — 'disabled' and 'validation-failed' —
+            // so a configured sync that failed or timed out never persists as a completion record.
+            captureStdoutJson      : true,
+            completionDetailFields : ['offHostSync', 'durability'],
+            completionDetailValues : {
+                durability : ['unmet'],
+                offHostSync: ['disabled', 'validation-failed']
+            }
         },
         'graphlog-compaction': {
             label  : 'GraphLog compaction',

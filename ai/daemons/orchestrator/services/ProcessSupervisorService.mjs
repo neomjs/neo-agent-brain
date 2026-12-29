@@ -767,8 +767,27 @@ export class ProcessSupervisorService extends Base {
                             skippedAt : completedAt,
                             ...stdoutOutcome.details
                         });
+                    } else if (this.isUnreadableCompletionOutcome(task, stdoutOutcome)
+                        || this.hasInvalidOrPartialCompletionDetails(task, stdoutOutcome.outcome)) {
+                        // The child exited 0, but the completion payload this task's contract
+                        // declares never parsed (unreadable) or parsed as an invalid/partial
+                        // record — a lone declared field, or a present value outside its declared
+                        // vocabulary. The health event still records the completion with its read
+                        // diagnostic; the ledger records the terminal edge WITHOUT success
+                        // evidence, so an unproven result neither stamps a success nor retires an
+                        // open retry streak.
+                        this.taskStateService.markUnreadableCompletion(taskName);
+                        this.writeLog?.('INFO', `[ProcessSupervisor] ${task.label} exited 0 with an unreadable or invalid completion outcome; no success recorded.`);
+                        if (readinessOutcome !== 'degraded') {
+                            this.recordTaskOutcome(taskName, 'completed', {
+                                reason,
+                                code,
+                                completedAt,
+                                ...stdoutOutcome.details
+                            });
+                        }
                     } else {
-                        this.taskStateService.markCompleted(taskName);
+                        this.taskStateService.markCompleted(taskName, this.extractCompletionDetails(task, stdoutOutcome.outcome));
                         this.writeLog?.('INFO', `[ProcessSupervisor] ${task.label} completed successfully.`);
                         if (readinessOutcome !== 'degraded') {
                             this.recordTaskOutcome(taskName, 'completed', {
@@ -950,6 +969,110 @@ export class ProcessSupervisorService extends Base {
         }
 
         return details;
+    }
+
+    /**
+     * Extracts the task-declared bounded completion fields from a parsed child outcome.
+     *
+     * The ledger's `lastCompletion` is a bounded record: only the fields the task definition
+     * declares are copied, so a child cannot widen the ledger shape by emitting extra keys. An
+     * outcome that never parsed — parse error, capture overflow, missing stdout — yields null
+     * rather than a manufactured payload, and a task that declares no fields keeps the historical
+     * null completion. When the task declaration also carries a closed value vocabulary for a
+     * field (`completionDetailValues`), a present value outside it — null, a nested object, a
+     * number, an unknown string — invalidates the WHOLE record rather than persisting garbage
+     * beside a valid sibling.
+     * @param {Object} task Task definition.
+     * @param {Object|null} outcome Parsed child stdout JSON.
+     * @returns {Object|null} The bounded completion details, or null when none apply.
+     */
+    extractCompletionDetails(task, outcome) {
+        const fields = task.completionDetailFields;
+
+        if (!Array.isArray(fields) || fields.length === 0 || !outcome || typeof outcome !== 'object') {
+            return null;
+        }
+
+        const allowed = task.completionDetailValues ?? {},
+              details = {};
+
+        for (const field of fields) {
+            if (!Object.hasOwn(outcome, field)) {
+                continue;
+            }
+
+            const value = outcome[field],
+                  known = allowed[field];
+
+            if (Array.isArray(known) && (typeof value !== 'string' || !known.includes(value))) {
+                return null;
+            }
+
+            details[field] = value;
+        }
+
+        return Object.keys(details).length > 0 ? details : null;
+    }
+
+    /**
+     * True when a task that declares bounded completion fields exited 0 with an outcome that never
+     * parsed — parse error, capture overflow, or missing stdout. The declared payload is the only
+     * evidence of what such a child did, and it is absent, so the exit must not be persisted as a
+     * success. Tasks that declare no completion fields keep the historical exit-0-means-success
+     * behavior, and a parsed outcome (even one carrying no declared field) is readable and stays
+     * on the ordinary completion path.
+     * @param {Object} task Task definition.
+     * @param {{details: Object, outcome: Object|null}} stdoutOutcome Parsed capture result.
+     * @returns {Boolean}
+     */
+    isUnreadableCompletionOutcome(task, stdoutOutcome) {
+        const fields = task.completionDetailFields;
+
+        return Array.isArray(fields) && fields.length > 0
+            && stdoutOutcome.outcome === null
+            && Object.keys(stdoutOutcome.details).length > 0;
+    }
+
+    /**
+     * True when a task that declares bounded completion fields exited 0 with a PARSED outcome
+     * that carries at least one declared field but does NOT carry the complete, vocabulary-valid
+     * set — a PARTIAL pair (a lone field) or an INVALID record (a present value outside its
+     * declared vocabulary). The declared payload is the only attempt-level evidence of what such
+     * a child did, and an incomplete or invalid record proves nothing, so the exit must not be
+     * persisted as a success: no lastSuccessAt is stamped and an open failure streak keeps its
+     * anchor. An outcome carrying NONE of the declared fields is the ordinary success path (the
+     * full result payload) and stays on the ordinary completion path.
+     * @param {Object} task Task definition.
+     * @param {Object|null} outcome Parsed child stdout JSON.
+     * @returns {Boolean}
+     */
+    hasInvalidOrPartialCompletionDetails(task, outcome) {
+        const fields = task.completionDetailFields;
+
+        if (!Array.isArray(fields) || fields.length === 0 || !outcome || typeof outcome !== 'object') {
+            return false;
+        }
+
+        const allowed = task.completionDetailValues ?? {};
+        let   present = 0;
+
+        for (const field of fields) {
+            if (!Object.hasOwn(outcome, field)) {
+                continue;
+            }
+
+            present += 1;
+
+            const value = outcome[field],
+                  known = allowed[field];
+
+            if (Array.isArray(known) && (typeof value !== 'string' || !known.includes(value))) {
+                return true;
+            }
+        }
+
+        // At least one declared field present, but not the complete set → a partial record.
+        return present > 0 && present < fields.length;
     }
 
     /**

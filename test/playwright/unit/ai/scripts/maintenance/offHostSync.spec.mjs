@@ -19,6 +19,7 @@ import {open, rename}                                                           
 import {spawn}                                                                               from 'node:child_process';
 import {tmpdir}                                                                              from 'node:os';
 import path                                                                                  from 'node:path';
+import fs                                                                                    from 'fs-extra';
 
 import {
     buildBackupReceipt,
@@ -523,7 +524,7 @@ test.describe('owner boundary + overlay order (source contracts)', () => {
         const footerStart = source.indexOf('if (isEntryModule(import.meta.url))');
         expect(footerStart, 'backup.mjs gates its CLI footer on isEntryModule').toBeGreaterThan(-1);
         const footer = source.slice(footerStart);
-        expect(footer.indexOf('await loadTopLevelAiConfig()')).toBeLessThan(footer.indexOf('runBackupWithOffHostSync()'));
+        expect(footer.indexOf('await loadTopLevelAiConfig()')).toBeLessThan(footer.indexOf('runBackupWithOffHostSync('));
         expect(footer).toContain('.catch(error => {');
         expect(footer).toContain('reportBackupTerminalFailure(error);');
         expect(footer).toContain('process.exit(1)');
@@ -977,6 +978,427 @@ test.describe('wrapper + projection behavioral witnesses', () => {
     });
 });
 
+test.describe('wrapper — required-but-unconfigured sync terminal policy', () => {
+    const restorableIntegrity = () => ([
+        {bundleCount: 10, sourceCount: 10, status: 'pass', subsystem: 'kb'},
+        {bundleCount: 10, sourceCount: 10, status: 'pass', subsystem: 'mc'},
+        {bundleCount: 10, sourceCount: 10, status: 'pass', subsystem: 'graph'}
+    ]);
+
+    const restorableBundle = root => ({
+        bundleRoot : path.join(root, 'backup-2026-07-22T12-00-00-000Z'),
+        completedAt: '2026-07-22T12:00:01.000Z',
+        meta       : {integrity: restorableIntegrity()}
+    });
+
+    const completedLease = () => async fn => ({status: 'completed', result: await fn()});
+
+    const fakeSyncOutcome = status => ({
+        completionScope: 'direct-child',
+        descendants    : 'unknown',
+        durationMs     : 1,
+        exitCode       : status === 'success' ? 0 : 3,
+        signal         : null,
+        status,
+        stderrTail     : 'sync diagnostic tail',
+        terminatedVia  : 'exit'
+    });
+
+    test('a required disabled sync after a restorable bundle with this attempt\'s persisted receipt completes the local task with the bounded outcome under the scheduled policy', async () => {
+        const root = makeTmp();
+        try {
+            const {runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+            const outcome = await runBackupWithOffHostSync({
+                runBackupImpl        : async () => restorableBundle(root),
+                withLeaseImpl        : completedLease(),
+                backupRoot           : root,
+                syncConfig           : {command: ''},
+                offHostBackupRequired: true,
+                requiredSyncPolicy   : 'complete-local'
+            });
+
+            expect(outcome.status).toBe('completed');
+            expect(outcome.completion).toEqual({durability: 'unmet', offHostSync: 'disabled'});
+
+            const read = await readBackupReceipt({filePath: path.join(root, 'last-backup-receipt.json')});
+            expect(read.status).toBe('ok');
+            expect(read.receipt.backup.status).toBe('success');
+            expect(read.receipt.integrity.restorable).toBe(true);
+            expect(read.receipt.offHostSync.status).toBe('disabled');
+        } finally {
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+
+    test('a required validation-failed sync after a restorable bundle with this attempt\'s persisted receipt completes the local task with the typed status under the scheduled policy', async () => {
+        const root = makeTmp();
+        try {
+            const {runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+            const outcome = await runBackupWithOffHostSync({
+                runBackupImpl        : async () => restorableBundle(root),
+                withLeaseImpl        : completedLease(),
+                backupRoot           : root,
+                syncConfig           : {argv: ['--token={bad}'], command: 'rsync'},
+                offHostBackupRequired: true,
+                requiredSyncPolicy   : 'complete-local'
+            });
+
+            expect(outcome.status).toBe('completed');
+            expect(outcome.completion).toEqual({durability: 'unmet', offHostSync: 'validation-failed'});
+
+            const read = await readBackupReceipt({filePath: path.join(root, 'last-backup-receipt.json')});
+            expect(read.status).toBe('ok');
+            expect(read.receipt.backup.status).toBe('success');
+            expect(read.receipt.offHostSync.status).toBe('validation-failed');
+        } finally {
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+
+    test('a failed or timed-out configured sync keeps the refusal for a required deployment even under the scheduled policy', async () => {
+        for (const status of ['failed', 'timeout']) {
+            const root = makeTmp();
+            try {
+                const {REQUIRED_OFFHOST_BACKUP_ERROR_CODE, runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+                const error = await runBackupWithOffHostSync({
+                    runBackupImpl        : async () => restorableBundle(root),
+                    withLeaseImpl        : completedLease(),
+                    backupRoot           : root,
+                    syncConfig           : VALID_CONFIG,
+                    runOffHostSyncImpl   : async () => fakeSyncOutcome(status),
+                    offHostBackupRequired: true,
+                    requiredSyncPolicy   : 'complete-local'
+                }).then(() => null, value => value);
+
+                expect(error).toBeInstanceOf(Error);
+                expect(error).toMatchObject({code: REQUIRED_OFFHOST_BACKUP_ERROR_CODE, offHostSyncStatus: status});
+
+                // The truthful receipt still lands before the refusal decides the terminal.
+                const read = await readBackupReceipt({filePath: path.join(root, 'last-backup-receipt.json')});
+                expect(read.status).toBe('ok');
+                expect(read.receipt.backup.status).toBe('success');
+                expect(read.receipt.offHostSync.status).toBe(status);
+            } finally {
+                rmSync(root, {force: true, recursive: true})
+            }
+        }
+    });
+
+    test('an unproved integrity verdict keeps the refusal for a required disabled sync even under the scheduled policy', async () => {
+        const cases = [
+            {
+                label : 'no meta at all',
+                bundle: root => ({
+                    bundleRoot : path.join(root, 'backup-2026-07-22T12-00-00-000Z'),
+                    completedAt: '2026-07-22T12:00:01.000Z'
+                })
+            },
+            {
+                label : 'a recovery substrate without a verdict',
+                bundle: root => ({...restorableBundle(root), meta: {integrity: restorableIntegrity().slice(0, 2)}})
+            }
+        ];
+
+        for (const {bundle, label} of cases) {
+            const root = makeTmp();
+            try {
+                const {REQUIRED_OFFHOST_BACKUP_ERROR_CODE, runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+                const error = await runBackupWithOffHostSync({
+                    runBackupImpl        : async () => bundle(root),
+                    withLeaseImpl        : completedLease(),
+                    backupRoot           : root,
+                    syncConfig           : {command: ''},
+                    offHostBackupRequired: true,
+                    requiredSyncPolicy   : 'complete-local'
+                }).then(() => null, value => value);
+
+                expect(error, label).toBeInstanceOf(Error);
+                expect(error, label).toMatchObject({code: REQUIRED_OFFHOST_BACKUP_ERROR_CODE, offHostSyncStatus: 'disabled'});
+            } finally {
+                rmSync(root, {force: true, recursive: true})
+            }
+        }
+    });
+
+    test('a receipt write that fails for this attempt keeps the refusal even under the scheduled policy, and an older receipt on disk does not qualify', async () => {
+        const root = makeTmp();
+        try {
+            const {REQUIRED_OFFHOST_BACKUP_ERROR_CODE, runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+            const receiptPath = path.join(root, 'last-backup-receipt.json');
+
+            await writeBackupReceipt({
+                filePath: receiptPath,
+                receipt : buildBackupReceipt({
+                    backup           : {durationMs: 42, error: null, status: 'success'},
+                    bundleCompletedAt: '2026-07-21T12:00:01.000Z',
+                    bundleName       : 'backup-2026-07-21T12-00-00-000Z',
+                    integrity        : restorableIntegrity(),
+                    syncStatus       : 'disabled'
+                })
+            });
+
+            // This attempt's receipt cannot persist: the bundle name alone exceeds the receipt byte
+            // cap, so the writer refuses before touching the file that is already on disk.
+            const oversizedBundle = root => ({
+                ...restorableBundle(root),
+                bundleRoot: path.join(root, `backup-${'x'.repeat(70 * 1024)}`)
+            });
+
+            const error = await runBackupWithOffHostSync({
+                runBackupImpl        : async () => oversizedBundle(root),
+                withLeaseImpl        : completedLease(),
+                backupRoot           : root,
+                syncConfig           : {command: ''},
+                offHostBackupRequired: true,
+                requiredSyncPolicy   : 'complete-local'
+            }).then(() => null, value => value);
+
+            expect(error).toBeInstanceOf(Error);
+            expect(error).toMatchObject({code: REQUIRED_OFFHOST_BACKUP_ERROR_CODE, offHostSyncStatus: 'disabled'});
+
+            const read = await readBackupReceipt({filePath: receiptPath});
+            expect(read.status).toBe('ok');
+            expect(read.receipt.bundleName).toBe('backup-2026-07-21T12-00-00-000Z');
+        } finally {
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+
+    test('a not-required disabled sync resolves without the bounded outcome payload', async () => {
+        const root = makeTmp();
+        try {
+            const {runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+            const outcome = await runBackupWithOffHostSync({
+                runBackupImpl        : async () => restorableBundle(root),
+                withLeaseImpl        : completedLease(),
+                backupRoot           : root,
+                syncConfig           : {command: ''},
+                offHostBackupRequired: false
+            });
+
+            expect(outcome.status).toBe('completed');
+            expect(outcome.completion).toBeUndefined();
+        } finally {
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+
+    test('the exported wrapper refuses by default: a caller requiring end-to-end durability keeps the typed refusal unless it opts into the scheduled policy', async () => {
+        const root = makeTmp();
+        try {
+            const {REQUIRED_OFFHOST_BACKUP_ERROR_CODE, runBackupWithOffHostSync} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+            // The same restorable-bundle + disabled-sync shape that completes under
+            // 'complete-local' refuses here: no policy option means the strict caller contract.
+            const error = await runBackupWithOffHostSync({
+                runBackupImpl        : async () => restorableBundle(root),
+                withLeaseImpl        : completedLease(),
+                backupRoot           : root,
+                syncConfig           : {command: ''},
+                offHostBackupRequired: true
+            }).then(() => null, value => value);
+
+            expect(error).toBeInstanceOf(Error);
+            expect(error).toMatchObject({code: REQUIRED_OFFHOST_BACKUP_ERROR_CODE, offHostSyncStatus: 'disabled'});
+
+            // The truthful receipt still lands before the refusal decides the terminal.
+            const read = await readBackupReceipt({filePath: path.join(root, 'last-backup-receipt.json')});
+            expect(read.status).toBe('ok');
+            expect(read.receipt.backup.status).toBe('success');
+            expect(read.receipt.offHostSync.status).toBe('disabled');
+        } finally {
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+});
+
+test.describe('entry policy resolution — manual strict, scheduled opt-in (#969)', () => {
+    // Shared fixture: a restorable bundle + this attempt's persisted receipt, the exact shape
+    // the policy-unmet completion qualifies on. BOTH invocation paths exercise the SAME fixture.
+    const restorableIntegrity = () => ([
+        {bundleCount: 10, sourceCount: 10, status: 'pass', subsystem: 'kb'},
+        {bundleCount: 10, sourceCount: 10, status: 'pass', subsystem: 'mc'},
+        {bundleCount: 10, sourceCount: 10, status: 'pass', subsystem: 'graph'}
+    ]);
+
+    const restorableBundle = root => ({
+        bundleRoot : path.join(root, 'backup-2026-07-22T12-00-00-000Z'),
+        completedAt: '2026-07-22T12:00:01.000Z',
+        meta       : {integrity: restorableIntegrity()}
+    });
+
+    const completedLease = () => async fn => ({status: 'completed', result: await fn()});
+
+    // The two invocation argvs: the manual CLI entry (no flag) and the shipped scheduled task
+    // definition's args (the explicit opt-in flag). The scheduled argv mirrors what
+    // taskDefinitions.mjs declares for the backup task.
+    const MANUAL_ARGV    = ['node', 'backup.mjs'];
+    const SCHEDULED_ARGV = ['node', 'backup.mjs', '--required-sync-policy=complete-local'];
+
+    test('the CLI entry resolves the required-sync policy from argv — it does not hardcode complete-local', async () => {
+        const {readFileSync} = await import('node:fs');
+        const source         = readFileSync(new URL('../../../../../../ai/scripts/maintenance/backup.mjs', import.meta.url), 'utf8');
+
+        const footerStart = source.indexOf('if (isEntryModule(import.meta.url))');
+        expect(footerStart, 'backup.mjs gates its CLI footer on isEntryModule').toBeGreaterThan(-1);
+        const footer = source.slice(footerStart);
+
+        // AC-5: the manual command must exit non-zero for an unmet required sync. The entry therefore
+        // cannot unconditionally select the complete-local exception — that selection belongs to the
+        // scheduled task definition alone, arriving as an explicit argv flag.
+        expect(footer).toContain('resolveRequiredSyncPolicyFromArgv');
+        expect(footer).not.toContain("requiredSyncPolicy: 'complete-local'");
+        expect(footer).not.toContain('requiredSyncPolicy: "complete-local"');
+    });
+
+    test('the shipped backup task definition is the only caller that selects the complete-local policy', async () => {
+        const {buildTaskDefinitions} = await import('../../../../../../ai/daemons/orchestrator/taskDefinitions.mjs');
+        const {backup}               = buildTaskDefinitions();
+
+        // The scheduled task definition carries the explicit opt-in flag in its args; no other
+        // task definition may select the exception.
+        expect(backup.args).toContain('--required-sync-policy=complete-local');
+    });
+
+    test('resolveRequiredSyncPolicyFromArgv refuses by default and completes local only for the explicit flag', async () => {
+        const {resolveRequiredSyncPolicyFromArgv} = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+        // Manual invocation: no flag → the strict refusal policy.
+        expect(resolveRequiredSyncPolicyFromArgv(MANUAL_ARGV)).toBe('refuse');
+        expect(resolveRequiredSyncPolicyFromArgv([])).toBe('refuse');
+        expect(resolveRequiredSyncPolicyFromArgv(['node', 'backup.mjs', '--some-other-flag'])).toBe('refuse');
+
+        // Scheduled invocation: the explicit flag → the complete-local exception.
+        expect(resolveRequiredSyncPolicyFromArgv(SCHEDULED_ARGV)).toBe('complete-local');
+
+        // Unknown or malformed values refuse — the exception is opt-in by exact token only.
+        expect(resolveRequiredSyncPolicyFromArgv(['node', 'backup.mjs', '--required-sync-policy=bogus'])).toBe('refuse');
+        expect(resolveRequiredSyncPolicyFromArgv(['node', 'backup.mjs', '--required-sync-policy'])).toBe('refuse');
+        expect(resolveRequiredSyncPolicyFromArgv(['node', 'backup.mjs', '--required-sync-policy='])).toBe('refuse');
+    });
+
+    test('manual and scheduled invocations diverge on the SAME restorable-receipt fixture for disabled and validation-failed required sync', async () => {
+        const {
+            REQUIRED_OFFHOST_BACKUP_ERROR_CODE,
+            resolveRequiredSyncPolicyFromArgv,
+            runBackupWithOffHostSync
+        } = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+        const cases = [
+            {label: 'disabled',          syncConfig: {command: ''},                                  expectedStatus: 'disabled'},
+            {label: 'validation-failed', syncConfig: {argv: ['--token={bad}'], command: 'rsync'},   expectedStatus: 'validation-failed'}
+        ];
+
+        for (const {expectedStatus, label, syncConfig} of cases) {
+            // MANUAL invocation: the same fixture must produce the typed refusal (the entry's
+            // .catch converts it to process.exit(1) — AC-5's non-zero exit).
+            {
+                const root = makeTmp();
+                try {
+                    const error = await runBackupWithOffHostSync({
+                        runBackupImpl        : async () => restorableBundle(root),
+                        withLeaseImpl        : completedLease(),
+                        backupRoot           : root,
+                        syncConfig,
+                        offHostBackupRequired: true,
+                        requiredSyncPolicy   : resolveRequiredSyncPolicyFromArgv(MANUAL_ARGV)
+                    }).then(() => null, value => value);
+
+                    expect(error, `manual/${label}`).toBeInstanceOf(Error);
+                    expect(error, `manual/${label}`).toMatchObject({
+                        code            : REQUIRED_OFFHOST_BACKUP_ERROR_CODE,
+                        offHostSyncStatus: expectedStatus
+                    });
+
+                    // The truthful receipt still lands before the refusal decides the terminal.
+                    const read = await readBackupReceipt({filePath: path.join(root, 'last-backup-receipt.json')});
+                    expect(read.status, `manual/${label} receipt`).toBe('ok');
+                    expect(read.receipt.backup.status, `manual/${label} receipt`).toBe('success');
+                    expect(read.receipt.offHostSync.status, `manual/${label} receipt`).toBe(expectedStatus);
+                } finally {
+                    rmSync(root, {force: true, recursive: true})
+                }
+            }
+
+            // SCHEDULED invocation: the SAME fixture completes the local task with the bounded pair.
+            {
+                const root = makeTmp();
+                try {
+                    const outcome = await runBackupWithOffHostSync({
+                        runBackupImpl        : async () => restorableBundle(root),
+                        withLeaseImpl        : completedLease(),
+                        backupRoot           : root,
+                        syncConfig,
+                        offHostBackupRequired: true,
+                        requiredSyncPolicy   : resolveRequiredSyncPolicyFromArgv(SCHEDULED_ARGV)
+                    });
+
+                    expect(outcome.status, `scheduled/${label}`).toBe('completed');
+                    expect(outcome.completion, `scheduled/${label}`).toEqual({
+                        durability : 'unmet',
+                        offHostSync: expectedStatus
+                    });
+
+                    const read = await readBackupReceipt({filePath: path.join(root, 'last-backup-receipt.json')});
+                    expect(read.status, `scheduled/${label} receipt`).toBe('ok');
+                    expect(read.receipt.integrity.restorable, `scheduled/${label} receipt`).toBe(true);
+                } finally {
+                    rmSync(root, {force: true, recursive: true})
+                }
+            }
+        }
+    });
+
+    test('a configured sync that failed or timed out refuses under BOTH the manual and scheduled policies', async () => {
+        const {
+            REQUIRED_OFFHOST_BACKUP_ERROR_CODE,
+            resolveRequiredSyncPolicyFromArgv,
+            runBackupWithOffHostSync
+        } = await import('../../../../../../ai/scripts/maintenance/backup.mjs');
+
+        const fakeSyncOutcome = status => ({
+            completionScope: 'direct-child',
+            descendants    : 'unknown',
+            durationMs     : 1,
+            exitCode       : 3,
+            signal         : null,
+            status,
+            stderrTail     : 'sync diagnostic tail',
+            terminatedVia  : 'exit'
+        });
+
+        for (const status of ['failed', 'timeout']) {
+            for (const [invocation, argv] of [['manual', MANUAL_ARGV], ['scheduled', SCHEDULED_ARGV]]) {
+                const root = makeTmp();
+                try {
+                    const error = await runBackupWithOffHostSync({
+                        runBackupImpl        : async () => restorableBundle(root),
+                        withLeaseImpl        : completedLease(),
+                        backupRoot           : root,
+                        syncConfig           : VALID_CONFIG,
+                        runOffHostSyncImpl   : async () => fakeSyncOutcome(status),
+                        offHostBackupRequired: true,
+                        requiredSyncPolicy   : resolveRequiredSyncPolicyFromArgv(argv)
+                    }).then(() => null, value => value);
+
+                    expect(error, `${invocation}/${status}`).toBeInstanceOf(Error);
+                    expect(error, `${invocation}/${status}`).toMatchObject({
+                        code            : REQUIRED_OFFHOST_BACKUP_ERROR_CODE,
+                        offHostSyncStatus: status
+                    });
+                } finally {
+                    rmSync(root, {force: true, recursive: true})
+                }
+            }
+        }
+    });
+});
+
 test.describe('adversarial IO + encoding edges', () => {
     test('a synchronous spawn throw becomes a failed outcome with terminatedVia null (no child started)', async () => {
         const outcome = await runOffHostSync({
@@ -1044,6 +1466,83 @@ test.describe('adversarial IO + encoding edges', () => {
             expect(['first', 'second', 'third']).toContain(read.receipt.bundleName);
             expect(readdirSync(root).filter(e => e.includes('.tmp-'))).toEqual([]);
         } finally {
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+
+    test('a handle that short-writes still publishes a COMPLETE receipt — the writer loops until every byte lands', async () => {
+        const root = makeTmp();
+        const filePath = path.join(root, 'last-backup-receipt.json');
+        const open = fs.promises.open;
+
+        // Every write call delivers at most 5 bytes and reports honestly, so resolution alone
+        // would leave a torn receipt unless the writer loops on the byte count.
+        fs.promises.open = async (file, ...args) => {
+            const handle = await open(file, ...args);
+
+            if (String(file).startsWith(filePath + '.tmp-')) {
+                const write = handle.write.bind(handle);
+                handle.write = (buffer, ...opts) => write(Buffer.isBuffer(buffer) ? buffer.subarray(0, Math.min(5, buffer.length)) : buffer, ...opts);
+            }
+
+            return handle;
+        };
+
+        try {
+            await writeBackupReceipt({
+                filePath,
+                receipt: buildBackupReceipt({
+                    // The multi-byte error text proves the loop advances by BYTES, never code units.
+                    backup    : {durationMs: 7, error: 'héllo wörld ✓', status: 'success'},
+                    bundleName: 'backup-short-write',
+                    integrity : [{bundleCount: 4, sourceCount: 4, status: 'pass', subsystem: 'kb'}],
+                    syncStatus: 'disabled'
+                })
+            });
+
+            const read = await readBackupReceipt({filePath});
+            expect(read.status).toBe('ok');
+            expect(read.receipt.bundleName).toBe('backup-short-write');
+            expect(read.receipt.backup.status).toBe('success');
+            expect(read.receipt.backup.error).toBe('héllo wörld ✓');
+            expect(readdirSync(root).filter(e => e.includes('.tmp-'))).toEqual([]);
+        } finally {
+            fs.promises.open = open;
+            rmSync(root, {force: true, recursive: true})
+        }
+    });
+
+    test('a write that makes no progress rejects before publication and leaves the previous receipt byte-identical', async () => {
+        const root = makeTmp();
+        const filePath = path.join(root, 'last-backup-receipt.json');
+
+        await writeBackupReceipt({
+            filePath,
+            receipt: buildBackupReceipt({backup: {durationMs: 1, error: null, status: 'success'}, bundleName: 'previous'})
+        });
+
+        const previous = readFileSync(filePath, 'utf8');
+        const open = fs.promises.open;
+
+        fs.promises.open = async (file, ...args) => {
+            const handle = await open(file, ...args);
+
+            if (String(file).startsWith(filePath + '.tmp-')) {
+                handle.write = async () => ({bytesWritten: 0, buffer: Buffer.alloc(0)});
+            }
+
+            return handle;
+        };
+
+        try {
+            await expect(writeBackupReceipt({
+                filePath,
+                receipt: buildBackupReceipt({backup: {durationMs: 2, error: null, status: 'success'}, bundleName: 'current'})
+            })).rejects.toThrow(/stalled/);
+
+            expect(readFileSync(filePath, 'utf8')).toBe(previous);
+        } finally {
+            fs.promises.open = open;
             rmSync(root, {force: true, recursive: true})
         }
     });

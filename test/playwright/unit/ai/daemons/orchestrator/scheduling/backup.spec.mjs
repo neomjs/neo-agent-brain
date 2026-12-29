@@ -816,3 +816,144 @@ test.describe('orchestrator/scheduling/backup — manual qualifying receipt supe
         expect(staleHealth.status).toBe('degraded');
     });
 });
+
+test.describe('orchestrator/scheduling/backup — a policy-unmet success carries the posture incident, not a false conflict', () => {
+    const STREAK_AT = T + DAY_MS;
+
+    // The receipt shape on a plane that requires off-host durability with no usable sync
+    // configured: a restorable local bundle whose only unmet leg is the required-but-unconfigured
+    // sync.
+    const unmetReceipt = (overrides = {}) => ({
+        backup           : {durationMs: 42, error: null, status: 'success'},
+        bundleCompletedAt: iso(STREAK_AT + 1000),
+        bundleName       : 'backup-2026-07-22T12-00-00-000Z',
+        finishedAt       : iso(STREAK_AT + 1000),
+        integrity        : {emptySubsystems: [], restorable: true},
+        offHostSync      : {status: 'disabled'},
+        schemaVersion    : 1,
+        ...overrides
+    });
+
+    const openStreak = {
+        phase            : BACKUP_RETRY_PHASE.exhausted,
+        lastSuccessAgeMs : null,
+        lastSuccessAt    : null,
+        streakStartedAtMs: STREAK_AT
+    };
+
+    // The GENUINE completion shape, scored from the ACTUAL reopened state: the shipped scheduled
+    // task invocation completed, so markCompleted stamped lastSuccessAt AND cleared the open
+    // streak in one call. The scorer reads this state and finds no divergence — the unmet
+    // posture carries the incident on its own axis. No extra observer rule is needed: the
+    // reopened ledger already tells the truth.
+    const genuineCompletion = {
+        phase            : BACKUP_RETRY_PHASE.healthy,
+        lastSuccessAgeMs : 0,
+        lastSuccessAt    : iso(STREAK_AT + 1000),
+        streakStartedAtMs: 0
+    };
+
+    const healthFor = ({durability = {configErrorCode: null, posture: 'unmet'}, lastBackup = unmetReceipt(), retryState = openStreak} = {}) =>
+        describeBackupMaintenanceHealth({
+            backupIntervalMs: DAY_MS,
+            durability,
+            lastBackup,
+            retryState,
+            retryWindowMs: WINDOW_MS
+        });
+
+    // A genuine completion — lastSuccessAt stamped, streak cleared — keeps the
+    // off-host-durability-unmet posture warning WITHOUT backup-state-conflict.
+    test('a genuine policy-unmet completion — lastSuccessAt stamped, streak cleared — emits off-host-durability-unmet and no backup-state-conflict', () => {
+        const health = healthFor({retryState: genuineCompletion});
+
+        expect(health.reasonCodes).toContain('off-host-durability-unmet');
+        expect(health.reasonCodes).not.toContain('backup-state-conflict');
+        expect(health.reasonCodes).not.toContain('backup-never-succeeded');
+        expect(health.reasonCodes).not.toContain('backup-retry-exhausted');
+        expect(health.status).toBe('degraded');
+    });
+
+    test('a genuine validation-failed completion carries the same no-conflict verdict with its config error code', () => {
+        const health = healthFor({
+            durability : {configErrorCode: 'KB_OFFHOST_SYNC_ARGV_PLACEHOLDER_INVALID', posture: 'unmet'},
+            lastBackup : unmetReceipt({offHostSync: {status: 'validation-failed'}}),
+            retryState : genuineCompletion
+        });
+
+        expect(health.reasonCodes).toContain('off-host-durability-unmet');
+        expect(health.reasonCodes).toContain('off-host-config-invalid');
+        expect(health.reasonCodes).not.toContain('backup-state-conflict');
+        expect(health.reasonCodes).not.toContain('backup-never-succeeded');
+    });
+
+    // A missing success timestamp beside a success receipt still reports divergence.
+    // The retired suppression manufactured an exhausted streak with a typed pair but no success
+    // and silenced the conflict; with the suppression removed, the scorer reads the reopened
+    // state and reports the disagreement honestly. This is the exact manufactured shape the
+    // suppression's test used — an open streak, a lastCompletion carrying the typed pair, and NO
+    // lastSuccessAt — which the old code silenced and the reopened-state scorer must report.
+    test('a missing success timestamp beside a success receipt still reports divergence — no manufactured suppression', () => {
+        // The manufactured shape: open streak + the typed pair in lastCompletion + NO success
+        // timestamp. On the suppressed scorer this combination stayed silent; the reopened-state
+        // scorer reports the divergence because the ledger and the receipt disagree.
+        const manufacturedShape = {
+            ...openStreak,
+            lastCompletion: {durability: 'unmet', offHostSync: 'disabled'}
+        };
+
+        const health = healthFor({retryState: manufacturedShape});
+
+        expect(health.reasonCodes).toContain('backup-state-conflict');
+        expect(health.reasonCodes).toContain('off-host-durability-unmet');
+        expect(health.status).toBe('degraded');
+    });
+
+    test('a stale success receipt beside an open streak also reports the divergence', () => {
+        // Recency decides nothing: an older success receipt beside an open streak with no ledger
+        // success is equally a disagreement between the two records.
+        const health = healthFor({
+            lastBackup: unmetReceipt({finishedAt: iso(STREAK_AT - DAY_MS)})
+        });
+
+        expect(health.reasonCodes).toContain('backup-state-conflict');
+    });
+
+    test('a success receipt without the qualifying shape still reports the conflict', () => {
+        // The receipt carries no integrity verdict and no typed sync status; the divergence
+        // stays visible as a conflict.
+        const health = healthFor({
+            lastBackup: {
+                backup   : {status: 'success'},
+                finishedAt: iso(STREAK_AT + 1000)
+            }
+        });
+
+        expect(health.reasonCodes).toContain('backup-state-conflict');
+    });
+
+    test('a non-restorable success receipt on an unmet plane still reports the conflict', () => {
+        const health = healthFor({
+            lastBackup: unmetReceipt({integrity: {emptySubsystems: ['kb'], restorable: false}})
+        });
+
+        expect(health.reasonCodes).toContain('backup-state-conflict');
+        expect(health.reasonCodes).toContain('backup-bundle-not-restorable');
+    });
+
+    test('a real failed backup on an unmet plane still reports the definite negative and the open retry', () => {
+        const health = healthFor({
+            lastBackup: unmetReceipt({
+                backup   : {durationMs: 42, error: 'integrity check failed', status: 'failed'},
+                integrity: {emptySubsystems: [], restorable: null},
+                offHostSync: {status: 'not-run-backup-failed'}
+            })
+        });
+
+        expect(health.reasonCodes).toContain('off-host-durability-unmet');
+        expect(health.reasonCodes).toContain('backup-retry-exhausted');
+        expect(health.reasonCodes).toContain('backup-last-run-failed');
+        expect(health.reasonCodes).toContain('backup-never-succeeded');
+        expect(health.reasonCodes).not.toContain('backup-state-conflict');
+    });
+});

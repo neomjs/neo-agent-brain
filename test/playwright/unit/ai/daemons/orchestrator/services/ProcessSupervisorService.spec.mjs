@@ -4,6 +4,8 @@ import path                                                 from 'path';
 import Neo                                                  from 'neo.mjs/src/Neo.mjs';
 import * as core                                            from 'neo.mjs/src/core/_export.mjs';
 import { buildSupervisedTaskEnv, ProcessSupervisorService } from '../../../../../../../ai/daemons/orchestrator/services/ProcessSupervisorService.mjs';
+import { TaskStateService }                                 from '../../../../../../../ai/daemons/orchestrator/services/TaskStateService.mjs';
+import { buildTaskDefinitions }                              from '../../../../../../../ai/daemons/orchestrator/taskDefinitions.mjs';
 
 function createTestService() {
     const dataDir = `/tmp/process-supervisor-service-test-${Date.now()}-${Math.random()}`;
@@ -1392,5 +1394,391 @@ test.describe('#16459 — the parent/child heap boundary', () => {
         expect(env.KEEP).toBe('base');
         expect(env.TASK_ONLY).toBe('yes');
         expect(env.CALLER_ONLY).toBe('yes');
+    });
+});
+
+test.describe('backup completion payload — the child stdout to ledger readback', () => {
+    /**
+     * Wires a real TaskStateService (disposable state file) behind a real supervisor whose child
+     * is simulated, so the completion details can be read back from the reopened state file —
+     * the same seam the orchestrator's health event and ledger write travel through.
+     */
+    function createLedgerBackedSupervisor() {
+        const dataDir = `/tmp/process-supervisor-ledger-test-${Date.now()}-${Math.random()}`;
+        fs.ensureDirSync(dataDir);
+
+        const stateFile = path.join(dataDir, 'orchestrator-state.json');
+        const taskDefinitions = {
+            backup: {
+                label                 : 'agent OS backup',
+                command               : 'node',
+                args                  : ['backup.mjs'],
+                pidFileName           : 'backup.pid',
+                expectedCommand       : 'backup.mjs',
+                captureStdoutJson     : true,
+                completionDetailFields: ['offHostSync', 'durability'],
+                completionDetailValues: {
+                    durability : ['unmet'],
+                    offHostSync: ['disabled', 'validation-failed']
+                }
+            }
+        };
+
+        const taskStateService = Neo.create(TaskStateService, {stateFile, taskDefinitions, writeLogFn: () => {}});
+        taskStateService.configure({stateFile, taskDefinitions, writeLogFn: () => {}});
+
+        const taskOutcomes = [];
+        const service = Neo.create(ProcessSupervisorService, {
+            dataDir,
+            taskDefinitions,
+            taskStateService,
+            healthService  : {recordTaskOutcome: (taskName, status, details) => taskOutcomes.push({details, status, taskName})},
+            writeLog       : () => {},
+            spawnFn        : () => { throw new Error('spawnFn must be replaced per test'); },
+            processCommand : () => 'node backup.mjs'
+        });
+
+        // Reopens the persisted state through the service's own reader, not its in-memory cache.
+        const readBack = () => taskStateService.readState().backup;
+
+        return {readBack, service, stateFile, taskOutcomes, taskStateService};
+    }
+
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+
+    test('the shipped backup task definition opts into stdout JSON capture and declares the bounded completion fields with their closed vocabularies', () => {
+        const {backup} = buildTaskDefinitions();
+
+        expect(backup.captureStdoutJson).toBe(true);
+        expect(backup.completionDetailFields).toEqual(['offHostSync', 'durability']);
+        expect(backup.completionDetailValues.durability).toEqual(['unmet']);
+        // The vocabulary is narrowed to the two QUALIFYING policy statuses — a configured
+        // sync that failed or timed out must not persist as a completion record.
+        expect(backup.completionDetailValues.offHostSync).toEqual(['disabled', 'validation-failed']);
+    });
+
+    test('an exit-0 child emitting the bounded payload persists it as lastCompletion on the reopened state', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+        const manualChild         = createManualChild();
+        service.spawnFn           = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({durability: 'unmet', offHostSync: 'disabled'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastExitCode).toBe(0);
+        expect(backup.lastSuccessAt).toEqual(expect.any(String));
+        expect(backup.failureStreakStartedAt).toBeNull();
+        expect(backup.lastCompletion).toEqual({durability: 'unmet', offHostSync: 'disabled'});
+    });
+
+    test('the same payload preceded by diagnostic text records a parse error, persists no completion details, and stamps no success', async () => {
+        const {readBack, service, taskOutcomes} = createLedgerBackedSupervisor();
+        const manualChild                      = createManualChild();
+        service.spawnFn                        = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(`[Backup] progress line before the outcome\n${JSON.stringify({durability: 'unmet', offHostSync: 'disabled'})}`);
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        // The health event still records the completion with its parse diagnostic — a parse
+        // failure never rejects the completion — but the ledger write records the terminal edge
+        // WITHOUT success evidence: an unreadable outcome proves nothing about what the child did.
+        expect(backup.lastSuccessAt).toBeNull();
+        expect(backup.lastCompletion).toBeNull();
+        expect(backup.running).toBe(false);
+        expect(taskOutcomes).toContainEqual(expect.objectContaining({
+            status  : 'completed',
+            taskName: 'backup',
+            details : expect.objectContaining({stdoutJsonParseError: expect.any(String)})
+        }));
+    });
+
+    test('a structured deferral with a reason marks the task skipped and creates no success timestamp', async () => {
+        const {readBack, service, taskOutcomes} = createLedgerBackedSupervisor();
+        const manualChild                      = createManualChild();
+        service.spawnFn                        = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({deferred: true, reason: 'heavy-maintenance-lease-held'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.running).toBe(false);
+        expect(backup.lastSuccessAt).toBeNull();
+        expect(backup.lastCompletion).toBeNull();
+        expect(taskOutcomes).toContainEqual(expect.objectContaining({
+            status  : 'skipped',
+            taskName: 'backup',
+            details : expect.objectContaining({reasonCode: 'heavy-maintenance-lease-held'})
+        }));
+    });
+
+    test('a stdout capture overflow records the bound, persists no completion details, and stamps no success', async () => {
+        const {readBack, service, taskOutcomes} = createLedgerBackedSupervisor();
+        const manualChild                      = createManualChild();
+        service.spawnFn                        = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        // Past the 64 KiB capture bound the buffer discards every chunk, so no outcome can parse.
+        manualChild.writeStdout(`${JSON.stringify({durability: 'unmet', offHostSync: 'disabled'})}${'x'.repeat(70 * 1024)}`);
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastSuccessAt).toBeNull();
+        expect(backup.lastCompletion).toBeNull();
+        expect(taskOutcomes).toContainEqual(expect.objectContaining({
+            status  : 'completed',
+            taskName: 'backup',
+            details : expect.objectContaining({stdoutJsonOverflow: true})
+        }));
+    });
+
+    test('a payload carrying undeclared fields persists only the declared bounded fields', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+        const manualChild         = createManualChild();
+        service.spawnFn           = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({
+            bundleRoot : '/absolute/path/that/must/not/reach/the/ledger',
+            durability : 'unmet',
+            offHostSync: 'disabled',
+            stderrTail : 'diagnostic noise'
+        }));
+        manualChild.close(0);
+        await flush();
+
+        expect(readBack().lastCompletion).toEqual({durability: 'unmet', offHostSync: 'disabled'});
+    });
+
+    test('an unreadable exit-0 after a failed run preserves the open retry streak and stamps no success', async () => {
+        const {readBack, service, taskOutcomes} = createLedgerBackedSupervisor();
+
+        // First child exits 1: the retry streak opens and no success exists yet.
+        const failedChild = createManualChild();
+        service.spawnFn   = () => failedChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        failedChild.close(1);
+        await flush();
+
+        const afterFailure = readBack();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+        expect(afterFailure.lastSuccessAt).toBeNull();
+
+        // Second child exits 0 with truncated JSON: the health event still records the completion
+        // with its parse diagnostic, but the ledger must not manufacture a success or retire the
+        // streak — the outcome never parsed, so it proves nothing about what the child did.
+        const unreadableChild = createManualChild();
+        service.spawnFn       = () => unreadableChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        unreadableChild.writeStdout('{"durability":"unmet","offHostSync":"disab');
+        unreadableChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastSuccessAt).toBe(afterFailure.lastSuccessAt);
+        expect(backup.failureStreakStartedAt).toBe(afterFailure.failureStreakStartedAt);
+        expect(backup.lastCompletion).toBeNull();
+        expect(backup.running).toBe(false);
+        expect(taskOutcomes).toContainEqual(expect.objectContaining({
+            status  : 'completed',
+            taskName: 'backup',
+            details : expect.objectContaining({stdoutJsonParseError: expect.any(String)})
+        }));
+    });
+
+    test('a completion payload with values outside the declared vocabularies persists no details, stamps no success, and preserves an open retry streak', async () => {
+        const invalidPayloads = [
+            ['an object-valued sync status beside a numeric durability', {durability: 7, offHostSync: {unexpected: 'x'}}],
+            ['null fields', {durability: null, offHostSync: null}],
+            ['an unrecognized sync status string', {durability: 'unmet', offHostSync: 'unrecognized'}],
+            ['an unrecognized durability string', {durability: 'unknown', offHostSync: 'disabled'}]
+        ];
+
+        for (const [label, payload] of invalidPayloads) {
+            const {readBack, service} = createLedgerBackedSupervisor();
+
+            // Open a retry streak first: a failed run, so the clocks have a prior state to preserve.
+            const failedChild = createManualChild();
+            service.spawnFn   = () => failedChild.child;
+
+            expect(service.runTask('backup', 'test-reason')).toBe(true);
+            failedChild.close(1);
+            await flush();
+
+            const afterFailure = readBack();
+            expect(afterFailure.failureStreakStartedAt, `${label} pre-condition`).toEqual(expect.any(String));
+            expect(afterFailure.lastSuccessAt, `${label} pre-condition`).toBeNull();
+
+            // Now the exit-0 child emitting the vocabulary-invalid payload.
+            const manualChild = createManualChild();
+            service.spawnFn   = () => manualChild.child;
+
+            expect(service.runTask('backup', 'test-reason')).toBe(true);
+            manualChild.writeStdout(JSON.stringify(payload));
+            manualChild.close(0);
+            await flush();
+
+            // A parsed-but-vocabulary-invalid payload is NOT a proven completion. The ledger
+            // records the terminal edge WITHOUT success evidence — both clocks are asserted on the
+            // REOPENED state, not the details field alone.
+            const backup = readBack();
+            expect(backup.lastCompletion, label).toBeNull();
+            expect(backup.lastSuccessAt, `${label} lastSuccessAt`).toBe(afterFailure.lastSuccessAt);
+            expect(backup.failureStreakStartedAt, `${label} failureStreakStartedAt`).toBe(afterFailure.failureStreakStartedAt);
+            expect(backup.running, label).toBe(false);
+        }
+    });
+
+    test('a lone offHostSync without durability is a PARTIAL pair — no success stamped, open streak preserved', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+
+        const failedChild = createManualChild();
+        service.spawnFn   = () => failedChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        failedChild.close(1);
+        await flush();
+
+        const afterFailure = readBack();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+
+        const manualChild = createManualChild();
+        service.spawnFn   = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({offHostSync: 'disabled'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastCompletion).toBeNull();
+        expect(backup.lastSuccessAt).toBe(afterFailure.lastSuccessAt);
+        expect(backup.failureStreakStartedAt).toBe(afterFailure.failureStreakStartedAt);
+    });
+
+    test('a lone durability without offHostSync is a PARTIAL pair — no success stamped, open streak preserved', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+
+        const failedChild = createManualChild();
+        service.spawnFn   = () => failedChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        failedChild.close(1);
+        await flush();
+
+        const afterFailure = readBack();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+
+        const manualChild = createManualChild();
+        service.spawnFn   = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({durability: 'unmet'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastCompletion).toBeNull();
+        expect(backup.lastSuccessAt).toBe(afterFailure.lastSuccessAt);
+        expect(backup.failureStreakStartedAt).toBe(afterFailure.failureStreakStartedAt);
+    });
+
+    test('offHostSync failed paired with durability unmet is NOT the qualifying pair — no success stamped, open streak preserved', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+
+        const failedChild = createManualChild();
+        service.spawnFn   = () => failedChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        failedChild.close(1);
+        await flush();
+
+        const afterFailure = readBack();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+
+        // Both values are individually in the WIDE sync-status vocabulary, but 'failed' is not a
+        // qualifying policy status — only 'disabled' and 'validation-failed' complete local.
+        const manualChild = createManualChild();
+        service.spawnFn   = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({durability: 'unmet', offHostSync: 'failed'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastCompletion).toBeNull();
+        expect(backup.lastSuccessAt).toBe(afterFailure.lastSuccessAt);
+        expect(backup.failureStreakStartedAt).toBe(afterFailure.failureStreakStartedAt);
+    });
+
+    test('offHostSync unknown paired with durability unmet stamps no success and clears no streak', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+
+        const failedChild = createManualChild();
+        service.spawnFn   = () => failedChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        failedChild.close(1);
+        await flush();
+
+        const afterFailure = readBack();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+        expect(afterFailure.lastSuccessAt).toBeNull();
+
+        // Exit 0 with {"durability":"unmet","offHostSync":"unknown"}
+        // must not stamp success or clear the streak despite persisting no details.
+        const manualChild = createManualChild();
+        service.spawnFn   = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({durability: 'unmet', offHostSync: 'unknown'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastCompletion).toBeNull();
+        expect(backup.lastSuccessAt).toBeNull();
+        expect(backup.failureStreakStartedAt).toBe(afterFailure.failureStreakStartedAt);
+    });
+
+    test('an ordinary success payload without any declared completion field still stamps success', async () => {
+        const {readBack, service} = createLedgerBackedSupervisor();
+
+        const failedChild = createManualChild();
+        service.spawnFn   = () => failedChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        failedChild.close(1);
+        await flush();
+
+        const afterFailure = readBack();
+        expect(afterFailure.failureStreakStartedAt).toEqual(expect.any(String));
+
+        // The full backup result carries none of the declared completion fields — this is the
+        // ordinary success path, which must keep stamping success and clearing the streak.
+        const manualChild = createManualChild();
+        service.spawnFn   = () => manualChild.child;
+
+        expect(service.runTask('backup', 'test-reason')).toBe(true);
+        manualChild.writeStdout(JSON.stringify({bundleRoot: '/tmp/bundle', status: 'success'}));
+        manualChild.close(0);
+        await flush();
+
+        const backup = readBack();
+        expect(backup.lastSuccessAt).toEqual(expect.any(String));
+        expect(backup.lastSuccessAt).not.toBe(afterFailure.lastSuccessAt);
+        expect(backup.failureStreakStartedAt).toBeNull();
+        expect(backup.lastCompletion).toBeNull();
     });
 });
