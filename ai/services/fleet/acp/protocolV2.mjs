@@ -288,6 +288,7 @@ export function decodeInitialize(answer) {
         protocolVersion: PROTOCOL_VERSION,
         supportsHttpMcp: Boolean(capabilities.session?.mcp?.http != null),
         supportsLoad   : false,
+        supportsLogout : Boolean(capabilities.auth?.logout != null),
         supportsResume : hasSession
     }
 }
@@ -299,6 +300,15 @@ export function decodeInitialize(answer) {
  */
 export function encodeAuthenticate(params={}) {
     return {method: 'auth/login', params}
+}
+
+/**
+ * @summary Encodes a v2 logout call (`auth/logout`).
+ * @param {Object} [params={}]
+ * @returns {{method: String, params: Object}}
+ */
+export function encodeLogout(params={}) {
+    return {method: 'auth/logout', params}
 }
 
 /**
@@ -434,6 +444,14 @@ export function onRequestEnd({id, method, params}, state) {
  * @returns {Object[]}
  */
 export function translateNotification({method, params}, state=createState()) {
+    if (method === 'auth/url' || method === 'authenticate/url') {
+        const url = params?.url ?? params?.verificationUriComplete ?? params?.verificationUri ?? null;
+
+        return typeof url === 'string' && url.trim()
+            ? [{sessionId: params?.sessionId ?? null, type: 'auth_url', url: url.trim()}]
+            : []
+    }
+
     if (method !== 'session/update' || !params?.update || typeof params.update !== 'object') {
         return []
     }

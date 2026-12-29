@@ -311,3 +311,91 @@ export function pickRejectionOption(options) {
         ?? options.find(option => option?.kind === 'reject_always')
         ?? null
 }
+
+/**
+ * @summary Builds the redacted permission outcome, normalized option list, and wire result for one
+ * settled `session/request_permission` decision.
+ * @param {Object}      params
+ * @param {Boolean}     params.aborted
+ * @param {Object|null} params.chosen
+ * @param {Object|null} params.decisionObj
+ * @param {Function}    params.redact
+ * @param {Object[]}    params.scrubbedRawOptions
+ * @param {Object|null} params.scrubbedToolCall
+ * @param {Boolean}     params.seatGone
+ * @returns {Object}
+ */
+export function buildPermissionOutcome({aborted, chosen, decisionObj, redact, scrubbedRawOptions, scrubbedToolCall, seatGone}) {
+    const
+        reason            = aborted
+            ? (decisionObj?.reason ?? (seatGone ? 'seat-exited' : 'turn-cancelled'))
+            : (decisionObj?.reason ?? (chosen ? null : 'cancelled')),
+        normalizedPairs   = normalizePermissionOptions(scrubbedRawOptions).map(option => ({
+            raw      : option.optionId,
+            sanitized: Object.freeze({
+                kind    : option.kind,
+                name    : redact(option.name),
+                optionId: redact(option.optionId)
+            })
+        })),
+        normalizedOptions = Object.freeze(normalizedPairs.map(pair => pair.sanitized)),
+        chosenOption      = chosen
+            ? normalizedPairs.find(pair => pair.raw === chosen.optionId)?.sanitized ?? Object.freeze({
+                kind    : typeof chosen.kind === 'string' && chosen.kind.trim() ? chosen.kind.trim() : null,
+                name    : redact(typeof chosen.name === 'string' ? chosen.name : chosen.optionId),
+                optionId: redact(chosen.optionId)
+            })
+            : null,
+        scrubbedOptionId  = chosen ? redact(chosen.optionId) : null,
+        asked             = decisionObj?.asked !== undefined && decisionObj?.asked !== null
+            ? redact(decisionObj.asked)
+            : formatPermissionPrompt(scrubbedToolCall),
+        decidedAt         = decisionObj?.decidedAt ?? new Date().toISOString(),
+        decidedBy         = aborted
+            ? (decisionObj?.decidedBy ?? (seatGone ? 'system:seat-exit' : 'system:cancelled'))
+            : (decisionObj?.decidedBy ?? (chosen ? 'seat:default' : 'system:cancelled')),
+        outcome           = chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'},
+        publicOutcome     = chosen ? {optionId: scrubbedOptionId, outcome: 'selected'} : {outcome: 'cancelled'},
+        result            = reason === 'permission-timeout' ? {_meta: {reason}, outcome} : {outcome};
+
+    return {
+        asked,
+        chosenOption,
+        decidedAt,
+        decidedBy,
+        normalizedOptions,
+        publicOutcome,
+        reason,
+        result,
+        scrubbedOptionId
+    }
+}
+
+/**
+ * @summary Redacts secret values from incoming `session/request_permission` params, options,
+ * and `toolCall` before handing them to `permissionFn` or transcript formatters.
+ * @param {Object}      params
+ * @param {*}           params.hookParams
+ * @param {Object[]}    params.options
+ * @param {Function}    params.redact
+ * @param {Object|null} params.toolCall
+ * @returns {{scrubbedParams: *, scrubbedRawOptions: Object[], scrubbedToolCall: Object|null}}
+ */
+export function scrubPermissionRequest({hookParams, options, redact, toolCall}) {
+    const
+        scrubbedToolCall   = redact(toolCall),
+        scrubbedRawOptions = options.map(option => (
+            option && typeof option === 'object'
+                ? {...option, ...(typeof option.name === 'string' ? {name: redact(option.name)} : {})}
+                : option
+        )),
+        scrubbedParams     = hookParams && typeof hookParams === 'object'
+            ? {
+                ...hookParams,
+                ...(Object.hasOwn(hookParams, 'options')  || options.length ? {options : scrubbedRawOptions} : {}),
+                ...(Object.hasOwn(hookParams, 'toolCall') || toolCall != null ? {toolCall: scrubbedToolCall} : {})
+            }
+            : hookParams;
+
+    return {scrubbedParams, scrubbedRawOptions, scrubbedToolCall}
+}

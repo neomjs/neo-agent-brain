@@ -9,18 +9,26 @@ import Transcript                   from './Transcript.mjs';
 import Usage                        from './Usage.mjs';
 import {ERROR_CODES, protocolError} from './framing.mjs';
 import {
-    formatPermissionPrompt,
-    normalizePermissionOptions
+    buildSeatLoginState,
+    findAuthMethod,
+    normalizeAuthMethods
+}                                                      from './loginHelpers.mjs';
+import {
+    buildPermissionOutcome,
+    scrubPermissionRequest
 }                                                      from './permissionFormatting.mjs';
 import {
     buildWorkingRulesBlocks,
     collectSecretValues,
     createSecretStreamRedactor,
     describeHandedOverServers,
+    isSameUpdateStream,
+    isStreamableTextDelta,
     matchCalledMcpServer,
     normalizeServerPlanRows,
     planToAcpMcpServers,
     redactSecrets,
+    replaceStreamEventText,
     summarizeServerUsage
 }                                                      from './servers.mjs';
 import {
@@ -118,6 +126,13 @@ class Seat extends Base {
          * @member {Object<String, String>|null} env=null
          */
         env: null,
+        /**
+         * Secret-free summary of login requirements, advertised `authMethods`, browser URL status,
+         * and logout support for cards and observers.
+         * @member {Object|null} loginState_=null
+         * @reactive
+         */
+        loginState_: null,
         /**
          * Maximum recently delivered wake IDs kept in memory for retry deduplication on this seat.
          * @member {Number} maxDeliveredWakes=512
@@ -246,6 +261,12 @@ class Seat extends Base {
      */
     agent = null
     /**
+     * Normalized `authMethods` frozen at `initialize` time; mid-session messages never mutate this list.
+     * @member {ReadonlyArray<Object>} authMethodsSnapshot=[]
+     * @protected
+     */
+    authMethodsSnapshot = []
+    /**
      * Tool call IDs already counted toward server usage so update frames do not double-count one invocation.
      * @member {Set<String>} calledToolCallIds
      * @protected
@@ -297,10 +318,22 @@ class Seat extends Base {
      */
     handedOverServers = []
     /**
+     * Most recent `-32000` authentication error text reported by the agent.
+     * @member {String|null} lastAuthError=null
+     * @protected
+     */
+    lastAuthError = null
+    /**
      * Most recent settled permission outcome and reason observed by this seat.
      * @member {Object|null} lastPermissionOutcome=null
      */
     lastPermissionOutcome = null
+    /**
+     * Temporary login sub-state override (`authenticating` / `cancelled` / `browserUrl`) managed by `LoginService`.
+     * @member {Object|null} loginStatusOverride=null
+     * @protected
+     */
+    loginStatusOverride = null
     /**
      * Deferred server/token reload waiters queued while a turn or another reload is active.
      * @member {{waiters: Array<{reject: Function, resolve: Function}>}|null} pendingReload=null
@@ -313,6 +346,12 @@ class Seat extends Base {
      * @protected
      */
     pendingServers = null
+    /**
+     * True while {@link #reconnectAfterLogin} restarts the process so queued prompts and wakes stay intact.
+     * @member {Boolean} preservingForReconnect=false
+     * @protected
+     */
+    preservingForReconnect = false
     /**
      * Prompts that wait for their turn, `{content, reject, resolve}`.
      * @member {Object[]} queue=[]
@@ -392,33 +431,48 @@ class Seat extends Base {
 
     /**
      * @summary Runs the negotiated protocol's authentication RPC (`authenticate` or `auth/login`).
-     * @param {Object} [params={}]
+     * @param {Object}      [params={}]
+     * @param {Object}      [options={}]
+     * @param {AbortSignal} [options.signal=null]
      * @returns {Promise<*>}
      */
-    authenticate(params={}) {
+    authenticate(params={}, {signal=null}={}) {
         let me = this;
 
         if (!me.connection) {
             return Promise.reject(protocolError('authenticate', {message: `the seat is ${me.state}`}))
         }
 
-        const {method, params: wireParams} = me.connection.encodeAuthenticate(params);
+        const
+            {method, params: wireParams} = me.connection.encodeAuthenticate(params),
+            timeoutSignal                = AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs);
 
         return me.connection.request({
             method,
             params: wireParams,
-            signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
+            signal: signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal
         })
     }
 
     /**
      * An idle seat flushes any deferred server reload first, then queued prompts, then coalesced wake digests.
+     * Emits one `stateChange` event so roster cards, transcripts, and wake routes share one transition hook.
      * @param {String} value
      * @param {String} oldValue
      * @protected
      */
     afterSetState(value, oldValue) {
         this.updateWakeState();
+        this.updateLoginState();
+
+        if (oldValue !== undefined && !this.isDestroyed) {
+            this.fire('stateChange', {
+                loginState: this.loginState,
+                oldState  : oldValue,
+                seat      : this,
+                state     : value
+            })
+        }
 
         if (value === 'idle' && !this.reloading) {
             if (this.pendingReload) {
@@ -437,9 +491,7 @@ class Seat extends Base {
      * @returns {String}
      * @protected
      */
-    beforeSetState(value, oldValue) {
-        return this.beforeSetEnumValue(value, oldValue, 'state')
-    }
+    beforeSetState(value, oldValue) { return this.beforeSetEnumValue(value, oldValue, 'state') }
 
     /**
      * @summary Compose the current secret-free {@link #serverState} snapshot from active and pending server descriptors.
@@ -519,6 +571,7 @@ class Seat extends Base {
         this.rememberSecrets(this.mcpServers);
         this.serverState = this.buildServerState();
         this.updateWakeState();
+        this.updateLoginState();
 
         if (this.transcriptDir) {
             this.transcript = Neo.create(Transcript, {
@@ -772,6 +825,13 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Returns one normalized auth method frozen from `initialize` by `methodId`, or `null`.
+     * @param {String} methodId
+     * @returns {Object|null}
+     */
+    getAuthMethod(methodId) { return findAuthMethod(this.authMethodsSnapshot, methodId) }
+
+    /**
      * @summary Says hello, negotiates the protocol version (falling back to version 1 when offered
      * version 2 is answered with version 1 or refused by a v1-only agent), and configures the
      * connection's translator.
@@ -789,7 +849,7 @@ class Seat extends Base {
                 version
             },
             send     = protocolVersion => me.connection.request({
-                ...me.connection.encodeInitialize({capabilities: {}, info, protocolVersion}),
+                ...me.connection.encodeInitialize({capabilities: {auth: {terminal: true}}, info, protocolVersion}),
                 signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
             }),
             answer;
@@ -814,7 +874,43 @@ class Seat extends Base {
 
         me.connection.protocolVersion = answer.protocolVersion;
         me.protocolVersion            = answer.protocolVersion;
-        me.agent                      = me.connection.decodeInitialize(answer)
+        me.agent                      = me.connection.decodeInitialize(answer);
+        me.authMethodsSnapshot        = normalizeAuthMethods(me.agent.authMethods);
+        me.updateLoginState()
+    }
+
+    /**
+     * @summary Runs the agent's advertised `logout` / `auth/logout` RPC, clears the active session,
+     * and transitions the seat back into `login` (`login-needed`). Refuses when the agent did not
+     * advertise `auth.logout`.
+     * @param {Object} [params={}]
+     * @returns {Promise<*>}
+     */
+    async logout(params={}) {
+        let me = this;
+
+        if (!me.connection) {
+            throw protocolError('logout', {message: `the seat is ${me.state}`})
+        }
+
+        if (!me.agent?.supportsLogout) {
+            throw protocolError('logout', {code: ERROR_CODES.methodNotFound, message: 'the agent does not advertise logout'})
+        }
+
+        const
+            {method, params: wireParams} = me.connection.encodeLogout(params),
+            result                       = await me.connection.request({
+                method,
+                params: wireParams,
+                signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)
+            });
+
+        me.sessionId           = null;
+        me.lastAuthError       = 'Logged out; sign in again.';
+        me.loginStatusOverride = null;
+        me.state               = 'login';
+
+        return result
     }
 
     /**
@@ -884,11 +980,7 @@ class Seat extends Base {
      * An agent nobody can talk to any more ends as well.
      * @protected
      */
-    onConnectionClose() {
-        let me = this;
-
-        me.child && !me.isDestroying && me.shutDown().catch(Neo.emptyFn)
-    }
+    onConnectionClose() { this.child && !this.isDestroying && this.shutDown().catch(Neo.emptyFn) }
 
     /**
      * @summary The process is gone. The state says so first, then the waiting prompts and wake digests are rejected.
@@ -896,8 +988,8 @@ class Seat extends Base {
      * @protected
      */
     onExit(message) {
-        let me                                                 = this,
-            {connection, exit, pendingReload, queue, turnDone} = me;
+        let me                                                                         = this,
+            {connection, exit, pendingReload, preservingForReconnect, queue, turnDone} = me;
 
         me.flushStderrStream();
         me.flushUpdateStream();
@@ -907,12 +999,12 @@ class Seat extends Base {
             connection    : null,
             exitReason    : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
             pendingReload : null,
-            queue         : [],
+            queue         : preservingForReconnect ? queue : [],
             stderrRedactor: null,
             turn          : null,
             turnDone      : null,
             updateStream  : null,
-            wakeQueue     : []
+            wakeQueue     : preservingForReconnect ? me.wakeQueue : []
         });
 
         me.pendingPermissions = 0;
@@ -924,7 +1016,7 @@ class Seat extends Base {
         connection.destroy();
         exit.resolve(true);
         turnDone?.reject(protocolError('session/prompt', {message: me.exitReason}));
-        queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
+        preservingForReconnect || queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
         pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
     }
 
@@ -941,6 +1033,11 @@ class Seat extends Base {
         let me = this;
 
         if (!event) return;
+
+        if (event.type === 'auth_url') {
+            !replay && !me.isDestroyed && me.fire('authUrl', {seat: me, sessionId, url: event.url});
+            return
+        }
 
         const ownSession = sessionId == null || me.sessionId == null || sessionId === me.sessionId;
 
@@ -998,27 +1095,8 @@ class Seat extends Base {
             return
         }
 
-        const isTextDelta = Boolean(
-            me.activeSecrets.size > 0 &&
-            (event.type === 'item_change' || event.type === 'item_appear') &&
-            (event.itemKind === 'message' || event.itemKind === 'thought') &&
-            typeof event.deltaText === 'string' &&
-            event.deltaText.length > 0 &&
-            !(event.blocks?.length) &&
-            !event.replace
-        );
-
-        if (isTextDelta) {
-            const sameStream = Boolean(
-                me.updateStream &&
-                me.updateStream.itemKind === event.itemKind &&
-                me.updateStream.role === (event.role ?? null) &&
-                me.updateStream.id === (event.id ?? null) &&
-                me.updateStream.sessionId === sessionId &&
-                me.updateStream.replay === replay
-            );
-
-            if (!sameStream) {
+        if (isStreamableTextDelta(event, me.activeSecrets.size > 0)) {
+            if (!isSameUpdateStream(me.updateStream, event, sessionId, replay)) {
                 me.flushUpdateStream();
                 me.updateStream = {
                     event   : me.redact(event),
@@ -1039,14 +1117,7 @@ class Seat extends Base {
 
             const safeEvent = me.replaceStreamEventText(me.updateStream.event, emitted);
 
-            me.fire('update', {
-                event : safeEvent,
-                replay,
-                seat  : me,
-                seq   : ++me.seq,
-                sessionId,
-                update: safeEvent.wireUpdate ?? null
-            });
+            me.fire('update', {event: safeEvent, replay, seat: me, seq: ++me.seq, sessionId, update: safeEvent.wireUpdate ?? null});
             return
         }
 
@@ -1109,20 +1180,12 @@ class Seat extends Base {
             me.markActiveWakeAccepted(me.activeWakeTurn)
         }
 
-        const
-            scrubbedToolCall   = me.redact(toolCall),
-            scrubbedRawOptions = options.map(option => (
-                option && typeof option === 'object'
-                    ? {...option, ...(typeof option.name === 'string' ? {name: me.redact(option.name)} : {})}
-                    : option
-            )),
-            scrubbedParams     = hookParams && typeof hookParams === 'object'
-                ? {
-                    ...hookParams,
-                    ...(Object.hasOwn(hookParams, 'options')  || options.length ? {options : scrubbedRawOptions} : {}),
-                    ...(Object.hasOwn(hookParams, 'toolCall') || toolCall != null ? {toolCall: scrubbedToolCall} : {})
-                }
-                : hookParams;
+        const {scrubbedParams, scrubbedRawOptions, scrubbedToolCall} = scrubPermissionRequest({
+            hookParams,
+            options,
+            redact: value => me.redact(value),
+            toolCall
+        });
 
         signal = AbortSignal.any([signal, turnSignal].filter(Boolean));
         me.pendingPermissions++;
@@ -1169,40 +1232,21 @@ class Seat extends Base {
 
         const
             cancelledByTurn = Boolean(turnSignal?.aborted),
-            seatGone        = !cancelledByTurn && (!me.child || Boolean(me.ending) || Boolean(me.connection?.closeReason) || me.state === 'failed' || me.state === 'stopped');
+            seatGone        = !cancelledByTurn && (!me.child || Boolean(me.ending) || Boolean(me.connection?.closeReason) || me.state === 'failed' || me.state === 'stopped'),
+            {
+                asked, chosenOption, decidedAt, decidedBy, normalizedOptions,
+                publicOutcome, reason: resolvedReason, result, scrubbedOptionId
+            }               = buildPermissionOutcome({
+                aborted: signal.aborted,
+                chosen,
+                decisionObj,
+                redact : value => me.redact(value),
+                scrubbedRawOptions,
+                scrubbedToolCall,
+                seatGone
+            });
 
-        reason = signal.aborted
-            ? (decisionObj?.reason ?? (seatGone ? 'seat-exited' : 'turn-cancelled'))
-            : (decisionObj?.reason ?? (chosen ? null : 'cancelled'));
-
-        const
-            normalizedPairs   = normalizePermissionOptions(scrubbedRawOptions).map(option => ({
-                raw      : option.optionId,
-                sanitized: Object.freeze({
-                    kind    : option.kind,
-                    name    : me.redact(option.name),
-                    optionId: me.redact(option.optionId)
-                })
-            })),
-            normalizedOptions = Object.freeze(normalizedPairs.map(pair => pair.sanitized)),
-            chosenOption      = chosen
-                ? normalizedPairs.find(pair => pair.raw === chosen.optionId)?.sanitized ?? Object.freeze({
-                    kind    : typeof chosen.kind === 'string' && chosen.kind.trim() ? chosen.kind.trim() : null,
-                    name    : me.redact(typeof chosen.name === 'string' ? chosen.name : chosen.optionId),
-                    optionId: me.redact(chosen.optionId)
-                })
-                : null,
-            scrubbedOptionId  = chosen ? me.redact(chosen.optionId) : null,
-            asked             = decisionObj?.asked !== undefined && decisionObj?.asked !== null
-                ? me.redact(decisionObj.asked)
-                : formatPermissionPrompt(scrubbedToolCall),
-            decidedAt         = decisionObj?.decidedAt ?? new Date().toISOString(),
-            decidedBy         = signal.aborted
-                ? (decisionObj?.decidedBy ?? (seatGone ? 'system:seat-exit' : 'system:cancelled'))
-                : (decisionObj?.decidedBy ?? (chosen ? 'seat:default' : 'system:cancelled')),
-            outcome           = chosen ? {optionId: chosen.optionId, outcome: 'selected'} : {outcome: 'cancelled'},
-            publicOutcome     = chosen ? {optionId: scrubbedOptionId, outcome: 'selected'} : {outcome: 'cancelled'},
-            result            = reason === 'permission-timeout' ? {_meta: {reason}, outcome} : {outcome};
+        reason = resolvedReason;
 
         me.lastPermissionOutcome = Object.freeze({
             asked,
@@ -1268,19 +1312,26 @@ class Seat extends Base {
                 me.rulesDeliveredSessionId = null
             }
 
-            me.handedOverServers = describeHandedOverServers(mcpServers);
-            me.pendingServers    = null;
-            me.serverState       = me.buildServerState();
-            me.sessionId         = nextSessionId
+            me.handedOverServers   = describeHandedOverServers(mcpServers);
+            me.lastAuthError       = null;
+            me.loginStatusOverride = null;
+            me.pendingServers      = null;
+            me.serverState         = me.buildServerState();
+            me.sessionId           = nextSessionId
         } catch (error) {
             me.flushUpdateStream();
 
-            if (error.code !== ERROR_CODES.authRequired) throw me.redactError(error);
+            const scrubbed = me.redactError(error);
 
-            state = 'login'
+            if (scrubbed.code !== ERROR_CODES.authRequired) throw scrubbed;
+
+            me.lastAuthError       = scrubbed.message;
+            me.loginStatusOverride = null;
+            state                  = 'login'
         }
 
         me.state = state;
+        me.updateLoginState();
 
         return state
     }
@@ -1299,7 +1350,12 @@ class Seat extends Base {
         return me.trap(new Promise((resolve, reject) => {
             const turn = {content: typeof content === 'string' ? [{type: 'text', text: content}] : content, reject, resolve};
 
-            me.state === 'idle' && !me.reloading && !me.pendingReload ? me.runTurn(turn) : me.queue.push(turn)
+            if (me.state === 'idle' && !me.reloading && !me.pendingReload) {
+                me.runTurn(turn)
+            } else {
+                me.queue.push(turn);
+                me.updateLoginState()
+            }
         }))
     }
 
@@ -1338,14 +1394,49 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Restarts the agent process after an out-of-band `terminal` login while preserving
+     * queued prompts, queued wakes, and `sessionId`, then re-opens the waiting session automatically.
+     * @returns {Promise<String>} Resulting seat state (`idle` or `login`).
+     */
+    async reconnectAfterLogin() {
+        let me = this;
+
+        me.preservingForReconnect = true;
+
+        try {
+            if (me.child) {
+                me.endState = 'stopped';
+                await me.shutDown()
+            }
+
+            return await me.start()
+        } finally {
+            me.preservingForReconnect = false;
+            me.updateLoginState()
+        }
+    }
+
+    /**
      * @summary Records an accepted wake delivery id in the bounded in-memory deduplication map.
      * @param {String} deliveryId
      * @param {Object} receipt
      * @protected
      */
-    recordDeliveredWake(deliveryId, receipt) {
-        recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes)
-    }
+    recordDeliveredWake(deliveryId, receipt) { recordDeliveredWakeReceipt(this.deliveredWakes, deliveryId, receipt, this.maxDeliveredWakes) }
+
+    /**
+     * @summary Applies or clears a transient login status override (e.g. `authenticating`, `cancelled`,
+     * or surfaced `browserUrl`) and refreshes reactive {@link #loginState}.
+     * @param {Object|null} override
+     */
+    setLoginStatus(override=null) { this.loginStatusOverride = override ? {...override} : null; this.updateLoginState() }
+
+    /**
+     * @summary Refreshes reactive {@link #loginState} from the seat's current state, frozen `initialize`
+     * `authMethods`, agent error fallback, and queued prompts/wakes.
+     * @protected
+     */
+    updateLoginState() { this.loginState = buildSeatLoginState(this) }
 
     /**
      * @summary Refreshes reactive {@link #pendingWakes} and {@link #wakeState} from the seat's current
@@ -1361,7 +1452,8 @@ class Seat extends Base {
             deliveredCount: me.deliveredWakes.size,
             pendingCount,
             seatState     : me.state
-        })
+        });
+        me.updateLoginState()
     }
 
     /**
@@ -1384,9 +1476,7 @@ class Seat extends Base {
      * @returns {*}
      * @protected
      */
-    redact(value) {
-        return redactSecrets(value, this.activeSecrets)
-    }
+    redact(value) { return redactSecrets(value, this.activeSecrets) }
 
     /**
      * @summary Scrub secrets from an error's message without dropping its protocol error code or method metadata.
@@ -1424,35 +1514,7 @@ class Seat extends Base {
      * @returns {Object}
      * @protected
      */
-    replaceStreamEventText(templateEvent, text) {
-        const
-            wire = templateEvent.wireUpdate,
-            item = templateEvent.item;
-        let nextWire = wire,
-            nextItem = item;
-
-        if (wire && typeof wire === 'object') {
-            if (typeof wire.content === 'string') {
-                nextWire = {...wire, content: text}
-            } else if (wire.content && typeof wire.content === 'object' && !Array.isArray(wire.content) && typeof wire.content.text === 'string') {
-                nextWire = {...wire, content: {...wire.content, text}}
-            }
-        }
-
-        if (item && typeof item === 'object') {
-            let nextContent = item.content;
-
-            if (typeof nextContent === 'string') {
-                nextContent = text
-            } else if (nextContent && typeof nextContent === 'object' && !Array.isArray(nextContent) && typeof nextContent.text === 'string') {
-                nextContent = {...nextContent, text}
-            }
-
-            nextItem = {...item, content: nextContent, text}
-        }
-
-        return {...templateEvent, deltaText: text, ...(nextItem ? {item: nextItem} : {}), wireUpdate: nextWire}
-    }
+    replaceStreamEventText(templateEvent, text) { return replaceStreamEventText(templateEvent, text) }
 
     /**
      * @summary Resolve remote plane MCP resource URLs directly from `AiConfig.fleet.{planeBase,localPlaneBase}`
@@ -1607,6 +1669,8 @@ class Seat extends Base {
 
             if (authRequired) {
                 requeueAuthRequiredWakeBatch(me.wakeQueue, wakeBatch);
+                me.lastAuthError       = scrubbed.message;
+                me.loginStatusOverride = null;
 
                 if (!me.isDestroyed && !me.ending && me.child) {
                     me.turn  = null;
@@ -1653,9 +1717,7 @@ class Seat extends Base {
      * @returns {Promise<void>}
      * @protected
      */
-    shutDown() {
-        return this.ending ??= this.endProcess()
-    }
+    shutDown() { return this.ending ??= this.endProcess() }
 
     /**
      * @summary Sends a signal to the agent and all it started. Nothing happens if they are gone.
