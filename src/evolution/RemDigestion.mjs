@@ -22,6 +22,7 @@ import {
     CORPUS_PROJECTION_CONSUMER,
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
+import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -547,11 +548,9 @@ class RemDigestion extends Base {
                         const projectionResult = typeof this.conceptKbProjector === 'function'
                             ? await this.conceptKbProjector()
                             : await this.conceptKbProjector.projectConceptsToKnowledgeBase();
-                        perPhaseStates.push(this.finishPhase('conceptKbProjection', conceptKbProjectStart, 'completed', {
-                            status          : projectionResult?.status ?? 'completed',
-                            projectedTenants: projectionResult?.projectedTenants ?? 0,
-                            chunksProjected : projectionResult?.chunksProjected ?? 0
-                        }));
+                        const {phaseStatus, warningMessage, details} = summarizeConceptKbProjectionPhaseOutcome(projectionResult);
+                        if (warningMessage) this.logger.warn(warningMessage);
+                        perPhaseStates.push(this.finishPhase('conceptKbProjection', conceptKbProjectStart, phaseStatus, details));
                     } catch (e) {
                         this.logger.warn(`[RemDigestion] Best-effort concept KB projection failed; continuing REM pipeline: ${toErrorMessage(e)}`);
                         perPhaseStates.push(this.finishPhase('conceptKbProjection', conceptKbProjectStart, 'failed', {

@@ -28,12 +28,18 @@ import {
     buildConceptProjectionContent,
     buildConceptProjectionSource,
     collectConceptProjectionReceipt,
+    hasValidConceptIdentity,
     inspectConceptStoreReadiness,
     isAdmittedConceptNode,
     isConceptProjectionRow,
     isReservedInternalRepoSlug,
     projectConceptsToKnowledgeBase
 } from '../../../../../../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
+import {
+    KB_MAINTENANCE_IN_PROGRESS,
+    createKbWriteGate
+} from '../../../../../../../ai/services/knowledge-base/helpers/kbWriteGate.mjs';
+import {buildLeasePayload} from '../../../../../../../ai/daemons/orchestrator/services/heavyMaintenanceLeasePrimitives.mjs';
 import {
     diffTenantChunks,
     diffTenantExtractionIdentity,
@@ -182,11 +188,20 @@ test.describe('conceptKbProjection — pure contract & predicates (#3017)', () =
     });
 
     test('admits seeded concepts with omitted validated and excludes validated:false candidates', () => {
+        expect(hasValidConceptIdentity({id: 'concept:neo-shared::omt'})).toBe(true);
+        expect(hasValidConceptIdentity({id: 17})).toBe(false);
+        expect(hasValidConceptIdentity({id: '   '})).toBe(false);
+        expect(hasValidConceptIdentity({id: ''})).toBe(false);
+        expect(hasValidConceptIdentity(null)).toBe(false);
+        expect(hasValidConceptIdentity(['concept:neo-shared::omt'])).toBe(false);
+
         expect(isAdmittedConceptNode({id: 'concept:neo-shared::omt', name: 'OMT'})).toBe(true);
         expect(isAdmittedConceptNode({id: 'concept:neo-shared::omt', validated: true})).toBe(true);
         expect(isAdmittedConceptNode({id: 'concept:neo-shared::cand', validated: false})).toBe(false);
         expect(isAdmittedConceptNode({id: 'concept:neo-shared::cand', validated: 'false'})).toBe(false);
         expect(isAdmittedConceptNode({id: '', validated: true})).toBe(false);
+        expect(isAdmittedConceptNode({id: 17, validated: true})).toBe(false);
+        expect(isAdmittedConceptNode({id: '   ', validated: true})).toBe(false);
         expect(isAdmittedConceptNode(null)).toBe(false);
     });
 
@@ -813,5 +828,599 @@ test.describe('conceptKbProjection — end-to-end projection, readback, withdraw
             status: 'failed'
         });
         expect(outcome.sessionsProcessed).toBe(1);
+    });
+
+    test('rejects numeric, whitespace-only, and duplicate concept identities as corrupt with zero withdrawals while retaining genuine empty-store and demotion controls', async () => {
+        const storeDir   = path.join(tmpRoot, 'malformed-identity-store');
+        const collection = createInMemoryCollection([{
+            id      : 'legacy-neo-control',
+            metadata: {
+                type            : 'concept',
+                name            : 'Off-Main-Thread Architecture',
+                source          : 'learn/concepts/off-main-thread.md',
+                content         : 'Legacy core concept control.',
+                description     : 'Legacy core concept control.',
+                tenantId        : 'neo-shared',
+                repoSlug        : 'neo',
+                inheritanceChain: '[]'
+            }
+        }]);
+        ChromaManager.getKnowledgeBaseCollection = async () => collection;
+
+        // 1. Seed a visible admitted tenant-a concept and verify both it and the legacy control are searchable.
+        await writeConceptStore(storeDir, {
+            nodes: [{
+                id         : 'concept:tenant-a::order-pipeline',
+                name       : 'Order Pipeline',
+                description: 'Tenant-A checkout workflow.',
+                tenant     : 'tenant-a',
+                tier       : 1
+            }],
+            edges: []
+        });
+
+        const initial = await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : VectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect(initial).toMatchObject({status: 'readable', skipped: false, projectedTenants: 1, chunksProjected: 1, errors: []});
+
+        const assertBothSearchable = async () => {
+            const tenantQuery = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.queryDocuments({query: 'order pipeline', type: 'concept', limit: 10})
+            );
+            expect(tenantQuery.results.map(item => item.source)).toContain(
+                'plane-concepts/tenant-a/concept:tenant-a::order-pipeline'
+            );
+
+            const legacyQuery = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.queryDocuments({query: 'off main thread', type: 'concept', limit: 10})
+            );
+            expect(legacyQuery.results.map(item => item.source)).toContain('learn/concepts/off-main-thread.md');
+        };
+        await assertBothSearchable();
+
+        // 2. Replace nodes.jsonl with a numeric id -> corrupt, skipped, zero embed calls, zero withdrawals.
+        let embedCalls = 0;
+        const countingVectorService = {
+            embed: async (...args) => {
+                embedCalls++;
+                return VectorService.embed(...args);
+            }
+        };
+
+        await writeConceptStore(storeDir, {
+            rawNodes: JSON.stringify({id: 17, name: 'Numeric Id', tenant: 'tenant-a', tier: 1}),
+            rawEdges: ''
+        });
+        const numericReadiness = await inspectConceptStoreReadiness({conceptsDir: storeDir, conceptService: ConceptService});
+        expect(numericReadiness.status).toBe('corrupt');
+
+        const numericRes = await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : countingVectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect(numericRes).toMatchObject({
+            status             : 'corrupt',
+            skipped            : true,
+            projectedTenants   : 0,
+            failedTenants      : 0,
+            incompleteTenants  : 0,
+            deletedStaleRows   : 0,
+            deletedStaleTenants: 0,
+            errors             : []
+        });
+        expect(embedCalls).toBe(0);
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(1);
+        await assertBothSearchable();
+
+        // 3. Replace nodes.jsonl with a whitespace-only id -> corrupt, skipped, zero embed calls, zero withdrawals.
+        await writeConceptStore(storeDir, {
+            rawNodes: JSON.stringify({id: '   ', name: 'Whitespace Id', tenant: 'tenant-a', tier: 1}),
+            rawEdges: ''
+        });
+        const blankReadiness = await inspectConceptStoreReadiness({conceptsDir: storeDir, conceptService: ConceptService});
+        expect(blankReadiness.status).toBe('corrupt');
+
+        const blankRes = await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : countingVectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect(blankRes).toMatchObject({
+            status             : 'corrupt',
+            skipped            : true,
+            projectedTenants   : 0,
+            deletedStaleRows   : 0,
+            deletedStaleTenants: 0
+        });
+        expect(embedCalls).toBe(0);
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(1);
+        await assertBothSearchable();
+
+        // 4. Duplicate trimmed ids also fail closed as corrupt with zero withdrawals.
+        await writeConceptStore(storeDir, {
+            rawNodes: [
+                JSON.stringify({id: 'concept:tenant-a::order-pipeline', name: 'A', tenant: 'tenant-a', tier: 1}),
+                JSON.stringify({id: '  concept:tenant-a::order-pipeline  ', name: 'B', tenant: 'tenant-a', tier: 1})
+            ].join('\n'),
+            rawEdges: ''
+        });
+        const dupRes = await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : countingVectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect(dupRes).toMatchObject({status: 'corrupt', skipped: true, deletedStaleRows: 0});
+        expect(embedCalls).toBe(0);
+
+        // 5. Genuine last-demotion control (valid string id + validated: false) withdraws tenant-a cleanly while preserving legacy control.
+        await writeConceptStore(storeDir, {
+            nodes: [{
+                id         : 'concept:tenant-a::order-pipeline',
+                name       : 'Order Pipeline',
+                description: 'Tenant-A checkout workflow.',
+                tenant     : 'tenant-a',
+                tier       : 1,
+                validated  : false
+            }],
+            edges: []
+        });
+        const demoteRes = await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : VectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect(demoteRes).toMatchObject({
+            status             : 'readable',
+            skipped            : false,
+            projectedTenants   : 1,
+            chunksProjected    : 0,
+            deletedStaleRows   : 1,
+            deletedStaleTenants: 1,
+            errors             : []
+        });
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(0);
+        expect(collection.rows.has('legacy-neo-control')).toBe(true);
+
+        // 6. Re-project, then verify genuine empty-store control (0 lines) withdraws cleanly too.
+        await writeConceptStore(storeDir, {
+            nodes: [{
+                id         : 'concept:tenant-a::order-pipeline',
+                name       : 'Order Pipeline',
+                description: 'Tenant-A checkout workflow.',
+                tenant     : 'tenant-a',
+                tier       : 1
+            }],
+            edges: []
+        });
+        await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : VectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(1);
+
+        await writeConceptStore(storeDir, {rawNodes: '', rawEdges: ''});
+        const emptyRes = await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : VectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect(emptyRes).toMatchObject({
+            status             : 'readable',
+            skipped            : false,
+            projectedTenants   : 1,
+            chunksProjected    : 0,
+            deletedStaleRows   : 1,
+            deletedStaleTenants: 1,
+            errors             : []
+        });
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(0);
+        expect(collection.rows.has('legacy-neo-control')).toBe(true);
+    });
+
+    test('surfaces refused deletions, unsettled embeds, and skipped readiness through RemDigestion with bounded audit while keeping later phases running', async () => {
+        const storeDir   = path.join(tmpRoot, 'rem-outcomes-store');
+        const leasePath  = path.join(tmpRoot, 'heavy-maintenance-lease.json');
+        const collection = createInMemoryCollection([]);
+        ChromaManager.getKnowledgeBaseCollection = async () => collection;
+
+        const runRemWithProjector = async projector => {
+            const events   = [];
+            const warnings = [];
+            const rem      = Neo.create(RemDigestion, {
+                storageRouter: {
+                    ready               : async () => {},
+                    getSummaryCollection: async () => ({
+                        get   : async () => ({ids: [], metadatas: [], documents: []}),
+                        count : async () => 0,
+                        update: async () => {}
+                    }),
+                    getMemoryCollection: async () => null
+                },
+                lifecycleService  : {ready: async () => {}},
+                graphService      : {db: null},
+                logger            : {debug() {}, error() {}, info() {}, warn: msg => warnings.push(String(msg))},
+                adrIngestor       : {syncAdrsToGraph: async () => events.push('adrIngest')},
+                conceptIngestor   : {syncConceptsToGraph: async () => events.push('conceptIngest')},
+                fileSystemIngestor: {syncWorkspaceToGraph: async () => events.push('workspaceIngest')},
+                gapInferenceEngine: {
+                    inferTestGapsFromSession: async () => {},
+                    inferNlActionDigest     : async () => ({status: 'skipped'}),
+                    inferConceptGraphGaps   : async () => {}
+                },
+                graphMaintenanceService: {runGarbageCollection: async () => {}},
+                memorySessionIngestor  : {syncSessionToGraph: async () => ({memoriesUpserted: 0, memoriesSkipped: 0, errors: []})},
+                semanticGraphExtractor : {executeTriVectorExtraction: async () => ({ok: true})},
+                topologyInferenceEngine: {extractTopology: async () => ({}), getTopologyConflictCount: async () => 0},
+                providerReadiness            : {fetchOpenAiCompatibleModelIds: async () => []},
+                appendRemRunStateFn          : async () => {},
+                readCorpusProjectionReceiptFn: async () => null,
+                nowFn                        : () => 1000,
+                conceptKbProjector           : projector
+            });
+
+            await rem.ready();
+            rem.findUndigestedSessions = async () => [{
+                id      : 'sum-1',
+                document: 'session summary',
+                meta    : {sessionId: 'sess-1', title: 'Test'}
+            }];
+
+            const outcome = await rem.processUndigestedSessions();
+            return {events, warnings, outcome};
+        };
+
+        // 1. Seed tenant-a projection, then demote its last concept.
+        await writeConceptStore(storeDir, {
+            nodes: [{
+                id         : 'concept:tenant-a::order-pipeline',
+                name       : 'Order Pipeline',
+                description: 'Tenant-A checkout workflow.',
+                tenant     : 'tenant-a',
+                tier       : 1
+            }],
+            edges: []
+        });
+        await projectConceptsToKnowledgeBase({
+            conceptsDir    : storeDir,
+            defaultTenantId: 'neo-shared',
+            conceptService : ConceptService,
+            vectorService  : VectorService,
+            collection,
+            tmpDir         : tmpRoot
+        });
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(1);
+
+        await writeConceptStore(storeDir, {
+            nodes: [{
+                id         : 'concept:tenant-a::order-pipeline',
+                name       : 'Order Pipeline',
+                description: 'Tenant-A checkout workflow.',
+                tenant     : 'tenant-a',
+                tier       : 1,
+                validated  : false
+            }],
+            edges: []
+        });
+
+        // 2. Active kbWriteExclusive lease refuses stale deletion -> failed phase, zero deletions, REM continues.
+        await fs.writeFile(leasePath, JSON.stringify(buildLeasePayload({
+            owner           : 'defrag-maintenance-test',
+            reason          : 'unit-test-exclusive-gate',
+            kbWriteExclusive: true,
+            staleAfterMs    : 60_000
+        })), 'utf8');
+        VectorService.writeGate = createKbWriteGate({leasePath});
+
+        let refusedProjectionResult = null;
+        const refusedRun = await runRemWithProjector(async () => {
+            refusedProjectionResult = await projectConceptsToKnowledgeBase({
+                conceptsDir    : storeDir,
+                defaultTenantId: 'neo-shared',
+                conceptService : ConceptService,
+                vectorService  : VectorService,
+                collection,
+                tmpDir         : tmpRoot
+            });
+            return refusedProjectionResult;
+        });
+
+        expect(refusedProjectionResult).toMatchObject({
+            status             : 'failed',
+            readinessStatus    : 'readable',
+            skipped            : false,
+            projectedTenants   : 0,
+            failedTenants      : 1,
+            incompleteTenants  : 0,
+            chunksProjected    : 0,
+            deletedStaleRows   : 0,
+            deletedStaleTenants: 0
+        });
+        expect(refusedProjectionResult.errors).toHaveLength(1);
+        expect(refusedProjectionResult.errors[0]).toMatchObject({
+            tenantId: 'tenant-a',
+            code    : KB_MAINTENANCE_IN_PROGRESS
+        });
+        expect(refusedProjectionResult.perTenant['tenant-a'].status).toBe('failed');
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(1);
+
+        const stillSearchable = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.queryDocuments({query: 'order pipeline', type: 'concept', limit: 5})
+        );
+        expect(stillSearchable.results.map(item => item.source)).toContain(
+            'plane-concepts/tenant-a/concept:tenant-a::order-pipeline'
+        );
+
+        const refusedPhase = refusedRun.outcome.perPhaseStates.find(p => p.phase === 'conceptKbProjection');
+        expect(refusedPhase).toMatchObject({
+            phase  : 'conceptKbProjection',
+            status : 'failed',
+            details: {
+                outcome            : 'failed',
+                projectedTenants   : 0,
+                failedTenants      : 1,
+                incompleteTenants  : 0,
+                deletedStaleRows   : 0,
+                deletedStaleTenants: 0,
+                errorCount         : 1
+            }
+        });
+        expect(refusedPhase.details.errors[0].code).toBe(KB_MAINTENANCE_IN_PROGRESS);
+        expect(refusedRun.warnings.length).toBeGreaterThan(0);
+        expect(refusedRun.events).toEqual(['adrIngest', 'conceptIngest', 'workspaceIngest']);
+        expect(refusedRun.outcome.sessionsProcessed).toBe(1);
+
+        // 3. Unsettled/incomplete embed result (remaining > 0, yielded, failedBatches) -> incomplete result + failed REM phase, REM continues.
+        let incompleteProjectionResult = null;
+        const unsettledVectorService = {
+            embed: async () => ({
+                embedded     : 0,
+                accepted     : 2,
+                settled      : 1,
+                remaining    : 1,
+                deleted      : 0,
+                yielded      : true,
+                failedBatches: [{batchIndex: 0, chunkIds: ['c1'], reason: 'timeout'}]
+            })
+        };
+        const incompleteRun = await runRemWithProjector(async () => {
+            incompleteProjectionResult = await projectConceptsToKnowledgeBase({
+                conceptsDir    : storeDir,
+                defaultTenantId: 'neo-shared',
+                conceptService : ConceptService,
+                vectorService  : unsettledVectorService,
+                collection,
+                tmpDir         : tmpRoot
+            });
+            return incompleteProjectionResult;
+        });
+
+        expect(incompleteProjectionResult).toMatchObject({
+            status           : 'incomplete',
+            readinessStatus  : 'readable',
+            skipped          : false,
+            projectedTenants : 0,
+            failedTenants    : 0,
+            incompleteTenants: 1,
+            chunksProjected  : 0,
+            deletedStaleRows : 0
+        });
+        expect(incompleteProjectionResult.errors).toHaveLength(1);
+        expect(incompleteProjectionResult.errors[0].code).toBe('KB_CONCEPT_PROJECTION_UNSETTLED');
+        expect(incompleteProjectionResult.perTenant['tenant-a']).toMatchObject({
+            status            : 'incomplete',
+            remaining         : 1,
+            yielded           : true,
+            failedBatchesCount: 1
+        });
+        expect(incompleteRun.outcome.perPhaseStates.find(p => p.phase === 'conceptKbProjection')).toMatchObject({
+            phase  : 'conceptKbProjection',
+            status : 'failed',
+            details: {
+                outcome          : 'incomplete',
+                projectedTenants : 0,
+                incompleteTenants: 1,
+                errorCount       : 1
+            }
+        });
+        expect(incompleteRun.warnings.length).toBeGreaterThan(0);
+        expect(incompleteRun.events).toEqual(['adrIngest', 'conceptIngest', 'workspaceIngest']);
+        expect(incompleteRun.outcome.sessionsProcessed).toBe(1);
+
+        // 4. Skipped readiness (missing vs corrupt) -> skipped REM phase, bounded diagnostics, later phases keep running.
+        const missingDir = path.join(tmpRoot, 'rem-missing-store');
+        await fs.mkdir(missingDir, {recursive: true});
+        const missingRun = await runRemWithProjector(() => projectConceptsToKnowledgeBase({
+            conceptsDir: missingDir, conceptService: ConceptService, vectorService: VectorService, collection
+        }));
+        expect(missingRun.outcome.perPhaseStates.find(p => p.phase === 'conceptKbProjection')).toMatchObject({
+            phase  : 'conceptKbProjection',
+            status : 'skipped',
+            details: {readinessStatus: 'missing', projectedTenants: 0, chunksProjected: 0}
+        });
+        expect(missingRun.warnings).toHaveLength(0);
+        expect(missingRun.events).toEqual(['adrIngest', 'conceptIngest', 'workspaceIngest']);
+
+        const corruptDir = path.join(tmpRoot, 'rem-corrupt-store');
+        await writeConceptStore(corruptDir, {
+            rawNodes: JSON.stringify({id: 42, name: 'Bad Id'}),
+            rawEdges: ''
+        });
+        const corruptRun = await runRemWithProjector(() => projectConceptsToKnowledgeBase({
+            conceptsDir: corruptDir, conceptService: ConceptService, vectorService: VectorService, collection
+        }));
+        expect(corruptRun.outcome.perPhaseStates.find(p => p.phase === 'conceptKbProjection')).toMatchObject({
+            phase  : 'conceptKbProjection',
+            status : 'skipped',
+            details: {readinessStatus: 'corrupt', projectedTenants: 0, chunksProjected: 0}
+        });
+        expect(corruptRun.warnings.length).toBeGreaterThan(0);
+        expect(corruptRun.events).toEqual(['adrIngest', 'conceptIngest', 'workspaceIngest']);
+
+        // 5. Bounded error audit when >5 tenant failures occur.
+        const boundedRun = await runRemWithProjector(async () => ({
+            status             : 'failed',
+            readinessStatus    : 'readable',
+            skipped            : false,
+            reason             : '7 tenants failed',
+            projectedTenants   : 0,
+            failedTenants      : 7,
+            incompleteTenants  : 0,
+            chunksProjected    : 0,
+            deletedStaleRows   : 0,
+            deletedStaleTenants: 0,
+            errors             : Array.from({length: 7}, (_, i) => ({
+                tenantId: `tenant-${i}`,
+                code    : 'ERR_TEST',
+                message : `failure-${i}-` + 'x'.repeat(300)
+            }))
+        }));
+        const boundedPhase = boundedRun.outcome.perPhaseStates.find(p => p.phase === 'conceptKbProjection');
+        expect(boundedPhase.status).toBe('failed');
+        expect(boundedPhase.details.errorCount).toBe(7);
+        expect(boundedPhase.details.errors).toHaveLength(5);
+        for (const err of boundedPhase.details.errors) {
+            expect(err.message.length).toBeLessThanOrEqual(240);
+        }
+        expect(boundedRun.events).toEqual(['adrIngest', 'conceptIngest', 'workspaceIngest']);
+
+        // 6. Release exclusive lease -> open write gate completes withdrawal cleanly, visibly distinct from refusal.
+        await fs.rm(leasePath, {force: true});
+        let withdrawnProjectionResult = null;
+        const withdrawnRun = await runRemWithProjector(async () => {
+            withdrawnProjectionResult = await projectConceptsToKnowledgeBase({
+                conceptsDir    : storeDir,
+                defaultTenantId: 'neo-shared',
+                conceptService : ConceptService,
+                vectorService  : VectorService,
+                collection,
+                tmpDir         : tmpRoot
+            });
+            return withdrawnProjectionResult;
+        });
+
+        expect(withdrawnProjectionResult).toMatchObject({
+            status             : 'readable',
+            readinessStatus    : 'readable',
+            skipped            : false,
+            projectedTenants   : 1,
+            failedTenants      : 0,
+            incompleteTenants  : 0,
+            chunksProjected    : 0,
+            deletedStaleRows   : 1,
+            deletedStaleTenants: 1,
+            errors             : []
+        });
+        expect(withdrawnProjectionResult.perTenant['tenant-a'].status).toBe('completed');
+        expect((await collectConceptProjectionReceipt({collection})).totalVectors).toBe(0);
+        expect(withdrawnRun.outcome.perPhaseStates.find(p => p.phase === 'conceptKbProjection')).toMatchObject({
+            phase  : 'conceptKbProjection',
+            status : 'completed',
+            details: {
+                status             : 'readable',
+                projectedTenants   : 1,
+                chunksProjected    : 0,
+                deletedStaleRows   : 1,
+                deletedStaleTenants: 1
+            }
+        });
+        expect(withdrawnRun.events).toEqual(['adrIngest', 'conceptIngest', 'workspaceIngest']);
+        expect(withdrawnRun.outcome.sessionsProcessed).toBe(1);
+    });
+
+    test('applies concept admission before deduplication and before one-row source lookup in both row orders while retaining denied-only and tenant controls', async () => {
+        const sharedMetadata = {
+            type            : 'concept',
+            name            : 'Order Pipeline',
+            source          : 'plane-concepts/tenant-a/concept:tenant-a::order-pipeline',
+            content         : 'Shared content across duplicate row ids.',
+            description     : 'Shared content across duplicate row ids.',
+            tenantId        : 'tenant-a',
+            repoSlug        : 'plane:concepts',
+            rootKind        : 'plane-concept-store',
+            inheritanceChain: '[]'
+        };
+        const deniedRow   = {id: 'row-denied',   metadata: {...sharedMetadata, validated: false}};
+        const admittedRow = {id: 'row-admitted', metadata: {...sharedMetadata}};
+        const foreignRow  = {
+            id      : 'row-tenant-b',
+            metadata: {
+                ...sharedMetadata,
+                source  : 'plane-concepts/tenant-b/concept:tenant-b::order-pipeline',
+                tenantId: 'tenant-b',
+                validated: true
+            }
+        };
+
+        for (const rows of [
+            [deniedRow, admittedRow, foreignRow],
+            [admittedRow, deniedRow, foreignRow]
+        ]) {
+            const collection = createInMemoryCollection(rows);
+            ChromaManager.getKnowledgeBaseCollection = async () => collection;
+
+            const queryResult = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.queryDocuments({
+                    query          : 'order pipeline',
+                    type           : 'concept',
+                    limit          : 10,
+                    includeMetadata: true
+                })
+            );
+            expect(queryResult.results.map(item => item.source)).toEqual([sharedMetadata.source]);
+            expect(queryResult.results[0].metadata.validated).not.toBe(false);
+
+            const lookupResult = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.findDocBySource(sharedMetadata.source, 'concept')
+            );
+            expect(lookupResult?.source).toBe(sharedMetadata.source);
+            expect(lookupResult?.metadata?.validated).not.toBe(false);
+
+            // Cross-tenant isolation control: tenant-b's admitted row stays inaccessible to tenant-a.
+            const foreignLookup = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.findDocBySource(foreignRow.metadata.source, 'concept')
+            );
+            expect(foreignLookup).toBeNull();
+        }
+
+        // Denied-only control: returns no results and null from findDocBySource.
+        const deniedOnlyCollection = createInMemoryCollection([deniedRow]);
+        ChromaManager.getKnowledgeBaseCollection = async () => deniedOnlyCollection;
+
+        const deniedQuery = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.queryDocuments({query: 'order pipeline', type: 'concept', limit: 10})
+        );
+        expect(deniedQuery.results).toBeUndefined();
+        expect(deniedQuery.message).toMatch(/No results found/u);
+
+        const deniedLookup = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(sharedMetadata.source, 'concept')
+        );
+        expect(deniedLookup).toBeNull();
     });
 });

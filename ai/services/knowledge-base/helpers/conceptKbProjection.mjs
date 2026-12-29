@@ -81,20 +81,61 @@ export function isConceptProjectionRow(metadata) {
 }
 
 /**
- * @summary Returns true when a plane concept node is admitted for Knowledge Base projection.
- * @param {*} node Concept node row from `nodes.jsonl`.
+ * @summary Returns true when a concept store row carries a valid non-empty string `id`.
+ * @param {*} node Candidate concept node row from `nodes.jsonl`.
  * @returns {Boolean}
  */
-export function isAdmittedConceptNode(node) {
+export function hasValidConceptIdentity(node) {
     return Boolean(
         node
         && typeof node === 'object'
         && !Array.isArray(node)
         && typeof node.id === 'string'
         && node.id.trim().length > 0
-        && node.validated !== false
-        && node.validated !== 'false'
     );
+}
+
+/**
+ * @summary Validates that every parsed concept node has a unique non-empty string identity.
+ * @param {*} nodes Candidate concept node array.
+ * @returns {String|null} Corruption reason when any node is malformed or duplicated; otherwise `null`.
+ */
+function findConceptIdentityViolation(nodes) {
+    if (!Array.isArray(nodes)) {
+        return 'Concept store nodes payload is not an array.';
+    }
+
+    const seenIds = new Set();
+
+    for (let index = 0; index < nodes.length; index++) {
+        const node = nodes[index];
+
+        if (!hasValidConceptIdentity(node)) {
+            const actualType = node === null ? 'null' : (Array.isArray(node) ? 'array' : typeof node?.id);
+            return `Concept store contains malformed node identity at index ${index} (id type: ${actualType}).`;
+        }
+
+        const normalizedId = node.id.trim();
+
+        if (seenIds.has(normalizedId)) {
+            return `Concept store contains duplicate node identity '${normalizedId}'.`;
+        }
+
+        seenIds.add(normalizedId);
+    }
+
+    return null;
+}
+
+/**
+ * @summary Returns true when a plane concept node is admitted for Knowledge Base projection.
+ * @param {*} node Concept node row from `nodes.jsonl`.
+ * @returns {Boolean}
+ */
+export function isAdmittedConceptNode(node) {
+    return hasValidConceptIdentity(node)
+        && node.validated !== false
+        && node.validated !== 'false';
 }
 
 /**
@@ -357,6 +398,18 @@ export async function inspectConceptStoreReadiness({conceptsDir, conceptService}
         };
     }
 
+    const identityViolation = findConceptIdentityViolation(nodes);
+
+    if (identityViolation) {
+        return {
+            status: 'corrupt',
+            nodes : [],
+            edges : [],
+            loadStats,
+            reason: identityViolation
+        };
+    }
+
     return {
         status: 'readable',
         nodes,
@@ -428,12 +481,104 @@ async function resolveKnowledgeBaseCollection({collection, chromaManager} = {}) 
 }
 
 /**
+ * @summary Builds a fail-closed skipped projection summary for non-readable concept stores.
+ * @param {Object} options
+ * @param {String} options.status Readiness status (`missing`, `partial`, `unreadable`, or `corrupt`).
+ * @param {String|null} options.reason Human-readable skip reason.
+ * @returns {Object}
+ */
+function buildSkippedProjectionResult({status, reason}) {
+    return {
+        status,
+        readinessStatus    : status,
+        skipped            : true,
+        reason,
+        projectedTenants   : 0,
+        failedTenants      : 0,
+        incompleteTenants  : 0,
+        chunksProjected    : 0,
+        deletedStaleRows   : 0,
+        deletedStaleTenants: 0,
+        perTenant          : {},
+        errors             : []
+    };
+}
+
+/**
+ * @summary Evaluates whether a `VectorService.embed` return value represents a fully settled tenant write.
+ * @param {Object|null|undefined} embedResult Return payload from `VectorService.embed`.
+ * @param {Number} chunkCount Number of admitted concept chunks offered for the tenant.
+ * @returns {{settled: Boolean, status: ('completed'|'failed'|'incomplete'), code: String|null, message: String|null, remaining: Number, yielded: Boolean, failedBatchesCount: Number, poisonedChunksCount: Number}}
+ */
+function inspectEmbedSettlement(embedResult, chunkCount) {
+    const remaining           = Number(embedResult?.remaining || 0);
+    const yielded             = embedResult?.yielded === true;
+    const skipped             = embedResult?.skipped === true || Number(embedResult?.skipped || 0) > 0;
+    const failedBatchesCount  = Array.isArray(embedResult?.failedBatches) ? embedResult.failedBatches.length : 0;
+    const poisonedChunksCount = Array.isArray(embedResult?.poisonedChunks) ? embedResult.poisonedChunks.length : 0;
+    const hasSettledBounds    = embedResult?.settled !== null
+        && embedResult?.settled !== undefined
+        && embedResult?.accepted !== null
+        && embedResult?.accepted !== undefined
+        && Number.isFinite(Number(embedResult.settled))
+        && Number.isFinite(Number(embedResult.accepted));
+    const underSettled        = chunkCount > 0 && hasSettledBounds && Number(embedResult.settled) < Number(embedResult.accepted);
+
+    if (embedResult?.error) {
+        return {
+            settled            : false,
+            status             : 'failed',
+            code               : embedResult.code || 'KB_CONCEPT_PROJECTION_EMBED_ERROR',
+            message            : embedResult.message || String(embedResult.error),
+            remaining,
+            yielded,
+            failedBatchesCount,
+            poisonedChunksCount
+        };
+    }
+
+    const reasons = [];
+    if (remaining > 0)           reasons.push(`${remaining} chunk(s) remaining`);
+    if (yielded)                 reasons.push('embed yielded before completion');
+    if (skipped)                 reasons.push('embed reported skipped chunks');
+    if (failedBatchesCount > 0)  reasons.push(`${failedBatchesCount} failed batch(es)`);
+    if (poisonedChunksCount > 0) reasons.push(`${poisonedChunksCount} poisoned chunk(s)`);
+    if (underSettled)            reasons.push(`settled ${Number(embedResult.settled)}/${Number(embedResult.accepted)} accepted chunk(s)`);
+
+    if (reasons.length > 0) {
+        return {
+            settled            : false,
+            status             : 'incomplete',
+            code               : 'KB_CONCEPT_PROJECTION_UNSETTLED',
+            message            : `Concept projection did not settle: ${reasons.join('; ')}.`,
+            remaining,
+            yielded,
+            failedBatchesCount,
+            poisonedChunksCount
+        };
+    }
+
+    return {
+        settled            : true,
+        status             : 'completed',
+        code               : null,
+        message            : null,
+        remaining          : 0,
+        yielded            : false,
+        failedBatchesCount : 0,
+        poisonedChunksCount: 0
+    };
+}
+
+/**
  * @summary Projects admitted plane concepts into Chroma per tenant under the disjoint concept write scope.
  *
  * Fails closed with zero writes and zero deletions when the concept store is `missing`, `partial`,
  * `unreadable`, or `corrupt`. For certified `readable` stores, reconciles every tenant present in
  * the store or already holding projected concept rows in Chroma, writing an empty temp JSONL when a
- * tenant has zero admitted concepts so demotions withdraw stale projected rows cleanly.
+ * tenant has zero admitted concepts so demotions withdraw stale projected rows cleanly. Only
+ * settled tenant writes contribute to `projectedTenants`, `chunksProjected`, `deletedStaleRows`,
+ * and `deletedStaleTenants`; thrown errors and unsettled embed payloads are surfaced explicitly.
  *
  * @param {Object} [options]
  * @param {String} options.conceptsDir Absolute path to the plane concept store directory.
@@ -457,17 +602,19 @@ export async function projectConceptsToKnowledgeBase({
     const readiness = await inspectConceptStoreReadiness({conceptsDir, conceptService});
 
     if (readiness.status !== 'readable') {
-        return {
-            status             : readiness.status,
-            skipped            : true,
-            reason             : readiness.reason,
-            projectedTenants   : 0,
-            chunksProjected    : 0,
-            deletedStaleRows   : 0,
-            deletedStaleTenants: 0,
-            perTenant          : {},
-            errors             : []
-        };
+        return buildSkippedProjectionResult({
+            status: readiness.status,
+            reason: readiness.reason
+        });
+    }
+
+    const identityViolation = findConceptIdentityViolation(readiness.nodes);
+
+    if (identityViolation) {
+        return buildSkippedProjectionResult({
+            status: 'corrupt',
+            reason: identityViolation
+        });
     }
 
     const resolvedCollection    = await resolveKnowledgeBaseCollection({collection, chromaManager});
@@ -500,6 +647,9 @@ export async function projectConceptsToKnowledgeBase({
 
     const perTenant           = {};
     const errors              = [];
+    let   projectedTenants    = 0;
+    let   failedTenants       = 0;
+    let   incompleteTenants   = 0;
     let   chunksProjected     = 0;
     let   deletedStaleRows    = 0;
     let   deletedStaleTenants = 0;
@@ -507,9 +657,12 @@ export async function projectConceptsToKnowledgeBase({
     if (targetTenants.length === 0) {
         return {
             status             : 'readable',
+            readinessStatus    : 'readable',
             skipped            : false,
             reason             : null,
             projectedTenants   : 0,
+            failedTenants      : 0,
+            incompleteTenants  : 0,
             chunksProjected    : 0,
             deletedStaleRows   : 0,
             deletedStaleTenants: 0,
@@ -539,9 +692,37 @@ export async function projectConceptsToKnowledgeBase({
                         ownedRootKind: CONCEPT_PROJECTION_ROOT_KIND
                     }
                 });
-                const deleted  = Number(embedResult?.deleted || 0);
-                const embedded = Number(embedResult?.embedded || 0);
+                const deleted    = Number(embedResult?.deleted || 0);
+                const embedded   = Number(embedResult?.embedded || 0);
+                const settlement = inspectEmbedSettlement(embedResult, chunks.length);
 
+                if (!settlement.settled) {
+                    if (settlement.status === 'failed') {
+                        failedTenants++;
+                    } else {
+                        incompleteTenants++;
+                    }
+
+                    perTenant[tenantId] = {
+                        status             : settlement.status,
+                        admittedCount      : chunks.length,
+                        embedded,
+                        deleted,
+                        remaining          : settlement.remaining,
+                        yielded            : settlement.yielded,
+                        failedBatchesCount : settlement.failedBatchesCount,
+                        poisonedChunksCount: settlement.poisonedChunksCount,
+                        error              : settlement.message
+                    };
+                    errors.push({
+                        tenantId,
+                        code   : settlement.code,
+                        message: settlement.message
+                    });
+                    continue;
+                }
+
+                projectedTenants++;
                 chunksProjected  += chunks.length;
                 deletedStaleRows += deleted;
 
@@ -550,23 +731,46 @@ export async function projectConceptsToKnowledgeBase({
                 }
 
                 perTenant[tenantId] = {
+                    status       : 'completed',
                     admittedCount: chunks.length,
                     embedded,
                     deleted
                 };
             } catch (error) {
-                errors.push({tenantId, message: error?.message || String(error)});
+                const message = error?.message || String(error);
+                const code    = error?.code || 'KB_CONCEPT_PROJECTION_FAILED';
+
+                failedTenants++;
+                perTenant[tenantId] = {
+                    status       : 'failed',
+                    admittedCount: chunks.length,
+                    embedded     : 0,
+                    deleted      : 0,
+                    code,
+                    error        : message
+                };
+                errors.push({tenantId, code, message});
             }
         }
     } finally {
         await fs.rm(workDir, {recursive: true, force: true});
     }
 
+    const hasFailures = errors.length > 0 || failedTenants > 0 || incompleteTenants > 0;
+    const status      = hasFailures ? (failedTenants > 0 ? 'failed' : 'incomplete') : 'readable';
+    const reason      = hasFailures
+        ? `Concept projection did not settle cleanly for ${errors.length} of ${targetTenants.length} tenant(s)`
+            + ` (${failedTenants} failed, ${incompleteTenants} incomplete).`
+        : null;
+
     return {
-        status          : 'readable',
-        skipped         : false,
-        reason          : null,
-        projectedTenants: targetTenants.length,
+        status,
+        readinessStatus: 'readable',
+        skipped        : false,
+        reason,
+        projectedTenants,
+        failedTenants,
+        incompleteTenants,
         chunksProjected,
         deletedStaleRows,
         deletedStaleTenants,
@@ -616,5 +820,85 @@ export async function collectConceptProjectionReceipt({collection, chromaManager
         totalVectors,
         perTenant,
         legacyNeoExcluded: true
+    };
+}
+
+/**
+ * @summary Classifies a concept projection result into a bounded REM phase status, optional warning, and audit details.
+ * @param {Object|null|undefined} projectionResult Return payload from `projectConceptsToKnowledgeBase`.
+ * @returns {{phaseStatus: ('completed'|'skipped'|'failed'), warningMessage: String|null, details: Object}}
+ */
+export function summarizeConceptKbProjectionPhaseOutcome(projectionResult) {
+    const projectionErrors  = Array.isArray(projectionResult?.errors) ? projectionResult.errors : [];
+    const failedTenants     = Number(projectionResult?.failedTenants || 0);
+    const incompleteTenants = Number(projectionResult?.incompleteTenants || 0);
+    const hasOutcomeError   = projectionErrors.length > 0
+        || projectionResult?.status === 'failed'
+        || projectionResult?.status === 'incomplete'
+        || failedTenants > 0
+        || incompleteTenants > 0;
+
+    if (projectionResult?.skipped === true) {
+        const readinessStatus = projectionResult.status ?? 'skipped';
+        const warningMessage  = readinessStatus !== 'missing'
+            ? `[RemDigestion] Best-effort concept KB projection skipped (${readinessStatus}); `
+                + `continuing REM pipeline: ${projectionResult.reason || 'store not readable'}`
+            : null;
+
+        return {
+            phaseStatus: 'skipped',
+            warningMessage,
+            details    : {
+                readinessStatus,
+                reason             : projectionResult.reason ?? null,
+                projectedTenants   : 0,
+                chunksProjected    : 0,
+                deletedStaleRows   : 0,
+                deletedStaleTenants: 0
+            }
+        };
+    }
+
+    if (hasOutcomeError) {
+        const boundedErrors = projectionErrors.slice(0, 5).map(entry => ({
+            tenantId: entry?.tenantId ?? null,
+            code    : entry?.code ?? null,
+            message : String(entry?.message || entry).slice(0, 240)
+        }));
+        const outcome        = projectionResult?.status === 'incomplete' ? 'incomplete' : 'failed';
+        const warningMessage = `[RemDigestion] Best-effort concept KB projection ${outcome} `
+            + `(errors=${projectionErrors.length}, failedTenants=${failedTenants}, `
+            + `incompleteTenants=${incompleteTenants}); continuing REM pipeline: `
+            + `${projectionResult?.reason || boundedErrors[0]?.message || 'unsettled projection'}`;
+
+        return {
+            phaseStatus: 'failed',
+            warningMessage,
+            details    : {
+                outcome,
+                readinessStatus    : projectionResult?.readinessStatus ?? 'readable',
+                reason             : projectionResult?.reason ?? null,
+                projectedTenants   : Number(projectionResult?.projectedTenants || 0),
+                failedTenants,
+                incompleteTenants,
+                chunksProjected    : Number(projectionResult?.chunksProjected || 0),
+                deletedStaleRows   : Number(projectionResult?.deletedStaleRows || 0),
+                deletedStaleTenants: Number(projectionResult?.deletedStaleTenants || 0),
+                errorCount         : projectionErrors.length,
+                errors             : boundedErrors
+            }
+        };
+    }
+
+    return {
+        phaseStatus   : 'completed',
+        warningMessage: null,
+        details       : {
+            status             : projectionResult?.status ?? 'readable',
+            projectedTenants   : Number(projectionResult?.projectedTenants || 0),
+            chunksProjected    : Number(projectionResult?.chunksProjected || 0),
+            deletedStaleRows   : Number(projectionResult?.deletedStaleRows || 0),
+            deletedStaleTenants: Number(projectionResult?.deletedStaleTenants || 0)
+        }
     };
 }

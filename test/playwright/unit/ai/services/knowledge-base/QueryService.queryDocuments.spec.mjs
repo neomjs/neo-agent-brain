@@ -1011,4 +1011,105 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
         expect((await QueryService.findDocBySource('learn/concepts/off-main-thread.md', 'concept'))?.source)
             .toBe('learn/concepts/off-main-thread.md');
     });
+
+    test('applies concept admission before deduplication and findDocBySource paging in both row orders with shared metadata', async () => {
+        const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
+        const sharedBase            = {
+            source          : 'plane-concepts/tenant-a/concept:tenant-a::shared-source',
+            type            : 'concept',
+            name            : 'Shared Concept',
+            content         : 'Identical shared concept body.',
+            tenantId        : 'tenant-a',
+            repoSlug        : 'plane:concepts',
+            rootKind        : 'plane-concept-store',
+            inheritanceChain: '[]'
+        };
+        const deniedRow             = {...sharedBase, validated: false};
+        const admittedRow           = {...sharedBase};
+        const foreignRow            = {
+            ...sharedBase,
+            source   : 'plane-concepts/tenant-b/concept:tenant-b::shared-source',
+            tenantId : 'tenant-b',
+            validated: true
+        };
+
+        for (const orderedRows of [
+            [deniedRow, admittedRow],
+            [admittedRow, deniedRow]
+        ]) {
+            const capture = {};
+            installQueryStub(orderedRows, capture);
+
+            const queryResult = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.queryDocuments({
+                    query          : 'shared concept',
+                    type           : 'concept',
+                    limit          : 10,
+                    includeMetadata: true
+                })
+            );
+
+            expect(queryResult.results.map(item => item.source)).toEqual([sharedBase.source]);
+            expect(queryResult.results[0].metadata.validated).not.toBe(false);
+
+            const pagedRows = orderedRows.map((metadata, idx) => ({id: `row-${idx}`, metadata}));
+            ChromaManager.getKnowledgeBaseCollection = async () => ({
+                get: async ({limit = 25, offset = 0}) => {
+                    const slice = pagedRows.slice(offset, offset + limit);
+                    return {
+                        ids      : slice.map(row => row.id),
+                        metadatas: slice.map(row => row.metadata)
+                    };
+                }
+            });
+
+            const docResult = await RequestContextService.run({userId: 'tenant-a'}, () =>
+                QueryService.findDocBySource(sharedBase.source, 'concept')
+            );
+            expect(docResult?.source).toBe(sharedBase.source);
+            expect(docResult?.metadata?.validated).not.toBe(false);
+        }
+
+        // Paging control: findDocBySource advances past a full page of denied rows to find the admitted row on page 2.
+        const multiPageRows = [
+            ...Array.from({length: 26}, (_, i) => ({id: `denied-${i}`, metadata: {...sharedBase, validated: false}})),
+            {id: 'admitted-page-2', metadata: {...sharedBase, validated: true}}
+        ];
+        ChromaManager.getKnowledgeBaseCollection = async () => ({
+            get: async ({limit = 25, offset = 0}) => {
+                const slice = multiPageRows.slice(offset, offset + limit);
+                return {
+                    ids      : slice.map(row => row.id),
+                    metadatas: slice.map(row => row.metadata)
+                };
+            }
+        });
+
+        const pagedDoc = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(sharedBase.source, 'concept')
+        );
+        expect(pagedDoc?.source).toBe(sharedBase.source);
+        expect(pagedDoc?.metadata?.validated).toBe(true);
+
+        // Denied-only and cross-tenant controls.
+        const deniedCapture = {};
+        installQueryStub([deniedRow], deniedCapture);
+        const deniedOnly = await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.queryDocuments({query: 'shared concept', type: 'concept', limit: 10})
+        );
+        expect(deniedOnly.results).toBeUndefined();
+
+        ChromaManager.getKnowledgeBaseCollection = async () => ({
+            get: async ({where}) => {
+                const allowed = JSON.stringify(where).includes('tenant-b') ? [foreignRow] : [deniedRow];
+                return {ids: allowed.map((_, i) => `id-${i}`), metadatas: allowed};
+            }
+        });
+        expect(await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(sharedBase.source, 'concept')
+        )).toBeNull();
+        expect(await RequestContextService.run({userId: 'tenant-a'}, () =>
+            QueryService.findDocBySource(foreignRow.source, 'concept', {tenantId: 'tenant-b'})
+        )).toBeNull();
+    });
 });
