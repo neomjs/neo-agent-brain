@@ -22,10 +22,8 @@ import {isEntryModule}                                                          
 /**
  * @summary Defragments collection groups inside the unified ChromaDB store.
  *
- * This script rewrites collection groups to eliminate HNSW index fragmentation and file bloat within
- * ChromaDB. Knowledge Base and Memory Core share one unified persist directory, while the target controls
- * which logical collections are eligible for rewrite. KB uses shadow/parking promotion; MC currently fails
- * closed until a safe multi-collection promotion exists.
+ * Knowledge Base and Memory Core share the same store. The target selects the collections to
+ * rewrite. Memory Core requires explicit opt-in and a snapshot matching every pending source.
  *
  * ## Peer Architecture
  *
@@ -67,7 +65,7 @@ import {isEntryModule}                                                          
  *
  * Usage:
  * `node ai/scripts/maintenance/defragChromaDB.mjs --target knowledge-base`
- * `node ai/scripts/maintenance/defragChromaDB.mjs --target memory-core` (fails closed until safe)
+ * `node ai/scripts/maintenance/defragChromaDB.mjs --target memory-core` (refused without opt-in)
  *
  * @module ai.scripts.maintenance.defragChromaDB
  * @see ai/scripts/maintenance/backup.mjs   Canonical JSONL bundle backup orchestrator (peer, not dependency)
@@ -876,40 +874,40 @@ export async function promoteLoadedShadowCollection({
 }
 
 /**
- * @summary Selects the coverage row that belongs to the live Chroma collection.
- *
- * Chroma snapshots can contain stale duplicate collection-name rows even when `listCollections()`
- * exposes only one active collection. Name-only pairing can then feed ids from a stale row into
- * the active collection repair. Single rows remain the normal path; duplicate names must match
- * the live collection id or fail before any shadow promotion is attempted.
+ * @summary Rejects a snapshot that names a different collection or omits live records.
+ * Even a matching collection id can describe an older copy. Compare metadata ids without
+ * fetching embeddings, since a missing vector can be the reason for the repair.
  *
  * @param {Object} options
  * @param {String} options.collectionName Collection name being repaired.
- * @param {Object[]} [options.coverageRows=[]] Audit rows with matching collection names.
- * @param {String} [options.liveCollectionId] Collection id returned by `client.getCollection`.
- * @returns {Object}
+ * @param {Object[]} options.coverageRows Audit rows with this name.
+ * @param {Object} options.collection Live Chroma collection.
+ * @returns {Promise<Object>} The unique matching audit row.
  */
-function selectMemoryCoreRepairCoverageRow({
-    collectionName,
-    coverageRows = [],
-    liveCollectionId
-} = {}) {
-    if (coverageRows.length === 1) {
-        return coverageRows[0];
+async function verifyMemoryCoreRepairSource({collectionName, coverageRows, collection}) {
+    const {id} = collection;
+
+    if (typeof id !== 'string' || !id.trim()) {
+        throw new Error(`Cannot repair '${collectionName}': live collection id is unavailable.`);
     }
 
-    if (!liveCollectionId) {
-        throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: '${collectionName}' has ${coverageRows.length} coverage rows, but the live collection id is unavailable — refusing name-only repair.`);
+    const matches = coverageRows.filter(row => row.collectionId === id);
+
+    if (matches.length !== 1) {
+        const reason = matches.length ? 'multiple coverage rows match' : 'none match';
+        throw new Error(`Cannot repair '${collectionName}': ${reason} live collection id '${id}'.`);
     }
 
-    const match = coverageRows.find(row => row.collectionId === liveCollectionId);
+    const {allIds}  = matches[0],
+          liveIds   = await listCollectionIds({collection}),
+          remaining = new Set(allIds);
 
-    if (!match) {
-        const ids = coverageRows.map(row => row.collectionId || '(missing-id)').join(', ');
-        throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: '${collectionName}' has duplicate coverage rows, but none match live collection id '${liveCollectionId}' (coverage ids: ${ids}) — refusing ambiguous repair.`);
+    if (!Array.isArray(allIds) || remaining.size !== allIds.length ||
+        liveIds.length !== allIds.length || liveIds.some(key => !remaining.delete(key))) {
+        throw new Error(`Cannot repair '${collectionName}': snapshot and live metadata ids disagree.`);
     }
 
-    return match
+    return matches[0]
 }
 
 /**
@@ -1106,8 +1104,8 @@ export async function repairMemoryCoreCollectionViaResumableShadow({
  * shadow name. A partial-promoted repair rewrites `memory-core-repair-partial-promoted` with the retained
  * parking collection and full unrecoverable manifest.
  *
- * This function is INERT until wired behind the explicit `--allow-memory-core` opt-in; the default
- * `assertDefragTargetSupported` fail-closed stands until then.
+ * The opt-in CLI requires quiescent writers throughout. Check every pending source before the first
+ * extraction or shadow write. Membership at that instant cannot exclude later writes.
  *
  * @param {Object} options
  * @param {Object} options.client Chroma client.
@@ -1155,6 +1153,8 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
         throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: resumable state targets '${resumeState.collectionName}', which is not in this run's collection list (${collections.join(', ')}).`);
     }
 
+    const sources = [];
+
     for (let collectionIndex = 0; collectionIndex < collections.length; collectionIndex++) {
         const collectionName = collections[collectionIndex];
 
@@ -1170,8 +1170,12 @@ export async function repairMemoryCoreCollectionsViaFullEnumeration({
             throw new Error(`repairMemoryCoreCollectionsViaFullEnumeration: no coverage row for '${collectionName}' — refusing to promote a collection the enumeration never saw.`);
         }
 
-        const cov         = selectMemoryCoreRepairCoverageRow({collectionName, coverageRows, liveCollectionId: collection.id}),
-              extractBase = {collection, allIds: cov.allIds, missingVectorIds: cov.missingVectorIds, embedFn};
+        const cov = await verifyMemoryCoreRepairSource({collectionName, coverageRows, collection});
+        sources.push({collectionName, collection, cov});
+    }
+
+    for (const {collectionName, collection, cov} of sources) {
+        const extractBase = {collection, allIds: cov.allIds, missingVectorIds: cov.missingVectorIds, embedFn};
 
         log(`   📦 '${collectionName}': metadata=${cov.metadataRowCount ?? cov.allIds?.length ?? 0}, vector=${cov.vectorIndexIdCount ?? cov.vectorIds?.length ?? 0}, missing=${cov.missingFromVectorCount ?? cov.missingVectorIds?.length ?? 0}, extra=${cov.extraInVectorCount ?? cov.extraVectorIds?.length ?? 0}`);
 
