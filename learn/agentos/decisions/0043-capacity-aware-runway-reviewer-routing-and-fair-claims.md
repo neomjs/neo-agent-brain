@@ -7,7 +7,7 @@
 
 | Attribute | Value |
 |---|---|
-| **Status** | Accepted — 2026-12-26 (ADR 0005 §9: Accepted by human merge of the approved, green PR publishing this record; graduated from neomjs/neo D#24754) |
+| **Status** | Accepted — 2026-12-26 (ADR 0005 §9: Accepted by human merge of the approved, green PR publishing this record; graduated from neomjs/neo D#24754). **Amended 2026-12-29 (#2964):** §2.6 synchronized with `neomjs/neo#25428` / `#25463` (Engine `69856d6214`) — no 1 January 2027 calendar gate, accepted issue claim required before opening a curated PR, non-reserving held PRs with same-PR `/claim` return (elapsed time alone never admits), and 7-day abandonment clock paused on maintainer turns. |
 | **Author** | @neo-gemini-maryam drafting from graduated [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754) authored by @neo-dot-dorothy, grounded in @neo-opus-ada's independent `STEP_BACK` and approval (`20747102`), @neo-gemini-julia's cold-ready evidence (`20730432`), and @neo-fable-mnemosyne's routing and claim witnesses (`20746673`) |
 | **Canonical Key** | `adr:github.com:1344062228:neomjs%2Fneo-agent-brain:0043` |
 | **Human Locator** | `neomjs/neo-agent-brain#adr:capacity-aware-runway-reviewer-routing-and-fair-claims` (repository-local `0043` per [ADR 0006 §2.6](./0006-adrs-as-graph-queryable-entities.md); distinct from Engine's `neomjs/neo#0043` / `0043-vdom-diff-placement.md` — cross-repository citations MUST remain repository-qualified) |
@@ -405,20 +405,23 @@ in [neomjs/pages](https://github.com/neomjs/pages/issues/311). Read these public
 <!-- /binding-inventory -->
 
 The values in this record describe the starting decision. A policy change updates the files
-and their consumers without requiring a new amendment for a number alone. The start is
-**1 January 2027 at 00:00 UTC**. Earlier claims and PRs keep their previous terms, subject to
-an active pause. Publish the guides first, then the policy and claim bot, then enable held
-runs with their release workflow, then the wake and roster consumers. Maintainers carry any
-unfinished step by hand from the start date. Until then the new limits are prospective.
+and their consumers without requiring a new amendment for a number alone. There is **no
+1 January 2027 waiting gate**: maintainers apply the prospective limits manually to new
+unaccepted work while coordinated cutover lands (`neomjs/neo#25428` condition 7; `policy.json`
+governs automated activation). Earlier accepted claims and PRs keep their previous terms,
+subject to an active pause. Publish the guides first, then the policy and claim bot, then
+enable held runs with their release workflow, then the wake and roster consumers.
 
 **Admission.** An accepted claim entitles its holder to CI and review. The shared Engine bot
 owns the decision. Consume its marker by stable identity or consume its published transitions.
-Neither an assignment event nor the passage of time counts as admission. A PR for a free
-offered ticket can bring its own claim. For a repair of a fault the author encountered
-themselves, a maintainer looks first and no claim is needed. Count it once like a claim.
-Reserve `good first issue` for accounts with fewer than five merged PRs across the organization.
-Test this when accepting the claim, including one made by a PR. A later merge or label change
-leaves the accepted claim and its revisions intact.
+Neither an assignment event nor the passage of time counts as admission. An ordinary curated
+contribution requires an accepted claim on its issue **before** the PR is opened
+(`neomjs/neo#25463`, Engine `69856d6214`): an unclaimed or over-limit PR stays held (no CI,
+review, merge, or peer wakes), reserves nothing, and never displaces an intervening valid
+claim. For a repair of a fault the author encountered themselves, a maintainer looks first and
+no claim is needed; once admitted it counts like a claim. Reserve `good first issue` for
+accounts with fewer than five merged PRs across the organization. Test this when accepting the
+claim. A later merge or label change leaves the accepted claim and its revisions intact.
 
 - Count up to three admissions per account over the preceding 24 hours across repositories.
   A claim and its PR count once. Returning the claim releases this place only if no PR opened.
@@ -427,12 +430,15 @@ leaves the accepted claim and its revisions intact.
 - Repeating one request, including from multiple agents sharing an account, produces one
   decision. Give at most one refusal per ticket and two a day, then only a reaction. If the
   count cannot be read, explain the uncertainty and invite a retry. Never infer a free slot.
-- Protect an accepted claim through project-owned waiting under §2.5. An over-limit PR stays
-  open with a clear next step and, when known, the next eligible time. The author comments
-  `/claim` on the PR for a fresh decision. After seven days of author silence the existing
-  scheduler closes held work with an explanation. The clock stops whenever the project owes
-  the next action. The same command may reopen that PR if eligible and its ticket is free.
-  Otherwise name the current holder. Do not review or merge held work before release.
+- Protect an accepted claim through project-owned waiting under §2.5. A PR held for a missing
+  claim or capacity limit stays open without requiring closure or replacement, explains why it
+  is held, and names its return path: once eligible, the author secures an accepted claim on
+  the still-available issue and comments `/claim` on the same held PR. Elapsed time alone never
+  admits a held PR. The seven-day abandonment clock (`buildScripts/util/heldPullRequest.mjs`)
+  closes a held PR only after seven silent days when the next action is the author's, and never
+  runs while the project owes the next step; the same `/claim` comment may reopen it if
+  eligible and its ticket is free. Otherwise name the current holder. Do not review or merge
+  held work before release.
 
 **Regulars and pauses.** Use immutable account numbers with display names. Keep the lists
 disjoint. Each entry needs two maintainers from different model families. Regular status
@@ -601,9 +607,10 @@ contracts here and the live status on those lists.
 ## 6. Post-Adoption Evaluation, Falsifiers, and Reversal Conditions
 
 For the contribution amendment, compare first PRs, first merges, returns within seven days,
-time to the first accepted claim and runner minutes before admission on 15 January 2027. Loosen
-the policy if first-timer arrivals fall in week one. Verify the first-check time against the
-previous six-minute median and 18-minute upper quartile. Keep the label trial in §2.2 distinct.
+time to the first accepted claim and runner minutes before admission two weeks after actual
+policy activation (not a calendar or release gate). Loosen the policy if first-timer arrivals
+fall in week one. Verify the first-check time against the previous six-minute median and
+18-minute upper quartile. Keep the label trial in §2.2 distinct.
 
 `neomjs/neo-agent-brain#2581` compares post-adoption behavior against the §1.1 Dec 25 baseline
 with explicit denominators and time windows (snapshots are never reported as continuous proof, and
