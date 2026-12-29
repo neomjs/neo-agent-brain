@@ -44,6 +44,10 @@ const LONG_DIGIT_PATTERN          = /\d{6,}/g;
 const DEFECT_NOTE_SUBJECT_PATTERN = /^\s*defect-note:\s*/i;
 const DEFECT_NOTE_MENTION_PATTERN = /^\s*defect-note\b|\bdefect-note\s*(?=:|[×x]\s*\d|\[)|\[\s*defect-note\b/i;
 
+// The fold and suppression must recognize the same disposition markers.
+export const PROMOTED_MARKER_PATTERN  = /^\s*\[promoted\b([^\]]*)\]\s*/i;
+export const DISMISSED_MARKER_PATTERN = /^\s*\[dismissed\b[^\]]*\]\s*/i;
+
 /**
  * @summary Whether a subject is a canonical defect-note capture subject.
  * @param {*} subject Message subject to classify.
@@ -231,6 +235,7 @@ export function censusDefectNoteCaptures(rows) {
  * State machine per fingerprint: `red` (open sightings) → `recovered` (a recovery note is the
  * latest transition) → `red` again if a fresh sighting lands after recovery. `quiet` is the
  * aging overlay: no note of any kind within `quietAfterMs` of `now`, regardless of state.
+ * The returned `lastTransition` preserves `red` or `recovered` even when `state` is `quiet`.
  *
  * `threads` are the distinct `partOfThread` values the sightings arrived under. A machine
  * producer files every note as one identity, so the thread — one per CI run and job — is the
@@ -255,6 +260,11 @@ export function foldDefectObservations(rows, {now = Date.now(), quietAfterMs = 7
               at   = Date.parse(row?.sentAt);
 
         if (!text.trim() || !Number.isFinite(at)) continue;
+
+        // Dispositions remain in the caller's raw rows for suppression.
+        const body = text.replace(DEFECT_NOTE_SUBJECT_PATTERN, '');
+
+        if (PROMOTED_MARKER_PATTERN.test(body) || DISMISSED_MARKER_PATTERN.test(body)) continue;
 
         const fingerprint = defectNoteFingerprint(text),
               parsed      = parseDefectNote(text),
@@ -297,7 +307,8 @@ export function foldDefectObservations(rows, {now = Date.now(), quietAfterMs = 7
     return [...records.values()]
         .map(record => ({
             ...record,
-            state: now - Date.parse(record.lastSeenAt) > quietAfterMs ? 'quiet' : record.state
+            lastTransition: record.state,
+            state         : now - Date.parse(record.lastSeenAt) > quietAfterMs ? 'quiet' : record.state
         }))
         .sort((a, b) => Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt));
 }

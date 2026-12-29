@@ -1,4 +1,4 @@
-import {defectNoteFingerprint} from './defectObservationFold.mjs';
+import {defectNoteFingerprint, DISMISSED_MARKER_PATTERN, PROMOTED_MARKER_PATTERN} from './defectObservationFold.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/defectObservationTriggers
@@ -24,9 +24,6 @@ import {defectNoteFingerprint} from './defectObservationFold.mjs';
  * @type {String}
  */
 export const DIGEST_SUBJECT_PREFIX = 'defect-ledger-digest:';
-
-const PROMOTED_MARKER_PATTERN  = /^\s*\[promoted\b([^\]]*)\]\s*/i;
-const DISMISSED_MARKER_PATTERN = /^\s*\[dismissed\b[^\]]*\]\s*/i;
 
 /**
  * @summary The one fold-decidable promotion trigger: two or more sightings that are independent
