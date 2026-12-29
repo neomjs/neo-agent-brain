@@ -515,7 +515,15 @@ const buildAuthMethods = negotiated => {
     if (loginMode === 'none-methods') return [];
 
     if (loginMode === 'terminal') {
-        const terminalArgs = [SELF_PATH, '--complete-terminal-login', ...(has('--login-home') ? ['--login-home'] : []), ...(has('--fail-terminal-login') ? ['--fail-terminal-login'] : [])];
+        const
+            terminalDelay = flagValue('--terminal-delay'),
+            terminalArgs  = [
+                SELF_PATH,
+                '--complete-terminal-login',
+                ...(has('--login-home') ? ['--login-home'] : []),
+                ...(has('--fail-terminal-login') ? ['--fail-terminal-login'] : []),
+                ...(terminalDelay ? ['--terminal-delay', terminalDelay] : [])
+            ];
 
         return negotiated === 2
             ? [{args: terminalArgs, description: 'Run interactive login in your terminal.', env: {ACP_TERMINAL_HINT: '1'}, methodId: 'terminal-login', name: 'Sign in in Terminal', type: 'terminal'}]
@@ -787,11 +795,27 @@ if (has('--complete-terminal-login')) {
         process.stdin.resume()
     }
 
-    const marker = loginMarkerPath();
+    const
+        delayMs = Number(flagValue('--terminal-delay') ?? 0),
+        finish  = () => {
+            const marker = loginMarkerPath();
 
-    fs.mkdirSync(path.dirname(marker), {recursive: true});
-    fs.writeFileSync(marker, '');
-    process.exit(0)
+            fs.mkdirSync(path.dirname(marker), {recursive: true});
+            fs.writeFileSync(marker, '');
+            process.exit(0)
+        };
+
+    if (Number.isFinite(delayMs) && delayMs > 0) {
+        const timer = setTimeout(finish, delayMs);
+
+        process.on('SIGTERM', () => {
+            clearTimeout(timer);
+            process.exit(143)
+        });
+        await new Promise(() => {})
+    } else {
+        finish()
+    }
 }
 
 if (has('--exit')) process.exit(4);

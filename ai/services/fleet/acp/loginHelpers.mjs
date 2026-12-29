@@ -379,3 +379,115 @@ export function findAuthMethod(methods, methodId) {
 
     return (methods ?? []).find(item => item.id === target) ?? null
 }
+
+/**
+ * @summary Escapes a POSIX shell argument with single quotes.
+ * @param {String} value
+ * @returns {String}
+ */
+export function shellQuote(value) {
+    return `'${String(value).replace(/'/g, `'\\''`)}'`
+}
+
+/**
+ * @summary Builds the minimal POSIX shell entry script launched inside macOS Terminal.app, delegating
+ * immediately to the Node interactive terminal runner so seat env values never undergo shell parsing.
+ * @param {Object} options
+ * @param {String} options.nodePath   Absolute path to the Node executable.
+ * @param {String} options.runnerPath Absolute path to the ephemeral runner module.
+ * @returns {String}
+ */
+export function buildDarwinTerminalEntryScript({nodePath, runnerPath}) {
+    return `#!/bin/sh\nexec ${shellQuote(nodePath)} ${shellQuote(runnerPath)}\n`
+}
+
+/**
+ * @summary Returns the standalone Node runner script executed inside an interactive macOS Terminal
+ * window. It spawns the installed agent binary directly on Terminal's inherited TTY with the exact
+ * seat-isolated environment from `spec.json`, writes `{childPid, wrapperPid}` to `pidFile`, forwards
+ * termination/window-close signals (`SIGTERM`/`SIGINT`/`SIGHUP`) to the interactive child, and
+ * atomically writes the real child's exit outcome to `statusFile`.
+ * @param {String} specPath Absolute path to the `0o600` JSON spec file.
+ * @returns {String}
+ */
+export function buildDarwinTerminalRunnerSource(specPath) {
+    return [
+        "import {spawn} from 'node:child_process';",
+        "import fs      from 'node:fs';",
+        '',
+        `const specPath = ${JSON.stringify(specPath)};`,
+        'const writeAtomic = (target, data) => {',
+        "    const tmp = `${target}.tmp.${process.pid}`;",
+        "    fs.writeFileSync(tmp, JSON.stringify(data), {mode: 0o600});",
+        '    fs.renameSync(tmp, target);',
+        '};',
+        '',
+        'let spec;',
+        'try {',
+        "    spec = JSON.parse(fs.readFileSync(specPath, 'utf8'));",
+        '} catch {',
+        '    process.exit(1);',
+        '}',
+        '',
+        'let settled = false;',
+        'const finish = (outcome, exitCode) => {',
+        '    if (settled) return;',
+        '    settled = true;',
+        '    try { writeAtomic(spec.statusFile, outcome); } catch {}',
+        '    process.exit(exitCode);',
+        '};',
+        '',
+        'if (fs.existsSync(spec.abortFile)) {',
+        "    finish({cancelled: true, code: null, signal: 'ABORT'}, 130);",
+        '}',
+        '',
+        "const child = spawn(spec.command, spec.args, {cwd: spec.cwd, env: spec.env, stdio: 'inherit'});",
+        'try {',
+        '    writeAtomic(spec.pidFile, {childPid: child.pid ?? null, wrapperPid: process.pid});',
+        '} catch {',
+        "    try { child.kill('SIGTERM'); } catch {}",
+        '    process.exit(130);',
+        '}',
+        '',
+        'if (fs.existsSync(spec.abortFile) || !fs.existsSync(specPath)) {',
+        "    try { child.kill('SIGTERM'); } catch {}",
+        "    finish({cancelled: true, code: null, signal: 'ABORT'}, 130);",
+        '}',
+        '',
+        "for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {",
+        '    process.on(sig, () => {',
+        "        try { child.kill('SIGTERM'); } catch {}",
+        '        if (fs.existsSync(spec.abortFile) || !fs.existsSync(specPath)) {',
+        '            settled = true;',
+        '            process.exit(130);',
+        '        }',
+        '        finish({cancelled: true, code: null, signal: sig}, 130);',
+        '    });',
+        '}',
+        '',
+        "child.once('error', error => {",
+        '    finish({cancelled: false, code: null, error: error?.message ?? String(error), signal: null}, 1);',
+        '});',
+        "child.once('exit', (code, signal) => {",
+        '    finish({cancelled: false, code: code ?? null, signal: signal ?? null}, code ?? 1);',
+        '});',
+        ''
+    ].join('\n')
+}
+
+/**
+ * @summary Parses an ephemeral terminal runner's JSON payload safely, returning `null` while absent or invalid.
+ * @param {String} raw
+ * @returns {Object|null}
+ */
+export function parseTerminalRunnerJson(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+
+    try {
+        const parsed = JSON.parse(raw);
+
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+    } catch {
+        return null
+    }
+}

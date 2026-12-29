@@ -7,6 +7,7 @@ setup({
 
 import {test, expect}     from '@playwright/test';
 import {spawn}            from 'node:child_process';
+import {EventEmitter}     from 'node:events';
 import fs                 from 'node:fs';
 import os                 from 'node:os';
 import path               from 'node:path';
@@ -471,7 +472,55 @@ test.describe('Neo.ai.services.fleet.acp.LoginService', () => {
         const allTextAfter = afterRelogin.entries.map(item => JSON.stringify(item)).join('\n');
 
         expect(allTextAfter).toContain('partial draft before expiry');
-        expect(allTextAfter).toContain('harbour')
+        expect(allTextAfter).toContain('harbour');
+
+        // 2. Mid-turn expiry followed by agent-driven re-login also preserves transcript text, queued prompt, and queued wake
+        const
+            agentHome       = path.join(cwd, 'home-expire-agent'),
+            agentTranscript = path.join(cwd, 'transcript-expire-agent'),
+            agentWakes      = [];
+
+        fs.mkdirSync(agentHome, {recursive: true});
+        fs.writeFileSync(path.join(agentHome, 'login'), '');
+
+        const
+            agentSeat    = createSeat(['--login-mode', 'agent', '--login-home', '--resume'], {
+                agentId      : 'seat-b',
+                env          : {HOME: agentHome},
+                transcriptDir: agentTranscript
+            }),
+            agentService = createService();
+
+        agentSeat.on('wake', event => agentWakes.push(event));
+        agentService.registerSeat('seat-b', agentSeat);
+
+        expect(await agentSeat.start()).toBe('idle');
+
+        const agentSessionId = agentSeat.sessionId;
+
+        await agentSeat.prompt('remember beacon');
+
+        const
+            agentExpiring = agentSeat.prompt('expire'),
+            agentQueued   = agentSeat.prompt('recall'),
+            agentWake     = agentSeat.deliverWake({deliveryId: 'wake-agent-1', digest: '[WAKE] agent review'});
+
+        await expect(agentExpiring).rejects.toThrow(/Session token expired/);
+        await agentWake;
+        expect(agentSeat.state).toBe('login');
+
+        const agentRelogin = await agentService.startSeatLogin({agentId: 'seat-b', methodId: 'oauth'}, ADMIT_B);
+
+        expect(agentRelogin.ok).toBe(true);
+        expect(await agentQueued).toEqual({stopReason: 'end_turn'});
+        await expect.poll(() => agentWakes.length, {timeout: 5000}).toBe(1);
+        expect(agentWakes[0].deliveryIds).toEqual(['wake-agent-1']);
+
+        const agentTranscriptText = readTranscript({dir: agentTranscript, sessionId: agentSessionId}).entries
+            .map(item => JSON.stringify(item)).join('\n');
+
+        expect(agentTranscriptText).toContain('partial draft before expiry');
+        expect(agentTranscriptText).toContain('beacon')
     });
 
     test('AC-5: browser URLs are surfaced in full and ONLY https: opens automatically without a second confirmation', async () => {
@@ -668,5 +717,315 @@ test.describe('Neo.ai.services.fleet.acp.LoginService', () => {
         } finally {
             bridge.destroy()
         }
+    });
+
+    test('default terminal launcher: Darwin non-TTY stays pending after osascript ack, completes on delayed child exit, cancels real child, and fails explicitly on non-Darwin non-TTY', async () => {
+        const
+            extractScriptPath = appleScript => {
+                const match = appleScript.match(/do script "([^"]+)"/);
+
+                return match ? match[1].replace(/^'|'$/g, '').replace(/'\\''/g, "'") : null
+            },
+            makeImmediateExitStub = (code=0) => {
+                const fake = new EventEmitter();
+
+                fake.kill  = () => {};
+                fake.unref = () => {};
+                queueMicrotask(() => fake.emit('exit', code, null));
+                return fake
+            };
+
+        // 1. Darwin non-TTY: osascript exit 0 alone leaves login pending until the actual interactive wrapper finishes
+        const
+            seatHome     = path.join(cwd, 'home-darwin-delayed'),
+            spawnCalls   = [],
+            launchedCmds = [];
+
+        let capturedScript = null;
+
+        const
+            darwinSeat    = createSeat(['--login-mode', 'terminal', '--login-home'], {
+                env: {HOME: seatHome}
+            }),
+            darwinService = createService({
+                spawnProcess    : (cmd, args, opts) => {
+                    spawnCalls.push({args, cmd, opts});
+                    capturedScript = extractScriptPath(args[1]);
+                    return makeImmediateExitStub(0)
+                },
+                terminalIsTTY   : false,
+                terminalPlatform: 'darwin',
+                terminalPollMs  : 15
+            });
+
+        darwinService.registerSeat('seat-a', darwinSeat);
+        expect(await darwinSeat.start()).toBe('login');
+
+        const
+            initialChildPid = darwinSeat.child.pid,
+            queuedPrompt    = darwinSeat.prompt('say after-darwin-term'),
+            loginPromise    = darwinService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        // Wait well past the immediate osascript exit 0: login MUST remain pending with the original child untouched
+        await new Promise(resolve => setTimeout(resolve, 120));
+        expect(spawnCalls).toHaveLength(1);
+        expect(spawnCalls[0].cmd).toBe('osascript');
+        expect(capturedScript).toBeTruthy();
+        expect(darwinSeat.state).toBe('login');
+        expect(darwinSeat.loginState.state).toBe('authenticating');
+        expect(darwinSeat.child.pid).toBe(initialChildPid);
+
+        // Now execute the generated wrapper headless (no GUI): it runs acpAgent --complete-terminal-login with isolated HOME
+        const runnerChild = spawn('/bin/sh', [capturedScript], {stdio: 'ignore'});
+
+        launchedCmds.push(runnerChild);
+        const loginResult = await loginPromise;
+
+        expect(loginResult).toMatchObject({ok: true, status: 'authenticated'});
+        expect(['idle', 'busy']).toContain(darwinSeat.state);
+        expect(fs.existsSync(path.join(seatHome, 'login'))).toBe(true);
+        expect(await queuedPrompt).toEqual({stopReason: 'end_turn'});
+
+        // 2. Darwin non-TTY cancellation kills the real interactive child process even after osascript exited 0
+        const
+            cancelHome = path.join(cwd, 'home-darwin-cancel'),
+            cancelSeat = createSeat(['--login-mode', 'terminal', '--login-home', '--terminal-delay', '10000'], {
+                agentId: 'seat-b',
+                env    : {HOME: cancelHome}
+            });
+
+        let cancelScriptPath = null,
+            liveWrapperChild = null;
+
+        const cancelService = createService({
+            spawnProcess    : (cmd, args) => {
+                cancelScriptPath = extractScriptPath(args[1]);
+                liveWrapperChild = spawn('/bin/sh', [cancelScriptPath], {stdio: 'ignore'});
+                return makeImmediateExitStub(0)
+            },
+            terminalIsTTY   : false,
+            terminalPlatform: 'darwin',
+            terminalPollMs  : 15
+        });
+
+        cancelService.registerSeat('seat-b', cancelSeat);
+        expect(await cancelSeat.start()).toBe('login');
+
+        const cancelInFlight = cancelService.startSeatLogin({agentId: 'seat-b', methodId: 'terminal-login'}, ADMIT_B);
+        const pidFilePath    = path.join(path.dirname(cancelScriptPath), 'pid.json');
+
+        await expect.poll(() => fs.existsSync(pidFilePath), {timeout: 5000}).toBe(true);
+
+        const wrapperExited = new Promise(resolve => liveWrapperChild.once('exit', (code, sig) => resolve({code, sig})));
+        const cancelRes     = await cancelService.cancelSeatLogin({agentId: 'seat-b'}, ADMIT_B);
+        const settledCancel = await cancelInFlight;
+        const exitInfo      = await wrapperExited;
+
+        expect(cancelRes).toMatchObject({ok: true, seatState: 'stopped', status: 'cancelled'});
+        expect(settledCancel).toMatchObject({ok: false, reason: 'login-cancelled', seatState: 'stopped', status: 'cancelled'});
+        expect(exitInfo.code !== 0 || exitInfo.sig !== null).toBe(true);
+        expect(fs.existsSync(path.join(cancelHome, 'login'))).toBe(false);
+        expect(fs.existsSync(path.dirname(cancelScriptPath))).toBe(false);
+        expect(cancelSeat.state).toBe('stopped');
+        expect(cancelSeat.child).toBeNull();
+
+        // 3. Non-Darwin non-TTY refuses explicitly as unsupported instead of inheriting non-TTY host streams
+        const
+            linuxSpawns = [],
+            linuxSeat   = createSeat(['--login-mode', 'terminal', '--login-home'], {
+                env: {HOME: path.join(cwd, 'home-linux-nontty')}
+            }),
+            linuxService = createService({
+                spawnProcess    : (...args) => { linuxSpawns.push(args); return makeImmediateExitStub(0) },
+                terminalIsTTY   : false,
+                terminalPlatform: 'linux'
+            });
+
+        linuxService.registerSeat('seat-a', linuxSeat);
+        expect(await linuxSeat.start()).toBe('login');
+
+        const linuxPid = linuxSeat.child.pid;
+        const linuxRes = await linuxService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        expect(linuxSpawns).toEqual([]);
+        expect(linuxRes).toMatchObject({
+            ok       : false,
+            reason   : 'terminal-unavailable',
+            seatState: 'login',
+            status   : 'unsupported'
+        });
+        expect(linuxSeat.state).toBe('login');
+        expect(linuxSeat.child.pid).toBe(linuxPid);
+
+        // 4. Attached TTY branch spawns the installed command directly with stdio: 'inherit' and seat-isolated env
+        const
+            ttyCalls   = [],
+            ttyHome    = path.join(cwd, 'home-tty'),
+            ttySeat    = createSeat(['--login-mode', 'terminal', '--login-home'], {env: {HOME: ttyHome}}),
+            ttyService = createService({
+                spawnProcess    : (cmd, args, opts) => {
+                    ttyCalls.push({args, cmd, opts});
+                    fs.mkdirSync(ttyHome, {recursive: true});
+                    fs.writeFileSync(path.join(ttyHome, 'login'), '');
+                    return makeImmediateExitStub(0)
+                },
+                terminalIsTTY   : true,
+                terminalPlatform: 'linux'
+            });
+
+        ttyService.registerSeat('seat-a', ttySeat);
+        expect(await ttySeat.start()).toBe('login');
+
+        const ttyRes = await ttyService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        expect(ttyRes).toMatchObject({ok: true, seatState: 'idle', status: 'authenticated'});
+        expect(ttyCalls).toHaveLength(1);
+        expect(ttyCalls[0].cmd).toBe(process.execPath);
+        expect(ttyCalls[0].opts.stdio).toBe('inherit');
+        expect(ttyCalls[0].opts.env.HOME).toBe(ttyHome)
+    });
+
+    test('attempt lifetime and registration guard: refuses busy/idle seats, invalidates on stop/unregister/replace, and keeps stale cleanup scoped', async () => {
+        // 1. Held launcher + external seat.stop(): stale completion must NOT restart the stopped seat
+        const
+            stopHome    = path.join(cwd, 'home-stop-held'),
+            stopHeld    = Promise.withResolvers(),
+            stopSeat    = createSeat(['--login-mode', 'terminal', '--login-home'], {env: {HOME: stopHome}}),
+            stopService = createService({
+                terminalLauncher: () => stopHeld.promise
+            });
+
+        stopService.registerSeat('seat-a', stopSeat);
+        expect(await stopSeat.start()).toBe('login');
+
+        const stopLoginPromise = stopService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        await stopSeat.stop();
+        expect(stopSeat.state).toBe('stopped');
+        expect(stopSeat.child).toBeNull();
+
+        fs.mkdirSync(stopHome, {recursive: true});
+        fs.writeFileSync(path.join(stopHome, 'login'), '');
+        stopHeld.resolve({cancelled: false, code: 0, signal: null});
+
+        const stopLoginOutcome = await stopLoginPromise;
+
+        expect(stopLoginOutcome).toMatchObject({
+            ok       : false,
+            reason   : 'seat-stopped',
+            seatState: 'stopped',
+            status   : 'cancelled'
+        });
+        expect(stopSeat.state).toBe('stopped');
+        expect(stopSeat.child).toBeNull();
+
+        // 2. Unregister before seat.stop() with held launcher: stale completion must NOT restart the seat
+        const
+            unregHome    = path.join(cwd, 'home-unreg-held'),
+            unregHeld    = Promise.withResolvers(),
+            unregSeat    = createSeat(['--login-mode', 'terminal', '--login-home'], {env: {HOME: unregHome}}),
+            unregService = createService({
+                terminalLauncher: () => unregHeld.promise
+            });
+
+        const unregCleanup = unregService.registerSeat('seat-a', unregSeat);
+
+        expect(await unregSeat.start()).toBe('login');
+
+        const unregLoginPromise = unregService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        unregCleanup();
+        await unregSeat.stop();
+        expect(unregSeat.state).toBe('stopped');
+
+        fs.mkdirSync(unregHome, {recursive: true});
+        fs.writeFileSync(path.join(unregHome, 'login'), '');
+        unregHeld.resolve({cancelled: false, code: 0, signal: null});
+
+        const unregLoginOutcome = await unregLoginPromise;
+
+        expect(unregLoginOutcome).toMatchObject({
+            ok       : false,
+            reason   : 'seat-unregistered',
+            seatState: 'stopped',
+            status   : 'cancelled'
+        });
+        expect(unregSeat.state).toBe('stopped');
+        expect(unregSeat.child).toBeNull();
+
+        // 3. Re-registering the same seatId invalidates prior attempt and stale cleanup does NOT remove successor
+        const
+            oldHome = path.join(cwd, 'home-old-reg'),
+            newHome = path.join(cwd, 'home-new-reg'),
+            oldHeld = Promise.withResolvers(),
+            oldSeat = createSeat(['--login-mode', 'terminal', '--login-home'], {env: {HOME: oldHome}}),
+            newSeat = createSeat(['--login-mode', 'terminal', '--login-home'], {env: {HOME: newHome}}),
+            regSvc  = createService({
+                terminalLauncher: opts => opts.env.HOME === oldHome ? oldHeld.promise : runChildLauncher()(opts)
+            });
+
+        const oldCleanup = regSvc.registerSeat('seat-a', oldSeat);
+
+        expect(await oldSeat.start()).toBe('login');
+
+        const oldAttempt = regSvc.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+        const newCleanup = regSvc.registerSeat('seat-a', newSeat);
+
+        expect(await newSeat.start()).toBe('login');
+
+        // Invoking stale cleanup from oldSeat MUST NOT remove newSeat
+        oldCleanup();
+        expect(regSvc.getLoginState({agentId: 'seat-a'}, ADMIT_A)).toMatchObject({ok: true, seatState: 'login'});
+
+        // Resolving oldHeld must NOT disturb newSeat or restart oldSeat after stop
+        await oldSeat.stop();
+        oldHeld.resolve({cancelled: false, code: 0, signal: null});
+        expect(await oldAttempt).toMatchObject({ok: false, reason: 'seat-unregistered', status: 'cancelled'});
+        expect(oldSeat.state).toBe('stopped');
+        expect(oldSeat.child).toBeNull();
+
+        // Successor seat still completes login and drains queued prompt cleanly
+        const newPrompt  = newSeat.prompt('say successor-ok');
+        const newAttempt = await regSvc.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        expect(newAttempt).toMatchObject({ok: true, status: 'authenticated'});
+        expect(await newPrompt).toEqual({stopReason: 'end_turn'});
+        newCleanup();
+        expect(regSvc.getLoginState({agentId: 'seat-a'}, ADMIT_A)).toMatchObject({ok: false, reason: 'seat-not-registered'});
+
+        // 4. Signed-in seat refuses startSeatLogin on idle AND during a running turn (busy) without replacing child or rejecting prompt
+        const
+            busyHome    = path.join(cwd, 'home-busy'),
+            busySeat    = createSeat(['--login-mode', 'terminal', '--login-home', '--logout'], {env: {HOME: busyHome}}),
+            busyService = createService({terminalLauncher: runChildLauncher()});
+
+        fs.mkdirSync(busyHome, {recursive: true});
+        fs.writeFileSync(path.join(busyHome, 'login'), '');
+
+        busyService.registerSeat('seat-a', busySeat);
+        expect(await busySeat.start()).toBe('idle');
+
+        const idleRefused = await busyService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+
+        expect(idleRefused).toMatchObject({ok: false, reason: 'login-not-needed', seatState: 'idle', status: 'refused'});
+
+        const
+            livePid  = busySeat.child.pid,
+            waitTurn = busySeat.prompt('wait');
+
+        await expect.poll(() => busySeat.state, {timeout: 5000}).toBe('busy');
+
+        const busyLogin  = await busyService.startSeatLogin({agentId: 'seat-a', methodId: 'terminal-login'}, ADMIT_A);
+        const busyLogout = await busyService.logoutSeat({agentId: 'seat-a'}, ADMIT_A);
+
+        expect(busyLogin).toMatchObject({ok: false, reason: 'seat-busy', seatState: 'busy', status: 'busy'});
+        expect(busyLogout).toMatchObject({ok: false, reason: 'seat-busy', seatState: 'busy', status: 'busy'});
+        expect(busySeat.state).toBe('busy');
+        expect(busySeat.child.pid).toBe(livePid);
+
+        // The pending turn stayed intact until explicitly cancelled
+        busySeat.cancel();
+        expect(await waitTurn).toEqual({stopReason: 'cancelled'});
+        expect(busySeat.state).toBe('idle')
     })
 });

@@ -1,16 +1,26 @@
 import {spawn}              from 'node:child_process';
+import fs                   from 'node:fs';
+import os                   from 'node:os';
+import path                 from 'node:path';
 import Base                 from 'neo.mjs/src/core/Base.mjs';
 import FleetRegistryService from '../FleetRegistryService.mjs';
 import {
+    buildDarwinTerminalEntryScript,
+    buildDarwinTerminalRunnerSource,
     buildTerminalLoginEnv,
     classifyLoginUrl,
     extractAuthUrl,
-    hasForgedLoginProvenanceKey
+    hasForgedLoginProvenanceKey,
+    parseTerminalRunnerJson,
+    shellQuote
 } from './loginHelpers.mjs';
 
 const
-    ALLOWED_START_KEYS = new Set(['agentId', 'methodId']),
-    CANCEL_NEXT_STEP   = 'Login was cancelled and the seat is stopped. Start the seat again and run startSeatLogin when ready to sign in.';
+    ALLOWED_START_KEYS       = new Set(['agentId', 'methodId']),
+    BUSY_SEAT_STATES         = new Set(['asks', 'busy']),
+    CANCEL_NEXT_STEP         = 'Login was cancelled and the seat is stopped. Start the seat again and run startSeatLogin when ready to sign in.',
+    TERMINAL_UNAVAILABLE_MSG = 'Interactive terminal login requires an attached TTY or a configured terminalLauncher on this platform.',
+    TERMINAL_NEXT_STEP       = 'Run Fleet from an interactive terminal or configure a terminal launcher to use this login method.';
 
 /**
  * @summary Checks whether `value` is a plain JSON object.
@@ -33,13 +43,19 @@ function isNonEmptyString(value) {
 }
 
 /**
- * @summary Escapes a POSIX shell argument with single quotes for macOS Terminal / Linux shell wrappers.
- * @param {String} value
- * @returns {String}
+ * @summary Sends `signal` to a numeric PID if alive, ignoring already-exited processes.
+ * @param {Number|null|undefined} pid
+ * @param {String}                [signal='SIGTERM']
  * @private
  */
-function shellQuote(value) {
-    return `'${String(value).replace(/'/g, `'\\''`)}'`
+function safeKillPid(pid, signal='SIGTERM') {
+    if (!Number.isInteger(pid) || pid <= 0) return;
+
+    try {
+        process.kill(pid, signal)
+    } catch {
+        // Process already exited or unavailable
+    }
 }
 
 /**
@@ -52,13 +68,16 @@ function shellQuote(value) {
  *   Terminal logins run the seat's own installed `seat.command` with frozen `initialize` `args`
  *   inside the seat's isolated home environment (`HOME` / `XDG_*`), never trusting mid-session
  *   messages or wire-supplied commands.
- * - **One login at a time per seat:** concurrent `startSeatLogin` calls for the same seat are
- *   refused while an active attempt is in flight.
+ * - **Registration-bound & login-state-bound attempts:** `startSeatLogin` is refused while a turn is
+ *   running (`busy` / `asks`) or when the seat is not in `login`, and any pending login is immediately
+ *   invalidated on `seat.stop()`, unregister, or seat replacement so stale completions never restart a
+ *   stopped seat or remove a successor registration.
  * - **Full URL visibility & `https:`-only auto-open:** any login URL emitted by an agent is surfaced
  *   verbatim in `loginState.browserUrl` and via `loginUrl`; only `https:` URLs invoke `openBrowser`
  *   without a second confirmation.
- * - **Automatic session continuation:** once an `agent` or `terminal` login succeeds, the waiting
- *   session opens/reconnects automatically and drains preserved queued prompts and wakes.
+ * - **Automatic session continuation:** once an `agent` or `terminal` login succeeds for a still-current
+ *   registration, the waiting session opens/reconnects automatically and drains preserved queued prompts
+ *   and wakes.
  * - **Clean cancellation:** cancelling a login stops the seat and records an actionable `nextStep`.
  *
  * Events:
@@ -98,23 +117,42 @@ class LoginService extends Base {
          */
         registry: null,
         /**
-         * Optional injectable terminal runner `({args, command, cwd, env, seatId, signal}) => Promise<{cancelled?: Boolean, code: Number|null, signal?: String|null}>`.
+         * Optional injectable `child_process.spawn` implementation for deterministic default-launcher tests.
+         * @member {Function|null} spawnProcess=null
+         */
+        spawnProcess: null,
+        /**
+         * Optional TTY boolean override for default terminal launcher tests (`null` uses `Boolean(process.stdin?.isTTY)`).
+         * @member {Boolean|null} terminalIsTTY=null
+         */
+        terminalIsTTY: null,
+        /**
+         * Optional injectable terminal runner `({args, command, cwd, env, seatId, signal}) => Promise<{cancelled?: Boolean, code: Number|null, error?: String, signal?: String|null, unsupported?: Boolean}>`.
          * Defaults to launching the installed `command` with `args` and seat-isolated `env` in a
          * visible process/terminal without capturing or logging stdin/stdout/stderr.
          * @member {Function|null} terminalLauncher=null
          */
-        terminalLauncher: null
+        terminalLauncher: null,
+        /**
+         * Optional platform override for default terminal launcher tests (`null` uses `process.platform`).
+         * @member {String|null} terminalPlatform=null
+         */
+        terminalPlatform: null,
+        /**
+         * Fallback polling cadence (ms) paired with `fs.watch` when awaiting macOS Terminal.app login completion.
+         * @member {Number} terminalPollMs=40
+         */
+        terminalPollMs: 40
     }
 
     /**
-     * Active login attempts keyed by `seatId` (`{abortController, methodId, promise}`), enforcing
-     * strictly one login at a time per seat.
+     * Active login attempts keyed by `seatId`, enforcing strictly one attempt per current registration.
      * @member {Map<String, Object>} inFlight
      * @protected
      */
     inFlight = new Map()
     /**
-     * Registered live ACP seats keyed by `seatId` (`{seat, cleanup}`).
+     * Registered live ACP seats keyed by `seatId` (`{cleanup, id, seat}`).
      * @member {Map<String, Object>} seats
      * @protected
      */
@@ -182,20 +220,23 @@ class LoginService extends Base {
             {seat} = entry,
             active = this.inFlight.get(seatId);
 
-        if (active) {
+        if (active && active.entry === entry) {
             active.cancelled = true;
             active.abortController.abort(new Error('login-cancelled'))
         }
 
         await seat.stop();
-        seat.setLoginStatus({
-            browserUrl   : null,
-            error        : null,
-            inFlight     : false,
-            methodId     : active?.methodId ?? null,
-            nextStep     : CANCEL_NEXT_STEP,
-            overrideState: 'cancelled'
-        });
+
+        if (!this.isDestroyed && !seat.isDestroyed && this.seats?.get(seatId) === entry) {
+            seat.setLoginStatus({
+                browserUrl   : null,
+                error        : null,
+                inFlight     : false,
+                methodId     : active?.entry === entry ? active.methodId : null,
+                nextStep     : CANCEL_NEXT_STEP,
+                overrideState: 'cancelled'
+            })
+        }
 
         return {
             agentId   : seatId,
@@ -218,77 +259,63 @@ class LoginService extends Base {
         if (!classifiedUrl?.autoOpen) return;
 
         const
+            spawnFn = this.spawnProcess ?? spawn,
             url     = classifiedUrl.url,
             command = process.platform === 'darwin'
                 ? 'open'
                 : (process.platform === 'win32' ? 'cmd' : 'xdg-open'),
             args    = process.platform === 'win32' ? ['/c', 'start', '', url] : [url],
-            child   = spawn(command, args, {detached: true, stdio: 'ignore'});
+            child   = spawnFn(command, args, {detached: true, stdio: 'ignore'});
 
         child.on('error', Neo.emptyFn);
-        child.unref()
+        child.unref?.()
     }
 
     /**
      * @summary Runs the installed agent binary interactively for a `terminal` auth method without
      * piping or capturing stdin/stdout/stderr into Brain logs, transcripts, or disk.
+     *
+     * Behavior by environment:
+     * - **Attached TTY:** spawns `command` directly with `stdio: 'inherit'` and seat-isolated `env`.
+     * - **macOS non-TTY:** launches an ephemeral wrapper inside Terminal.app via `osascript` that
+     *   applies the exact seat-isolated `env` to the interactive child and writes `pid.json` /
+     *   `status.json`. An `osascript` exit `0` only acknowledges launch; completion waits for
+     *   `status.json`, and aborting sends `SIGTERM` to the actual interactive process.
+     * - **Non-macOS non-TTY:** returns an explicit `unsupported` outcome rather than inheriting
+     *   non-interactive host streams.
      * @param {Object}      options
      * @param {String[]}    options.args
      * @param {String}      options.command
      * @param {String}      options.cwd
      * @param {Object}      options.env
      * @param {AbortSignal} options.signal
-     * @returns {Promise<{cancelled: Boolean, code: Number|null, signal: String|null}>}
+     * @returns {Promise<{cancelled: Boolean, code: Number|null, error?: String, signal: String|null, unsupported?: Boolean}>}
      * @protected
      */
     defaultTerminalLauncher({args, command, cwd, env, signal}) {
-        return new Promise((resolve, reject) => {
-            if (signal?.aborted) {
-                resolve({cancelled: true, code: null, signal: 'ABORT'});
-                return
-            }
+        if (signal?.aborted) {
+            return Promise.resolve({cancelled: true, code: null, signal: 'ABORT'})
+        }
 
-            let child;
+        const
+            isTTY    = this.terminalIsTTY    ?? Boolean(process.stdin?.isTTY),
+            platform = this.terminalPlatform ?? process.platform,
+            spawnFn  = this.spawnProcess     ?? spawn;
 
-            if (process.platform === 'darwin' && !process.stdin.isTTY) {
-                const
-                    cmdline = [command, ...args].map(shellQuote).join(' '),
-                    script  = `tell application "Terminal" to do script ${JSON.stringify(`cd ${shellQuote(cwd)} && ${cmdline}`)}`;
+        if (isTTY) {
+            return this.launchInheritedTtyTerminal({args, command, cwd, env, signal, spawnFn})
+        }
 
-                child = spawn('osascript', ['-e', script], {cwd, env, stdio: 'ignore'})
-            } else {
-                // Inherited TTY: user keystrokes go straight to the agent binary and never touch Brain buffers
-                child = spawn(command, args, {cwd, env, stdio: 'inherit'})
-            }
+        if (platform === 'darwin') {
+            return this.launchDarwinTerminalWindow({args, command, cwd, env, signal, spawnFn})
+        }
 
-            let settled = false;
-
-            const
-                finish  = outcome => {
-                    if (settled) return;
-                    settled = true;
-                    signal?.removeEventListener('abort', onAbort);
-                    resolve(outcome)
-                },
-                onAbort = () => {
-                    try {
-                        child.kill('SIGTERM')
-                    } catch {
-                        // Already gone
-                    }
-                    finish({cancelled: true, code: null, signal: 'SIGTERM'})
-                };
-
-            signal?.addEventListener('abort', onAbort, {once: true});
-            child.once('error', error => {
-                if (settled) return;
-                settled = true;
-                signal?.removeEventListener('abort', onAbort);
-                reject(error)
-            });
-            child.once('exit', (code, exitSignal) => {
-                finish({cancelled: Boolean(signal?.aborted), code, signal: exitSignal ?? null})
-            })
+        return Promise.resolve({
+            cancelled  : false,
+            code       : null,
+            error      : TERMINAL_UNAVAILABLE_MSG,
+            signal     : null,
+            unsupported: true
         })
     }
 
@@ -297,8 +324,8 @@ class LoginService extends Base {
      * @param {...*} args
      */
     destroy(...args) {
-        for (const active of this.inFlight.values()) {
-            active.abortController.abort(new Error('service-destroyed'))
+        for (const [seatId, active] of [...this.inFlight.entries()]) {
+            this.invalidateAttempt(seatId, active, 'service-destroyed')
         }
 
         this.inFlight.clear();
@@ -370,11 +397,15 @@ class LoginService extends Base {
      * @protected
      */
     async handleAuthUrl(seat, seatId, methodId, classifiedUrl) {
-        if (!classifiedUrl || this.isDestroyed) return;
+        if (!classifiedUrl || this.isDestroyed || seat.isDestroyed) return;
+
+        const entry = this.seats.get(seatId);
+
+        if (!entry || entry.seat !== seat) return;
 
         seat.setLoginStatus({
             browserUrl: classifiedUrl,
-            inFlight  : this.inFlight.has(seatId),
+            inFlight  : this.inFlight.get(seatId)?.entry === entry,
             methodId,
             nextStep  : classifiedUrl.requiresConfirmation
                 ? `Review the full address (${classifiedUrl.url}) and confirm before opening it.`
@@ -399,8 +430,294 @@ class LoginService extends Base {
     }
 
     /**
+     * @summary Marks an in-flight login attempt invalid, removes it from `inFlight` if still active,
+     * and aborts its controller so pending launchers/RPCs terminate without restarting the seat.
+     * @param {String} seatId
+     * @param {Object} tracker
+     * @param {String} reason
+     * @protected
+     */
+    invalidateAttempt(seatId, tracker, reason) {
+        if (!tracker || tracker.invalidated) return;
+
+        tracker.invalidated       = true;
+        tracker.invalidatedReason = reason;
+
+        if (this.inFlight.get(seatId) === tracker) {
+            this.inFlight.delete(seatId)
+        }
+
+        if (!tracker.abortController.signal.aborted) {
+            tracker.abortController.abort(new Error(reason))
+        }
+    }
+
+    /**
+     * @summary Returns `true` strictly while `tracker` remains the active attempt for the current
+     * seat registration and the seat has not been externally stopped, replaced, or destroyed.
+     * @param {String} seatId
+     * @param {Object} tracker
+     * @returns {Boolean}
+     * @protected
+     */
+    isAttemptCurrent(seatId, tracker) {
+        if (
+            this.isDestroyed ||
+            !tracker ||
+            tracker.invalidated ||
+            tracker.cancelled ||
+            tracker.abortController.signal.aborted
+        ) {
+            return false
+        }
+
+        const {entry, seat} = tracker;
+
+        if (
+            this.seats.get(seatId) !== entry ||
+            this.inFlight.get(seatId) !== tracker ||
+            seat.isDestroyed
+        ) {
+            return false
+        }
+
+        return tracker.reconnecting || seat.state === 'login'
+    }
+
+    /**
+     * @summary Launches an interactive macOS Terminal.app window running an ephemeral Node wrapper
+     * in the seat's isolated environment. Stays pending after `osascript` acknowledges launch until
+     * the interactive child writes `status.json` or `signal` aborts and terminates the real child PID.
+     * @param {Object}      options
+     * @param {String[]}    options.args
+     * @param {String}      options.command
+     * @param {String}      options.cwd
+     * @param {Object}      options.env
+     * @param {AbortSignal} options.signal
+     * @param {Function}    options.spawnFn
+     * @returns {Promise<{cancelled: Boolean, code: Number|null, error?: String, signal: String|null}>}
+     * @protected
+     */
+    launchDarwinTerminalWindow({args, command, cwd, env, signal, spawnFn}) {
+        const
+            tmpDir     = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-acp-term-')),
+            abortFile  = path.join(tmpDir, 'abort'),
+            pidFile    = path.join(tmpDir, 'pid.json'),
+            runnerPath = path.join(tmpDir, 'runner.mjs'),
+            scriptPath = path.join(tmpDir, 'run.sh'),
+            specPath   = path.join(tmpDir, 'spec.json'),
+            statusFile = path.join(tmpDir, 'status.json');
+
+        fs.chmodSync(tmpDir, 0o700);
+        fs.writeFileSync(specPath, JSON.stringify({
+            abortFile,
+            args,
+            command,
+            cwd,
+            env,
+            pidFile,
+            statusFile
+        }), {mode: 0o600});
+        fs.writeFileSync(runnerPath, buildDarwinTerminalRunnerSource(specPath), {mode: 0o700});
+        fs.writeFileSync(scriptPath, buildDarwinTerminalEntryScript({
+            nodePath  : process.execPath,
+            runnerPath
+        }), {mode: 0o700});
+
+        return new Promise((resolve, reject) => {
+            const
+                appleScript = `tell application "Terminal" to do script ${JSON.stringify(shellQuote(scriptPath))}`,
+                launcher    = spawnFn('osascript', ['-e', appleScript], {cwd, stdio: 'ignore'});
+
+            let launcherDone = false,
+                pollTimer    = null,
+                settled      = false,
+                watcher      = null;
+
+            const
+                cleanupResources = () => {
+                    signal?.removeEventListener('abort', onAbort);
+
+                    if (pollTimer) {
+                        clearInterval(pollTimer);
+                        pollTimer = null
+                    }
+
+                    if (watcher) {
+                        try { watcher.close() } catch {}
+                        watcher = null
+                    }
+
+                    try {
+                        fs.rmSync(tmpDir, {force: true, maxRetries: 5, recursive: true, retryDelay: 20})
+                    } catch {
+                        const retry = setTimeout(() => {
+                            try {
+                                fs.rmSync(tmpDir, {force: true, maxRetries: 3, recursive: true})
+                            } catch {
+                                // Best-effort temp dir cleanup after concurrent child exit
+                            }
+                        }, 100);
+
+                        retry.unref?.()
+                    }
+                },
+                killInteractiveChild = () => {
+                    if (!launcherDone) {
+                        try { launcher.kill?.('SIGTERM') } catch {}
+                    }
+
+                    try {
+                        fs.writeFileSync(abortFile, '1', {mode: 0o600})
+                    } catch {
+                        // Temp dir already gone
+                    }
+
+                    let pids = null;
+
+                    try {
+                        pids = parseTerminalRunnerJson(fs.readFileSync(pidFile, 'utf8'))
+                    } catch {
+                        // PID file not written yet
+                    }
+
+                    if (pids) {
+                        safeKillPid(pids.childPid,   'SIGTERM');
+                        safeKillPid(pids.wrapperPid, 'SIGTERM')
+                    }
+                },
+                finish = outcome => {
+                    if (settled) return;
+                    settled = true;
+                    cleanupResources();
+                    resolve(outcome)
+                },
+                fail = error => {
+                    if (settled) return;
+                    settled = true;
+                    cleanupResources();
+                    reject(error)
+                },
+                checkStatusFile = () => {
+                    if (settled) return;
+
+                    let outcome = null;
+
+                    try {
+                        if (!fs.existsSync(statusFile)) return;
+                        outcome = parseTerminalRunnerJson(fs.readFileSync(statusFile, 'utf8'))
+                    } catch {
+                        return
+                    }
+
+                    if (!outcome) return;
+
+                    if (outcome.error) {
+                        fail(new Error(outcome.error));
+                        return
+                    }
+
+                    finish({
+                        cancelled: Boolean(outcome.cancelled || signal?.aborted),
+                        code     : outcome.code ?? null,
+                        signal   : outcome.signal ?? null
+                    })
+                },
+                onAbort = () => {
+                    if (settled) return;
+                    killInteractiveChild();
+                    finish({cancelled: true, code: null, signal: 'SIGTERM'})
+                };
+
+            signal?.addEventListener('abort', onAbort, {once: true});
+
+            try {
+                watcher = fs.watch(tmpDir, () => checkStatusFile());
+                watcher.on?.('error', Neo.emptyFn)
+            } catch {
+                watcher = null
+            }
+
+            pollTimer = setInterval(checkStatusFile, Math.max(10, Number(this.terminalPollMs) || 40));
+            pollTimer.unref?.();
+
+            launcher.once('error', error => {
+                launcherDone = true;
+                fail(error)
+            });
+
+            launcher.once('exit', (code, exitSignal) => {
+                launcherDone = true;
+
+                if (settled) return;
+
+                if (signal?.aborted) {
+                    onAbort();
+                    return
+                }
+
+                // A non-zero launcher exit means Terminal.app failed to open; code 0 only acknowledges
+                // launch, so keep waiting for status.json written by the actual interactive login child.
+                if (code !== 0) {
+                    fail(new Error(`Terminal launcher failed (${exitSignal ?? `code ${code ?? 'unknown'}`}).`));
+                    return
+                }
+
+                checkStatusFile()
+            })
+        })
+    }
+
+    /**
+     * @summary Runs the installed agent binary directly on an attached TTY (`stdio: 'inherit'`).
+     * @param {Object}      options
+     * @param {String[]}    options.args
+     * @param {String}      options.command
+     * @param {String}      options.cwd
+     * @param {Object}      options.env
+     * @param {AbortSignal} options.signal
+     * @param {Function}    options.spawnFn
+     * @returns {Promise<{cancelled: Boolean, code: Number|null, signal: String|null}>}
+     * @protected
+     */
+    launchInheritedTtyTerminal({args, command, cwd, env, signal, spawnFn}) {
+        return new Promise((resolve, reject) => {
+            const child = spawnFn(command, args, {cwd, env, stdio: 'inherit'});
+
+            let settled = false;
+
+            const
+                finish  = outcome => {
+                    if (settled) return;
+                    settled = true;
+                    signal?.removeEventListener('abort', onAbort);
+                    resolve(outcome)
+                },
+                onAbort = () => {
+                    try {
+                        child.kill('SIGTERM')
+                    } catch {
+                        // Already gone
+                    }
+                    finish({cancelled: true, code: null, signal: 'SIGTERM'})
+                };
+
+            signal?.addEventListener('abort', onAbort, {once: true});
+            child.once('error', error => {
+                if (settled) return;
+                settled = true;
+                signal?.removeEventListener('abort', onAbort);
+                reject(error)
+            });
+            child.once('exit', (code, exitSignal) => {
+                finish({cancelled: Boolean(signal?.aborted), code, signal: exitSignal ?? null})
+            })
+        })
+    }
+
+    /**
      * @summary Invokes the agent's advertised `logout` / `auth/logout` RPC under operator admission.
-     * Refuses cleanly when the agent did not advertise `auth.logout`.
+     * Refuses cleanly during an active turn (`busy` / `asks`) or when the agent did not advertise `auth.logout`.
      * @param {Object}      [params={}]
      * @param {String}       params.agentId
      * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
@@ -445,6 +762,10 @@ class LoginService extends Base {
 
         const {seat} = entry;
 
+        if (BUSY_SEAT_STATES.has(seat.state)) {
+            return {agentId: seatId, ok: false, reason: 'seat-busy', seatState: seat.state, status: 'busy'}
+        }
+
         if (!seat.agent?.supportsLogout) {
             return {agentId: seatId, ok: false, reason: 'logout-unsupported', status: 'refused'}
         }
@@ -472,10 +793,11 @@ class LoginService extends Base {
 
     /**
      * @summary Registers a live ACP seat for login coordination and forwards `stateChange` / `authUrl`
-     * signals into observable `loginChange` / `loginUrl` events.
+     * signals into observable `loginChange` / `loginUrl` events. Replacing an existing registration
+     * invalidates its pending login, and the returned cleanup releases strictly this registration.
      * @param {String}                         seatId
      * @param {Neo.ai.services.fleet.acp.Seat} seat
-     * @returns {Function} Idempotent unregister hook.
+     * @returns {Function} Idempotent registration-scoped unregister hook.
      */
     registerSeat(seatId, seat) {
         if (!isNonEmptyString(seatId) || !seat) {
@@ -486,9 +808,24 @@ class LoginService extends Base {
 
         this.unregisterSeat(id);
 
+        let entry;
+
         const
             onStateChange = () => {
-                if (this.isDestroyed || seat.isDestroyed) return;
+                if (this.isDestroyed || seat.isDestroyed || this.seats.get(id) !== entry) return;
+
+                const
+                    active          = this.inFlight.get(id),
+                    externallyEnded = (seat.state === 'stopped' || seat.state === 'failed') && !seat.preservingForReconnect;
+
+                if (
+                    active &&
+                    !active.cancelled &&
+                    active.entry === entry &&
+                    (externallyEnded || (!active.reconnecting && !seat.preservingForReconnect && seat.state !== 'login'))
+                ) {
+                    this.invalidateAttempt(id, active, `seat-${seat.state}`)
+                }
 
                 this.fire('loginChange', {
                     agentId   : id,
@@ -497,43 +834,51 @@ class LoginService extends Base {
                 })
             },
             onAuthUrl     = ({url}) => {
+                if (this.isDestroyed || seat.isDestroyed || this.seats.get(id) !== entry) return;
+
                 const
+                    active     = this.inFlight.get(id),
                     classified = classifyLoginUrl(url),
-                    methodId   = this.inFlight.get(id)?.methodId ?? seat.loginState?.methodId ?? null;
+                    methodId   = (active?.entry === entry ? active.methodId : null) ?? seat.loginState?.methodId ?? null;
 
                 classified && this.handleAuthUrl(seat, id, methodId, classified).catch(Neo.emptyFn)
             };
 
-        seat.on('stateChange', onStateChange);
-        seat.on('authUrl',     onAuthUrl);
-
-        this.seats.set(id, {
+        entry = {
             cleanup: () => {
                 if (!seat.isDestroyed) {
                     seat.un('stateChange', onStateChange);
                     seat.un('authUrl',     onAuthUrl)
                 }
             },
+            id,
             seat
-        });
+        };
 
-        return () => this.unregisterSeat(id)
+        seat.on('stateChange', onStateChange);
+        seat.on('authUrl',     onAuthUrl);
+        this.seats.set(id, entry);
+
+        return () => this.unregisterSeat(id, entry)
     }
 
     /**
      * @summary Executes an `agent`-type login via `seat.authenticate({methodId})`, handles any
-     * returned browser URL under `https:`-only auto-open rules, and opens the waiting session.
+     * returned browser URL under `https:`-only auto-open rules, and opens the waiting session if the
+     * attempt is still current.
      * @param {Neo.ai.services.fleet.acp.Seat} seat
      * @param {String}                         seatId
      * @param {Object}                         method
-     * @param {AbortSignal}                    signal
+     * @param {Object}                         tracker
      * @returns {Promise<Object>}
      * @protected
      */
-    async runAgentLogin(seat, seatId, method, signal) {
-        const answer = await seat.authenticate({methodId: method.id}, {signal});
+    async runAgentLogin(seat, seatId, method, tracker) {
+        const
+            {signal} = tracker.abortController,
+            answer   = await seat.authenticate({methodId: method.id}, {signal});
 
-        if (signal.aborted) {
+        if (!this.isAttemptCurrent(seatId, tracker)) {
             return {cancelled: true, seatState: seat.state}
         }
 
@@ -543,27 +888,33 @@ class LoginService extends Base {
             await this.handleAuthUrl(seat, seatId, method.id, urlInfo)
         }
 
-        if (signal.aborted) {
+        if (!this.isAttemptCurrent(seatId, tracker)) {
             return {cancelled: true, seatState: seat.state}
         }
 
-        const seatState = await seat.openSession();
+        tracker.reconnecting = true;
 
-        return {browserUrl: urlInfo, cancelled: false, seatState}
+        try {
+            const seatState = await seat.openSession();
+
+            return {browserUrl: urlInfo, cancelled: false, seatState}
+        } finally {
+            tracker.reconnecting = false
+        }
     }
 
     /**
      * @summary Executes a `terminal`-type login by running the installed `seat.command` with the
      * frozen `initialize` `terminalArgs` inside the seat's isolated home env, then reconnecting the
-     * seat while preserving queued prompts and wakes.
+     * seat while preserving queued prompts and wakes strictly when the attempt is still current.
      * @param {Neo.ai.services.fleet.acp.Seat} seat
      * @param {String}                         seatId
      * @param {Object}                         method
-     * @param {AbortSignal}                    signal
+     * @param {Object}                         tracker
      * @returns {Promise<Object>}
      * @protected
      */
-    async runTerminalLogin(seat, seatId, method, signal) {
+    async runTerminalLogin(seat, seatId, method, tracker) {
         if (!isNonEmptyString(seat.command)) {
             throw new Error('The seat has no installed command to run terminal login.')
         }
@@ -581,11 +932,20 @@ class LoginService extends Base {
                 cwd    : seat.cwd,
                 env,
                 seatId,
-                signal
+                signal : tracker.abortController.signal
             });
 
-        if (signal.aborted || outcome?.cancelled) {
+        if (!this.isAttemptCurrent(seatId, tracker) || outcome?.cancelled) {
             return {cancelled: true, seatState: seat.state}
+        }
+
+        if (outcome?.unsupported) {
+            return {
+                cancelled  : false,
+                error      : outcome.error ?? TERMINAL_UNAVAILABLE_MSG,
+                seatState  : seat.state,
+                unsupported: true
+            }
         }
 
         if (outcome?.code !== 0) {
@@ -596,15 +956,22 @@ class LoginService extends Base {
             }
         }
 
-        const seatState = await seat.reconnectAfterLogin();
+        tracker.reconnecting = true;
 
-        return {browserUrl: null, cancelled: false, seatState}
+        try {
+            const seatState = await seat.reconnectAfterLogin();
+
+            return {browserUrl: null, cancelled: false, seatState}
+        } finally {
+            tracker.reconnecting = false
+        }
     }
 
     /**
      * @summary Fleet wire verb `startSeatLogin({agentId, methodId})`: begins one login at a time for
-     * an admitted seat operator using a method advertised during `initialize`. Unknown methods and
-     * concurrent logins for the same seat are refused fail-closed.
+     * an admitted seat operator using a method advertised during `initialize`. Refuses while a turn
+     * is running (`busy` / `asks`), when the seat is not in `login`, on unknown methods, or during
+     * another active login attempt.
      * @param {Object}      [params={}]
      * @param {String}       params.agentId
      * @param {String}       params.methodId
@@ -653,9 +1020,17 @@ class LoginService extends Base {
             return {agentId: seatId, methodId: chosenId, ok: false, reason: 'login-already-in-progress', status: 'busy'}
         }
 
-        const
-            {seat} = entry,
-            method = seat.getAuthMethod(chosenId);
+        const {seat} = entry;
+
+        if (BUSY_SEAT_STATES.has(seat.state)) {
+            return {agentId: seatId, methodId: chosenId, ok: false, reason: 'seat-busy', seatState: seat.state, status: 'busy'}
+        }
+
+        if (seat.state !== 'login') {
+            return {agentId: seatId, methodId: chosenId, ok: false, reason: 'login-not-needed', seatState: seat.state, status: 'refused'}
+        }
+
+        const method = seat.getAuthMethod(chosenId);
 
         if (!method) {
             return {agentId: seatId, methodId: chosenId, ok: false, reason: 'unknown-auth-method', status: 'rejected'}
@@ -663,7 +1038,16 @@ class LoginService extends Base {
 
         const
             abortController = new AbortController(),
-            tracker         = {abortController, cancelled: false, methodId: method.id};
+            tracker         = {
+                abortController,
+                cancelled        : false,
+                entry,
+                invalidated      : false,
+                invalidatedReason: null,
+                methodId         : method.id,
+                reconnecting     : false,
+                seat
+            };
 
         this.inFlight.set(seatId, tracker);
         seat.setLoginStatus({
@@ -678,20 +1062,61 @@ class LoginService extends Base {
 
         try {
             const outcome = method.type === 'terminal'
-                ? await this.runTerminalLogin(seat, seatId, method, abortController.signal)
-                : await this.runAgentLogin(seat, seatId, method, abortController.signal);
+                ? await this.runTerminalLogin(seat, seatId, method, tracker)
+                : await this.runAgentLogin(seat, seatId, method, tracker);
 
-            if (tracker.cancelled || abortController.signal.aborted || outcome.cancelled) {
-                await seat.stop();
+            // External stop, unregister, replacement, or service destroy invalidated this attempt:
+            // never restart the seat, never overwrite its state, and never touch a successor registration.
+            if (this.isDestroyed || tracker.invalidated || this.seats?.get(seatId) !== entry) {
+                return {
+                    agentId  : seatId,
+                    methodId : method.id,
+                    ok       : false,
+                    reason   : tracker.invalidatedReason ?? 'seat-unregistered',
+                    seatState: seat.state,
+                    status   : 'cancelled'
+                }
+            }
+
+            if (outcome.unsupported) {
                 seat.setLoginStatus({
                     browserUrl   : null,
-                    error        : outcome.error ?? null,
+                    error        : outcome.error,
                     inFlight     : false,
                     methodId     : method.id,
-                    nextStep     : CANCEL_NEXT_STEP,
-                    overrideState: 'cancelled'
+                    nextStep     : TERMINAL_NEXT_STEP,
+                    overrideState: null
                 });
                 this.fire('loginChange', {agentId: seatId, loginState: seat.loginState, seatState: seat.state});
+
+                return {
+                    agentId   : seatId,
+                    error     : outcome.error,
+                    loginState: seat.loginState,
+                    methodId  : method.id,
+                    nextStep  : TERMINAL_NEXT_STEP,
+                    ok        : false,
+                    reason    : 'terminal-unavailable',
+                    seatState : seat.state,
+                    status    : 'unsupported'
+                }
+            }
+
+            if (tracker.cancelled || abortController.signal.aborted || outcome.cancelled) {
+                tracker.cancelled = true;
+                await seat.stop();
+
+                if (!this.isDestroyed && !seat.isDestroyed && this.seats?.get(seatId) === entry) {
+                    seat.setLoginStatus({
+                        browserUrl   : null,
+                        error        : outcome.error ?? null,
+                        inFlight     : false,
+                        methodId     : method.id,
+                        nextStep     : CANCEL_NEXT_STEP,
+                        overrideState: 'cancelled'
+                    });
+                    this.fire('loginChange', {agentId: seatId, loginState: seat.loginState, seatState: seat.state})
+                }
 
                 return {
                     agentId   : seatId,
@@ -741,17 +1166,32 @@ class LoginService extends Base {
                 status    : 'login-needed'
             }
         } catch (error) {
+            if (this.isDestroyed || tracker.invalidated || this.seats?.get(seatId) !== entry) {
+                return {
+                    agentId  : seatId,
+                    methodId : method.id,
+                    ok       : false,
+                    reason   : tracker.invalidatedReason ?? 'seat-unregistered',
+                    seatState: seat.state,
+                    status   : 'cancelled'
+                }
+            }
+
             if (tracker.cancelled || abortController.signal.aborted) {
+                tracker.cancelled = true;
                 await seat.stop();
-                seat.setLoginStatus({
-                    browserUrl   : null,
-                    error        : null,
-                    inFlight     : false,
-                    methodId     : method.id,
-                    nextStep     : CANCEL_NEXT_STEP,
-                    overrideState: 'cancelled'
-                });
-                this.fire('loginChange', {agentId: seatId, loginState: seat.loginState, seatState: seat.state});
+
+                if (!this.isDestroyed && !seat.isDestroyed && this.seats?.get(seatId) === entry) {
+                    seat.setLoginStatus({
+                        browserUrl   : null,
+                        error        : null,
+                        inFlight     : false,
+                        methodId     : method.id,
+                        nextStep     : CANCEL_NEXT_STEP,
+                        overrideState: 'cancelled'
+                    });
+                    this.fire('loginChange', {agentId: seatId, loginState: seat.loginState, seatState: seat.state})
+                }
 
                 return {
                     agentId   : seatId,
@@ -786,22 +1226,34 @@ class LoginService extends Base {
                 status    : 'failed'
             }
         } finally {
-            if (this.inFlight.get(seatId) === tracker) {
+            if (!this.isDestroyed && this.inFlight?.get(seatId) === tracker) {
                 this.inFlight.delete(seatId)
             }
         }
     }
 
     /**
-     * @summary Unregisters a seat from login coordination and removes its event listeners.
-     * @param {String} seatId
+     * @summary Unregisters a seat from login coordination, invalidates any pending attempt owned by
+     * that registration, and removes its event listeners. When `expectedEntry` is provided, a stale
+     * cleanup hook cannot remove a successor registration for the same `seatId`.
+     * @param {String}      seatId
+     * @param {Object|null} [expectedEntry=null]
      */
-    unregisterSeat(seatId) {
+    unregisterSeat(seatId, expectedEntry=null) {
+        if (this.isDestroyed || !this.seats) return;
+
         const entry = this.seats.get(seatId);
 
-        if (!entry) return;
+        if (!entry || (expectedEntry && entry !== expectedEntry)) return;
 
         this.seats.delete(seatId);
+
+        const active = this.inFlight.get(seatId);
+
+        if (active && active.entry === entry) {
+            this.invalidateAttempt(seatId, active, 'seat-unregistered')
+        }
+
         entry.cleanup()
     }
 }
