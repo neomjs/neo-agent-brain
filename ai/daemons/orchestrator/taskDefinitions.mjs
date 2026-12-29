@@ -367,11 +367,12 @@ export function buildTaskDefinitions({
             expectedCommand: 'daemons/message/daemon.mjs'
         },
         summary: {
-            label          : 'session summarization',
-            command        : nodeBin,
-            args           : [path.join(scriptDir, 'lifecycle', 'summarize-sessions.mjs')],
-            pidFileName    : 'summarization.pid',
-            expectedCommand: 'summarize-sessions.mjs'
+            label            : 'session summarization',
+            command          : nodeBin,
+            args             : [path.join(scriptDir, 'lifecycle', 'summarize-sessions.mjs')],
+            pidFileName      : 'summarization.pid',
+            expectedCommand  : 'summarize-sessions.mjs',
+            captureStdoutJson: true
         },
         'memory-summary-backfill': {
             label            : 'memory miniSummary backfill',

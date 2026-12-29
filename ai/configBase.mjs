@@ -1950,19 +1950,19 @@ class ConfigBase extends ConfigProvider {
                     timeoutMs        : leaf(3000, 'NEO_ORCHESTRATOR_PROVIDER_READY_TIMEOUT_MS', 'number'),
                     routineCacheTtlMs: leaf(1000, 'NEO_ORCHESTRATOR_PROVIDER_READY_ROUTINE_CACHE_TTL_MS', 'number'),
                     /**
-                     * Reserved stuck-runner policy coordinates for a safe detector and admitted
-                     * recovery boundary. The former inference-canary `healthProbe` is
-                     * intentionally retired: timing out an already-dispatched inference request can
-                     * itself leave provider work running. No current consumer may interpret
-                     * `canaryTimeoutMs` as permission to dispatch or abort inference. The leaves stay
-                     * stable for deployment compatibility until non-intervening, multi-fact evidence
-                     * is bound to an admitted recovery action.
+                     * When a model that LM Studio holds loaded counts as hung: on every readiness pass for
+                     * `stalledPromptMs` it was reading a prompt and had finished nothing. It is then unloaded and loaded
+                     * again. No request of our own finds that out, because timing one out can itself leave provider work
+                     * running.
+                     *
+                     * The time is observed, so a host that sleeps adds none. Over 68,000 requests of three months, 15
+                     * minutes would already have spared every working model. In an outage, the first turn lost its last
+                     * summary attempt after 53.
                      * @type {Object}
                      */
                     stuckRunner: {
-                        enabled            : leaf(true,  'NEO_ORCHESTRATOR_STUCK_RUNNER_ENABLED', 'boolean'),
-                        consecutiveFailures: leaf(3,     'NEO_ORCHESTRATOR_STUCK_RUNNER_CONSECUTIVE_FAILURES', 'number'),
-                        canaryTimeoutMs    : leaf(10000, 'NEO_ORCHESTRATOR_STUCK_RUNNER_CANARY_TIMEOUT_MS', 'number')
+                        enabled        : leaf(true,           'NEO_ORCHESTRATOR_STUCK_RUNNER_ENABLED', 'boolean'),
+                        stalledPromptMs: leaf(30 * 60 * 1000, 'NEO_ORCHESTRATOR_STUCK_RUNNER_STALLED_PROMPT_MS', 'number')
                     }
                 },
                 /**

@@ -16,13 +16,12 @@ const
 /**
  * @summary Runs one lane's child the way the supervisor does, and reads its stdout with the supervisor's own parser
  * and classifier. The child runs from a temporary directory, so no `.env` of this checkout supplies a credential.
- * @param {String}   taskName
  * @param {String}   script
  * @param {String[]} args
  * @param {Object}   [inputs] The lane inputs to set; every other GitHub credential and the plane base are unset
  * @returns {Object} `{disposition, status, stdout}`
  */
-function runLane(taskName, script, args, inputs = {}) {
+function runLane(script, args, inputs = {}) {
     const env = {...process.env, NEO_FLEET_PLANE_BASE: ''};
 
     delete env.GH_TOKEN;
@@ -32,7 +31,7 @@ function runLane(taskName, script, args, inputs = {}) {
           capture          = {bytes: Buffer.byteLength(stdout), chunks: [Buffer.from(stdout)], maxBytes: 1 << 20, overflow: false},
           {outcome}        = supervisor.parseCapturedStdoutJson.call(supervisor, capture);
 
-    return {disposition: status === 0 ? supervisor.classifySuccessfulChildOutcome(taskName, outcome) : null, status, stdout}
+    return {disposition: status === 0 ? supervisor.classifySuccessfulChildOutcome(outcome) : null, status, stdout}
 }
 
 /**
@@ -42,7 +41,7 @@ function runLane(taskName, script, args, inputs = {}) {
  */
 test.describe('an unconfigured plane defers its CI-ingest and defect-digest lanes', () => {
     test('without a GitHub credential the CI-ingest lane defers, and the supervisor records it as skipped', () => {
-        const lane = runLane('ci-failure-ingest', INGEST, ['--json']);
+        const lane = runLane(INGEST, ['--json']);
 
         expect(lane.status).toBe(0);
         expect(JSON.parse(lane.stdout)).toEqual({deferred: true, reason: 'github-token-unset'});
@@ -50,14 +49,14 @@ test.describe('an unconfigured plane defers its CI-ingest and defect-digest lane
     });
 
     test('with a credential but no plane base it defers on the plane', () => {
-        const lane = runLane('ci-failure-ingest', INGEST, ['--json'], {GH_TOKEN: 'unused-by-a-deferred-tick'});
+        const lane = runLane(INGEST, ['--json'], {GH_TOKEN: 'unused-by-a-deferred-tick'});
 
         expect(lane.status).toBe(0);
         expect(lane.disposition).toEqual({status: 'skipped', reasonCode: 'plane-base-unset'})
     });
 
     test('the defect digest defers without a plane base', () => {
-        const lane = runLane('defect-ledger-digest', DIGEST, ['--digest']);
+        const lane = runLane(DIGEST, ['--digest']);
 
         expect(lane.status).toBe(0);
         expect(JSON.parse(lane.stdout)).toEqual({deferred: true, reason: 'plane-base-unset'});
@@ -68,7 +67,7 @@ test.describe('an unconfigured plane defers its CI-ingest and defect-digest lane
         const inputs = {GH_TOKEN: 'unused-by-a-failed-init', NEO_FLEET_PLANE_BASE: 'http://127.0.0.1:9'};
 
         for (const [taskName, script, args] of [['ci-failure-ingest', INGEST, ['--json']], ['defect-ledger-digest', DIGEST, ['--digest']]]) {
-            const lane = runLane(taskName, script, args, inputs);
+            const lane = runLane(script, args, inputs);
 
             expect(lane.status, `${taskName} fails`).not.toBe(0);
             expect(lane.stdout, `${taskName} prints no deferred envelope`).not.toContain('"deferred"')

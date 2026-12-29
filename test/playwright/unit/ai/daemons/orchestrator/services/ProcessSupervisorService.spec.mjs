@@ -431,40 +431,6 @@ test.describe('Neo.ai.daemons.services.ProcessSupervisorService', () => {
         }));
     });
 
-    test('#13777: memory-summary-backfill all-deferred stdout marks skipped, not completed', () => {
-        const { service, stateCalls, taskOutcomes } = createTestService();
-        const manualChild                           = createManualChild();
-        let   successHooks                          = 0;
-
-        service.spawnFn = () => manualChild.child;
-
-        expect(service.runTask('memory-summary-backfill', 'pending-memory-minisummary:6', () => { successHooks++; })).toBe(true);
-        manualChild.writeStdout(JSON.stringify({
-            success       : true,
-            processed     : 6,
-            updated       : 0,
-            deferred      : 6,
-            missingContent: 0,
-            runBudgetHit  : false
-        }));
-        manualChild.close(0);
-
-        expect(successHooks).toBe(1);
-        expect(stateCalls).toContainEqual({action: 'skipped', taskName: 'memory-summary-backfill'});
-        expect(stateCalls).not.toContainEqual({action: 'completed', taskName: 'memory-summary-backfill'});
-        expect(taskOutcomes).toContainEqual(expect.objectContaining({
-            status  : 'skipped',
-            taskName: 'memory-summary-backfill',
-            details : expect.objectContaining({
-                reasonCode    : 'all-deferred',
-                processed     : 6,
-                updated       : 0,
-                deferred      : 6,
-                missingContent: 0
-            })
-        }));
-    });
-
     test('#13777: memory-summary-backfill lease-held stdout marks skipped with child reason', () => {
         const { service, stateCalls, taskOutcomes } = createTestService();
         const manualChild                           = createManualChild();
@@ -1421,7 +1387,8 @@ test.describe('backup completion payload — the child stdout to ledger readback
                     durability : ['unmet'],
                     offHostSync: ['disabled', 'validation-failed']
                 }
-            }
+            },
+            summary: buildTaskDefinitions().summary
         };
 
         const taskStateService = Neo.create(TaskStateService, {stateFile, taskDefinitions, writeLogFn: () => {}});
@@ -1439,7 +1406,7 @@ test.describe('backup completion payload — the child stdout to ledger readback
         });
 
         // Reopens the persisted state through the service's own reader, not its in-memory cache.
-        const readBack = () => taskStateService.readState().backup;
+        const readBack = (taskName = 'backup') => taskStateService.readState()[taskName];
 
         return {readBack, service, stateFile, taskOutcomes, taskStateService};
     }
@@ -1455,6 +1422,41 @@ test.describe('backup completion payload — the child stdout to ledger readback
         // The vocabulary is narrowed to the two QUALIFYING policy statuses — a configured
         // sync that failed or timed out must not persist as a completion record.
         expect(backup.completionDetailValues.offHostSync).toEqual(['disabled', 'validation-failed']);
+    });
+
+    test('a run that achieved nothing has failed: the streak opens, the last success stays, and its handover is acknowledged', async () => {
+        const {readBack, service, taskOutcomes} = createLedgerBackedSupervisor();
+        let   acknowledged                      = 0,
+              manualChild;
+
+        // Set once: a config takes two functions with the same source for the same value.
+        service.spawnFn = () => manualChild.child;
+
+        const run = async outcome => {
+            manualChild = createManualChild();
+            expect(service.runTask('summary', 'sunset-handover:1', () => { acknowledged++ })).toBe(true);
+            manualChild.writeStdout(JSON.stringify(outcome));
+            manualChild.close(0);
+            await flush();
+
+            return readBack('summary')
+        };
+
+        const nothing = {processed: 0, reason: 'no-session-summarized', success: false},
+              written = await run({backoff: 0, failed: 0, processed: 2, success: true}),
+              failed  = await run({backoff: 0, failed: 5, ...nothing}),
+              paused  = await run({backoff: 5, failed: 0, ...nothing});
+
+        expect(written).toMatchObject({failingSince: null, lastSuccessAt: expect.any(String)});
+        expect(failed.failingSince).toEqual(expect.any(String));
+        expect(failed.lastErrorAt).toBe(failed.failingSince);
+        expect(paused.failingSince).toBe(failed.failingSince);
+        expect([failed.lastSuccessAt, paused.lastSuccessAt]).toEqual([written.lastSuccessAt, written.lastSuccessAt]);
+        expect(acknowledged).toBe(3);
+        expect(taskOutcomes.filter(({status}) => status === 'failed').map(({details}) => [details.reasonCode, details.failed, details.backoff]))
+            .toEqual([['no-session-summarized', 5, 0], ['no-session-summarized', 0, 5]]);
+
+        expect((await run({backoff: 4, failed: 1, processed: 1, success: true})).failingSince).toBeNull();
     });
 
     test('an exit-0 child emitting the bounded payload persists it as lastCompletion on the reopened state', async () => {

@@ -400,7 +400,7 @@ test.describe('SessionService validateSessionForResume (#10725)', () => {
         console.error = (...args) => lines.push(args.join(' '));
 
         try {
-            await service.summarizeSessions();
+            expect(await service.summarizeSessions()).toEqual({backoff: 1, failed: 5, processed: 0, sessions: []});
 
             // The default per-sweep cap is 5 (config.template.spec): six candidates, one backed off.
             expect(claimed, 'the backed-off session never takes one of the five slots').toEqual(fresh);

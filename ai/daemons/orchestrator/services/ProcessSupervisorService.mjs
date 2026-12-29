@@ -743,7 +743,7 @@ export class ProcessSupervisorService extends Base {
             } else if (code === 0) {
                 try {
                     const stdoutOutcome = this.parseCapturedStdoutJson(stdoutCapture);
-                    const disposition   = this.classifySuccessfulChildOutcome(taskName, stdoutOutcome.outcome);
+                    const disposition   = this.classifySuccessfulChildOutcome(stdoutOutcome.outcome);
 
                     const completion = onSuccess?.({signal: completionController.signal});
 
@@ -757,14 +757,16 @@ export class ProcessSupervisorService extends Base {
 
                     const completedAt = new Date().toISOString();
 
-                    if (disposition.status === 'skipped') {
-                        this.taskStateService.markSkipped(taskName);
-                        this.writeLog?.('INFO', `[ProcessSupervisor] ${task.label} skipped (${disposition.reasonCode}).`);
-                        this.recordTaskOutcome(taskName, 'skipped', {
+                    if (disposition.status !== 'completed') {
+                        const failed = disposition.status === 'failed';
+
+                        failed ? this.taskStateService.markFailed(taskName, null) : this.taskStateService.markSkipped(taskName);
+                        this.writeLog?.(failed ? 'ERROR' : 'INFO', `[ProcessSupervisor] ${task.label} ${disposition.status} (${disposition.reasonCode}).`);
+                        this.recordTaskOutcome(taskName, disposition.status, {
                             reason,
                             code,
-                            reasonCode: disposition.reasonCode,
-                            skippedAt : completedAt,
+                            reasonCode                         : disposition.reasonCode,
+                            [failed ? 'failedAt' : 'skippedAt']: completedAt,
                             ...stdoutOutcome.details
                         });
                     } else if (this.isUnreadableCompletionOutcome(task, stdoutOutcome)
@@ -1069,14 +1071,19 @@ export class ProcessSupervisorService extends Base {
     }
 
     /**
-     * Classifies successful child exits whose structured outcome is actually a deferred/no-op.
-     * @param {String} taskName Task key.
+     * Classifies successful child exits whose structured outcome is actually a deferred/no-op, or a failure.
      * @param {Object|null} outcome Parsed child stdout JSON.
      * @returns {Object}
      */
-    classifySuccessfulChildOutcome(taskName, outcome) {
+    classifySuccessfulChildOutcome(outcome) {
         if (!outcome) {
             return {status: 'completed'};
+        }
+
+        // Generic failure envelope: the child ran to its end and says that it achieved nothing. It exits 0, so the
+        // success hook runs: what the caller owes for the run (a handover to acknowledge) doesn't wait for a repair.
+        if (outcome.success === false && outcome.reason) {
+            return {status: 'failed', reasonCode: outcome.reason};
         }
 
         // Generic deferred envelope: any structured-outcome child that exited 0 without doing
@@ -1084,18 +1091,6 @@ export class ProcessSupervisorService extends Base {
         // the false-green attempt must NOT refresh lastSuccessAt.
         if (outcome.deferred === true && outcome.reason) {
             return {status: 'skipped', reasonCode: outcome.reason};
-        }
-
-        // Summary-specific: an all-deferred no-progress run (rows attempted, none updated).
-        if (taskName === 'memory-summary-backfill') {
-            const processed      = Number(outcome.processed || 0);
-            const updated        = Number(outcome.updated || 0);
-            const deferred       = Number(outcome.deferred || 0);
-            const missingContent = Number(outcome.missingContent || 0);
-
-            if (processed > 0 && updated === 0 && missingContent === 0 && deferred > 0) {
-                return {status: 'skipped', reasonCode: 'all-deferred'};
-            }
         }
 
         return {status: 'completed'};
