@@ -494,6 +494,7 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
             collections = [clean];
             observation = {status: 'clean', diagnosis: null};
             expect((await service.gatherAndDiagnose()).status).toBe('clean');
+            expect(lifts.splice(0)).toEqual([collection]);
             expect(events).toEqual(['circuit-close']);
 
             collections = [extra, {name: 'neo-agent-sessions', ok: false, missingFromVectorCount: 1}];
@@ -502,15 +503,21 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
             expect(lifts).toEqual([]);
             expect(actions).toEqual(['quarantine']);
             expect(events).toEqual(['circuit-close']);
+
+            // One healthy collection comes back, whatever the other one is. A name that exists twice needs both.
+            collections = [clean, extra, {name: 'neo-agent-sessions', ok: true}];
+            await service.gatherAndDiagnose();
+            expect(lifts).toEqual(['neo-agent-sessions']);
+            expect(events).toEqual(['circuit-close']);
         } finally {
             service.destroy();
         }
     });
 
     for (const [state, queuedTailRows, expected] of [
-        ['absent with a gap', 1, 'quarantine'],
-        ['absent with complete queue', 2, 'circuit-close'],
-        ['unreadable', 1, 'probe-unavailable']
+        ['absent with a gap', 1, ['quarantine']],
+        ['absent with complete queue', 2, ['lift', 'circuit-close']],
+        ['unreadable', 1, []]
     ]) {
         test(`index metadata ${state} reaches the sweep through the coverage audit`, async () => {
             const {sqlitePath, segmentDir} = await seedChroma159Store(tmpDir, {collectionName: 'neo-agent-memory', queuedTailRows}),
@@ -545,9 +552,9 @@ test.describe('kbDeadElementGatherer — read-only Chroma 1.5.9 observation & is
 
             try {
                 const result = await service.gatherAndDiagnose();
-                expect(result.probes.coverage.status).toBe(expected === 'probe-unavailable' ? expected : 'ok');
-                expect(events).toEqual(expected === 'probe-unavailable' ? [] : [expected]);
-                expect(result.classifications.map(row => row.collection)).toEqual(expected === 'quarantine' ? ['neo-agent-memory'] : []);
+                expect(result.probes.coverage.status).toBe(expected.length ? 'ok' : 'probe-unavailable');
+                expect(events).toEqual(expected);
+                expect(result.classifications.map(row => row.collection)).toEqual(expected.length ? ['neo-agent-memory'] : []);
             } finally {
                 service.destroy();
             }

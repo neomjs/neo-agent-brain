@@ -440,7 +440,7 @@ class SummaryService extends Base {
 
             // Quarantine guard: a fenced (known-corrupt, awaiting-repair) collection is NOT served — fail-fast to
             // an empty result rather than serve a corrupt index. The autonomous quarantine heal sets the fence.
-            if (await isCollectionQuarantined(aiConfig.collections.session, {dir: aiConfig.engines.chroma.dataDir})) {
+            if (await isCollectionQuarantined(aiConfig.collections.session, {dir: aiConfig.orchestrator.recoveryActuator.servingFenceDir})) {
                 return {results: [], quarantined: true};
             }
 

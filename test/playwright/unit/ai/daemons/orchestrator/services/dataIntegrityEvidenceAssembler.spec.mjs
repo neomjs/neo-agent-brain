@@ -36,6 +36,22 @@ test.describe('assembleDataIntegrityEvidence — producers→classifier glue', (
         expect(sess).toMatchObject({countRegressed: true});
     });
 
+    test('a measured collection classifies as clean unless a finding names it (#3037)', () => {
+        const rows = assembleDataIntegrityEvidence({
+            diagnoses: [
+                coverageDiag([{type: 'vector-coverage-drift', collection: 'gap', missingFromVectorCount: 5}]),
+                dimensionDiag([{type: 'vector-dimension-mismatch', collection: 'wrong-dimension', mismatchedVectorCount: 5}])
+            ],
+            measuredCollections: ['gap', 'healthy', 'wrong-dimension']
+        });
+
+        expect(rows.map(row => [row.collection, classifyDataIntegrityMode(row).terminalAction])).toEqual([
+            ['gap',             'quarantine'],
+            ['healthy',         'none'],
+            ['wrong-dimension', 'freeze']
+        ]);
+    });
+
     test('store-level signals (sqlite / bloat) fold into one store-level row keyed by serviceId', () => {
         const rows = assembleDataIntegrityEvidence({
             diagnoses: [

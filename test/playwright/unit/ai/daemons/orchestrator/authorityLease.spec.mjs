@@ -362,6 +362,20 @@ test.describe('#16230 — orchestrator wiring: lease before receipt, refusal is 
         expect(events.filter(event => event.type === 'unfreeze')).toEqual([]); // no false-success event
     });
 
+    test('a lease lost mid-sweep keeps the fence: a successor may have set it (#3037)', async () => {
+        const {orchestrator} = orchestratorFor(),
+              lifted         = [];
+
+        orchestrator.authorityProfile        = 'host-edge';
+        orchestrator.getStoreFenceOperations = () => ({lift: async collection => lifted.push(collection)});
+
+        await orchestrator.openFence('lift', 'neo-agent-sessions');
+        orchestrator.authorityLeaseLost = true;
+        await expect(orchestrator.openFence('lift', 'neo-agent-memory')).rejects.toThrow(/lease was lost/);
+
+        expect(lifted).toEqual(['neo-agent-sessions']);
+    });
+
     test('the deployment snapshot honors shouldWrite at its effect boundary (fenced, never written)', async () => {
         const {DeploymentStateBridgeService} = await import('../../../../../../ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs');
 

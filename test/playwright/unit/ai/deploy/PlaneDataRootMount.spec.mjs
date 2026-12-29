@@ -50,6 +50,9 @@ function parseMount(entry) {
  * The REM run-state channel is pinned for the reverse failure: the receipts were seeded into
  * the orchestrator's private root, the Memory Core server read an empty directory of its own, and
  * `get_rem_pipeline_state` reported `recentCycles: []` on every compose plane while REM ran.
+ *
+ * The serving fence is pinned because it was off without an error. It lay in Chroma's folder, which its writer can only
+ * read and its reader doesn't have, and an absent fence file means "nothing is fenced".
  */
 test.describe('plane state reaches a volume (#425)', () => {
     const doc           = loadYaml(fs.readFileSync(composePath, 'utf8').replace(/!override\b/g, ''));
@@ -169,5 +172,19 @@ test.describe('plane state reaches a volume (#425)', () => {
             if (key === 'chroma' || key === 'orchestrator') continue;
             expect(mountsOf(service).some(mount => mount.source === 'chroma-data'), `${key} does not mount chroma-data`).toBe(false);
         }
+    });
+
+    test('the orchestrator writes the serving fence, and mc-server reads it from the same volume (#3037)', () => {
+        const {data, formulas}  = ConfigBase.config,
+              {plane}           = data,
+              {default: bridge} = data.orchestrator.deploymentStateBridge.snapshotPath,
+              fenceDir          = formulas['orchestrator.recoveryActuator.servingFenceDir']({
+                  orchestrator: {deploymentStateBridge: {snapshotPath: bridge}}
+              }),
+              target            = `${CONTAINER_PLANE_ROOT}/${path.relative(plane.dataRoot.default, fenceDir)}`,
+              mountOf           = key => mountsOf(services[key]).find(mount => mount.target === target);
+
+        expect(mountOf('orchestrator')).toMatchObject({readOnly: false});
+        expect(mountOf('mc-server')?.source).toBe(mountOf('orchestrator').source)
     })
 });

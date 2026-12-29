@@ -3254,6 +3254,10 @@ class ConfigBase extends ConfigProvider {
             'orchestrator.ciFailureIngest.receiptPath': data =>
                 data.orchestrator.ciFailureIngest.receiptPathOverride ??
                 path.resolve(path.dirname(data.orchestrator.deploymentStateBridge.snapshotPath), 'ci-failure-ingest.json'),
+            // The orchestrator fences a damaged collection and Memory Core obeys, so the fence lies in the folder
+            // that both containers mount. Chroma's folder is read-only for the one and absent for the other.
+            'orchestrator.recoveryActuator.servingFenceDir': data =>
+                path.dirname(data.orchestrator.deploymentStateBridge.snapshotPath),
             'orchestrator.corpusProjection.freshnessSlaMs': data =>
                 data.orchestrator.corpusProjection.freshnessSlaMsOverride ??
                 data.orchestrator.intervals.corpusProjectionMs * 2,

@@ -5,11 +5,23 @@ import path           from 'path';
 import {promisify}    from 'util';
 import {test, expect} from '@playwright/test';
 
-import Neo                                                                from 'neo.mjs/src/Neo.mjs';
-import * as core                                                          from 'neo.mjs/src/core/_export.mjs';
-import {auditChromaVectorCoverage}                                        from '../../../../../../ai/scripts/maintenance/checkChromaIntegrity.mjs';
-import {isCollectionQuarantined, quarantineCollection, storeFenceTargets} from '../../../../../../ai/services/memory-core/helpers/quarantineStore.mjs';
-import {classifyDataIntegrityMode}                                        from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityModeClassifier.mjs';
+import Neo                         from 'neo.mjs/src/Neo.mjs';
+import * as core                   from 'neo.mjs/src/core/_export.mjs';
+import AiConfig                    from '../../../../../../ai/config.template.mjs';
+import memoryCoreConfig            from '../../../../../../ai/mcp/server/memory-core/config.template.mjs';
+import {Orchestrator}              from '../../../../../../ai/daemons/orchestrator/Orchestrator.mjs';
+import MemoryService               from '../../../../../../ai/services/memory-core/MemoryService.mjs';
+import SummaryService              from '../../../../../../ai/services/memory-core/SummaryService.mjs';
+import {auditChromaVectorCoverage} from '../../../../../../ai/scripts/maintenance/checkChromaIntegrity.mjs';
+import {getQuarantineFilePath,
+        isCollectionQuarantined,
+        quarantineCollection,
+        storeFenceTargets}         from '../../../../../../ai/services/memory-core/helpers/quarantineStore.mjs';
+import {getFreezeRecordsFilePath}  from '../../../../../../ai/services/memory-core/helpers/freezeRecordStore.mjs';
+import {buildDimensionConsistencyDiagnosis} from '../../../../../../ai/daemons/orchestrator/services/dimensionConsistencyDiagnosis.mjs';
+import {interpretCoverageAudit}    from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityCoverageDiagnosis.mjs';
+import {assembleDataIntegrityEvidence} from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityEvidenceAssembler.mjs';
+import {classifyDataIntegrityMode} from '../../../../../../ai/daemons/orchestrator/services/dataIntegrityModeClassifier.mjs';
 import {createReEmbedMissingHeal,
         createReEmbedMissingHealOperation} from '../../../../../../ai/services/memory-core/helpers/reEmbedMissingHeal.mjs';
 import DataRecoveryActuatorService from '../../../../../../ai/daemons/orchestrator/services/DataRecoveryActuatorService.mjs';
@@ -83,9 +95,13 @@ async function writeVectorIndexPickle(pickleDir, ids) {
  * the corruption-incident "metadata persisted, vectors absent" shape. When true the pickle covers
  * exactly the metadata ids — a clean store.
  *
+ * @param {String} tmpDir
+ * @param {Object} options
+ * @param {String} [options.collectionName='neo-agent-memory']
+ * @param {Boolean} options.writeVectorPickle
  * @returns {String} The chroma.sqlite3 snapshot path.
  */
-async function injectMemoryCoreSnapshot(tmpDir, {writeVectorPickle}) {
+async function injectMemoryCoreSnapshot(tmpDir, {collectionName = 'neo-agent-memory', writeVectorPickle}) {
     const sqlitePath = path.join(tmpDir, 'chroma.sqlite3');
 
     await execFileAsync('sqlite3', [sqlitePath, `
@@ -110,7 +126,7 @@ async function injectMemoryCoreSnapshot(tmpDir, {writeVectorPickle}) {
             unique(segment_id, embedding_id)
         );
         insert into collections (id, name, dimension, database_id) values
-            ('collection-a', 'neo-agent-memory', 4096, 'db-a');
+            ('collection-a', '${collectionName}', 4096, 'db-a');
         insert into segments (id, type, scope, collection) values
             ('meta-a', 'urn:chroma:segment/metadata/sqlite', 'METADATA', 'collection-a'),
             ('vec-a',  'urn:chroma:segment/vector/hnsw-local-persisted', 'VECTOR', 'collection-a');
@@ -280,9 +296,8 @@ test.describe('v13.1 release gate — corruption injection → detect → diagno
                 now       : OBSERVED_AT
             });
 
-            // QUARANTINED — the ACT fired: the collection is fenced. queryMemories / querySummaries read this
-            // fence and fail-fast to empty (proven at the unit level in quarantineStore.spec + the guard inserts),
-            // so a known-corrupt index is never served while it awaits repair.
+            // QUARANTINED — the ACT fired: the collection is fenced. That the queries obey this fence, and that it
+            // ends, is proven below through the orchestrator's own wiring.
             expect(outcome.status).toBe('quarantined');
             expect(await isCollectionQuarantined(COLLECTION, {dir: tmpDir})).toBe(true);
 
@@ -376,6 +391,123 @@ test.describe('v13.1 release gate — corruption injection → detect → diagno
             await fs.remove(tmpDir);
         }
     });
+});
+
+/**
+ * The way back. The tests above call each layer by hand, which hid that no sweep ever reported a healthy collection, so
+ * no fence ended. This part runs the orchestrator's own gatherer, heal operations and fence, and asks the real queries.
+ */
+test.describe('release gate — a fence ends once the collection is healthy (#3037)', () => {
+    const collection = memoryCoreConfig.collections.memory,
+          query      = {query: 'anything', nResults: 1},
+          fenced     = {results: [], quarantined: true},
+          fenceDir   = AiConfig.orchestrator.recoveryActuator.servingFenceDir,
+          isFenced   = name => isCollectionQuarantined(name, {dir: fenceDir});
+
+    let actuator, now, orchestrator, service, sweep, tmpDir;
+
+    test.beforeEach(async () => {
+        tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-corruption-gate-release-'));
+        now    = OBSERVED_AT;
+
+        const snapshotPath = await injectMemoryCoreSnapshot(tmpDir, {collectionName: collection, writeVectorPickle: false});
+
+        orchestrator = Object.create(Orchestrator.prototype, {
+            dataDir                           : {value: tmpDir},
+            dataIntegrityCoverageGatherer     : {value: () => auditChromaVectorCoverage({snapshotPath, persistDir: tmpDir})},
+            dataIntegrityKbDeadElementGatherer: {value: async () => ({status: 'clean'})},
+            probeFrozenCollectionHealth       : {value: async () => ({dimensionConsistent: true, embedderHealthy: true})}
+        });
+        actuator = orchestrator.beforeSetDataRecoveryActuatorService(null);
+        Object.defineProperty(orchestrator, 'dataRecoveryActuatorService', {value: actuator});
+        service = orchestrator.beforeSetDataIntegrityDiagnosisService(null);
+        sweep   = async () => (await service.gatherAndDiagnose({observedAt: now += 3_600_000}))
+            .heals.map(({action, outcome}) => [action, outcome.status]);
+    });
+
+    test.afterEach(async () => {
+        service?.destroy();
+        actuator?.destroy();
+        await Promise.all([tmpDir, getQuarantineFilePath(fenceDir)].map(target => fs.remove(target)));
+    });
+
+    /** As Chroma does it: the index file holds what has been persisted, the rest waits in the queue. */
+    async function repair() {
+        await writeVectorIndexPickle(path.join(tmpDir, 'vec-a'), METADATA_IDS.slice(0, 2));
+        await execFileAsync('sqlite3', [path.join(tmpDir, 'chroma.sqlite3'), `
+            create table max_seq_id (segment_id text primary key, seq_id blob not null);
+            create table embeddings_queue (seq_id integer primary key, operation integer, topic text, id text, vector blob);
+            insert into max_seq_id values ('vec-a', 2);
+            insert into embeddings_queue values (3, 0, 'persistent://default/default/collection-a', '${METADATA_IDS[2]}', x'00');
+        `]);
+    }
+
+    test('damage takes the collection out of search, its repair brings it back', async () => {
+        expect(await sweep()).toEqual([['quarantine', 'quarantined']]);
+        expect(await MemoryService.queryMemories(query)).toEqual(fenced);
+
+        expect(await sweep()).toEqual([['quarantine', 'quarantined']]);
+        expect(await isFenced(collection)).toBe(true);
+
+        await repair();
+        expect(await sweep()).toEqual([['unquarantine', 'unquarantined']]);
+        expect(await isFenced(collection)).toBe(false);
+        expect(await sweep()).toEqual([]);
+    });
+
+    test('a frozen store stays out of search until the freeze itself ends', async () => {
+        await repair();
+        await actuator.applyHeal({action: 'freeze', collection: 'mc-server', now});
+
+        expect(await sweep()).toEqual([]);
+        expect(await MemoryService.queryMemories(query)).toEqual(fenced);
+        expect(await SummaryService.querySummaries(query)).toEqual(fenced);
+
+        expect((await orchestrator.runFreezeReprobeCycleIfActive(now += 86_400_000)).map(({status}) => status)).toEqual(['unfrozen']);
+        expect(await isFenced(collection)).toBe(false);
+        expect(await isFenced(memoryCoreConfig.collections.session)).toBe(false);
+    });
+
+    // Nobody can tell what else is frozen, so nothing opens. The order matters: a freeze that rewrote the file first
+    // would make it readable for the release that follows.
+    for (const names of [['memory', 'session'], ['session', 'memory']]) {
+        test(`an unreadable freeze file keeps every fence, checked in the order ${names.join(', ')}`, async () => {
+            const {memory, session} = memoryCoreConfig.collections,
+                  damaged           = '{"mc-server": {"frozenAt"',
+                  recordsFile       = getFreezeRecordsFilePath(orchestrator.getFreezeRecordsDir()),
+                  serviceId         = orchestrator.dataIntegrityServiceId;
+
+            await quarantineCollection(session, {dir: fenceDir, now, reason: 'wipe'});
+            await fs.outputFile(recordsFile, damaged);
+
+            service.evidenceGatherer = async () => ({
+                rows: assembleDataIntegrityEvidence({
+                    diagnoses: [buildDimensionConsistencyDiagnosis({
+                        observedAt: now,
+                        samples   : [{collection: memory, expectedDimension: 4096, mismatchedVectorCount: 4}],
+                        serviceId
+                    })],
+                    measuredCollections: interpretCoverageAudit({
+                        collections: names.map(name => ({
+                            extraInVectorCount    : 0,
+                            missingFromVectorCount: 0,
+                            name                  : memoryCoreConfig.collections[name],
+                            ok                    : true
+                        })),
+                        observedAt: now,
+                        serviceId
+                    }).measuredCollections,
+                    serviceId
+                })
+            });
+
+            for (let run = 0; run < 2; run++) {
+                expect(Object.fromEntries(await sweep())).toEqual({freeze: 'failed', unquarantine: 'failed'});
+                expect(await fs.readFile(recordsFile, 'utf8')).toBe(damaged);
+                expect([await isFenced(memory), await isFenced(session)]).toEqual([true, true]);
+            }
+        });
+    }
 });
 
 /*

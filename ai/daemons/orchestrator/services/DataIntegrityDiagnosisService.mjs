@@ -71,7 +71,8 @@ export class DataIntegrityDiagnosisService extends Base {
     serviceId = null
     /**
      * Reversibility seam: lifts a collection's serving fence when a clean re-audit (terminalAction `none`)
-     * shows it recovered. `null` → no-op (the fence persists). Set-once injected dependency — a plain field.
+     * shows it recovered, and answers whether there was one to lift. `null` → no-op (the fence persists).
+     * Set-once injected dependency — a plain field.
      * @member {Function|null} liftQuarantine=null
      */
     liftQuarantine = null
@@ -212,11 +213,16 @@ export class DataIntegrityDiagnosisService extends Base {
 
             if (classification.terminalAction === DataIntegrityTerminal.NONE) {
                 // Reversibility: a clean re-audit lifts any prior serving fence on this collection (serving
-                // resumes). No fence → a no-op; recorded only when a fence was actually lifted.
-                const lifted = typeof this.liftQuarantine === 'function' && await this.liftQuarantine(classification.collection);
-                if (lifted) {
-                    heals.push({collection: classification.collection, action: 'unquarantine', mode: classification.mode, outcome: {status: 'unquarantined'}});
+                // resumes). No fence → a no-op; recorded only when a fence was lifted or a lift failed.
+                let lift = null;
+
+                try {
+                    lift = await this.liftQuarantine?.(classification.collection) ? {status: 'unquarantined'} : null;
+                } catch (error) {
+                    lift = {status: 'failed', error: error.message}; // the fence stays, the other collections go on
                 }
+
+                lift && heals.push({collection: classification.collection, action: 'unquarantine', mode: classification.mode, outcome: lift});
                 continue;
             }
 
