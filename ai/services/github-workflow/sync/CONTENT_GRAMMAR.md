@@ -13,10 +13,11 @@ Verified against the emit code (`PullRequestSyncer.mjs`, `DiscussionSyncer.mjs`,
 
 ## Issues — `IssueSyncer`
 
-- Frontmatter: `number, title, state` (`OPEN`|`CLOSED`), `labels[], author, createdAt, updatedAt, closedAt, parentIssue, subIssues[]`.
-- Sections: `## Description`, then `## Timeline`.
+- Frontmatter includes `id`, `title`, `state` (`OPEN` or `CLOSED`), `githubUrl`, `labels`, `author`, `createdAt`, `updatedAt`, `parentIssue`, `subIssues` and `commentsCount`. Closed issues also carry `closedAt`.
+- The title (`# <title>`) and description precede `## Timeline`, which appears when the source has timeline entries.
 - `## Timeline` interleaves:
-  - **Events** — `- <ISO_Z> @user <action>` (e.g. `created the issue`, ``added the `bug` label``, `closed this issue`, ``referenced in commit `<sha>` ``, `cross-referenced by PR #N`).
+  - **Events** — `- <ISO_Z> @user <action>` (e.g. ``added the `bug` label``, `closed this issue`, ``referenced in commit `<sha>` ``, `cross-referenced by PR #N`).
+  - **Cross-references** — local sources use `#N` or `PR #N`. Public external sources use `owner/repo#N` or `PR owner/repo#N`. The syncer omits private or ambiguous external events, including the actor. A deleted local source renders as `(deleted)`.
   - **Comments** — a `### @user - <ISO_Z>` header, then comment markdown until the next header.
 
 ## Pull Requests — `PullRequestSyncer`

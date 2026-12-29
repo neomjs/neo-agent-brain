@@ -136,7 +136,12 @@ const ISSUE_TIMELINE_NODES = `              __typename
               ... on CrossReferencedEvent {
                 createdAt
                 actor { login }
-                source { __typename ... on Issue { number } ... on PullRequest { number } }
+                isCrossRepository
+                source {
+                  __typename
+                  ... on Issue { number repository { nameWithOwner isPrivate } }
+                  ... on PullRequest { number repository { nameWithOwner isPrivate } }
+                }
               }
               ... on LabeledEvent {
                 createdAt

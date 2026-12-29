@@ -236,6 +236,75 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
         expect(metadata.issues[mockIssue.number].commentsTotal).toBe(PAGE_SIZE);
     });
 
+    test('issue timelines qualify public cross-references and omit private or ambiguous events', async () => {
+        const repository = {nameWithOwner: 'example/public-repo', isPrivate: false},
+              foreign    = (source, isCrossRepository = true) => ({
+                  ...buildCrossRef(1), actor: {login: 'other-actor'}, isCrossRepository, source
+              }),
+              issue      = {__typename: 'Issue', number: 10001, repository},
+              pull       = {__typename: 'PullRequest', number: 10002, repository},
+              hidden     = {login: 'omitted-actor'},
+              pageInfo   = {hasNextPage: false, endCursor: null},
+              queries    = [],
+              first      = buildMockIssue({
+                  number       : 42046,
+                  title        : 'Timeline origins',
+                  timelineFirst: [buildComment(0), buildCrossRef(1), foreign(issue)],
+                  hasNextPage  : true,
+                  endCursor    : 'cursor'
+              }),
+              second     = [
+                  {...buildCrossRef(2), source: {__typename: 'PullRequest', number: 10002}},
+                  foreign(pull),
+                  ...[
+                      foreign({...issue, repository: {nameWithOwner: 'example/hidden', isPrivate: true}}),
+                      foreign({...pull, repository: {nameWithOwner: 'example/unknown'}}),
+                      foreign({...issue, repository: null}),
+                      foreign({...pull, repository: {nameWithOwner: 'missing-owner', isPrivate: false}}),
+                      foreign({...issue, repository: {nameWithOwner: 'example/..', isPrivate: false}}),
+                      foreign(issue, null),
+                      foreign(null)
+                  ].map(event => ({...event, actor: hidden})),
+                  {__typename: 'ClosedEvent', createdAt: first.updatedAt, actor: first.author}
+              ];
+
+        GraphqlService.query = async query => {
+            queries.push(query);
+            if (query.includes('FetchIssueTimelinePage')) {
+                return {repository: {issue: {timelineItems: {nodes: second, pageInfo}}}};
+            }
+            if (query.includes('FetchSingleIssue')) return {repository: {issue: structuredClone(first)}};
+            if (query.includes('FetchIssuesForSync')) {
+                return {repository: {issues: {nodes: [structuredClone(first)], pageInfo}}, rateLimit: {cost: 1, remaining: 5000}};
+            }
+            throw new Error('Unexpected timeline lookup');
+        };
+
+        const {newMetadata} = await IssueSyncer.pullFromGitHub({issues: {}}),
+              file          = path.resolve(issueSyncConfig.metadataBaseRoot, newMetadata.issues[first.number].path),
+              written       = await fs.readFile(file, 'utf8');
+
+        expect(written.match(/cross-referenced by .+/g)).toEqual([
+            'cross-referenced by #10001', 'cross-referenced by example/public-repo#10001',
+            'cross-referenced by PR #10002', 'cross-referenced by PR example/public-repo#10002'
+        ]);
+        expect(written).not.toContain(hidden.login);
+        expect(written).not.toMatch(/example\/(hidden|unknown)|missing-owner/);
+        expect(written).toContain('closed this issue');
+        expect(newMetadata.issues[first.number].commentsTotal).toBe(1);
+
+        await fs.unlink(file);
+        const stats = await IssueSyncer.refetchIssuesByNumber([first.number], newMetadata);
+        expect(stats.errors).toEqual([]);
+        expect(await fs.readFile(file, 'utf8')).toBe(written);
+        expect(queries).toHaveLength(4);
+        for (const query of queries) {
+            const fragment = query.split('... on CrossReferencedEvent')[1].split('... on LabeledEvent')[0];
+            expect(fragment).toContain('isCrossRepository');
+            expect(fragment.match(/repository\s*\{\s*nameWithOwner\s+isPrivate\s*}/g)).toHaveLength(2);
+        }
+    });
+
     test('commentsTotal is derived from timelineItems.nodes filtered for IssueComment (#10110)', async () => {
         // Sanity-check the derivation primitive in isolation: a mixed timeline with 4 IssueComment
         // nodes and 3 non-comment nodes must yield commentsTotal: 4 in both metadata and frontmatter —
@@ -904,10 +973,11 @@ test.describe('Neo.ai.services.github-workflow.sync.IssueSyncer', () => {
                     subIssue  : null // deleted sub-issue
                 },
                 {
-                    __typename: 'CrossReferencedEvent',
-                    createdAt : '2026-05-16T10:03:00Z',
-                    actor     : {login: 'tobiu'},
-                    source    : null // deleted source
+                    __typename       : 'CrossReferencedEvent',
+                    isCrossRepository: false,
+                    createdAt        : '2026-05-16T10:03:00Z',
+                    actor            : {login: 'tobiu'},
+                    source           : null // deleted source
                 }
             ],
             hasNextPage: false,
@@ -1879,10 +1949,11 @@ function buildComment(i) {
 function buildCrossRef(i) {
     const minute = String(i).padStart(2, '0');
     return {
-        __typename: 'CrossReferencedEvent',
-        createdAt : `2026-04-19T11:${minute}:00Z`,
-        actor     : {login: 'tobiu'},
-        source    : {__typename: 'Issue', number: 10000 + i}
+        __typename       : 'CrossReferencedEvent',
+        isCrossRepository: false,
+        createdAt        : `2026-04-19T11:${minute}:00Z`,
+        actor            : {login: 'tobiu'},
+        source           : {__typename: 'Issue', number: 10000 + i}
     };
 }
 
