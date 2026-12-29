@@ -543,7 +543,7 @@ class Seat extends Base {
     drainIdleWork() {
         let me = this;
 
-        if (me.isDestroyed || me.ending || me.state !== 'idle' || me.reloading || me.optionBag?.flushing) return;
+        if (me.isDestroyed || me.ending || me.state !== 'idle' || me.reloading || me.optionBag?.flushing || me.optionBag?.activeRpcCount > 0) return;
 
         if (me.optionBag?.pendingChanges.length) {
             flushPendingSeatOptionChanges(me).catch(Neo.emptyFn)

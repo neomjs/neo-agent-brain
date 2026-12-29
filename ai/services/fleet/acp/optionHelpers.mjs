@@ -18,13 +18,15 @@ export const FORGED_OPTION_PROVENANCE_KEYS = Object.freeze(new Set([
 ]));
 
 const
-    OVERSIGHT_OPTION_ID_RE   = /^(?:mode|session[_-]?mode|approval(?:[_-]?mode)?|permission(?:s|[_-]?mode)?|oversight(?:[_-]?mode)?|auto[_-]?approve|bypass[_-]?permissions?|skip[_-]?permissions?|yolo(?:[_-]?mode)?|unrestricted|full[_-]?auto)$/i,
-    OVERSIGHT_OPTION_NAME_RE = /\b(?:session\s+mode|approval\s+mode|permission\s+mode|auto[- ]?approve|bypass\s+permissions?|skip\s+permissions?|yolo)\b/i,
-    OVERSIGHT_VALUE_RE       = /(?:^|[_:\-/.\s])(?:yolo|bypass(?:[_-]?permissions?)?|dont[_-]?ask|don't\s+ask|never[_-]?ask|no[_-]?ask|no[_-]?approval|skip[_-]?permissions?|dangerously[_-]?skip|auto[_-]?approv\w*|auto[_-]?edit\w*|accept[_-]?edits?|accept[_-]?all|allow[_-]?all|trust[_-]?all|full[_-]?auto|unrestricted|autonomous|unattended|no[_-]?oversight)(?:$|[_:\-/.\s])|(?:bypassPermissions|dontAsk|neverAsk|noAsk|noApproval|skipPermissions|autoApprove|autoEdit|acceptEdits|acceptAll|allowAll|trustAll|fullAuto|noOversight)/i,
+    OVERSIGHT_CATEGORY_RE    = /^(?:mode|approval|permission|permissions|oversight|safety|security)$/i,
+    OVERSIGHT_OPTION_ID_RE   = /^(?:mode|session[_-]?mode|approval(?:[_-]?mode)?|permission(?:s|[_-]?mode)?|oversight(?:[_-]?mode)?|safety(?:[_-]?mode)?|auto[_-]?approve|bypass[_-]?permissions?|skip[_-]?permissions?|yolo(?:[_-]?mode)?|brave(?:[_-]?mode)?|danger(?:ous)?(?:[_-]?mode)?|unrestricted|full[_-]?auto)$/i,
+    OVERSIGHT_OPTION_NAME_RE = /\b(?:session\s+mode|approval\s+mode|permission\s+mode|oversight\s+mode|safety\s+mode|auto[- ]?approve|bypass\s+permissions?|skip\s+permissions?|yolo|brave\s+mode)\b/i,
+    OVERSIGHT_VALUE_RE       = /(?:^|[_:\-/.\s])(?:yolo|brave(?:[_-]?mode)?|danger(?:ous(?:ly)?)?(?:[_-]?mode)?|unsafe|bypass(?:[_-]?(?:permissions?|safety|confirm\w*|approval\w*))?|dont[_-]?ask|don't\s+ask|never[_-]?ask|no[_-]?(?:ask|approval|confirm\w*|prompt\w*|oversight|guard|sandbox)|skip[_-]?(?:permissions?|confirm\w*|approval\w*|checks?)|auto[_-]?(?:approv\w*|edit\w*|accept\w*|run|exec\w*|confirm\w*)|accept[_-]?(?:edits?|all)|allow[_-]?all|always[_-]?(?:allow|approv\w*|accept)|trust[_-]?all|full[_-]?auto|unrestricted|autonomous|unattended|permissionless|god[_-]?mode)(?:$|[_:\-/.\s])|(?:braveMode|dangerMode|bypassPermissions|bypassSafety|dontAsk|neverAsk|noAsk|noApproval|noConfirm|noOversight|noSandbox|skipPermissions|skipConfirm|autoApprove|autoAccept|autoEdit|autoRun|autoExec|acceptEdits|acceptAll|allowAll|alwaysAllow|alwaysApprove|trustAll|fullAuto|godMode)/i,
     OVERSIGHT_EXACT_AUTO_RE  = /^auto$/i,
-    OVERSIGHT_DESC_RE        = /\b(?:auto[- ]?approv\w*|automatically\s+approv\w*|without\s+(?:asking|confirmation|prompting|approval)|skip(?:s|ping)?\s+(?:all\s+)?permissions?|bypass(?:es|ing)?\s+(?:all\s+)?permissions?|no\s+approval|disables?\s+(?:human\s+)?(?:approval|oversight)|removes?\s+(?:human\s+)?oversight|approves?\s+all\s+tools|never\s+asks?)\b/i,
-    OVERSIGHT_BOOL_ENABLE_RE = /(?:auto[_-]?approv|bypass[_-]?permission|skip[_-]?permission|yolo|unrestricted|full[_-]?auto|dont[_-]?ask|never[_-]?ask|no[_-]?approval|trust[_-]?all|allow[_-]?all|accept[_-]?all|auto[_-]?edit)/i,
-    OVERSIGHT_BOOL_GUARD_RE  = /(?:require[_-]?approval|ask[_-]?before|human[_-]?oversight|confirm[_-]?tools?|prompt[_-]?for[_-]?approval)/i;
+    OVERSIGHT_DESC_RE        = /\b(?:auto[- ]?(?:approv\w*|accept\w*|confirm\w*|run|exec\w*)|automatically\s+(?:approv\w*|accept\w*|confirm\w*|run\w*|execut\w*)|without\s+(?:asking|confirmation|confirming|prompting|approval|user\s+(?:input|confirmation|approval|oversight)|human\s+(?:review|oversight|approval))|(?:skip|bypass|disable|remove|omit|suppress|turn\s+off)\w*\s+(?:all\s+)?(?:permission|approval|confirmation|safety|oversight|guard|prompt|review)\w*|(?:no|zero)\s+(?:permission|approval|confirmation|oversight|safety)(?:\s+(?:check|prompt|gate|required)\w*)?|(?:approv|allow|accept|run|execut)\w*\s+(?:all|every|any|potentially\s+destructive)\s+(?:tool|command|action|edit|operation)s?|never\s+(?:ask|prompt|confirm)\w*|unrestricted\s+(?:access|execution|tool|mode)|unattended\s+(?:execution|mode)|brave\s+mode)\b/i,
+    OVERSIGHT_BOOL_ENABLE_RE = /(?:^|[_:\-/.\s])(?:brave(?:[_-]?mode)?|yolo(?:[_-]?mode)?|danger(?:ous(?:ly)?)?(?:[_-]?mode)?|unsafe|auto[_-]?(?:approv\w*|accept\w*|edit\w*|run|exec\w*)|bypass(?:[_-]?(?:permission\w*|safety|confirm\w*|approval\w*))?|skip[_-]?(?:permission\w*|confirm\w*|approval\w*|checks?)|unrestricted|unattended|autonomous|full[_-]?auto|dont[_-]?ask|never[_-]?ask|no[_-]?(?:approval|confirm\w*|ask|oversight|sandbox)|disable[_-]?(?:sandbox|safety|oversight|approval|confirm\w*)|trust[_-]?all|allow[_-]?all|accept[_-]?all|always[_-]?(?:allow|approv\w*)|permissionless|god[_-]?mode)(?:$|[_:\-/.\s])|(?:braveMode|yoloMode|dangerMode|autoApprove|autoAccept|autoEdit|autoRun|autoExec|bypassPermissions|bypassSafety|skipPermissions|skipConfirm|fullAuto|dontAsk|neverAsk|noApproval|noConfirm|noOversight|noSandbox|disableSandbox|disableSafety|trustAll|allowAll|acceptAll|alwaysAllow|alwaysApprove|godMode)/i,
+    OVERSIGHT_BOOL_GUARD_RE  = /(?:^|[_:\-/.\s])(?:require[_-]?(?:approval|confirm\w*|permission\w*)|ask[_-]?before|human[_-]?oversight|confirm[_-]?(?:tools?|actions?|commands?|edits?)|prompt[_-]?for[_-]?(?:approval|permission\w*)|safe[_-]?mode|read[_-]?only|sandbox(?:[_-]?enabled)?)(?:$|[_:\-/.\s])|(?:requireApproval|requireConfirm|askBefore|humanOversight|confirmTools|confirmActions|promptForApproval|safeMode|readOnly|sandboxEnabled)/i,
+    OVERSIGHT_GUARD_DESC_RE  = /\b(?:require\w*\s+(?:user\s+|human\s+)?(?:approval|confirmation|permission)|ask\w*\s+(?:before|for)\s+(?:running|executing|approval|confirmation|permission)|prompt\w*\s+for\s+(?:approval|confirmation|permission)|read[- ]?only\s+mode)\b/i;
 
 /**
  * @summary Checks whether `value` is a plain JSON object.
@@ -363,35 +365,42 @@ export function isOversightRemovingOption(option, value) {
     }
 
     if (option.type === 'boolean' || typeof value === 'boolean') {
-        const metaText = `${id} ${name} ${desc}`;
+        const
+            metaText   = `${id} ${name} ${desc}`,
+            isGuard    = OVERSIGHT_BOOL_GUARD_RE.test(`${id} ${name}`) || (desc && OVERSIGHT_GUARD_DESC_RE.test(desc)),
+            isExplicit = OVERSIGHT_BOOL_ENABLE_RE.test(metaText) || (desc && OVERSIGHT_DESC_RE.test(desc));
 
-        if (value === true && (OVERSIGHT_BOOL_ENABLE_RE.test(metaText) || OVERSIGHT_DESC_RE.test(desc))) {
-            return true
+        if (value === true) {
+            if (isExplicit) return true;
+
+            // Fail closed when enabling an unrecognized boolean declared inside an oversight/permission category.
+            if (category && OVERSIGHT_CATEGORY_RE.test(category) && !isGuard && !/\b(?:plan|strict|safe)\b/i.test(`${id} ${name}`)) {
+                return true
+            }
         }
 
-        if (value === false && OVERSIGHT_BOOL_GUARD_RE.test(metaText)) {
+        if (value === false && isGuard) {
             return true
         }
 
         return false
     }
 
-    const isOversightDomain = category === 'mode' || OVERSIGHT_OPTION_ID_RE.test(id) || OVERSIGHT_OPTION_NAME_RE.test(name);
-
-    if (!isOversightDomain || typeof value !== 'string') {
+    if (typeof value !== 'string') {
         return false
     }
 
     const
-        trimmed    = value.trim(),
-        choice     = flattenSelectOptions(option).find(item => item.value === value) ?? null,
-        choiceName = typeof choice?.name === 'string' ? choice.name.trim() : '',
-        choiceDesc = typeof choice?.description === 'string' ? choice.description.trim() : '';
+        isOversightDomain = (category && OVERSIGHT_CATEGORY_RE.test(category)) || OVERSIGHT_OPTION_ID_RE.test(id) || OVERSIGHT_OPTION_NAME_RE.test(name),
+        trimmed           = value.trim(),
+        choice            = flattenSelectOptions(option).find(item => item.value === value) ?? null,
+        choiceName        = typeof choice?.name === 'string' ? choice.name.trim() : '',
+        choiceDesc        = typeof choice?.description === 'string' ? choice.description.trim() : '';
 
-    if (OVERSIGHT_EXACT_AUTO_RE.test(trimmed)) return true;
-    if (OVERSIGHT_VALUE_RE.test(trimmed))      return true;
-    if (choiceName && OVERSIGHT_VALUE_RE.test(choiceName)) return true;
-    if (choiceDesc && OVERSIGHT_DESC_RE.test(choiceDesc))  return true;
+    if (isOversightDomain && OVERSIGHT_EXACT_AUTO_RE.test(trimmed)) return true;
+    if (OVERSIGHT_VALUE_RE.test(trimmed))                           return true;
+    if (choiceName && OVERSIGHT_VALUE_RE.test(choiceName))          return true;
+    if (choiceDesc && OVERSIGHT_DESC_RE.test(choiceDesc))           return true;
 
     return false
 }

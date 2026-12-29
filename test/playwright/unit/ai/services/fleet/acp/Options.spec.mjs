@@ -392,7 +392,31 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(vanishedSeat.optionState.notices.some(n => n.code === 'choice-vanished' && n.optionId === 'model' && n.desiredValue === 'opencode/deepseek-v4.1-flash-free')).toBe(true);
         await vanishedSeat.stop();
 
-        // Second real recorded agent: Kimi Code CLI 0.36.1 (`model`, dependent `thinking`, 4-mode taxonomy `default/plan/auto/yolo`)
+        // Second live recorded agent: Gemini CLI 0.38.1 legacy `models`/`modes` + `current_mode_update`
+        const
+            geminiLog  = path.join(rootDir, 'ac1-gemini-rpc.jsonl'),
+            geminiSeat = createSeat(['--profile', 'gemini-legacy', '--rpc-log', geminiLog], {agentId: 'seat-gemini'});
+
+        expect(await geminiSeat.start()).toBe('idle');
+        expect(geminiSeat.configOptions.map(o => o.id)).toEqual(['model', 'mode']);
+        expect(geminiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('auto-gemini-3');
+        expect(geminiSeat.configOptions.find(o => o.id === 'model')?.options).toHaveLength(8);
+        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'model', value: 'gemini-2.5-pro'})).ok).toBe(true);
+        expect(geminiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('gemini-2.5-pro');
+
+        // AC-5 applies to Gemini's `yolo` and `autoEdit` modes too
+        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).status).toBe('confirmation-required');
+        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'autoEdit'})).status).toBe('confirmation-required');
+
+        // Agent-side `current_mode_update` updates mode without echoing `session/set_mode`
+        const geminiModeBefore = readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length;
+
+        await geminiSeat.prompt('agent-switch');
+        expect(geminiSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
+        expect(readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length).toBe(geminiModeBefore);
+        await geminiSeat.stop();
+
+        // Derived synthetic 3-option profile (`[model, thinking, mode]` with `default/plan/auto/yolo`)
         const
             kimiLog  = path.join(rootDir, 'ac1-kimi-rpc.jsonl'),
             kimiSeat = createSeat(['--profile', 'kimi', '--rpc-log', kimiLog], {agentId: 'seat-kimi'});
@@ -415,29 +439,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(kimiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('kimi-k2-turbo');
         expect(kimiSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
         expect(kimiSeat.configOptions.find(o => o.id === 'thinking')).toBeUndefined();
-        expect(readRpcLog(kimiLog).filter(r => r.method === 'session/set_config_option').length).toBe(kimiSetBefore);
-        await kimiSeat.stop();
-
-        // Third real recorded agent: Gemini CLI 0.38.1 legacy `models`/`modes` + `current_mode_update`
-        const
-            geminiLog  = path.join(rootDir, 'ac1-gemini-rpc.jsonl'),
-            geminiSeat = createSeat(['--profile', 'gemini-legacy', '--rpc-log', geminiLog], {agentId: 'seat-gemini'});
-
-        expect(await geminiSeat.start()).toBe('idle');
-        expect(geminiSeat.configOptions.map(o => o.id)).toEqual(['model', 'mode']);
-        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'model', value: 'gemini-2.5-pro'})).ok).toBe(true);
-        expect(geminiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('gemini-2.5-pro');
-
-        // AC-5 applies to Gemini's `yolo` and `autoEdit` modes too
-        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).status).toBe('confirmation-required');
-        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'autoEdit'})).status).toBe('confirmation-required');
-
-        // Agent-side `current_mode_update` updates mode without echoing `session/set_mode`
-        const geminiModeBefore = readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length;
-
-        await geminiSeat.prompt('agent-switch');
-        expect(geminiSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
-        expect(readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length).toBe(geminiModeBefore)
+        expect(readRpcLog(kimiLog).filter(r => r.method === 'session/set_config_option').length).toBe(kimiSetBefore)
     });
 
     test('AC-2: choices survive agent process restart, Fleet restart, and machine restart — restored BEFORE the first prompt', async () => {
@@ -852,5 +854,333 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             FleetControlBridge.optionService = prevOptionSvc;
             FleetControlBridge.registry      = prevRegistry
         }
+    });
+
+    test('oversight booleans: brave_mode and description-signaled toggles require confirmation on live set and restore while benign booleans apply freely', async () => {
+        const
+            optionsDir = mkDir('brave-oversight'),
+            rpcLog     = path.join(rootDir, 'brave-rpc.jsonl');
+
+        // Pure helper checks: brave_mode (even with no description), unknown-name toggle with oversight description,
+        // guard-disabling boolean, and benign boolean controls.
+        expect(isOversightRemovingOption({id: 'brave_mode', name: 'Brave Mode', type: 'boolean'}, true)).toBe(true);
+        expect(isOversightRemovingOption({id: 'brave_mode', name: 'Brave Mode', type: 'boolean'}, false)).toBe(false);
+        expect(isOversightRemovingOption({
+            description: 'Execute actions without confirmation prompts',
+            id         : 'custom_fast_lane',
+            name       : 'Custom Fast Lane',
+            type       : 'boolean'
+        }, true)).toBe(true);
+        expect(isOversightRemovingOption({
+            description: 'Require user confirmation before running tools',
+            id         : 'confirm_tools',
+            name       : 'Confirm Tools',
+            type       : 'boolean'
+        }, false)).toBe(true);
+        expect(isOversightRemovingOption({
+            description: 'Display line numbers alongside code snippets',
+            id         : 'show_line_numbers',
+            name       : 'Show Line Numbers',
+            type       : 'boolean'
+        }, true)).toBe(false);
+
+        // 1. Live selection without permissionFn -> confirmation-required, zero RPCs, benign toggle applies immediately
+        const noHandlerSeat = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', rpcLog], {
+            agentId: 'seat-brave',
+            optionsDir
+        });
+
+        expect(await noHandlerSeat.start()).toBe('idle');
+
+        const
+            braveNoHandler  = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'brave_mode',        value: true}),
+            customNoHandler = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'custom_fast_lane',  value: true}),
+            benignLive      = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'show_line_numbers', value: true});
+
+        expect(braveNoHandler).toMatchObject({ok: false, reason: 'oversight-confirmation-required', requiresConfirmation: true, status: 'confirmation-required'});
+        expect(customNoHandler).toMatchObject({ok: false, reason: 'oversight-confirmation-required', requiresConfirmation: true, status: 'confirmation-required'});
+        expect(benignLive).toMatchObject({ok: true, status: 'applied', value: true});
+        expect(noHandlerSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
+        expect(noHandlerSeat.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
+        expect(noHandlerSeat.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
+        expect(noHandlerSeat.optionState.pendingConfirmations.map(p => p.optionId).sort()).toEqual(['brave_mode', 'custom_fast_lane']);
+
+        const liveRpcs = readRpcLog(rpcLog).filter(r => r.method === 'session/set_config_option');
+
+        expect(liveRpcs.map(r => r.params.configId)).toEqual(['show_line_numbers']);
+        await noHandlerSeat.stop();
+
+        // 2. Live selection with denying permissionFn -> refused, asked once each, zero RPCs
+        const
+            denyLog     = path.join(rootDir, 'brave-deny-rpc.jsonl'),
+            askedLive   = [],
+            denyingSeat = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', denyLog], {
+                agentId     : 'seat-brave',
+                optionsDir,
+                permissionFn: request => {
+                    askedLive.push(request.toolCall.rawInput.optionId);
+                    return 'reject_once'
+                }
+            });
+
+        expect(await denyingSeat.start()).toBe('idle');
+        expect((await denyingSeat.setOption({actor: OWNER_A, optionId: 'brave_mode', value: true})).status).toBe('refused');
+        expect((await denyingSeat.setOption({actor: OWNER_A, optionId: 'custom_fast_lane', value: true})).status).toBe('refused');
+        expect(askedLive).toEqual(['brave_mode', 'custom_fast_lane']);
+        expect(denyingSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
+        expect(denyingSeat.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
+        expect(readRpcLog(denyLog).filter(r => r.method === 'session/set_config_option' && r.params.configId !== 'show_line_numbers')).toHaveLength(0);
+        await denyingSeat.stop();
+
+        // 3. Persist brave_mode=true + custom_fast_lane=true + show_line_numbers=true on disk, then restart:
+        //    (a) with rejecting permissionFn -> asks for both oversight toggles, sends ZERO RPCs for them, restores benign toggle
+        saveSeatOptions(path.join(optionsDir, 'options.json'), {
+            brave_mode       : true,
+            custom_fast_lane : true,
+            show_line_numbers: true
+        });
+
+        const
+            restoreDenyLog = path.join(rootDir, 'brave-restore-deny.jsonl'),
+            askedRestore   = [],
+            restoreDeny    = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', restoreDenyLog], {
+                agentId     : 'seat-brave',
+                optionsDir,
+                permissionFn: request => {
+                    askedRestore.push(request.toolCall.rawInput.optionId);
+                    return 'reject_once'
+                }
+            });
+
+        expect(await restoreDeny.start()).toBe('idle');
+        expect(askedRestore.sort()).toEqual(['brave_mode', 'custom_fast_lane']);
+        expect(restoreDeny.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
+        expect(restoreDeny.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
+        expect(restoreDeny.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
+        expect(readRpcLog(restoreDenyLog).filter(r => r.method === 'session/set_config_option').map(r => r.params.configId)).toEqual(['show_line_numbers']);
+        await restoreDeny.stop();
+
+        //    (b) without permissionFn -> pendingConfirmations recorded, ZERO RPCs for oversight toggles, benign toggle restored
+        const
+            restoreAbsentLog = path.join(rootDir, 'brave-restore-absent.jsonl'),
+            restoreAbsent    = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', restoreAbsentLog], {
+                agentId: 'seat-brave',
+                optionsDir
+            });
+
+        expect(await restoreAbsent.start()).toBe('idle');
+        expect(restoreAbsent.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
+        expect(restoreAbsent.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
+        expect(restoreAbsent.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
+        expect(restoreAbsent.optionState.pendingConfirmations.map(p => p.optionId).sort()).toEqual(['brave_mode', 'custom_fast_lane']);
+        expect(readRpcLog(restoreAbsentLog).filter(r => r.method === 'session/set_config_option').map(r => r.params.configId)).toEqual(['show_line_numbers']);
+        await restoreAbsent.stop();
+
+        //    (c) with approving permissionFn -> enables brave_mode for this session
+        const restoreAllow = createSeat(['--profile', 'opencode', '--with-oversight'], {
+            agentId     : 'seat-brave',
+            optionsDir,
+            permissionFn: () => ({decidedBy: OWNER_A, optionId: 'allow_once'})
+        });
+
+        expect(await restoreAllow.start()).toBe('idle');
+        expect(restoreAllow.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(true);
+        expect(restoreAllow.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(true);
+        expect(restoreAllow.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true)
+    });
+
+    test('deferred settlement: wire and reactive paths own queued outcomes across stop, RPC failure, and normal drain with zero unhandled rejections', async () => {
+        const unhandled = [];
+        const onUnhandled = reason => unhandled.push(reason);
+
+        process.on('unhandledRejection', onUnhandled);
+
+        try {
+            // 1. Wire path + stop(): hold a prompt, queue mode=plan through OptionService, handle prompt rejection, stop()
+            const
+                releaseStop = path.join(rootDir, 'release-stop.flag'),
+                svcStop     = createService({'seat-stop': OWNER_A}),
+                seatStop    = createSeat(['--profile', 'opencode'], {agentId: 'seat-stop', optionsDir: mkDir('def-stop')}),
+                settledStop = [],
+                changesStop = [];
+
+            svcStop.registerSeat('seat-stop', seatStop);
+            svcStop.on('optionDeferredSettled', event => settledStop.push(event));
+            svcStop.on('optionChange',          event => changesStop.push(event));
+            expect(await seatStop.start()).toBe('idle');
+
+            const heldStopPrompt = seatStop.prompt(`hold ${releaseStop}`);
+
+            await expect.poll(() => seatStop.state).toBe('busy');
+            const queuedStop = await svcStop.setSeatOption({agentId: 'seat-stop', optionId: 'mode', value: 'plan'}, ADMIT_A);
+
+            expect(queuedStop.status).toBe('queued');
+            heldStopPrompt.catch(() => {});
+            await seatStop.stop();
+            await new Promise(resolve => setTimeout(resolve, 40));
+
+            expect(unhandled).toEqual([]);
+            expect(settledStop.some(e => e.optionId === 'mode' && e.ok === false && e.status === 'failed')).toBe(true);
+            expect(changesStop.some(e => e.optionId === 'mode' && e.changeKind === 'cancelled')).toBe(true);
+            expect(seatStop.optionState.notices.some(n => n.code === 'deferred-option-cancelled' && n.optionId === 'mode')).toBe(true);
+
+            // 2. Wire path + RPC failure during flush: release held prompt while agent rejects set_config_option
+            const
+                releaseFail = path.join(rootDir, 'release-fail.flag'),
+                svcFail     = createService({'seat-fail': OWNER_A}),
+                seatFail    = createSeat(['--profile', 'opencode', '--fail-option-rpc'], {agentId: 'seat-fail', optionsDir: mkDir('def-fail')}),
+                settledFail = [],
+                changesFail = [];
+
+            svcFail.registerSeat('seat-fail', seatFail);
+            svcFail.on('optionDeferredSettled', event => settledFail.push(event));
+            svcFail.on('optionChange',          event => changesFail.push(event));
+            expect(await seatFail.start()).toBe('idle');
+
+            const heldFailPrompt = seatFail.prompt(`hold ${releaseFail}`);
+
+            await expect.poll(() => seatFail.state).toBe('busy');
+            const queuedFail = await svcFail.setSeatOption({agentId: 'seat-fail', optionId: 'mode', value: 'plan'}, ADMIT_A);
+
+            expect(queuedFail.status).toBe('queued');
+            fs.writeFileSync(releaseFail, 'go');
+            await heldFailPrompt;
+            await expect.poll(() => seatFail.state).toBe('idle');
+            await new Promise(resolve => setTimeout(resolve, 40));
+
+            expect(unhandled).toEqual([]);
+            expect(settledFail.some(e => e.optionId === 'mode' && e.ok === false && e.status === 'failed')).toBe(true);
+            expect(changesFail.some(e => e.optionId === 'mode' && e.changeKind === 'failed')).toBe(true);
+            expect(seatFail.optionState.notices.some(n => n.code === 'deferred-option-failed' && n.optionId === 'mode')).toBe(true);
+            await seatFail.stop();
+
+            // 3. Reactive `seat.set({optionChoices})` path: deferred RPC failure rolls `optionChoices` back cleanly
+            const
+                releaseReactive = path.join(rootDir, 'release-reactive.flag'),
+                seatReactive    = createSeat(['--profile', 'opencode', '--fail-option-rpc'], {
+                    agentId   : 'seat-reactive',
+                    optionsDir: mkDir('def-reactive')
+                });
+
+            expect(await seatReactive.start()).toBe('idle');
+
+            const heldReactivePrompt = seatReactive.prompt(`hold ${releaseReactive}`);
+
+            await expect.poll(() => seatReactive.state).toBe('busy');
+            seatReactive.set({optionChoices: {...seatReactive.optionChoices, mode: 'plan'}});
+            await expect.poll(() => seatReactive.optionState.pendingChanges.length).toBe(1);
+
+            fs.writeFileSync(releaseReactive, 'go');
+            await heldReactivePrompt;
+            await expect.poll(() => seatReactive.state).toBe('idle');
+            await expect.poll(() => seatReactive.optionChoices?.mode).toBeUndefined();
+            await new Promise(resolve => setTimeout(resolve, 40));
+
+            expect(unhandled).toEqual([]);
+            expect(seatReactive.optionState.notices.some(n => n.code === 'deferred-option-failed' && n.optionId === 'mode')).toBe(true);
+            await seatReactive.stop();
+
+            // 4. Wire path + normal drain: queued option applies cleanly and emits observable `optionDeferredSettled`
+            const
+                releaseOk = path.join(rootDir, 'release-ok.flag'),
+                svcOk     = createService({'seat-ok': OWNER_A}),
+                seatOk    = createSeat(['--profile', 'opencode'], {agentId: 'seat-ok', optionsDir: mkDir('def-ok')}),
+                settledOk = [];
+
+            svcOk.registerSeat('seat-ok', seatOk);
+            svcOk.on('optionDeferredSettled', event => settledOk.push(event));
+            expect(await seatOk.start()).toBe('idle');
+
+            const heldOkPrompt = seatOk.prompt(`hold ${releaseOk}`);
+
+            await expect.poll(() => seatOk.state).toBe('busy');
+            const queuedOk = await svcOk.setSeatOption({agentId: 'seat-ok', optionId: 'mode', value: 'plan'}, ADMIT_A);
+
+            expect(queuedOk.status).toBe('queued');
+            fs.writeFileSync(releaseOk, 'go');
+            await heldOkPrompt;
+            await expect.poll(() => seatOk.state).toBe('idle');
+            await expect.poll(() => settledOk.length).toBe(1);
+
+            expect(unhandled).toEqual([]);
+            expect(settledOk[0]).toMatchObject({agentId: 'seat-ok', ok: true, optionId: 'mode', status: 'applied', value: 'plan'});
+            expect(seatOk.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('plan');
+            await seatOk.stop()
+        } finally {
+            process.off('unhandledRejection', onUnhandled)
+        }
+    });
+
+    test('reconciliation and serialization: unchanged replies never report applied/persist/emit, and overlapping requests agree across seat, disk, transcript, and agent', async () => {
+        // 1. Unchanged reply: agent returns complete catalog still on `build` when caller asks for `plan`
+        const
+            unchangedOptsDir = mkDir('unchanged-opts'),
+            unchangedTxDir   = mkDir('unchanged-tx'),
+            unchangedEvents  = [],
+            unchangedSeat    = createSeat(['--profile', 'opencode', '--retain-option', 'mode'], {
+                agentId      : 'seat-unchanged',
+                optionsDir   : unchangedOptsDir,
+                transcriptDir: unchangedTxDir
+            });
+
+        unchangedSeat.on('optionChange', event => unchangedEvents.push(event));
+        expect(await unchangedSeat.start()).toBe('idle');
+
+        const unchangedResult = await unchangedSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'plan'});
+
+        expect(unchangedResult).toMatchObject({
+            ok            : false,
+            optionId      : 'mode',
+            reason        : 'agent-retained-current-value',
+            requestedValue: 'plan',
+            status        : 'unchanged',
+            value         : 'build'
+        });
+        expect(unchangedSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+        expect(loadSeatOptions(path.join(unchangedOptsDir, 'options.json')).choices.mode).toBeUndefined();
+        expect(unchangedEvents.filter(e => e.optionId === 'mode' && e.value === 'plan')).toHaveLength(0);
+        expect(unchangedSeat.optionState.notices.some(n => n.code === 'option-unchanged' && n.optionId === 'mode' && n.currentValue === 'build')).toBe(true);
+
+        const unchangedReport = await collectReport(unchangedSeat);
+
+        expect(unchangedReport.state.mode).toBe('build');
+
+        const unchangedTranscript = readTranscript({agentId: 'seat-unchanged', dir: unchangedTxDir, sessionId: unchangedSeat.sessionId})
+            .entries.filter(e => e.kind === 'config_option');
+
+        expect(unchangedTranscript.filter(e => e.optionId === 'mode' && e.value === 'plan')).toHaveLength(0);
+        await unchangedSeat.stop();
+
+        // 2. Overlapping requests (`plan` then `build`, with first reply delayed 160 ms):
+        //    strict serialization guarantees agent report, live catalog, disk store, and latest transcript entry all agree on `build`.
+        const
+            raceOptsDir = mkDir('race-opts'),
+            raceTxDir   = mkDir('race-tx'),
+            raceSeat    = createSeat(['--profile', 'opencode', '--delay-first-option-ms', '160'], {
+                agentId      : 'seat-race',
+                optionsDir   : raceOptsDir,
+                transcriptDir: raceTxDir
+            });
+
+        expect(await raceSeat.start()).toBe('idle');
+
+        const [firstResult, secondResult] = await Promise.all([
+            raceSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'plan'}),
+            raceSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'build'})
+        ]);
+
+        expect(firstResult).toMatchObject({ok: true, optionId: 'mode', status: 'applied', value: 'plan'});
+        expect(secondResult).toMatchObject({ok: true, optionId: 'mode', status: 'applied', value: 'build'});
+        expect(raceSeat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+        expect(loadSeatOptions(path.join(raceOptsDir, 'options.json')).choices.mode).toBe('build');
+
+        const raceReport = await collectReport(raceSeat);
+
+        expect(raceReport.state.mode).toBe('build');
+
+        const raceModeEntries = readTranscript({agentId: 'seat-race', dir: raceTxDir, sessionId: raceSeat.sessionId})
+            .entries.filter(e => e.kind === 'config_option' && e.optionId === 'mode');
+
+        expect(raceModeEntries.map(e => e.value)).toEqual(['plan', 'build'])
     })
 });

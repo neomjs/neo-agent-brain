@@ -44,6 +44,7 @@ function isNonEmptyString(value) {
  *
  * Events:
  * - `optionChange`: `{actor, agentId, category, changeKind, name, optionId, previousValue, reason, sessionId, value}`
+ * - `optionDeferredSettled`: `{agentId, error?, ok, optionId, reason, status, value}` fired when a queued mid-turn option change finishes, fails, or is cancelled.
  * @class Neo.ai.services.fleet.acp.OptionService
  * @extends Neo.core.Base
  * @singleton
@@ -277,7 +278,39 @@ class OptionService extends Base {
             value
         });
 
-        const {applied: _internalPromise, ...wireSafe} = result;
+        const {applied, ...wireSafe} = result;
+
+        if (applied && typeof applied.then === 'function') {
+            applied.then(
+                finalResult => {
+                    if (this.isDestroyed || this.seats.get(seatId) !== entry) return;
+
+                    this.fire('optionDeferredSettled', {
+                        agentId : seatId,
+                        ok      : Boolean(finalResult?.ok),
+                        optionId: optId,
+                        reason  : finalResult?.reason ?? null,
+                        status  : finalResult?.status ?? 'settled',
+                        value   : finalResult?.value ?? value
+                    })
+                },
+                error => {
+                    if (this.isDestroyed || this.seats.get(seatId) !== entry) return;
+
+                    const reason = error instanceof Error ? error.message : String(error ?? 'deferred-option-failed');
+
+                    this.fire('optionDeferredSettled', {
+                        agentId : seatId,
+                        error   : reason,
+                        ok      : false,
+                        optionId: optId,
+                        reason,
+                        status  : 'failed',
+                        value
+                    })
+                }
+            )
+        }
 
         return {
             agentId: seatId,

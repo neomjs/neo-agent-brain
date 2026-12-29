@@ -32,6 +32,7 @@ import {
  */
 export function ensureOptionBag(seat) {
     return seat.optionBag ??= {
+        activeRpcCount      : 0,
         desiredChoices      : {},
         flushing            : false,
         inFlightOptionRpc   : null,
@@ -39,19 +40,52 @@ export function ensureOptionBag(seat) {
         notices             : [],
         pendingChanges      : [],
         pendingConfirmations: [],
+        rpcTail             : Promise.resolve(),
         syncingChoices      : false
     }
 }
 
 /**
- * @summary Reports whether `seat` has queued mid-turn option changes or is currently flushing them.
+ * @summary Reports whether `seat` has in-flight or queued mid-turn option changes.
  * @param {Neo.ai.services.fleet.acp.Seat} seat
  * @returns {Boolean}
  */
 export function hasPendingOptionWork(seat) {
     const bag = seat.optionBag;
 
-    return Boolean(bag && (bag.flushing || bag.pendingChanges.length > 0))
+    return Boolean(bag && (bag.flushing || bag.pendingChanges.length > 0 || bag.activeRpcCount > 0))
+}
+
+/**
+ * @summary Serializes live option RPC execution on `seat` in strict FIFO arrival order so concurrent
+ * requests never interleave or allow a slower earlier response to overwrite a newer selection.
+ * @param {Neo.ai.services.fleet.acp.Seat} seat
+ * @param {Function}                       fn
+ * @returns {Promise<*>}
+ * @private
+ */
+function runSerializedOptionRpc(seat, fn) {
+    const
+        bag  = ensureOptionBag(seat),
+        prev = bag.rpcTail.catch(() => {});
+
+    bag.activeRpcCount++;
+
+    const next = prev.then(async () => {
+        try {
+            return await fn()
+        } finally {
+            bag.activeRpcCount = Math.max(0, bag.activeRpcCount - 1);
+
+            if (bag.activeRpcCount === 0 && !bag.flushing && !seat.isDestroyed && !seat.ending && seat.state === 'idle') {
+                seat.drainIdleWork?.()
+            }
+        }
+    });
+
+    bag.rpcTail = next.catch(() => {});
+
+    return next
 }
 
 /**
@@ -258,7 +292,8 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
         }
     }
 
-    let nextOptions;
+    const hasReturnedCatalog = Array.isArray(answer?.configOptions) || Array.isArray(inFlight.bufferedOptions);
+    let   nextOptions;
 
     if (Array.isArray(answer?.configOptions)) {
         nextOptions = normalizeConfigOptions(answer.configOptions)
@@ -271,14 +306,69 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
         )
     }
 
-    const changes = diffConfigOptions(previousOptions, nextOptions);
+    const
+        changes        = diffConfigOptions(previousOptions, nextOptions),
+        returnedOption = findConfigOption(nextOptions, optionId),
+        effectiveValue = returnedOption ? returnedOption.currentValue : null,
+        applied        = hasReturnedCatalog ? Boolean(returnedOption && effectiveValue === value) : true;
 
     seat.configOptions       = nextOptions;
     bag.notices              = bag.notices.filter(item => item.optionId !== optionId);
     bag.pendingConfirmations = bag.pendingConfirmations.filter(item => item.optionId !== optionId);
 
+    if (!applied) {
+        const
+            unchangedReason = returnedOption ? 'agent-retained-current-value' : 'option-not-returned',
+            message         = returnedOption
+                ? `Agent kept '${returnedOption.name}' at '${effectiveValue}' instead of applying '${value}'.`
+                : `Agent removed option '${optionId}' instead of applying '${value}'.`;
+
+        bag.notices.push({
+            code        : 'option-unchanged',
+            currentValue: effectiveValue,
+            desiredValue: value,
+            message,
+            optionId
+        });
+
+        // Keep persisted/reactive desired state truthful to the catalog; never save the rejected value.
+        if (persist && returnedOption && effectiveValue !== previousValue && isValidOptionValue(effectiveValue)) {
+            bag.desiredChoices[optionId] = effectiveValue;
+            persistSeatOptions(seat)
+        }
+
+        syncSeatOptionChoices(seat);
+        refreshSeatOptionState(seat);
+
+        for (const change of changes) {
+            emitOptionChange(seat, {
+                actor        : 'agent',
+                category     : change.category,
+                changeKind   : change.changeKind,
+                name         : change.name,
+                optionId     : change.optionId,
+                previousValue: change.previousValue,
+                reason       : change.optionId === optionId ? unchangedReason : `dependent-on:${optionId}`,
+                sessionId    : seat.sessionId,
+                value        : change.value
+            })
+        }
+
+        return {
+            changes,
+            configOptions : seat.configOptions,
+            ok            : false,
+            optionId,
+            optionState   : seat.optionState,
+            reason        : unchangedReason,
+            requestedValue: value,
+            status        : 'unchanged',
+            value         : effectiveValue
+        }
+    }
+
     if (persist) {
-        bag.desiredChoices[optionId] = value;
+        bag.desiredChoices[optionId] = effectiveValue;
         persistSeatOptions(seat);
         syncSeatOptionChoices(seat)
     }
@@ -299,7 +389,7 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
             sessionId    : seat.sessionId,
             value        : directChange.value
         })
-    } else if (previousValue !== value) {
+    } else if (!hasReturnedCatalog && previousValue !== effectiveValue) {
         emitOptionChange(seat, {
             actor,
             category  : option?.category ?? null,
@@ -309,7 +399,7 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
             previousValue,
             reason,
             sessionId : seat.sessionId,
-            value
+            value     : effectiveValue
         })
     }
 
@@ -336,7 +426,7 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
         optionId,
         optionState  : seat.optionState,
         status       : 'applied',
-        value
+        value        : effectiveValue
     }
 }
 
@@ -466,25 +556,25 @@ export async function applySessionOpenOptions(seat, answer) {
                 continue
             }
 
-            await sendOptionChangeRpc(seat, {
+            await runSerializedOptionRpc(seat, () => sendOptionChangeRpc(seat, {
                 actor  : approval.decidedBy ?? 'user',
                 option,
                 optionId,
                 persist: false,
                 reason : 'restore-confirmed',
                 value  : desiredValue
-            });
+            }));
             continue
         }
 
-        await sendOptionChangeRpc(seat, {
+        await runSerializedOptionRpc(seat, () => sendOptionChangeRpc(seat, {
             actor  : 'seat',
             option,
             optionId,
             persist: false,
             reason : 'restored',
             value  : desiredValue
-        })
+        }))
     }
 
     refreshSeatOptionState(seat)
@@ -710,7 +800,7 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
         }
     }
 
-    if (seat.state === 'busy' || seat.state === 'asks' || seat.reloading) {
+    const enqueuePendingOption = () => {
         const
             deferred = Promise.withResolvers(),
             existing = bag.pendingChanges.findIndex(item => item.optionId === id),
@@ -723,6 +813,10 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
                 resolve  : deferred.resolve,
                 value
             };
+
+        // Own deferred settlement unconditionally so callers that do not await `applied` never trigger
+        // unhandled rejections on `stop()` or flush RPC failure; direct awaiters still observe rejections.
+        deferred.promise.catch(() => {});
 
         if (existing !== -1) {
             const superseded = bag.pendingChanges[existing];
@@ -752,15 +846,51 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
             status       : 'queued',
             value
         }
+    };
+
+    if (seat.state === 'busy' || seat.state === 'asks' || seat.reloading) {
+        return enqueuePendingOption()
     }
 
-    return sendOptionChangeRpc(seat, {
-        actor   : effectiveActor,
-        option,
-        optionId: id,
-        persist : true,
-        reason  : 'user-selected',
-        value
+    return runSerializedOptionRpc(seat, async () => {
+        if (seat.isDestroyed || seat.ending || !seat.connection || seat.connection.closeReason || !seat.sessionId) {
+            return {
+                configOptions: seat.configOptions,
+                ok           : false,
+                optionId     : id,
+                optionState  : seat.optionState,
+                reason       : `the seat is ${seat.state}`,
+                status       : 'unavailable',
+                value
+            }
+        }
+
+        if (seat.state === 'busy' || seat.state === 'asks' || seat.reloading) {
+            return enqueuePendingOption()
+        }
+
+        const currentValidation = validateOptionSelection(seat.configOptions, id, value);
+
+        if (!currentValidation.valid) {
+            return {
+                configOptions: seat.configOptions,
+                ok           : false,
+                optionId     : id,
+                optionState  : seat.optionState,
+                reason       : currentValidation.reason,
+                status       : 'rejected',
+                value
+            }
+        }
+
+        return sendOptionChangeRpc(seat, {
+            actor   : effectiveActor,
+            option  : currentValidation.option,
+            optionId: id,
+            persist : true,
+            reason  : 'user-selected',
+            value
+        })
     })
 }
 
@@ -787,6 +917,34 @@ export async function flushPendingSeatOptionChanges(seat) {
                 const validation = validateOptionSelection(seat.configOptions, entry.optionId, entry.value);
 
                 if (!validation.valid) {
+                    const
+                        currentValue = validation.option?.currentValue ?? null,
+                        message      = `Deferred option '${entry.optionId}' (value '${entry.value}') could not be applied: ${validation.reason}.`;
+
+                    bag.notices = [
+                        ...bag.notices.filter(item => item.optionId !== entry.optionId),
+                        {
+                            code        : 'deferred-option-rejected',
+                            currentValue,
+                            desiredValue: entry.value,
+                            message,
+                            optionId    : entry.optionId,
+                            reason      : validation.reason
+                        }
+                    ];
+                    syncSeatOptionChoices(seat);
+                    refreshSeatOptionState(seat);
+                    emitOptionChange(seat, {
+                        actor        : 'seat',
+                        category     : validation.option?.category ?? null,
+                        changeKind   : 'failed',
+                        name         : validation.option?.name ?? entry.optionId,
+                        optionId     : entry.optionId,
+                        previousValue: currentValue,
+                        reason       : validation.reason,
+                        sessionId    : seat.sessionId,
+                        value        : entry.value
+                    });
                     entry.resolve({
                         configOptions: seat.configOptions,
                         ok           : false,
@@ -799,18 +957,51 @@ export async function flushPendingSeatOptionChanges(seat) {
                     continue
                 }
 
-                const result = await sendOptionChangeRpc(seat, {
+                const result = await runSerializedOptionRpc(seat, () => sendOptionChangeRpc(seat, {
                     actor   : entry.actor,
                     option  : validation.option,
                     optionId: entry.optionId,
                     persist : true,
                     reason  : 'deferred-applied',
                     value   : entry.value
-                });
+                }));
 
                 entry.resolve(result)
             } catch (error) {
-                entry.reject(seat.redactError(error))
+                const
+                    scrubbed     = seat.redactError(error),
+                    currentOpt   = findConfigOption(seat.configOptions, entry.optionId),
+                    currentValue = currentOpt?.currentValue ?? null,
+                    reason       = scrubbed instanceof Error ? scrubbed.message : String(scrubbed);
+
+                if (!seat.isDestroyed) {
+                    bag.notices = [
+                        ...bag.notices.filter(item => item.optionId !== entry.optionId),
+                        {
+                            code        : 'deferred-option-failed',
+                            currentValue,
+                            desiredValue: entry.value,
+                            message     : `Deferred option '${currentOpt?.name ?? entry.optionId}' failed: ${reason}`,
+                            optionId    : entry.optionId,
+                            reason
+                        }
+                    ];
+                    syncSeatOptionChoices(seat);
+                    refreshSeatOptionState(seat);
+                    emitOptionChange(seat, {
+                        actor        : 'seat',
+                        category     : currentOpt?.category ?? null,
+                        changeKind   : 'failed',
+                        name         : currentOpt?.name ?? entry.optionId,
+                        optionId     : entry.optionId,
+                        previousValue: currentValue,
+                        reason,
+                        sessionId    : seat.sessionId,
+                        value        : entry.value
+                    })
+                }
+
+                entry.reject(scrubbed)
             }
         }
     } finally {
@@ -821,25 +1012,63 @@ export async function flushPendingSeatOptionChanges(seat) {
 }
 
 /**
- * @summary Rejects any queued mid-turn option changes when the seat's process exits or is destroyed.
+ * @summary Rejects any queued mid-turn option changes when the seat's process exits or is destroyed,
+ * recording observable cancellation notices and rolling back optimistic reactive `optionChoices`.
  * @param {Neo.ai.services.fleet.acp.Seat} seat
- * @param {Error}                          error
+ * @param {Error|Symbol}                   error
  */
 export function rejectPendingSeatOptionChanges(seat, error) {
     const bag = seat.optionBag;
 
     if (!bag?.pendingChanges.length) return;
 
-    const pending = bag.pendingChanges;
+    const
+        pending = bag.pendingChanges,
+        reason  = error instanceof Error ? error.message : 'seat-stopped';
 
     bag.pendingChanges = [];
-    refreshSeatOptionState(seat);
+
+    if (!seat.isDestroyed) {
+        for (const entry of pending) {
+            const
+                currentOpt   = findConfigOption(seat.configOptions, entry.optionId),
+                currentValue = currentOpt?.currentValue ?? null;
+
+            bag.notices = [
+                ...bag.notices.filter(item => item.optionId !== entry.optionId),
+                {
+                    code        : 'deferred-option-cancelled',
+                    currentValue,
+                    desiredValue: entry.value,
+                    message     : `Deferred option '${currentOpt?.name ?? entry.optionId}' was cancelled: ${reason}`,
+                    optionId    : entry.optionId,
+                    reason
+                }
+            ];
+            emitOptionChange(seat, {
+                actor        : 'seat',
+                category     : currentOpt?.category ?? null,
+                changeKind   : 'cancelled',
+                name         : currentOpt?.name ?? entry.optionId,
+                optionId     : entry.optionId,
+                previousValue: currentValue,
+                reason,
+                sessionId    : seat.sessionId,
+                value        : entry.value
+            })
+        }
+
+        syncSeatOptionChoices(seat);
+        refreshSeatOptionState(seat)
+    }
+
     pending.forEach(({reject}) => reject(error))
 }
 
 /**
  * @summary Reactive handler for `seat.set({optionChoices: {...}})`: computes changed entries against
- * `oldValue` and forwards each to {@link setSeatOption} without looping when invoked internally.
+ * `oldValue`, forwards each to {@link setSeatOption}, and observes deferred settlement so rejected,
+ * unchanged, failed, or cancelled queued choices roll `optionChoices` back without unhandled errors.
  * @param {Neo.ai.services.fleet.acp.Seat} seat
  * @param {Object|null}                    value
  * @param {Object|null|undefined}          oldValue
@@ -851,7 +1080,13 @@ export function handleOptionChoicesConfigSet(seat, value, oldValue) {
         return
     }
 
-    const prev = oldValue && typeof oldValue === 'object' ? oldValue : {};
+    const
+        prev     = oldValue && typeof oldValue === 'object' ? oldValue : {},
+        rollback = () => {
+            if (!seat.isDestroyed) {
+                syncSeatOptionChoices(seat)
+            }
+        };
 
     for (const [optionId, nextValue] of Object.entries(value)) {
         if (!isValidOptionValue(nextValue)) continue;
@@ -859,15 +1094,23 @@ export function handleOptionChoicesConfigSet(seat, value, oldValue) {
 
         setSeatOption(seat, {actor: 'user', optionId, value: nextValue}).then(
             result => {
-                if (!result?.ok && !seat.isDestroyed) {
-                    syncSeatOptionChoices(seat)
+                if (!result?.ok) {
+                    rollback();
+                    return
+                }
+
+                if (result.applied && typeof result.applied.then === 'function') {
+                    result.applied.then(
+                        finalResult => {
+                            if (!finalResult?.ok) {
+                                rollback()
+                            }
+                        },
+                        rollback
+                    )
                 }
             },
-            () => {
-                if (!seat.isDestroyed) {
-                    syncSeatOptionChoices(seat)
-                }
-            }
+            rollback
         )
     }
 }

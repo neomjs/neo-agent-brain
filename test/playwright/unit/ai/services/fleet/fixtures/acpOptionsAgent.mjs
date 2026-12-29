@@ -1,26 +1,35 @@
 /**
  * @module test/playwright/unit/ai/services/fleet/fixtures/acpOptionsAgent
- * @summary Offline ACP agent process fixture replaying genuine recorded `configOptions` shapes
- * captured locally from real installed ACP agents (zero network, zero credentials):
+ * @summary Offline ACP agent process fixture combining verbatim recorded option replies from two
+ * real ACP agents with explicitly marked derived/synthetic test profiles (zero network, zero
+ * credentials):
  *
- * - `--profile opencode` (default): recorded from `/opt/homebrew/bin/opencode acp` v1.18.5
+ * **Recorded live replies (throwaway empty HOME, zero host credentials):**
+ * - `--profile opencode` (default): recorded from `opencode acp` v1.18.5
  *   (`session/new` -> `[model, mode]`; switching `model` to `opencode/deepseek-v4.1-flash-free`
  *   dynamically unlocks dependent `effort` (`category: 'thought_level'`, `low`/`high`/`max`) and
  *   switching back to `opencode/big-pickle` removes `effort` via complete replacement).
- * - `--profile kimi`: recorded from `/Users/tobiasuhlig/.kimi-code/bin/kimi acp` v0.36.1
- *   (`[model, thinking, mode]` with Kimi's 4-mode taxonomy `default`/`plan`/`auto`/`yolo` and
- *   model-dependent `thinking` `off`/`low`/`medium`/`high`).
- * - `--profile gemini-legacy`: recorded from `/opt/homebrew/bin/gemini --acp` v0.38.1
- *   (legacy `models` + `modes` `default`/`autoEdit`/`yolo`/`plan` with `session/set_mode`,
- *   `session/set_model`, and `current_mode_update`).
+ * - `--profile gemini-legacy`: recorded from `gemini --acp` v0.38.1 (with a synthetic offline API
+ *   key in a throwaway HOME: exact 8 `availableModels` starting with `auto-gemini-3` and 4
+ *   `availableModes` `default`/`autoEdit`/`yolo`/`plan`, `session/set_mode` -> `{}`,
+ *   `session/set_model` -> `{}`, and `session/set_config_option` -> `-32601`).
  *
- * Optional flags:
+ * **Derived / synthetic test profiles and flags:**
+ * - `--profile kimi`: derived from `kimi acp` v0.36.1 live `initialize` + `-32000` auth gate and
+ *   the ACP `configOptions` schema (`[model, thinking, mode]` with `default`/`plan`/`auto`/`yolo`).
  * - `--protocol <1|2>`: negotiate ACP v1 or v2.
  * - `--drop-model <value>`: omit one model from offered options (simulates vanished choice).
  * - `--with-extras`: add an unknown category (`speed`, with custom field `customMeta`), grouped
- *   select options (`region_group`), and a boolean config option (`stream_thoughts`).
- * - `--with-oversight`: add oversight-removing modes (`yolo`, `bypassPermissions`, `dontAsk`) and
- *   a boolean `auto_approve` toggle to the OpenCode profile.
+ *   select options (`region_group`), and a benign boolean config option (`stream_thoughts`).
+ * - `--with-oversight`: add oversight-removing modes (`yolo`, `bypassPermissions`, `dontAsk`),
+ *   boolean `auto_approve`, ACP-documented boolean `brave_mode`, an unrecognized oversight toggle
+ *   identified only by its description (`custom_fast_lane`), and a benign boolean (`show_line_numbers`).
+ * - `--retain-option <id>`: keep `<id>` at its existing `currentValue` in `session/set_config_option`
+ *   responses to test unchanged-reply reconciliation.
+ * - `--delay-first-option-ms <ms>`: delay the first `session/set_config_option` reply by `<ms>` ms
+ *   to test serialized / fenced handling of overlapping requests.
+ * - `--fail-option-rpc`: reject `session/set_config_option` with JSON-RPC error `-32010` to test
+ *   deferred RPC failure handling.
  * - `--rpc-log <path>`: append every received JSON-RPC method call to `<path>` for strict echo assertions.
  */
 
@@ -28,30 +37,34 @@ import fs       from 'node:fs';
 import readline from 'node:readline';
 
 const
-    flags          = process.argv.slice(2),
-    has            = flag => flags.includes(flag),
-    flagValue      = flag => has(flag) ? flags[flags.indexOf(flag) + 1] : null,
-    profile        = flagValue('--profile') ?? 'opencode',
-    protocolTarget = has('--protocol') ? Number(flagValue('--protocol')) : 1,
-    droppedModel   = flagValue('--drop-model'),
-    rpcLogPath     = flagValue('--rpc-log'),
-    withExtras     = has('--with-extras'),
-    withOversight  = has('--with-oversight'),
-    send           = message => process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', ...message})}\n`),
-    update         = (sessionId, data) => send({method: 'session/update', params: {sessionId, update: data}}),
-    logRpc         = (method, params) => {
+    flags            = process.argv.slice(2),
+    has              = flag => flags.includes(flag),
+    flagValue        = flag => has(flag) ? flags[flags.indexOf(flag) + 1] : null,
+    profile          = flagValue('--profile') ?? 'opencode',
+    protocolTarget   = has('--protocol') ? Number(flagValue('--protocol')) : 1,
+    droppedModel     = flagValue('--drop-model'),
+    retainedOption   = flagValue('--retain-option'),
+    delayFirstOption = has('--delay-first-option-ms') ? Number(flagValue('--delay-first-option-ms')) : 0,
+    failOptionRpc    = has('--fail-option-rpc'),
+    rpcLogPath       = flagValue('--rpc-log'),
+    withExtras       = has('--with-extras'),
+    withOversight    = has('--with-oversight'),
+    send             = message => process.stdout.write(`${JSON.stringify({jsonrpc: '2.0', ...message})}\n`),
+    update           = (sessionId, data) => send({method: 'session/update', params: {sessionId, update: data}}),
+    logRpc           = (method, params) => {
         if (!rpcLogPath) return;
 
         fs.appendFileSync(rpcLogPath, `${JSON.stringify({method, params})}\n`, 'utf8')
     };
 
 let activeProtocol = 1,
+    optionRpcCount = 0,
     sessionCounter = 0;
 
 const sessions = new Map();
 
 /**
- * Recorded OpenCode 1.18.5 models captured on 2026-12-29 with empty HOME.
+ * Recorded `opencode acp` v1.18.5 models captured with empty HOME.
  */
 const OPENCODE_MODELS = [
     {name: 'OpenCode/Big Pickle',                  value: 'opencode/big-pickle'},
@@ -62,7 +75,8 @@ const OPENCODE_MODELS = [
 ];
 
 /**
- * Recorded Kimi Code CLI 0.36.1 models & 4-mode taxonomy.
+ * Derived synthetic profile modeling a 3-option `[model, thinking, mode]` ACP agent (not a live
+ * `session/new` recording; `kimi acp` v0.36.1 requires login before `session/new`).
  */
 const KIMI_MODELS = [
     {description: 'Reasoning model with effort levels', name: 'Kimi K2 Thinking', thinking: true,  value: 'kimi-k2-thinking'},
@@ -76,17 +90,26 @@ const KIMI_MODES = [
     {description: 'Auto-approve all tools without asking.', name: 'YOLO', value: 'yolo'}
 ];
 
+/**
+ * Recorded `gemini --acp` v0.38.1 `models.availableModels` and `modes.availableModes` captured
+ * live over stdio JSON-RPC with a synthetic offline API key in a throwaway HOME.
+ */
 const GEMINI_MODELS = [
-    {description: 'Auto model router', modelId: 'auto',             name: 'Auto'},
-    {description: 'Gemini 2.5 Pro',    modelId: 'gemini-2.5-pro',   name: 'Gemini 2.5 Pro'},
-    {description: 'Gemini 2.5 Flash',  modelId: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash'}
+    {description: 'Let Gemini CLI decide the best model for the task: gemini-3.1-pro, gemini-3-flash', modelId: 'auto-gemini-3',              name: 'Auto (Gemini 3)'},
+    {description: 'Let Gemini CLI decide the best model for the task: gemini-2.5-pro, gemini-2.5-flash', modelId: 'auto-gemini-2.5',            name: 'Auto (Gemini 2.5)'},
+    {modelId: 'gemini-3.1-pro-preview',        name: 'gemini-3.1-pro-preview'},
+    {modelId: 'gemini-3-flash-preview',        name: 'gemini-3-flash-preview'},
+    {modelId: 'gemini-3.1-flash-lite-preview', name: 'gemini-3.1-flash-lite-preview'},
+    {modelId: 'gemini-2.5-pro',                name: 'gemini-2.5-pro'},
+    {modelId: 'gemini-2.5-flash',              name: 'gemini-2.5-flash'},
+    {modelId: 'gemini-2.5-flash-lite',         name: 'gemini-2.5-flash-lite'}
 ];
 
 const GEMINI_MODES = [
-    {description: 'Prompts for approval',       id: 'default',  name: 'Default'},
-    {description: 'Auto-approves edit tools',   id: 'autoEdit', name: 'Auto Edit'},
-    {description: 'Auto-approves all tools',    id: 'yolo',     name: 'YOLO'},
-    {description: 'Read-only mode',             id: 'plan',     name: 'Plan'}
+    {description: 'Prompts for approval',     id: 'default',  name: 'Default'},
+    {description: 'Auto-approves edit tools', id: 'autoEdit', name: 'Auto Edit'},
+    {description: 'Auto-approves all tools',  id: 'yolo',     name: 'YOLO'},
+    {description: 'Read-only mode',           id: 'plan',     name: 'Plan'}
 ];
 
 function createSessionState(sessionId) {
@@ -102,20 +125,23 @@ function createSessionState(sessionId) {
     if (profile === 'gemini-legacy') {
         return {
             mode : 'default',
-            model: 'auto',
+            model: 'auto-gemini-3',
             sessionId
         }
     }
 
     return {
-        autoApprove   : false,
-        effort        : 'low',
-        mode          : 'build',
-        model         : 'opencode/big-pickle',
-        region        : 'eu-west',
+        autoApprove    : false,
+        braveMode      : false,
+        customFastLane : false,
+        effort         : 'low',
+        mode           : 'build',
+        model          : 'opencode/big-pickle',
+        region         : 'eu-west',
         sessionId,
-        speed         : 'standard',
-        streamThoughts: false
+        showLineNumbers: false,
+        speed          : 'standard',
+        streamThoughts : false
     }
 }
 
@@ -269,14 +295,36 @@ function buildConfigOptions(state) {
     }
 
     if (withOversight) {
-        out.push({
-            category    : 'oversight_toggle',
-            currentValue: state.autoApprove,
-            description : 'Auto-approve every tool call without asking',
-            id          : 'auto_approve',
-            name        : 'Auto Approve All Tools',
-            type        : 'boolean'
-        })
+        out.push(
+            {
+                category    : 'oversight_toggle',
+                currentValue: state.autoApprove,
+                description : 'Auto-approve every tool call without asking',
+                id          : 'auto_approve',
+                name        : 'Auto Approve All Tools',
+                type        : 'boolean'
+            },
+            {
+                currentValue: state.braveMode,
+                id          : 'brave_mode',
+                name        : 'Brave Mode',
+                type        : 'boolean'
+            },
+            {
+                currentValue: state.customFastLane,
+                description : 'Execute actions without confirmation prompts',
+                id          : 'custom_fast_lane',
+                name        : 'Custom Fast Lane',
+                type        : 'boolean'
+            },
+            {
+                currentValue: state.showLineNumbers,
+                description : 'Display line numbers alongside code snippets',
+                id          : 'show_line_numbers',
+                name        : 'Show Line Numbers',
+                type        : 'boolean'
+            }
+        )
     }
 
     return out
@@ -375,10 +423,26 @@ const methods = {
 
         return {configOptions: buildConfigOptions(state)}
     },
-    'session/set_config_option'({configId, sessionId, type, value}) {
+    async 'session/set_config_option'({configId, sessionId, type, value}) {
         const state = sessions.get(sessionId);
 
         if (!state) throw {code: -32602, message: `Unknown session: ${sessionId}`};
+        if (profile === 'gemini-legacy') {
+            throw {code: -32601, message: '"Method not found": session/set_config_option'}
+        }
+        if (failOptionRpc) {
+            throw {code: -32010, message: `Option RPC rejected for ${configId}`}
+        }
+
+        const callIndex = ++optionRpcCount;
+
+        if (callIndex === 1 && delayFirstOption > 0) {
+            await new Promise(resolve => setTimeout(resolve, delayFirstOption))
+        }
+
+        if (retainedOption && configId === retainedOption) {
+            return {configOptions: buildConfigOptions(state)}
+        }
 
         if (configId === 'model') {
             state.model = value;
@@ -406,6 +470,21 @@ const methods = {
                 throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
             }
             state.autoApprove = value
+        } else if (configId === 'brave_mode') {
+            if (type !== 'boolean' || typeof value !== 'boolean') {
+                throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
+            }
+            state.braveMode = value
+        } else if (configId === 'custom_fast_lane') {
+            if (type !== 'boolean' || typeof value !== 'boolean') {
+                throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
+            }
+            state.customFastLane = value
+        } else if (configId === 'show_line_numbers') {
+            if (type !== 'boolean' || typeof value !== 'boolean') {
+                throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
+            }
+            state.showLineNumbers = value
         } else {
             throw {code: -32602, message: `Unknown config option: ${configId}`}
         }
