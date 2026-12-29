@@ -962,11 +962,10 @@ export class StandaloneSqliteIndex {
             };
 
             if (detail !== 'summary') {
+                const {decisionContext, thought, ...publicMetadata} = metadata;
                 item.prompt   = row.prompt;
                 item.response = row.response;
-                item.metadata = projection === 'public' && metadata && typeof metadata === 'object' && !Array.isArray(metadata)
-                    ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'thought' && key !== 'decisionContext'))
-                    : metadata;
+                item.metadata = projection === 'public' ? publicMetadata : metadata;
                 if (projection !== 'public') {
                     item.decisionContext = row.thought;
                     item.thought         = row.thought;

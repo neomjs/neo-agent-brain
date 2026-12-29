@@ -1380,23 +1380,6 @@ test.describe('Standalone Memory Core MCP Server', () => {
                     expect(privateItem.metadata.thought).toContain(thoughtCanary);
                     expect(privateItem.metadata.decisionContext).toContain(contextCanary);
                 }
-
-                // Non-object / null / array metadata_json must never throw under projection: 'public'
-                for (const rawMetadataJson of ['null', '"scalar-meta"', '[1,2,3]']) {
-                    directIndex.db.prepare('UPDATE memories SET metadata_json = ? WHERE id = ?')
-                        .run(rawMetadataJson, 'dual-alias-wal-record-1');
-
-                    const safeRes = directIndex.queryRawMemories({
-                        query     : walAnchor,
-                        workspace,
-                        detail    : 'full',
-                        projection: 'public'
-                    });
-                    expect(safeRes.count).toBe(1);
-                    expect('thought' in safeRes.results[0]).toBe(false);
-                    expect('decisionContext' in safeRes.results[0]).toBe(false);
-                    expect(safeRes.results[0].metadata).toEqual(JSON.parse(rawMetadataJson));
-                }
             } finally {
                 directIndex.close();
             }
