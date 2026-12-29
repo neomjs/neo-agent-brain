@@ -18,12 +18,39 @@
  */
 
 /**
+ * @summary Projects one collection's document-presence observation into classifier-safe numeric/boolean fields.
+ * Unmeasured entries (`null`/`undefined`) stay `null` rather than collapsing to `0`, and only aggregate counts
+ * and completeness flags are copied so row ids, document text, metadata payloads, and raw vectors never cross
+ * into diagnostic evidence rows.
+ *
+ * @param {Number|Object|null|undefined} observation
+ * @returns {Object}
+ */
+function projectDocumentPresence(observation) {
+    if (Number.isFinite(observation)) {
+        return {documentsPresentCount: observation};
+    }
+
+    if (observation && typeof observation === 'object') {
+        return {
+            documentsPresentCount   : Number.isFinite(observation.documentsPresentCount)  ? observation.documentsPresentCount  : null,
+            documentsAbsentCount    : Number.isFinite(observation.documentsAbsentCount)   ? observation.documentsAbsentCount   : 0,
+            documentsVerifiedCount  : Number.isFinite(observation.documentsVerifiedCount) ? observation.documentsVerifiedCount : 0,
+            documentPresenceComplete: observation.complete === true,
+            documentPresenceBounded : observation.bounded === true
+        };
+    }
+
+    return {documentsPresentCount: null};
+}
+
+/**
  * @summary Assembles the classifier-input rows from the producers' diagnoses + the augmenting audit data.
  *
  * @param {Object} options
  * @param {Object[]} [options.diagnoses=[]] The detect-producers' `recovery-diagnosis` events (each with `evidenceFacts`).
- * @param {Object} [options.collectionSizes={}] `{collection: rowCount}` — the per-collection stored-row counts (false-storm denominator).
- * @param {Object} [options.documentsPresentByCollection={}] `{collection: documentsPresentCount}` — the doc-presence audit (WAL-stall-vs-wipe).
+ * @param {Object} [options.collectionSizes={}] `{collection: rowCount}` — the per-collection stored-row counts (measured only; omitted stays `null`).
+ * @param {Object} [options.documentsPresentByCollection={}] `{collection: Number | {documentsPresentCount, documentsAbsentCount, documentsVerifiedCount, complete, bounded}}` — the doc-presence audit (omitted stays `null`).
  * @param {String[]} [options.measuredCollections=[]] Collections whose coverage is known. Each gets a row, and without
  *     a finding it classifies as clean, which is what ends a quarantine.
  * @param {String} [options.serviceId='mc-server'] The Memory Core compose-service id (the store-level row's collection key).
@@ -45,9 +72,9 @@ export function assembleDataIntegrityEvidence({
         if (!byCollection.has(collection)) {
             byCollection.set(collection, {
                 collection,
-                rowCount              : collectionSizes[collection] ?? 0,
+                rowCount              : Number.isFinite(collectionSizes?.[collection]) ? collectionSizes[collection] : null,
                 missingFromVectorCount: 0,
-                documentsPresentCount : documentsPresentByCollection[collection] ?? 0,
+                ...projectDocumentPresence(documentsPresentByCollection?.[collection]),
                 mismatchedVectorCount : 0,
                 countRegressed        : false
             });
@@ -63,9 +90,17 @@ export function assembleDataIntegrityEvidence({
                 case 'vector-coverage-drift':
                     ensureRow(fact.collection).missingFromVectorCount = fact.missingFromVectorCount ?? 0;
                     break;
-                case 'vector-dimension-mismatch':
-                    ensureRow(fact.collection).mismatchedVectorCount = fact.mismatchedVectorCount ?? 0;
+                case 'vector-dimension-mismatch': {
+                    const row = ensureRow(fact.collection);
+                    row.mismatchedVectorCount = fact.mismatchedVectorCount ?? 0;
+                    if (Number.isFinite(fact.sampledCount)) {
+                        row.dimensionSampledCount = fact.sampledCount;
+                    }
+                    if (fact.incomplete === true) {
+                        row.dimensionSampleIncomplete = true;
+                    }
                     break;
+                }
                 case 'vector-count-regression':
                     ensureRow(fact.collection).countRegressed = (fact.currentCount ?? 0) < (fact.previousCount ?? 0);
                     break;
@@ -76,7 +111,7 @@ export function assembleDataIntegrityEvidence({
                     if (typeof fact.collection === 'string' && fact.collection.length > 0) {
                         const row = ensureRow(fact.collection);
                         row.sizeAnomaly = true;
-                        if (Number.isFinite(fact.liveCount) && !(fact.collection in collectionSizes)) {
+                        if (Number.isFinite(fact.liveCount) && !Number.isFinite(collectionSizes?.[fact.collection])) {
                             row.rowCount = fact.liveCount;
                         }
                         if (Number.isFinite(fact.hnswOccupancy)) {
@@ -106,9 +141,9 @@ export function assembleDataIntegrityEvidence({
     if (!sqliteIntegrityOk || sizeAnomaly) {
         rows.push({
             collection            : serviceId,
-            rowCount              : 0,
+            rowCount              : null,
             missingFromVectorCount: 0,
-            documentsPresentCount : 0,
+            documentsPresentCount : null,
             mismatchedVectorCount : 0,
             countRegressed        : false,
             sqliteIntegrityOk,

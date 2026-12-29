@@ -2,6 +2,13 @@ import Base                                               from 'neo.mjs/src/core
 import {classifyDataIntegrityMode, DataIntegrityTerminal} from './dataIntegrityModeClassifier.mjs';
 
 /**
+ * @summary Actionable heal outcome statuses that certify the finding was actually repaired or contained.
+ * Unavailable (`deferred`), failed, or gate-held outcomes stay visibly unresolved and never report `healed`.
+ * @type {Set<String>}
+ */
+const RESOLVED_HEAL_STATUSES = new Set(['healed', 'quarantined', 'frozen']);
+
+/**
  * @module ai/daemons/orchestrator/services/DataIntegrityDiagnosisService
  * @summary The data-integrity self-heal runner — the integration leaf of the data-integrity detect-signal
  * class. It gathers per-collection raw evidence, classifies the corruption MODE, and routes each finding to
@@ -166,7 +173,7 @@ export class DataIntegrityDiagnosisService extends Base {
 
             if (status === 'failed') {
                 await this.recordCircuitEvent({type: 'circuit-open', at: observedAt, detail: 'half-open probe failed — circuit re-opened'});
-            } else if (!firstAction || ['healed', 'quarantined', 'frozen'].includes(status)) {
+            } else if (!firstAction || RESOLVED_HEAL_STATUSES.has(status)) {
                 await this.recordCircuitEvent({type: 'circuit-close', at: observedAt, detail: 'half-open probe recovered — circuit closed'});
             }
         }
@@ -178,10 +185,17 @@ export class DataIntegrityDiagnosisService extends Base {
             ? await this.chronicUnsafeInputDetector({now: observedAt})
             : [];
 
+        const actionableHeals = heals.filter(heal => heal.action !== 'unquarantine'),
+              hasResolved     = actionableHeals.some(heal => RESOLVED_HEAL_STATUSES.has(heal.outcome?.status)),
+              hasDeferred     = actionableHeals.some(heal => heal.outcome?.status === 'deferred'),
+              decisionStatus  = firstAction
+                  ? (hasResolved ? 'healed' : (hasDeferred ? 'deferred' : 'unresolved'))
+                  : (inconclusive ? 'probe-unavailable' : 'clean');
+
         return this.createDecision({
             serviceId: this.serviceId,
             observedAt,
-            status   : firstAction ? 'healed' : inconclusive ? 'probe-unavailable' : 'clean',
+            status   : decisionStatus,
             classifications,
             heals,
             circuit,

@@ -375,4 +375,51 @@ test.describe('Neo.ai.daemons.services.DataIntegrityDiagnosisService', () => {
             expect.objectContaining({action: 'defrag', collection: 'neo-knowledge-base', now: OBSERVED_AT})
         ]);
     });
+
+    test('deferred actionable heal stays visibly unresolved (never healed), preserves serving fence, and never closes half-open circuit (#3047)', async () => {
+        const events = [],
+              lifts  = [],
+              service = createService({
+                  evidenceGatherer   : async () => [
+                      {collection: 'neo-agent-memory', rowCount: 4, mismatchedVectorCount: 1, dimensionSampledCount: 4}
+                  ],
+                  liftQuarantine     : async collection => { lifts.push(collection); return true; },
+                  systemicCircuitGate: async () => ({open: false, status: 'half-open-probe'}),
+                  recordCircuitEvent : async event => { events.push(event.type); },
+                  recoveryActuator   : {
+                      async applyHeal({action, collection}) {
+                          return {action, collection, status: 'deferred', detail: `no heal operation wired for '${action}'`, healedAt: OBSERVED_AT};
+                      }
+                  }
+              });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('deferred');
+        expect(decision.status).not.toBe('healed');
+        expect(decision.classifications).toEqual([
+            expect.objectContaining({collection: 'neo-agent-memory', mode: 'dimension-targeted', terminalAction: 're-embed-rows'})
+        ]);
+        expect(decision.heals).toEqual([
+            expect.objectContaining({collection: 'neo-agent-memory', action: 're-embed-rows', outcome: expect.objectContaining({status: 'deferred'})})
+        ]);
+        expect(lifts).toEqual([]);
+        expect(events).toEqual([]);
+    });
+
+    test('all-failed or gate-held actionable heals report unresolved rather than healed (#3047)', async () => {
+        const service = createService({
+            evidenceGatherer: async () => [walStall()],
+            recoveryActuator: {
+                async applyHeal({action, collection}) {
+                    return {action, collection, status: 'rate-limited', detail: 'rate limit hit', healedAt: OBSERVED_AT};
+                }
+            }
+        });
+
+        const decision = await service.gatherAndDiagnose();
+
+        expect(decision.status).toBe('unresolved');
+        expect(decision.status).not.toBe('healed');
+    });
 });

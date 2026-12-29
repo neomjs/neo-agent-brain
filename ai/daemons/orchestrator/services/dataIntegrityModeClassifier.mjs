@@ -62,32 +62,53 @@ export const DEFAULT_FALSE_STORM_RATE = 0.5;
  * @summary Derives the corruption mode and its autonomous terminal action from one collection's raw evidence.
  *
  * Precedence is most-systemic-first: a systemic fault (SQLite corruption, a dimension false-storm) must never
- * fall through to a row-level auto-repair. `documentsPresentCount` is the load-bearing discriminator between
- * WAL-stall (documents survive → lossless re-embed) and wipe (documents gone → restore/contain) — only the
- * producer can gather it, but the decision lives here.
+ * fall through to a row-level auto-repair.
+ *
+ * For dimension mismatches, the mismatch rate is computed over `dimensionSampledCount` (the measured vector
+ * sample population), never comparing a partial sample against full-store `rowCount`. Legacy direct callers
+ * that omit `dimensionSampledCount` fall back to `rowCount > 0`; unknown/zero denominators or incomplete/short
+ * dimension samples fail safe to `dimension-systemic` (`freeze`), never `dimension-targeted`.
+ *
+ * For coverage gaps (`missingFromVectorCount > 0`), `wal-stall` (`re-embed-missing`) requires complete proof
+ * that all missing rows still carry source text; `wipe` (`quarantine`) requires verified absence on at least
+ * one gap row; unmeasured, failed, omitted, duplicate, foreign, or bounded-without-absence reads settle as
+ * `coverage-gap-unverified` (`quarantine`) so confirmed damage stays contained without assuming wipe or
+ * lossless re-embed.
  *
  * @param {Object} evidence
  * @param {String}  [evidence.collection=null] Collection name (passed through into the decision record).
- * @param {Number}  [evidence.rowCount=0] Total metadata rows.
+ * @param {Number|null} [evidence.rowCount=null] Total metadata rows (measured only; `null` = unmeasured).
  * @param {Number}  [evidence.missingFromVectorCount=0] Metadata rows with no stored vector (coverage gap).
- * @param {Number}  [evidence.documentsPresentCount=0] Of the gap rows, how many still have their source document.
+ * @param {Number|null} [evidence.documentsPresentCount=null] Of the gap rows, how many still have source text (`null` = unmeasured).
+ * @param {Number|null} [evidence.documentsAbsentCount=null] Verified returned gap rows lacking source text.
+ * @param {Number|null} [evidence.documentsVerifiedCount=null] Total verified unique gap rows inspected.
+ * @param {Boolean|null} [evidence.documentPresenceComplete=null] Whether every gap row was verified cleanly.
+ * @param {Boolean} [evidence.documentPresenceBounded=false] Whether gap inspection was capped below `missingFromVectorCount`.
  * @param {Boolean} [evidence.countRegressed=false] The stored row count decreased versus the prior observation.
  * @param {Number}  [evidence.mismatchedVectorCount=0] Stored vectors whose dimension differs from the expected dimension.
+ * @param {Number|null} [evidence.dimensionSampledCount=null] Actual measured unique vectors in the dimension sample.
+ * @param {Boolean} [evidence.dimensionSampleIncomplete=false] Whether the dimension sample reply was short/malformed/incomplete.
  * @param {Boolean} [evidence.sqliteIntegrityOk=true] SQLite PRAGMA integrity result (false = corrupt).
  * @param {Boolean} [evidence.sizeAnomaly=false] Store-size anomaly (bloat) detected.
  * @param {Number}  [evidence.falseStormRate=DEFAULT_FALSE_STORM_RATE] Mismatch-rate threshold for systemic.
  * @returns {{collection: String, mode: String, terminalAction: String, autonomous: Boolean, reason: String}}
  */
 export function classifyDataIntegrityMode({
-    collection             = null,
-    rowCount               = 0,
-    missingFromVectorCount = 0,
-    documentsPresentCount  = 0,
-    countRegressed         = false,
-    mismatchedVectorCount  = 0,
-    sqliteIntegrityOk      = true,
-    sizeAnomaly            = false,
-    falseStormRate         = DEFAULT_FALSE_STORM_RATE
+    collection                = null,
+    rowCount                  = null,
+    missingFromVectorCount    = 0,
+    documentsPresentCount     = null,
+    documentsAbsentCount      = null,
+    documentsVerifiedCount    = null,
+    documentPresenceComplete  = null,
+    documentPresenceBounded   = false,
+    countRegressed            = false,
+    mismatchedVectorCount     = 0,
+    dimensionSampledCount     = null,
+    dimensionSampleIncomplete = false,
+    sqliteIntegrityOk         = true,
+    sizeAnomaly               = false,
+    falseStormRate            = DEFAULT_FALSE_STORM_RATE
 } = {}) {
     // Most-systemic first: a systemic fault must not be auto-repaired row-by-row.
     if (sqliteIntegrityOk === false) {
@@ -96,7 +117,23 @@ export function classifyDataIntegrityMode({
     }
 
     if (mismatchedVectorCount > 0) {
-        const rate = rowCount > 0 ? mismatchedVectorCount / rowCount : 1;
+        if (dimensionSampleIncomplete === true) {
+            return decision(collection, 'dimension-systemic', DataIntegrityTerminal.FREEZE,
+                'incomplete dimension sample — freeze fail-safe rather than targeted re-embed');
+        }
+
+        // Compare mismatched vectors against the SAME measured sample population when present; fall back
+        // to full-store `rowCount` only for legacy direct callers that omit `dimensionSampledCount`.
+        let rate = 1;
+
+        if (Number.isFinite(dimensionSampledCount)) {
+            rate = dimensionSampledCount >= mismatchedVectorCount && dimensionSampledCount > 0
+                ? mismatchedVectorCount / dimensionSampledCount
+                : 1;
+        } else if (Number.isFinite(rowCount) && rowCount > 0) {
+            rate = mismatchedVectorCount / rowCount;
+        }
+
         if (rate >= falseStormRate) {
             return decision(collection, 'dimension-systemic', DataIntegrityTerminal.FREEZE,
                 'mass dimension mismatch (false-storm) — freeze, never a mass auto-re-embed');
@@ -111,13 +148,56 @@ export function classifyDataIntegrityMode({
     }
 
     if (missingFromVectorCount > 0) {
-        // The load-bearing discriminator: re-embed is lossless iff the documents survive.
-        if (documentsPresentCount >= missingFromVectorCount) {
-            return decision(collection, 'wal-stall', DataIntegrityTerminal.REEMBED_MISSING,
-                'metadata-without-vector, documents intact — lossless autonomous re-embed');
+        const hasStructuredPresence = documentPresenceComplete !== null ||
+            documentsAbsentCount !== null ||
+            documentsVerifiedCount !== null ||
+            documentPresenceBounded === true;
+
+        // Verified absence on >= 1 requested gap row proves source-text loss (wipe), even on a bounded/partial audit.
+        if (Number.isFinite(documentsAbsentCount) && documentsAbsentCount > 0) {
+            return decision(collection, 'wipe', DataIntegrityTerminal.QUARANTINE,
+                'metadata-without-vector, verified source text absent — contain; count/loss evidence cannot select target-set restore');
         }
-        return decision(collection, 'wipe', DataIntegrityTerminal.QUARANTINE,
-            'metadata-without-vector, documents also gone — contain; count/loss evidence cannot select target-set restore');
+
+        if (hasStructuredPresence) {
+            // Lossless re-embed requires complete verification of every missing row with zero verified absences.
+            if (
+                documentPresenceComplete === true &&
+                documentPresenceBounded !== true &&
+                Number.isFinite(documentsPresentCount) &&
+                documentsPresentCount === missingFromVectorCount &&
+                (documentsVerifiedCount === null || documentsVerifiedCount === missingFromVectorCount)
+            ) {
+                return decision(collection, 'wal-stall', DataIntegrityTerminal.REEMBED_MISSING,
+                    'metadata-without-vector, all missing rows verified with source text — lossless autonomous re-embed');
+            }
+
+            if (
+                documentPresenceComplete === true &&
+                Number.isFinite(documentsPresentCount) &&
+                documentsPresentCount < missingFromVectorCount
+            ) {
+                return decision(collection, 'wipe', DataIntegrityTerminal.QUARANTINE,
+                    'metadata-without-vector, documents also gone — contain; count/loss evidence cannot select target-set restore');
+            }
+
+            return decision(collection, 'coverage-gap-unverified', DataIntegrityTerminal.QUARANTINE,
+                'metadata-without-vector, document presence unverified or incomplete — contain without assuming wipe or lossless re-embed');
+        }
+
+        // Legacy direct caller (no structured presence metadata): finite `documentsPresentCount` discriminates
+        // intact vs absent, while omitted/null stays unverified containment rather than assuming wipe.
+        if (Number.isFinite(documentsPresentCount)) {
+            if (documentsPresentCount >= missingFromVectorCount) {
+                return decision(collection, 'wal-stall', DataIntegrityTerminal.REEMBED_MISSING,
+                    'metadata-without-vector, documents intact — lossless autonomous re-embed');
+            }
+            return decision(collection, 'wipe', DataIntegrityTerminal.QUARANTINE,
+                'metadata-without-vector, documents also gone — contain; count/loss evidence cannot select target-set restore');
+        }
+
+        return decision(collection, 'coverage-gap-unverified', DataIntegrityTerminal.QUARANTINE,
+            'metadata-without-vector, document presence unmeasured — contain without assuming wipe or lossless re-embed');
     }
 
     if (sizeAnomaly) {

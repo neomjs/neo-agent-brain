@@ -136,4 +136,56 @@ test.describe('assembleDataIntegrityEvidence — producers→classifier glue', (
         expect(classifyDataIntegrityMode(combined[0])).toMatchObject({collection: 'neo-knowledge-base', terminalAction: 'defrag'});
         expect(classifyDataIntegrityMode(combined[1])).toMatchObject({collection: 'mc-server', terminalAction: 'defrag'});
     });
+
+    test('preserves unmeasured collectionSizes and documentsPresentByCollection as null (never 0) and projects structured presence without leaking raw fields (#3047)', () => {
+        const rows = assembleDataIntegrityEvidence({
+            diagnoses: [
+                coverageDiag([{type: 'vector-coverage-drift', collection: 'unmeasured', missingFromVectorCount: 3}]),
+                coverageDiag([{type: 'vector-coverage-drift', collection: 'structured', missingFromVectorCount: 4}]),
+                dimensionDiag([{type: 'vector-dimension-mismatch', collection: 'short-dim', mismatchedVectorCount: 1, sampledCount: 1, incomplete: true}])
+            ],
+            documentsPresentByCollection: {
+                structured: {
+                    documentsPresentCount : 2,
+                    documentsAbsentCount  : 0,
+                    documentsVerifiedCount: 2,
+                    complete              : false,
+                    bounded               : true,
+                    ids                   : ['secret-row-id'],
+                    documents             : ['secret user text'],
+                    embeddings            : [[0.123, 0.456]]
+                }
+            }
+        });
+
+        const unmeasured = rows.find(r => r.collection === 'unmeasured'),
+              structured = rows.find(r => r.collection === 'structured'),
+              shortDim   = rows.find(r => r.collection === 'short-dim');
+
+        expect(unmeasured.rowCount).toBeNull();
+        expect(unmeasured.documentsPresentCount).toBeNull();
+        expect(classifyDataIntegrityMode(unmeasured)).toMatchObject({mode: 'coverage-gap-unverified', terminalAction: 'quarantine'});
+
+        expect(structured).toMatchObject({
+            rowCount                : null,
+            missingFromVectorCount  : 4,
+            documentsPresentCount   : 2,
+            documentsAbsentCount    : 0,
+            documentsVerifiedCount  : 2,
+            documentPresenceComplete: false,
+            documentPresenceBounded : true
+        });
+        expect(JSON.stringify(structured)).not.toContain('secret-row-id');
+        expect(JSON.stringify(structured)).not.toContain('secret user text');
+        expect(JSON.stringify(structured)).not.toContain('0.123');
+        expect(classifyDataIntegrityMode(structured)).toMatchObject({mode: 'coverage-gap-unverified', terminalAction: 'quarantine'});
+
+        expect(shortDim).toMatchObject({
+            rowCount                 : null,
+            mismatchedVectorCount    : 1,
+            dimensionSampledCount    : 1,
+            dimensionSampleIncomplete: true
+        });
+        expect(classifyDataIntegrityMode(shortDim)).toMatchObject({mode: 'dimension-systemic', terminalAction: 'freeze'});
+    });
 });
