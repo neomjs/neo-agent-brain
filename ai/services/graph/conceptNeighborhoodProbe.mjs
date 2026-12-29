@@ -112,6 +112,7 @@ export function detectAxisPresence(properties = {}) {
  * @param {Number} [options.maxHops=2] Hop bound.
  * @param {Number} [options.hopBudget=80] Max edges consumed across the whole walk.
  * @param {Function|null} [options.admitConcept=null] Checks CONCEPT properties before a node can contribute a hop or path.
+ * @param {Boolean} [options.includeFileRoots=false] Pass the projected root of a forward FILE edge to a file reader.
  * @param {Function|null} [options.rlsPredicate=null] Opt-in per-intermediate visibility gate
  *     `(neighborId, neighborLabel) => Boolean`. When supplied, the walk expands THROUGH a neighbor only
  *     if it returns true — so a private / other-tenant intermediate is never traversed to reach a deeper
@@ -135,7 +136,7 @@ export function detectAxisPresence(properties = {}) {
  */
 export function walkConceptNeighborhood({
     graphService, conceptId, maxHops = 2, hopBudget = 80, traversableLabels = null,
-    traversableEdgeTypes = null, edgeRlsPredicate = null, rlsPredicate = null, admitConcept = null
+    traversableEdgeTypes = null, edgeRlsPredicate = null, rlsPredicate = null, admitConcept = null, includeFileRoots = false
 }) {
     if (rlsPredicate || admitConcept) {
         const rootNode  = graphService?.db?.getNode?.(conceptId),
@@ -187,11 +188,15 @@ export function walkConceptNeighborhood({
                     break
                 }
 
+                const targetRoot = includeFileRoots && label === 'FILE' && edge.target === neighborId &&
+                    edge.properties.projectionSource === 'concept-ontology-jsonl' && edge.properties.targetRoot;
+
                 hops.push({
                     depth,
                     fromId,
                     edgeId       : edge.id,
                     edgeType     : edge.type,
+                    ...(targetRoot ? {targetRoot} : {}),
                     weight       : edge.weight,
                     propertyKeys : edge.propertyKeys,
                     axisPresence : detectAxisPresence(edge.properties),

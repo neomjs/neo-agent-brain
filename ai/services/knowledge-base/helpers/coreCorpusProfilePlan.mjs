@@ -11,6 +11,15 @@ import {deriveRepoSlugFromCloneUrl} from './tenantRepoAccessContract.mjs';
 const ENGINE_REPO_SLUG = 'neo',
       BRAIN_REPO_SLUG  = 'neo-agent-brain';
 
+/**
+ * @summary Maps a split-tree file root to the repository that owns its core profile rows.
+ * @param {String} root Graph edge target root.
+ * @returns {String|null} Core repository slug, or null for an unrecognized root.
+ */
+export function coreRepoForFileRoot(root) {
+    return root === 'neo.mjs' ? ENGINE_REPO_SLUG : root === BRAIN_REPO_SLUG ? BRAIN_REPO_SLUG : null
+}
+
 export const EVIDENCED_ADR_TERRITORY_ROOTS = Object.freeze([
     'learn/agentos/decisions',
     'learn/decisions'

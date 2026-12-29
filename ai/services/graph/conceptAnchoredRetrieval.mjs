@@ -303,7 +303,7 @@ export function buildConceptPath({rootConcept, nodeId, rootMemberId, parentHop})
  * @param {Object[]} [options.candidates=[]] The flat embedding top-k — returned untouched AND first.
  * @param {Boolean} [options.conceptWalk=false] The opt-in flag. Falsy → pure pass-through.
  * @param {Function|null} [options.admitConcept=null] Caller policy for both lexical matches and paths. Omit for unrestricted concept discovery within the visibility boundary.
- * @param {Function} [options.resolveCandidate] `async (nodeId, {neighborLabel, edgeType}) =>
+ * @param {Function} [options.resolveCandidate] `async (nodeId, {neighborLabel, edgeType, targetRoot?}) =>
  *     hydratedAuthorizedCandidate | null` — the caller's hydrate + RLS/tenant/trust gate for a
  *     walk-reached node. The hop's `neighborLabel`/`edgeType` ride along so the gate can reject a
  *     non-retrievable node type (a FILE/CONCEPT neighbor) WITHOUT a hydration round-trip. Absent →
@@ -428,6 +428,7 @@ export async function enrichWithConceptWalk({
                 walk = walkConceptNeighborhood({
                     graphService, conceptId: memberId, maxHops, hopBudget: remainingHopBudget,
                     traversableLabels, traversableEdgeTypes, admitConcept,
+                    includeFileRoots: traversableNodeLabels?.includes('FILE'),
                     edgeRlsPredicate: effectiveEdgeRlsPredicate, rlsPredicate: effectiveRlsPredicate
                 })
             } catch {
@@ -485,7 +486,11 @@ export async function enrichWithConceptWalk({
                 // (a FILE/CONCEPT neighbor) without a hydration round-trip. Counts against the ceiling
                 // whether it authorizes or rejects — the round-trip is the bounded resource.
                 hydrationAttempts++;
-                const hydrated = await resolveCandidate?.(nodeId, {neighborLabel: hop.neighborLabel, edgeType: hop.edgeType});
+                const hydrated = await resolveCandidate?.(nodeId, {
+                    neighborLabel: hop.neighborLabel,
+                    edgeType     : hop.edgeType,
+                    ...(hop.targetRoot ? {targetRoot: hop.targetRoot} : {})
+                });
 
                 if (!hydrated) {
                     filteredOut++;
