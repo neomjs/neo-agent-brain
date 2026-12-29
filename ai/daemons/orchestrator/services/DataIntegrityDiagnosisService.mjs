@@ -100,10 +100,9 @@ export class DataIntegrityDiagnosisService extends Base {
      * @summary Gathers per-collection evidence, classifies each, and routes every actionable finding to its
      * autonomous heal.
      *
-     * On a clean store this returns a `clean` decision with no heals. When a collection classifies to an
-     * actionable mode, the heal is applied via the actuator (`applyHeal`) and the decision is `healed`. If
-     * the probe cannot run, the decision is `probe-unavailable` and NOTHING is actioned — a failed probe is
-     * never a corruption signal. There is no `escalated` status by construction (no operator).
+     * `healed` records dispatch. Each entry in `heals` carries the actual outcome. Unavailable evidence
+     * triggers no action. A clean half-open audit closes the circuit. An inconclusive trial leaves its
+     * original opening intact so the next sweep can retry one action without resetting the cooldown.
      *
      * @param {Object} [options]
      * @param {Number} [options.observedAt=this.now()] Epoch milliseconds for the observation.
@@ -131,7 +130,7 @@ export class DataIntegrityDiagnosisService extends Base {
               probes          = isEnvelope ? (gathered.probes ?? null) : null,
               rows            = Array.isArray(evidenceRows) ? evidenceRows : [],
               classifications = rows.map(evidence => classifyDataIntegrityMode(evidence)),
-              actionable      = classifications.filter(classification => classification.terminalAction !== DataIntegrityTerminal.NONE);
+              firstAction     = classifications.find(c => c.terminalAction !== DataIntegrityTerminal.NONE)?.terminalAction;
 
         // SYSTEMIC CIRCUIT-BREAKER — the cross-collection layer above the per-collection anti-thrash. A shared
         // embedder outage fails N collections' heals at once; the per-collection gate cannot see the correlation,
@@ -157,14 +156,15 @@ export class DataIntegrityDiagnosisService extends Base {
             maxActionableHeals: circuit.status === 'half-open-probe' ? 1 : Infinity
         });
 
-        // Half-open outcome: a clean probe (or nothing left to probe) closes the circuit; a FAILED probe refreshes
-        // the open window at observedAt so the next fold rides it out, rather than immediately re-probing on the
-        // already-elapsed cooldown (which would let a still-down embedder be hammered every sweep).
         if (circuit.status === 'half-open-probe' && typeof this.recordCircuitEvent === 'function') {
-            const probeFailed = heals.some(heal => heal.outcome?.status === 'failed');
-            await this.recordCircuitEvent(probeFailed
-                ? {type: 'circuit-open',  at: observedAt, detail: 'half-open probe failed — circuit re-opened'}
-                : {type: 'circuit-close', at: observedAt, detail: 'half-open probe recovered — circuit closed'});
+            // A clean collection can lift its fence alongside the trial, regardless of the trial's outcome.
+            const status = heals.find(heal => heal.action === firstAction)?.outcome?.status;
+
+            if (status === 'failed') {
+                await this.recordCircuitEvent({type: 'circuit-open', at: observedAt, detail: 'half-open probe failed — circuit re-opened'});
+            } else if (!firstAction || ['healed', 'quarantined', 'frozen'].includes(status)) {
+                await this.recordCircuitEvent({type: 'circuit-close', at: observedAt, detail: 'half-open probe recovered — circuit closed'});
+            }
         }
 
         // Chronic unsafe-input mis-wire detector (observability only — does NOT gate): surface sustained
@@ -177,7 +177,7 @@ export class DataIntegrityDiagnosisService extends Base {
         return this.createDecision({
             serviceId: this.serviceId,
             observedAt,
-            status   : actionable.length > 0 ? 'healed' : 'clean',
+            status   : firstAction ? 'healed' : 'clean',
             classifications,
             heals,
             circuit,

@@ -257,7 +257,9 @@ class IngestionService extends Base {
      * @param {Object} [controls={}] Internal non-MCP execution controls.
      * @param {AbortSignal} [controls.signal] Shared tenant-sweep provider circuit signal.
      * @param {Function} [controls.onProviderTimeout] Synchronous native-provider timeout hook.
-     * @param {Function} [controls.onYieldedRecords] Awaited process-local custody callback for original records with unsettled work.
+     * @param {Function} [controls.onYieldedRecords] Awaited process-local `(records, inputCount)` callback.
+     * Each unsettled parsed record is returned once across its split children. The count is the
+     * number of distinct `files` entries represented, including entries sharing an embedding ID.
      * @returns {Promise<{ingested: Number, acceptedEmbeddingChunks: Number|null, settled: Number|null, remaining: Number|null, deleted: Number, embeddingsGenerated: Number, errors: Array, tenantId: String, durationMs: Number}>}
      * `ingested` counts normalized inputs; acceptedEmbeddingChunks, settled and remaining count
      * post-expansion embedding IDs when the vector producer supplies its accepted population.
@@ -383,7 +385,12 @@ class IngestionService extends Base {
             });
 
             if (summary.yielded && controls.onYieldedRecords) {
-                await controls.onYieldedRecords([...unfinished]);
+                const records = [], inputIndices = new Set();
+                for (const {record, fileIndex} of unfinished) {
+                    records.push(record);
+                    inputIndices.add(fileIndex);
+                }
+                await controls.onYieldedRecords(records, inputIndices.size);
             }
             this.recordMetric(summary, tenantContext);
             this.finishIngestionProgress({summary, status: summary.errors.length > 0 ? 'completed_with_errors' : 'completed'});
@@ -517,8 +524,8 @@ class IngestionService extends Base {
      * @param {Function} [options.onProviderTimeout] Synchronous native-provider timeout hook.
      * @param {Function} [options.shouldYield] Cooperative lease-bound vote passed to the vector producer.
      * @param {Map} [options.activeProfiles] Trusted declarations indexed by repository.
-     * @param {Map} [options.ancestry] Normalized chunk to original input record mapping.
-     * @param {Set} [options.unfinished] Original records with at least one unsettled child.
+     * @param {Map} [options.ancestry] Normalized chunk to parsed record and source entry index.
+     * @param {Set} [options.unfinished] Distinct origins with at least one unsettled child.
      * @param {Boolean} [options.replayEmbeddingPoison=false] Process-local operator replay control.
      * @param {Boolean} [options.replaceSourceRevisions=false] Clean, trusted profile input contains
      *                                                       every current chunk of each emitted source.
@@ -532,7 +539,7 @@ class IngestionService extends Base {
         activeProfiles, chunks, tenantContext, summary, viaMcp = true, signal, onProviderTimeout,
         replaceSourceRevisions = false, replayEmbeddingPoison = false, shouldYield, ancestry, unfinished
     }) {
-        const groups               = new Map();
+        const groups               = Map.groupBy(chunks, chunk => chunk.repoSlug || tenantContext.repoSlug);
         let   settlementObservable = true;
         const clearSettlement      = () => {
             settlementObservable            = false;
@@ -548,22 +555,10 @@ class IngestionService extends Base {
             ...extra
         });
 
-        for (const chunk of chunks) {
-            const repoSlug = chunk.repoSlug || tenantContext.repoSlug;
-            let   list     = groups.get(repoSlug);
-            if (!list) groups.set(repoSlug, list = []);
-            list.push(chunk);
-        }
-
-        for (const [repoSlug, group] of groups.entries()) {
-            const tempFile      = await this.writeTempJsonl(group);
-            const originalsById = new Map();
-            if (ancestry) for (const chunk of group) {
-                let set = originalsById.get(chunk.id);
-                if (!set) originalsById.set(chunk.id, set = new Set());
-                for (const record of ancestry.get(chunk) || []) set.add(record);
-            }
-            let custodyObserved = false;
+        for (const [repoSlug, group] of groups) {
+            const tempFile        = await this.writeTempJsonl(group);
+            const originalsById   = ancestry && Map.groupBy(group, chunk => chunk.id);
+            let   custodyObserved = false;
 
             try {
                 const result = await this.vectorService.embed(tempFile, {
@@ -573,8 +568,11 @@ class IngestionService extends Base {
                         custodyObserved = true;
                         for (const id of ids) {
                             const originals = originalsById.get(id);
-                            if (!originals?.size) throw new Error('Yielded input lacks original record ancestry');
-                            for (const record of originals) unfinished.add(record);
+                            if (!originals?.length) throw new Error('Yielded input lacks original record ancestry');
+                            for (const chunk of originals) {
+                                if (!ancestry.has(chunk)) throw new Error('Yielded chunk lacks input ancestry');
+                                unfinished.add(ancestry.get(chunk));
+                            }
                         }
                     }}),
                     replaceSourceRevisions,
@@ -693,7 +691,7 @@ class IngestionService extends Base {
                     const normalized = await this.validateAndNormalizeParsedChunk({record, fileIndex, chunkIndex, tenantContext, summary, trustedProfileEnvelope});
 
                     if (normalized) {
-                        ancestry?.set(normalized, new Set([record]));
+                        ancestry?.set(normalized, {record, fileIndex});
                         chunks.push(normalized);
                     }
                 }

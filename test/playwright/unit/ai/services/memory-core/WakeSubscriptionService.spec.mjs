@@ -3708,6 +3708,15 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                   verbose = await WakeSubscriptionService.whoIsOnline({verbose: true, now: T0ms});
             expect(terse.rateLimited).toEqual({'@neo-hard-q': reset, '@neo-unknown-q': 'unknown-reset'});
             expect(verbose.rateLimited).toEqual(terse.rateLimited);
+            expect(verbose.axes.throttle.capability).toMatchObject({
+                state: 'wired', confidence: 'observed', capturedAt: iso(T0ms - 24 * 60 * 60 * 1000)
+            });
+            expect(terse.axes.unobserved).toEqual(['lifecycle', 'liveness']);
+            expect(terse.axes.unobservedThrottle).toBeUndefined();
+            const axis = id => verbose.agents.find(row => row.identity === id).axes.throttle;
+            expect(axis('@neo-hard-q')).toBe('rate-limited');
+            expect(axis('@neo-unknown-q')).toBe('rate-limited');
+            expect(axis('@neo-healthy-q')).toBe('none');
             expect(terse.asleep?.['@neo-hard-q']).toBeUndefined();
             expect(verbose.pools[poolKey].windows.map(w => w.kind)).toEqual(['weekly']);
             expect(terse.pools).toBeUndefined();
@@ -3733,7 +3742,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
 
             // a1 saw the shared week at 20 % an hour ago; a2's newer sample finds it exhausted.
             await report('@neo-plan-a1', 60, {poolKey: planA, model: 'claude-opus-5-5',  windows: [{kind: 'weekly', percentUsed: 20}]});
-            await report('@neo-plan-a2', 10, {poolKey: planA, model: 'claude-fable-5-2', windows: [{kind: 'weekly', percentUsed: 100, resetsAt}]});
+            await report('@neo-plan-a2', 10, {source: 'second-seat', poolKey: planA, model: 'claude-fable-5-2', windows: [{kind: 'weekly', percentUsed: 100, resetsAt}]});
             // Plan B: Fable is capped, the week is not.
             await report('@neo-plan-b1', 10, {poolKey: planB, model: 'claude-opus-5-5',  windows: [{kind: 'weekly', percentUsed: 40}]});
             await report('@neo-plan-b2', 5,  {poolKey: planB, model: 'claude-fable-5-2', windows: [{kind: 'weekly', percentUsed: 45}, {kind: 'weekly-model', model: 'fable', percentUsed: 100, resetsAt}]});
@@ -3742,13 +3751,61 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                   verdict = createCapacityThrottleReader(async () => payload),
                   seats   = ['neo-plan-a1', 'neo-plan-a2', 'neo-plan-b1', 'neo-plan-b2', 'neo-plan-none'];
 
-            expect(Object.fromEntries(await Promise.all(seats.map(async id => [id, await verdict({id})])))).toEqual({
+            const expected = {
                 'neo-plan-a1'  : 'rate-limited',
                 'neo-plan-a2'  : 'rate-limited',
                 'neo-plan-b1'  : 'none',
                 'neo-plan-b2'  : 'rate-limited',
                 'neo-plan-none': 'unknown'
+            };
+            expect(Object.fromEntries(await Promise.all(seats.map(async id => [id, await verdict({id})])))).toEqual(expected);
+            for (const id of seats) {
+                const row = payload.agents.find(agent => agent.identity === '@' + id);
+                expect(row.axes).toEqual({throttle: expected[id], lifecycle: 'unknown', liveness: 'unknown'});
+            }
+            const inherited = payload.agents.find(row => row.identity === '@neo-plan-a1');
+            expect(inherited.throttleEvidence).toEqual([
+                {kind: 'weekly', source: 'second-seat', observedAt: iso(T0ms - 10 * 60 * 1000)}
+            ]);
+            expect(payload.axes.throttle.capability).toMatchObject({
+                state: 'degraded', confidence: 'partial', capturedAt: iso(T0ms - 10 * 60 * 1000)
             });
+            const terse = await WakeSubscriptionService.whoIsOnline({now: T0ms});
+            expect(terse.axes.unobserved).toEqual(['lifecycle', 'liveness']);
+            expect(terse.axes.unobservedThrottle).toEqual(['@neo-plan-none']);
+            expect(terse.axes.throttle).toBeUndefined();
+        });
+
+        test('throttle ages with its window even when a newer context keeps capacity observed', async () => {
+            const service = (await import('../../../../../../ai/services/memory-core/TurnPresenceService.mjs')).default,
+                  agent   = '@neo-clock',
+                  sample  = iso(T0ms - 5 * 3600000),
+                  report  = (at, capacity) => RequestContextService.run({userId: normalizeUserId(agent), agentIdentityNodeId: agent},
+                      () => service.recordTurnPresence({action: 'progress', capacity: {...capacity, observedAt: at}, now: at}));
+
+            const empty = await WakeSubscriptionService.whoIsOnline({verbose: true, now: T0ms});
+            expect(empty.agents).toEqual([]);
+            expect(empty.axes.throttle.capability).toMatchObject({confidence: 'none', capturedAt: null});
+
+            seedAgent(agent);
+            await report(sample, {source: 'plan', windows: [{kind: 'weekly', percentUsed: 100, resetsAt: iso(T0ms + 86400000)}]});
+            await report(T0, {source: 'context', context: {used: 50, size: 100}});
+
+            const now = await WakeSubscriptionService.whoIsOnline({verbose: true, now: T0ms});
+            expect(now.agents[0].capacity.source).toBe('context');
+            expect(now.agents[0].axes.throttle).toBe('rate-limited');
+            expect(now.agents[0].throttleEvidence).toEqual([{kind: 'weekly', observedAt: sample, source: 'plan'}]);
+            expect(now.axes.throttle.capability.capturedAt).toBe(sample);
+
+            const later = T0ms + 2 * 3600000,
+                  stale = await WakeSubscriptionService.whoIsOnline({verbose: true, now: later});
+
+            expect(stale.agents[0].capacity.state).toBe('observed');
+            expect(stale.agents[0].axes.throttle).toBe('unknown');
+            expect(stale.agents[0].throttleEvidence).toBeUndefined();
+            expect(stale.axes.throttle.capability).toMatchObject({confidence: 'none', capturedAt: null});
+            expect(stale.rateLimited).toBeUndefined();
+            expect((await WakeSubscriptionService.whoIsOnline({now: later})).axes.unobserved).toContain('throttle');
         });
 
         test('fresh add_memory + fresh beacon → activity speaks the verdict, and the beacon OBSERVATION still reaches the row (verbose)', async () => {
@@ -4371,6 +4428,41 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
             expect(res.idle).not.toContain('@neo-dispatch');
         });
 
+        test('the MCP roster distinguishes a binding window, context alone and a recovered seat', async () => {
+            const service    = (await import('../../../../../../ai/services/memory-core/TurnPresenceService.mjs')).default,
+                  observedAt = iso(Date.now() - 60000),
+                  report     = (id, args) => RequestContextService.run({userId: normalizeUserId(id), agentIdentityNodeId: id},
+                      () => service.recordTurnPresence(args));
+
+            seedAgent('@neo-limited');
+            seedAgent('@neo-context');
+            await report('@neo-limited', {
+                action  : 'progress',
+                capacity: {observedAt, source: 'plan', windows: [{kind: 'weekly', percentUsed: 100}]}
+            });
+            await report('@neo-context', {
+                action  : 'progress',
+                capacity: {observedAt, source: 'context', context: {used: 10, size: 100}}
+            });
+
+            const terse   = await callTool('who_is_online', {}),
+                  verbose = await callTool('who_is_online', {verbose: true}),
+                  row     = id => verbose.agents.find(agent => agent.identity === id);
+
+            expect(terse.axes.unobservedThrottle).toEqual(['@neo-context']);
+            expect(terse.rateLimited).toEqual({'@neo-limited': 'unknown-reset'});
+            expect(row('@neo-limited').axes.throttle).toBe('rate-limited');
+            expect(row('@neo-limited').throttleEvidence).toEqual([{kind: 'weekly', observedAt, source: 'plan'}]);
+            expect(row('@neo-context').capacity.state).toBe('observed');
+            expect(row('@neo-context').axes.throttle).toBe('unknown');
+
+            await report('@neo-limited', {action: 'terminal', terminalState: 'completed', source: 'add_memory'});
+            const recovered = await callTool('who_is_online', {verbose: true});
+            expect(recovered.rateLimited).toBeUndefined();
+            expect(recovered.agents.find(agent => agent.identity === '@neo-limited').axes.throttle).toBe('unknown');
+            expect(recovered.axes.throttle.capability.confidence).toBe('none');
+        });
+
         test('the operator\'s mode crosses the dispatch: set_operator_presence writes it, both answers carry it (#1625)', async () => {
             seedAgent('@neo-operator', {accountType: 'human'});
 
@@ -4463,7 +4555,7 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 expect(capability.state).toBe('degraded');        // absence of truth is declared, never hidden
                 expect(capability.confidence).toBe('none');       // never rendered as fine
                 expect(typeof capability.reason).toBe('string');  // the hole names itself
-                expect(capability.capturedAt).toBe(verbose.generatedAt);
+                expect(capability.capturedAt).toBe(axis === 'throttle' ? null : verbose.generatedAt);
             }
         });
 

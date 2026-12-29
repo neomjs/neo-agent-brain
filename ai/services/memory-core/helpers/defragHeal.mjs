@@ -763,11 +763,9 @@ export async function waitForKbWriteDrainAck({
 /**
  * @summary Creates the `healOperations.defrag` actuator operation consumed by `dispatchHeal`.
  *
- * All storage, lease, backup, lifecycle-restart, durable-state, and healthcheck collaborators are injected so the
- * state machine is deterministically unit-testable with zero live-service side effects. Once `promoteShadow`
- * mutates the canonical collection, every exit path refreshes `kb-server` inside the writer fence, preserves
- * `{bundleSha, bundleRoot, failedStep}` on failure, and keeps the durable attempt marker on disk until
- * post-restart validation (or bundle restore) and `kb-server` refresh both succeed. A later lease cannot
+ * On failed promotion the rewrite owns safe discard. A failed state read cannot prove that the original
+ * still has its name, so preserve any remaining marker. A confirmed rename needs a fenced KB refresh
+ * and a durable bundle reference until validation or restore and refresh succeed. A later lease cannot
  * account for intervening writes. On a nonempty or indeterminate mismatch, retain both versions.
  *
  * @param {Object} collaborators
@@ -1237,9 +1235,6 @@ export function createDefragHealOperation({
                         lastError        : errorMsg
                     });
                     ({kbServerRestarted, kbRestartError} = await refreshKbServerSafely());
-                } else if (!stateAfterPromoFailure) {
-                    // A marker that can still be read names a shadow Chroma refused to delete: the next run needs it.
-                    await fns.clearAttemptState();
                 }
 
                 return buildFailedOutcome({

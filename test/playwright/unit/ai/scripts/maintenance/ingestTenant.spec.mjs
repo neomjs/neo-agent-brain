@@ -290,7 +290,7 @@ test.describe('ai/scripts/maintenance/ingestTenant — Phase 2C CLI (#11635)', (
             async function* chunks() { for (let i = 0; i < text.length; i += 1024) { pulled++; yield text.slice(i, i + 1024) } }
             const result = await runIngest({records: readJsonlRecords(Readable.from(chunks(), {highWaterMark: 1024})), batchSize: 3,
                 ingestFn: async (batch, controls) => {
-                    controls.onYieldedRecords(batch.slice(1));
+                    controls.onYieldedRecords(batch.slice(1), batch.length - 1);
                     return {yielded: true, ingested: 3, acceptedEmbeddingChunks: 3, settled: 1, remaining: 2, errors: []};
                 }});
             expect(result).toMatchObject({yielded: true, completedInputRecords: 1, settledEmbeddingChunks: 1});
@@ -371,9 +371,77 @@ test.describe('ai/scripts/maintenance/ingestTenant — Phase 2C CLI (#11635)', (
         } finally { await fs.rm(dir, {recursive: true, force: true}) }
     });
 
+    for (const details of ['complete', 'missing records', 'missing settlement']) {
+        test('a batch error takes precedence over a yield with ' + details + ' details', async () => {
+            const planeRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ingest-error-yield-')),
+                  tenantId  = 'tenant-a', pendingRecords = [{chunks: [{id: 1}, {id: 2}]}, {invalid: true}, {id: 3}];
+            try {
+                let {resumeFile} = await retainIngestRemainder({planeRoot, tenantId,
+                    resume: {pendingRecords, iterator: asAsyncIterable([])}});
+
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    const args   = {tenantId, batchSize: 2, fromFile: resumeFile}, lines = [],
+                          totals = await runIngest({
+                              records  : readJsonlRecords(Readable.from(await fs.readFile(resumeFile))),
+                              batchSize: args.batchSize,
+                              ingestFn : ([wrapper, rejected], controls) => {
+                                  if (details !== 'missing records') controls.onYieldedRecords(wrapper.chunks.slice(1), 1);
+                                  return {yielded: true, errors: rejected.invalid ? [{code: 'KB_FILE_PAYLOAD_INVALID'}] : [],
+                                      ...(details !== 'missing settlement' && {settled: 1, remaining: 1})};
+                              }
+                          });
+                    expect(await finalizeIngestTask({args, totals, planeRoot, log: line => lines.push(line)})).toBe(1);
+                    const receipt = JSON.parse(lines.at(-1));
+                    expect(receipt).toMatchObject({status: 'failed', errors: [{code: 'KB_FILE_PAYLOAD_INVALID'}],
+                        completedInputRecords: null, remainingInputRecords: 3, unreadInputRecords: 1});
+                    expect(receipt.resumeCommand).toContain("--from-file '" + receipt.resumeFile + "'");
+                    await expect(fs.stat(resumeFile)).rejects.toMatchObject({code: 'ENOENT'});
+                    resumeFile = receipt.resumeFile;
+                    expect((await fs.readFile(resumeFile, 'utf8')).trim().split('\n').map(JSON.parse)).toEqual(pendingRecords);
+                }
+            } finally { await fs.rm(planeRoot, {recursive: true, force: true}) }
+        });
+    }
+
+    test('a clean yield counts settled input lines separately from the entries saved for replay', async () => {
+        const planeRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'ingest-counts-')),
+              chunks    = [{id: 1}, {id: 2}, {id: 3}], tail = {chunks: [{id: 4}]};
+        try {
+            for (const {batch, unfinished, completed, unread} of [
+                {batch: chunks, unfinished: 2, completed: 1, unread: []},
+                {batch: [{chunks}], unfinished: 1, completed: 0, unread: []},
+                {batch: [{id: 0}, {chunks}], unfinished: 1, completed: 1, unread: [tail]}
+            ]) {
+                const args   = {tenantId: 'tenant-a', batchSize: batch.length}, lines = [],
+                      totals = await runIngest({
+                          records  : asAsyncIterable([...batch, ...unread].map(record => ({record}))),
+                          batchSize: args.batchSize,
+                          ingestFn : (files, controls) => {
+                              controls.onYieldedRecords(chunks.slice(1), unfinished);
+                              return {yielded: true, settled: files.length === 2 ? 2 : 1, remaining: 2, errors: []};
+                          }
+                      });
+                expect(await finalizeIngestTask({args, totals, planeRoot, log: line => lines.push(line)})).toBe(75);
+                const receipt = JSON.parse(lines.at(-1));
+                expect(receipt).toMatchObject({status: 'yielded', completedInputRecords: completed,
+                    remainingInputRecords   : 2 + unread.length, unreadInputRecords: unread.length,
+                    remainingEmbeddingChunks: unread.length ? null : 2,
+                    countsUnit              : {completedInputRecords: 'input-jsonl-entries', remainingInputRecords: 'resume-jsonl-entries'}});
+                expect((await fs.readFile(receipt.resumeFile, 'utf8')).trim().split('\n').map(JSON.parse)).toEqual([...chunks.slice(1), ...unread]);
+            }
+        } finally { await fs.rm(planeRoot, {recursive: true, force: true}) }
+    });
+
     test('missing replay custody and retention failures reject', async () => {
         await expect(runIngest({records: asAsyncIterable([{record: {id: 1}}]), batchSize: 1,
             ingestFn: () => ({yielded: true, remaining: 1, settled: 0})})).rejects.toThrow(/omitted replay records/);
+        for (const count of [undefined, -1, 0, 2]) {
+            await expect(runIngest({records: asAsyncIterable([{record: {id: 1}}]), batchSize: 1,
+                ingestFn: (batch, controls) => {
+                    controls.onYieldedRecords(batch, count);
+                    return {yielded: true, remaining: 1, settled: 0};
+                }})).rejects.toThrow(/omitted replay records/);
+        }
         await expect(runIngest({records: asAsyncIterable([{record: {id: 1}}]), batchSize: 1,
             ingestFn: () => ({ingested: 1, errors: []}), onBatch: () => { throw new Error('callback failed') }}))
             .rejects.toThrow('callback failed');

@@ -263,18 +263,14 @@ export function hostSeatsForIdentity(seatsAxes, identity) {
     return seatsAxes.state === 'fresh' ? (seatsAxes.byIdentity.get(identity.toLowerCase()) ?? []) : null
 }
 
-/**
- * @summary The host-originated composed axes `who_is_online` cannot observe from its own plane.
- * Served as per-row `unknown` under `degraded/none` capability envelopes until the fleet publishes
- * its host-edge observations into the plane — absence of truth is never rendered as fine, and an
- * unobservable axis never ranks a seat top.
- * @type {String[]}
- */
-export const COMPOSED_HOST_AXES = Object.freeze(['throttle', 'lifecycle', 'liveness']);
+/** @summary Host axes without a measured producer, plus throttle when no seat has a binding window. */
+const unmeasured = ['lifecycle', 'liveness'];
+
+export const COMPOSED_HOST_AXES = Object.freeze(['throttle', ...unmeasured]);
 
 /**
  * @summary Builds the un-flattened `axes` capability envelope map carried by `who_is_online`
- * (`presence`, `load`, `wake`, `seats`, and the remaining unobserved host axes).
+ * (presence, load, wake, managed seats and per-seat throttle coverage).
  *
  * The Fleet's capability envelope (`{source, state, confidence, capturedAt, reason}`) plus two fields: `plane`, where
  * the axis's truth lives, because this tool serves axes it does not own, and `signal`, the owning axis's signal name.
@@ -284,7 +280,10 @@ export const COMPOSED_HOST_AXES = Object.freeze(['throttle', 'lifecycle', 'liven
  * @param {Object} reviewLoad Current roster coverage and observation time from the Fleet copy.
  * @param {Object} [wake={available: false, reason: 'not read'}] `{available, reason?}` from wake reachability.
  * @param {Object} [seatsAxes] Result of {@link readHostSeatsAxes}.
- * @returns {Object} `{presence, load, wake, seats, throttle, lifecycle, liveness}` capability envelopes.
+ * @param {Object} [options={}] Capacity projection and response mode.
+ * @param {Object} [options.throttle] Measured rows, missing identities and observation time.
+ * @param {Boolean} [options.verbose=true] Return capability envelopes instead of terse coverage.
+ * @returns {Object} Axis capabilities and coverage for this roster.
  */
 export function buildComposedAxesEnvelope(
     capturedAt,
@@ -295,7 +294,8 @@ export function buildComposedAxesEnvelope(
         receivedAt : null,
         publishedAt: null,
         reason     : 'no fleet seats observation has been published to the plane — null is the platform truth until one lands'
-    }
+    },
+    {throttle, verbose = true} = {}
 ) {
     const unobserved = axis => ({
         capability: {
@@ -321,7 +321,7 @@ export function buildComposedAxesEnvelope(
             : 'missing or incomplete Fleet coverage — only identities with a fresh measured count are reported'
     };
 
-    return {
+    const axes = {
         presence: {
             capability: {
                 source    : 'memory-core:whoIsOnline',
@@ -349,17 +349,47 @@ export function buildComposedAxesEnvelope(
                     : wake.reason
             }
         },
-        seats: buildHostSeatsAxisEnvelope(seatsAxes, capturedAt),
-        ...Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, unobserved(axis)]))
+        seats: buildHostSeatsAxisEnvelope(seatsAxes, capturedAt)
+    };
+
+    const measured = throttle?.byIdentity.size ?? 0,
+          missing  = throttle?.missing ?? [],
+          partial  = measured > 0 && missing.length > 0;
+
+    if (!verbose) {
+        axes.unobserved = measured ? [...unmeasured] : [...COMPOSED_HOST_AXES];
+        if (partial) axes.unobservedThrottle = missing;
+        return axes
     }
+
+    axes.throttle = {capability: {
+        source    : measured ? 'memory-core:seatCapacity' : null,
+        plane     : 'host',
+        signal    : 'seat-capacity',
+        state     : measured && !partial ? 'wired' : 'degraded',
+        confidence: partial ? 'partial' : measured ? 'observed' : 'none',
+        capturedAt: throttle?.capturedAt ?? null,
+        reason    : measured
+            ? `binding capacity windows for ${measured} of ${measured + missing.length} seats`
+            : 'no current binding capacity window'
+    }};
+    for (const axis of unmeasured) axes[axis] = unobserved(axis);
+    return axes
 }
 
 /**
- * @summary Fresh per-row unobserved host-axes object (`unknown` for each axis in {@link COMPOSED_HOST_AXES}).
- * @returns {Object} e.g. `{throttle: 'unknown', lifecycle: 'unknown', liveness: 'unknown'}`.
+ * @summary Project the Fleet throttle verdict and its contributing samples only for the measured seat.
+ * @param {Object} throttle Roster throttle projection.
+ * @param {String} identity Roster identity.
+ * @returns {Object} Per-seat axes and optional throttleEvidence.
  */
-export function unobservedComposedAxes() {
-    return Object.fromEntries(COMPOSED_HOST_AXES.map(axis => [axis, 'unknown']))
+export function seatAxesOf(throttle, identity) {
+    const reading = throttle.byIdentity.get(identity);
+
+    return {
+        axes: {throttle: reading?.state ?? 'unknown', lifecycle: 'unknown', liveness: 'unknown'},
+        ...(reading ? {throttleEvidence: reading.evidence} : {})
+    }
 }
 
 /**

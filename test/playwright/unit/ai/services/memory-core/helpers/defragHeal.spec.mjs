@@ -16,6 +16,7 @@ import {
 } from '../../../../../../../ai/services/memory-core/helpers/defragHeal.mjs';
 import {dispatchHeal} from '../../../../../../../ai/services/memory-core/helpers/healActionDispatch.mjs';
 import {
+    assertNoIncompleteDefragState,
     clearDefragState,
     discardAbortedShadow,
     listCollectionIds,
@@ -212,7 +213,9 @@ function bloatedObservation(overrides = {}) {
  * @param {Object} [options] Optional initial drain delay and injected interruption points.
  * @returns {Object} Store, durable state path, event log and dispatch function.
  */
-function createRecoveryCase(dir, {drainFirst = false, onRestart, onReady, onValidate} = {}) {
+function createRecoveryCase(dir, {
+    drainFirst = false, onRestart, onReady, onValidate, onLoad, readDeadElements, readMarker = fs.readJson
+} = {}) {
     const rows      = sampleRows(),
           chroma    = createMockChroma({[KB_COLLECTION]: rows}),
           leasePath = path.join(dir, 'heavy-maintenance-lease.json'),
@@ -227,7 +230,7 @@ function createRecoveryCase(dir, {drainFirst = false, onRestart, onReady, onVali
 
     const op = createDefragHealOperation({
         getExpectedCollection: () => KB_COLLECTION,
-        readDeadElements     : async () => {
+        readDeadElements     : readDeadElements ?? (async () => {
             events.push('read-dead-elements');
             const liveCount = await (await current()).count();
             return {
@@ -236,7 +239,7 @@ function createRecoveryCase(dir, {drainFirst = false, onRestart, onReady, onVali
                 }),
                 gcDefragThreshold: 0.2
             };
-        },
+        }),
         withWriterFence: async task => {
             const outcome = await withHeavyMaintenanceLease(({lease}) => {
                 events.push(`lease-acquired:${lease.kbWriteExclusive}`);
@@ -260,15 +263,17 @@ function createRecoveryCase(dir, {drainFirst = false, onRestart, onReady, onVali
             events.push('check-free-disk');
             return {ok: true, freeBytes: 10_000_000, requiredBytes: 100_000};
         },
-        promoteShadow: ({collectionName, bundleRoot, kbDir, sourceIds, bundleSha, expectedDimension, now}) => {
+        promoteShadow: async ({collectionName, bundleRoot, kbDir, sourceIds, bundleSha, expectedDimension, now}) => {
             events.push('promote-shadow');
+            await assertNoIncompleteDefragState({statePath});
             return rewriteCollectionViaShadowPromotion({
                 client      : chroma,
                 collectionName,
                 sourceIds,
-                loadShadowFn: ({collection}) => streamKbBundleIntoCollection({
-                    kbDir, collection, expectedDimension: DIM, batchSize: 2
-                }),
+                loadShadowFn: async ({collection}) => {
+                    await streamKbBundleIntoCollection({kbDir, collection, expectedDimension: DIM, batchSize: 2});
+                    await onLoad?.();
+                },
                 embeddingFunction: {},
                 statePath,
                 stateBase        : {bundleSha, bundleRoot, expectedDimension},
@@ -277,10 +282,11 @@ function createRecoveryCase(dir, {drainFirst = false, onRestart, onReady, onVali
                 warn             : () => {}
             });
         },
-        readAttemptState : async () => (await fs.pathExists(statePath)) ? fs.readJson(statePath) : null,
-        writeAttemptState: state => writeDefragState({statePath, state}),
-        clearAttemptState: () => clearDefragState({statePath}),
-        restartService   : async service => {
+        discardAbortedShadow: () => discardAbortedShadow({client: chroma, statePath}),
+        readAttemptState    : async () => (await fs.pathExists(statePath)) ? readMarker(statePath) : null,
+        writeAttemptState   : state => writeDefragState({statePath, state}),
+        clearAttemptState   : () => clearDefragState({statePath}),
+        restartService      : async service => {
             expect(await fs.pathExists(leasePath)).toBe(true);
             expect(await fs.pathExists(statePath)).toBe(true);
             events.push(`restart:${service}`);
@@ -316,7 +322,7 @@ function createRecoveryCase(dir, {drainFirst = false, onRestart, onReady, onVali
         recordRun     : async attempt => { runs.push(attempt); }
     });
 
-    return {current, events, leaseIds, leasePath, run, runs, statePath, writeGate};
+    return {chroma, current, events, leaseIds, leasePath, run, runs, statePath, writeGate};
 }
 
 test.describe('Neo.ai.services.memory-core.helpers.defragHeal', () => {
@@ -597,75 +603,94 @@ test.describe('Neo.ai.services.memory-core.helpers.defragHeal', () => {
         expect((await listCollectionIds({collection: await current()})).sort()).toEqual(['kb-1', 'kb-2', 'kb-3']);
     });
 
-    test('a shadow Chroma refused to delete goes with the next run, a shadow of the KB sync stays', async () => {
-        const rows       = sampleRows(),
-              syncShadow = `${KB_COLLECTION}-shadow-1-sync`,
-              chroma     = createMockChroma({[KB_COLLECTION]: rows, [syncShadow]: rows.slice(0, 1)}),
-              statePath  = path.join(tempRoot, 'defrag-state', 'kb-aborted.json'),
-              writeGate  = {gate: 'closed', leaseId: 'lease-aborted', inFlightWrites: 0},
-              remove     = chroma.deleteCollection;
+    for (const read of ['EIO', 'missing']) {
+        test(`a lost parking reply keeps the marker when the outer read reports ${read}`, async () => {
+            const {chroma, run, statePath} = createRecoveryCase(tempRoot, {
+                readMarker() {
+                    if (read === 'EIO') throw Object.assign(new Error('marker read failed'), {code: 'EIO'});
+                    return null;
+                }
+            });
+            const get = chroma.getCollection;
 
-        let chromaFails = true;
+            chroma.getCollection = async options => {
+                const handle = await get(options),
+                      rename = handle.modify;
 
-        chroma.deleteCollection = async options => {
-            if (chromaFails) {
-                throw new Error('Chroma is unreachable');
+                if (options.name === KB_COLLECTION) {
+                    handle.modify = async next => {
+                        await rename(next);
+                        throw new Error('parking reply lost');
+                    };
+                }
+                return handle;
+            };
+
+            const result = await run(NOW);
+
+            expect(result).toMatchObject({
+                status: 'failed',
+                detail: {reason: 'shadow-promotion-failed', error: 'parking reply lost'}
+            });
+            const marker = await fs.readJson(statePath);
+            expect(result.detail.bundleSha).toMatch(/^[a-f0-9]{64}$/);
+            expect(marker).toMatchObject({
+                phase: 'shadow-loaded', bundleSha: result.detail.bundleSha, bundleRoot: result.detail.bundleRoot
+            });
+            expect(chroma.store.has(KB_COLLECTION)).toBe(false);
+            for (const name of [marker.parkingName, marker.shadowName]) {
+                expect([...chroma.store.get(name).keys()]).toEqual(['kb-1', 'kb-2', 'kb-3']);
             }
-            return remove(options);
-        };
-
-        const op = createDefragHealOperation({
-            getExpectedCollection: () => KB_COLLECTION,
-            readDeadElements     : async () => ({observation: bloatedObservation(), gcDefragThreshold: 0.2}),
-            withWriterFence      : task => task({lease: {leaseId: writeGate.leaseId}}),
-            probeKbWriteGate     : async () => writeGate,
-            writeBackupBundle    : () => createTempKbBundle({rootDir: tempRoot, rows}),
-            checkFreeDisk        : async () => ({ok: true, freeBytes: 10_000_000, requiredBytes: 10_000}),
-            promoteShadow        : ({collectionName, kbDir, sourceIds, now}) => rewriteCollectionViaShadowPromotion({
-                client      : chroma,
-                collectionName,
-                sourceIds,
-                loadShadowFn: async ({collection}) => {
-                    await streamKbBundleIntoCollection({kbDir, collection, expectedDimension: DIM});
-                    if (chromaFails) {
-                        throw new Error('Chroma is unreachable');
-                    }
-                },
-                embeddingFunction: {},
-                statePath,
-                timestamp        : now,
-                log              : () => {},
-                warn             : () => {}
-            }),
-            readAttemptState    : async () => (await fs.pathExists(statePath)) ? fs.readJson(statePath) : null,
-            writeAttemptState   : state => writeDefragState({statePath, state}),
-            clearAttemptState   : () => clearDefragState({statePath}),
-            discardAbortedShadow: () => discardAbortedShadow({client: chroma, statePath}),
-            restartService      : async () => {},
-            revalidateCanonical : async ({collectionName, expectedIds, sampleRow}) => validateCanonicalCollectionAgainstBundle({
-                collection: await chroma.getCollection({name: collectionName}),
-                expectedIds,
-                sampleRow,
-                listIdsFn : listCollectionIds
-            }),
-            restoreFromBundle: async () => {}
+            await expect(assertNoIncompleteDefragState({statePath})).rejects.toMatchObject({code: 'DEFRAG_INCOMPLETE_STATE'});
         });
+    }
 
-        expect(await op({collection: KB_COLLECTION, now: NOW})).toMatchObject({
-            status: 'failed',
-            detail: {reason: 'shadow-promotion-failed'}
-        });
+    test('a refused promotion leaves a truncated marker byte-for-byte intact', async () => {
+        const {chroma, run, statePath} = createRecoveryCase(tempRoot),
+              truncated                = '{"phase":"live-parked","parkingName":';
 
-        const leftover = [...chroma.store.keys()].filter(name => ![KB_COLLECTION, syncShadow].includes(name));
-        expect(leftover).toHaveLength(1);
-        expect(await fs.readJson(statePath)).toMatchObject({phase: 'shadow-loading', shadowName: leftover[0]});
-
-        chromaFails = false;
-
-        expect((await op({collection: KB_COLLECTION, now: NOW + 1})).status).toBe('healed');
-        expect([...chroma.store.keys()].sort()).toEqual([KB_COLLECTION, syncShadow]);
-        expect(await fs.pathExists(statePath)).toBe(false);
+        await fs.outputFile(statePath, truncated);
+        expect(await run(NOW)).toMatchObject({status: 'failed', detail: {failedStep: 'shadow-promotion'}});
+        expect(await fs.readFile(statePath, 'utf8')).toBe(truncated);
+        expect([...chroma.store.keys()]).toEqual([KB_COLLECTION]);
     });
+
+    for (const failRead of [false, true]) {
+        test(`a refused shadow deletion is retried without touching the sync shadow (read fails: ${failRead})`, async () => {
+            let failed = true;
+
+            const {chroma, run, statePath} = createRecoveryCase(tempRoot, {
+                readDeadElements: async () => ({observation: bloatedObservation(), gcDefragThreshold: 0.2}),
+                readMarker(file) {
+                    if (failed && failRead) throw new Error('marker read failed');
+                    return fs.readJson(file);
+                },
+                onLoad() {
+                    if (failed) throw new Error('load interrupted');
+                }
+            });
+            const syncShadow = `${KB_COLLECTION}-shadow-1-sync`,
+                  remove     = chroma.deleteCollection;
+
+            const sync = await chroma.createCollection({name: syncShadow});
+            await sync.add({ids: ['incoming'], embeddings: [[0, 0, 1, 0]]});
+            chroma.deleteCollection = async options => {
+                if (failed) throw new Error('Chroma is unreachable');
+                return remove(options);
+            };
+
+            expect(await run(NOW)).toMatchObject({status: 'failed', detail: {reason: 'shadow-promotion-failed'}});
+            const leftover = [...chroma.store.keys()].filter(name => ![KB_COLLECTION, syncShadow].includes(name));
+            expect(leftover).toHaveLength(1);
+            expect(await fs.readJson(statePath)).toMatchObject({phase: 'shadow-loading', shadowName: leftover[0]});
+
+            failed = false;
+            expect((await run(NOW + 600_001)).status).toBe('healed');
+            expect([...chroma.store.keys()].sort()).toEqual([KB_COLLECTION, syncShadow]);
+            expect((await sync.get()).ids).toEqual(['incoming']);
+            expect(await fs.pathExists(statePath)).toBe(false);
+        });
+    }
 
     test('measureChromaDiskHeadroom and waitForChromaHeartbeat honor disk bounds and readiness polling', async () => {
         const segmentId  = '22222222-2222-4222-8222-222222222222',

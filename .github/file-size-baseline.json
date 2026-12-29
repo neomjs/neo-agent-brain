@@ -17,7 +17,7 @@
 
     "ai/services/graph/providerReadinessHelper.mjs": 1354,
 
-    "ai/services/knowledge-base/IngestionService.mjs": 1263,
+    "ai/services/knowledge-base/IngestionService.mjs": 1260,
 
     "ai/services/knowledge-base/VectorService.mjs": 1340,
 
@@ -27,7 +27,7 @@
 
     "ai/services/memory-core/MemoryService.mjs": 1610,
 
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1272,
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1269,
 
     "ai/services/memory-core/helpers/standaloneSqliteIndex.mjs": 1185
 }

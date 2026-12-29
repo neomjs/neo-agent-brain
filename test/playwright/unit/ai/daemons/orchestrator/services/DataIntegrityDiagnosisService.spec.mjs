@@ -1,7 +1,8 @@
-import {test, expect}                  from '@playwright/test';
-import Neo                             from 'neo.mjs/src/Neo.mjs';
-import * as core                       from 'neo.mjs/src/core/_export.mjs';
-import {DataIntegrityDiagnosisService} from '../../../../../../../ai/daemons/orchestrator/services/DataIntegrityDiagnosisService.mjs';
+import {test, expect}                                    from '@playwright/test';
+import Neo                                               from 'neo.mjs/src/Neo.mjs';
+import * as core                                         from 'neo.mjs/src/core/_export.mjs';
+import {DataIntegrityDiagnosisService}                   from '../../../../../../../ai/daemons/orchestrator/services/DataIntegrityDiagnosisService.mjs';
+import {decideSystemicCircuit, foldSystemicCircuitState} from '../../../../../../../ai/services/memory-core/helpers/healSystemicCircuit.mjs';
 
 const OBSERVED_AT = 1710000000000;
 
@@ -231,55 +232,74 @@ test.describe('Neo.ai.daemons.services.DataIntegrityDiagnosisService', () => {
         expect(events).toHaveLength(0);                                  // riding-out is not a fresh trip
     });
 
-    test('half-open probe that heals cleanly → the probe heal RUNS and the circuit closes', async () => {
-        const actuator = fakeActuator(),
-              events   = [],
-              service  = createService({
-                  evidenceGatherer   : async () => [walStall()],
-                  recoveryActuator   : actuator,
-                  systemicCircuitGate: async () => ({open: false, status: 'half-open-probe', reason: 'cooldown elapsed — one recovery probe'}),
-                  recordCircuitEvent : async event => { events.push(event); }
+    test('a half-open failure refreshes the cooldown at the observation time', async () => {
+        const events  = [],
+              service = createService({
+                  evidenceGatherer   : async () => [walStall(), walStall('next')],
+                  recoveryActuator   : fakeActuator({failOn: 'neo-agent-memory'}),
+                  systemicCircuitGate: async () => ({open: false, status: 'half-open-probe'}),
+                  recordCircuitEvent : event => events.push(event)
               });
 
         const decision = await service.gatherAndDiagnose();
 
-        expect(decision.status).toBe('healed');
-        expect(actuator.calls.applyHeal).toHaveLength(1);                // the single probe heal ran
-        expect(events).toContainEqual(expect.objectContaining({type: 'circuit-close'}));
+        expect(decision.heals).toHaveLength(1);
+        expect(events).toEqual([expect.objectContaining({type: 'circuit-open', at: OBSERVED_AT})]);
     });
 
-    test('half-open probe runs EXACTLY ONE actionable heal (not the full batch — no mini-storm)', async () => {
-        const actuator = fakeActuator(),
-              events   = [],
-              service  = createService({
-                  evidenceGatherer   : async () => [walStall('neo-agent-memory'), walStall('neo-agent-sessions')],
-                  recoveryActuator   : actuator,
-                  systemicCircuitGate: async () => ({open: false, status: 'half-open-probe', reason: 'cooldown elapsed'}),
-                  recordCircuitEvent : async event => { events.push(event); }
-              });
+    for (const [label, row, status] of [
+        ['clean audit', clean(), null],
+        ['containment', {collection: 'kb', countRegressed: true}, 'quarantined'],
+        ['freeze', {collection: 'kb', mismatchedVectorCount: 1}, 'frozen']
+    ]) {
+        test(`half-open circuit closes after a successful ${label}`, async () => {
+            const events  = [],
+                  service = createService({
+                      evidenceGatherer   : async () => [row],
+                      recoveryActuator   : {applyHeal: () => ({status})},
+                      systemicCircuitGate: async () => ({open: false, status: 'half-open-probe'}),
+                      recordCircuitEvent : event => events.push(event)
+                  });
 
-        await service.gatherAndDiagnose();
+            expect((await service.gatherAndDiagnose()).heals).toHaveLength(status ? 1 : 0);
+            expect(events.map(e => e.type)).toEqual(['circuit-close']);
+        });
+    }
 
-        expect(actuator.calls.applyHeal).toHaveLength(1);                              // ONE probe, NOT two (no re-storm)
-        expect(events).toContainEqual(expect.objectContaining({type: 'circuit-close'})); // the single probe healed → close
-    });
+    for (const status of ['deferred', 'unsafe-input', 'thrash-cooldown', 'rate-limited', 'no-op', 'unknown-action', 'unexpected', null]) {
+        test(`half-open ${status ?? 'absent'} outcome retains one trial despite an independent fence lift`, async () => {
+            const bounds  = {systemicThreshold: 3, windowMs: 60_000, openDurationMs: 60_000},
+                  events  = [{type: 'circuit-open', at: OBSERVED_AT - bounds.openDurationMs}],
+                  kb      = {collection: 'kb', sizeAnomaly: true},
+                  peer    = walStall('next'),
+                  retry   = fakeActuator(),
+                  sweeps  = [[clean(), kb, peer], [kb, clean(), peer], [walStall(), peer]],
+                  service = createService({
+                      evidenceGatherer   : async () => sweeps.shift(),
+                      liftQuarantine     : async () => true,
+                      recoveryActuator   : {applyHeal: args => args.action === 'defrag' ? status && {status} : retry.applyHeal(args)},
+                      systemicCircuitGate: ({now}) => decideSystemicCircuit({
+                          ...foldSystemicCircuitState(events, {now, windowMs: bounds.windowMs}), now, bounds
+                      }),
+                      recordCircuitEvent : event => events.push(event)
+                  });
 
-    test('half-open probe that RE-FAILS refreshes the open circuit (circuit-open at observedAt, not circuit-close)', async () => {
-        const actuator = fakeActuator({failOn: 'neo-agent-memory'}),
-              events   = [],
-              service  = createService({
-                  evidenceGatherer   : async () => [walStall('neo-agent-memory')],
-                  recoveryActuator   : actuator,
-                  systemicCircuitGate: async () => ({open: false, status: 'half-open-probe', reason: 'cooldown elapsed'}),
-                  recordCircuitEvent : async event => { events.push(event); }
-              });
+            for (const order of [['unquarantine', 'defrag'], ['defrag', 'unquarantine']]) {
+                const decision = await service.gatherAndDiagnose();
 
-        await service.gatherAndDiagnose();
+                expect(decision.heals.map(heal => heal.action)).toEqual(order);
+                expect(decision.heals.find(heal => heal.action === 'defrag').outcome?.status ?? null).toBe(status);
+                expect(events).toHaveLength(1);
+            }
 
-        expect(actuator.calls.applyHeal).toHaveLength(1);                              // the probe ran
-        expect(events).toContainEqual(expect.objectContaining({type: 'circuit-open'})); // re-opened → next fold rides it out
-        expect(events.some(event => event.type === 'circuit-close')).toBe(false);
-    });
+            const next = await service.gatherAndDiagnose({observedAt: OBSERVED_AT + 1});
+
+            expect(next.status).toBe('healed');
+            expect(next.heals).toHaveLength(1);
+            expect(retry.calls.applyHeal).toHaveLength(1);
+            expect(events.map(e => e.type)).toEqual(['circuit-open', 'circuit-close']);
+        });
+    }
 
     test('circuit CLOSED → proceeds normally (heals run, no circuit event recorded)', async () => {
         const actuator = fakeActuator(),
