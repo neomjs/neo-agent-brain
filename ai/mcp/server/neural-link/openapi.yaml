@@ -63,7 +63,8 @@ paths:
         Checks the health of the Neural Link server, including WebSocket connectivity and active sessions.
         Each session row names the app it runs (appName, environment, userAgent) and who drove it
         (firstAddressedBy, lastAddressedBy, addressedBy, addressedByMe), so a peer joining a shared app
-        instance knows whose scene it is before writing.
+        instance knows whose scene it is before writing. addressedByMe and the peer list `agents` compare against
+        the name the Bridge registered this server under (bridge.registeredAgentId), or bridge.agentId while it is null.
 
         **When to Use:**
         Use this as a first-step diagnostic tool to ensure the Neural Link bridge to the browser is operational.
@@ -2419,6 +2420,11 @@ components:
               description: Observed Bridge connection stage (connected when attached, spawn_failed on recorded child failure, starting while a connect or spawn attempt is in flight, unreachable otherwise - not connected, no attempt in flight, and no recorded spawn failure)
             agentId:
               type: string
+              description: This server's local id, sent to the Bridge as its ?id= claim
+            registeredAgentId:
+              type: string
+              nullable: true
+              description: The name the Bridge registered this server under (the signed id in fleet mode); null from an older Bridge
             port:
               type: integer
             spawnFailure:

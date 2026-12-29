@@ -283,7 +283,7 @@ class Bridge extends Base {
      * insertion order, which defines "most recent". Closing any connection promotes the most recent remaining open
      * connection under that id and announces `agent_disconnected` to Agents only when the last open connection for
      * that id closes. Apps still hear every connection's close, keyed by its `sessionId`.
-     * @param {String} id
+     * @param {String} id The name this connection is registered under; its `bridge_info` frame tells the Agent.
      * @param {WebSocket} ws
      */
     registerAgent(id, ws) {
@@ -335,7 +335,7 @@ class Bridge extends Base {
         });
         ws.on('error', (err) => logger.error(`Bridge: Agent error [${id}]`, err));
 
-        this.sendBridgeInfo(ws);
+        this.sendBridgeInfo(ws, id);
 
         // Notify other agents
         this.broadcastToAgents({
@@ -446,10 +446,11 @@ class Bridge extends Base {
     /**
      * @summary Sends the freshness/protocol stamp expected by current agent clients.
      * @param {WebSocket} ws
+     * @param {String} agentId The id `ws` is registered under: the signed one with a verify key, else the `?id=` claim.
      */
-    sendBridgeInfo(ws) {
+    sendBridgeInfo(ws, agentId) {
         if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(createBridgeInfoPayload()))
+            ws.send(JSON.stringify(createBridgeInfoPayload({agentId})))
         }
     }
 

@@ -162,6 +162,28 @@ test.describe.serial('Neo.ai.services.neural-link.HealthService runtimeFreshness
         }
     });
 
+    test('healthcheck reports the name the Bridge registered beside the local id, null when none was confirmed', async () => {
+        const ConnectionService = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
+        const originalGetStatus = ConnectionService.getStatus;
+
+        HealthService.runtimeFreshnessReader = async () => ({
+            boot   : {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'},
+            current: {configDigest: 'sha256:ok', openApiDigest: 'sha256:ok'}
+        });
+
+        try {
+            const status = {agentId: 'agent-test', agents: [], bridgeConnected: true, port: 8081, sessions: [], windows: []};
+
+            ConnectionService.getStatus = () => ({...status, registeredAgentId: 'seat-a'});
+            expect((await HealthService.healthcheck()).bridge).toMatchObject({agentId: 'agent-test', registeredAgentId: 'seat-a'});
+
+            ConnectionService.getStatus = () => ({...status});
+            expect((await HealthService.healthcheck()).bridge.registeredAgentId).toBeNull();
+        } finally {
+            ConnectionService.getStatus = originalGetStatus
+        }
+    });
+
     test('healthcheck reports package version 1.1.0 even when npm_package_version is set to a foreign project version (#2488)', async () => {
         const ConnectionService = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
         const originalGetStatus = ConnectionService.getStatus;
@@ -200,8 +222,8 @@ test.describe.serial('Neo.ai.services.neural-link.HealthService runtimeFreshness
     });
 
     test('ensureHealthy names Neural Link, formats Bridge diagnostics, and fails closed on unknown statuses', async () => {
-        const ConnectionService  = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
-        const originalGetStatus  = ConnectionService.getStatus;
+        const ConnectionService   = (await import('../../../../../../ai/services/neural-link/ConnectionService.mjs')).default;
+        const originalGetStatus   = ConnectionService.getStatus;
         const originalHealthcheck = HealthService.healthcheck;
 
         HealthService.runtimeFreshnessReader = async () => ({

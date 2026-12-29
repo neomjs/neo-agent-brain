@@ -85,14 +85,15 @@ class HealthService extends BaseHealthService {
             status   : health,
             timestamp: new Date().toISOString(),
             bridge   : {
-                connected: status.bridgeConnected,
-                state    : bridgeState,
-                agentId  : status.agentId,
+                connected        : status.bridgeConnected,
+                state            : bridgeState,
+                agentId          : status.agentId,
+                registeredAgentId: status.registeredAgentId ?? null,
                 // From the status projection, which resolves the port the connection actually
                 // uses. Reading `ConnectionService.port` reported a class-field default, so a
                 // server on a configured port still answered 8081 and sent operators to the
                 // wrong socket.
-                port     : status.port,
+                port             : status.port,
                 // Present only when a spawn failed, so "unhealthy" carries its cause instead of
                 // leaving the operator to guess whether the Bridge is down, slow, or unspawnable.
                 ...(status.lastSpawnFailure ? {spawnFailure: status.lastSpawnFailure} : {}),
