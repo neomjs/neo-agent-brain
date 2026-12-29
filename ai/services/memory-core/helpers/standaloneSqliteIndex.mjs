@@ -877,7 +877,7 @@ export class StandaloneSqliteIndex {
      * @param {Number} [options.nResults=10] Maximum results (`1..100`).
      * @param {String} [options.sessionId] Optional session filter.
      * @param {('summary'|'full')} [options.detail='full'] Output detail level.
-     * @param {('public'|'private')} [options.projection='private'] Field projection policy.
+     * @param {('public'|'private')} [options.projection='private'] Field projection policy (`'public'` omits `decisionContext`/`thought` from both top-level and `metadata` on `detail !== 'summary'`).
      * @param {String[]} [options.facets] Optional hard-inclusion facet filter (`decisions`, `failures`, `artifacts`; OR union; omitted/`[]` unfiltered).
      * @returns {Object}
      */
@@ -938,9 +938,7 @@ export class StandaloneSqliteIndex {
             const rawBm25          = Number(row.bm25_score);
             const bm25Score        = Object.is(rawBm25, -0) ? 0 : rawBm25;
             const absBm25          = Math.abs(bm25Score);
-            const lexicalRankScore = bm25Score < 0
-                ? Number((absBm25 / (1 + absBm25)).toFixed(6))
-                : 0;
+            const lexicalRankScore = bm25Score < 0 ? Number((absBm25 / (1 + absBm25)).toFixed(6)) : 0;
             const excerpt          = buildDeterministicSummary({prompt: row.prompt, response: row.response});
             const metadata         = safeParseJson(row.metadata_json, {});
             const rowFacets        = extractSqliteRowFacets(row, metadata);
@@ -966,7 +964,9 @@ export class StandaloneSqliteIndex {
             if (detail !== 'summary') {
                 item.prompt   = row.prompt;
                 item.response = row.response;
-                item.metadata = metadata;
+                item.metadata = projection === 'public' && metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+                    ? Object.fromEntries(Object.entries(metadata).filter(([key]) => key !== 'thought' && key !== 'decisionContext'))
+                    : metadata;
                 if (projection !== 'public') {
                     item.decisionContext = row.thought;
                     item.thought         = row.thought;
