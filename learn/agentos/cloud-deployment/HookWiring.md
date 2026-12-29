@@ -118,7 +118,15 @@ npm run ai:ingest-tenant -- <tenantId> --from-file <path.jsonl> [--batch-size <n
 - **`--batch-size`** — records per `ingestSourceFiles` call (default 500); the stream is flushed batch-by-batch, so a multi-thousand-record import never materializes the whole corpus in memory.
 - **Heavy-maintenance lease** — the run holds the shared heavy-maintenance lease so a bulk import cannot collide with `ai:sync-kb` or the orchestrator's `kbSync` task on the unified `knowledge-base` collection. If another holder has the lease, the run prints `Deferred: heavy-maintenance lease held by '<owner>'` and exits 0 — re-invoke once the holder completes.
 
-The CLI prints a JSON summary — `{tenantId, ingested, embeddingsGenerated, deleted, batches, parseErrors, errors}` — and exits non-zero if any error was accumulated.
+After processing input, read `status` on the last JSON line. Check `parseErrors` and `errors` before retrying. A malformed line already read needs separate correction in your source.
+
+- **`completed` (exit 0)** — The run finished. The receipt includes `tenantId`, `batches`, `ingested` (normalized chunks), `embeddingsGenerated` and `deleted`.
+- **`yielded` (exit 75)** — Run the printed `resumeCommand`. Its private `resumeFile` keeps any unstarted batch intact. If embedding stopped partway through a batch, it keeps only that batch’s unfinished parsed records. Unread input follows in either case.
+- **`failed` (exit 1)** — If a batch fails, even during a yield, the retry file keeps the **whole failed batch** and unread input. Correct the rejected entry before running the command. The service skips work already stored. A JSONL parse error alone produces no new retry file.
+
+Suppose one input line expands into three records and only the first lands. The receipt shows **zero** fully settled input entries (`completedInputRecords`) and **two** valid entries in the retry file (`remainingInputRecords`). Three separate input lines would show **one** and **two**. The counts describe different files and need not add up to the input length.
+
+A retry receipt names both units in `countsUnit`. It reports `ingested` as the completed entry count (`null` on batch failure) and `acceptedNormalizedChunks` separately. Unread malformed lines count toward `remainingMalformedLines`. If valid entries are still unread, `remainingEmbeddingChunks` is unknown (`null`) even when the active batch has a measured remainder.
 
 > The CLI submits each batch as a plain `files` array — it does **not** carry `deleted` / `manifestSnapshot` / revision-boundary fields. Bulk imports are initial-load or full-resync; per-push deletion signaling is an `ingest_source_files` concern (see below). Because every chunk carries `metadata.ingestedAt`, chunks imported by the CLI after the last persisted manifest are outside that manifest's deletion authority; run a later manifest-carrying push or full claimed-state resync when the operator wants to advance the manifest baseline.
 
