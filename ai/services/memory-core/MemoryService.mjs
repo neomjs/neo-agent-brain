@@ -1588,9 +1588,11 @@ class MemoryService extends Base {
      * @param {String} [options.detail='summary']    `'summary'` → compact `miniSummary` straight from the graph (no Chroma join); `'full'` → join Chroma (with pending-embed WAL overlay when missing/rejected; `collection.get` has no local timeout) for `prompt`/`response`.
      * @param {String} [options.projection='public'] `'public'` (default) excludes the private `decisionContext` field; `'private'` includes it (own-agent tenant recovery only; refused on effective `team`/`legacy` before reads and clamped to `'public'` on `private`-policy peer reads).
      * @param {String} [options.memorySharing] Explicit private/team/legacy policy, never broader than the configured default. Effective `team` permits `detail:'summary'|'full'` with `projection:'public'`; effective `legacy` (including clamped `team`) and `implicitTeam` accept `detail:'summary'` with `projection:'public'` only.
+     * @param {Object} [controls] Internal read options, separate from the MCP payload.
+     * @param {Boolean} [controls.sessionsOnly=false] Require graph and WAL reads and skip content hydration.
      * @returns {Promise<{count: number, turns: Object[], nextCursor: {timestamp: String, id: String}|null, memorySharing?: Object, hint?: String}>} Reverse-chronological turns; `nextCursor` is the compound cursor to pass as `before` for the next page, or `null` when no further turns remain. `hint` explains an empty page for another identity under an owner-scoped policy.
      */
-    async queryRecentTurns({agentIdentity='@me', limit=20, before, detail='summary', projection='public', memorySharing} = {}) {
+    async queryRecentTurns({agentIdentity='@me', limit=20, before, detail='summary', projection='public', memorySharing} = {}, {sessionsOnly = false} = {}) {
         const emptyPage = scope => ({_channelSeparation: CHANNEL_SEPARATION_NOTICE, count: 0, turns: [], nextCursor: null, ...(scope ? {scope} : {})});
         try {
             const sqlite            = GraphService.db?.storage?.db;
@@ -1604,9 +1606,7 @@ class MemoryService extends Base {
             const implicitTeam = memorySharing === undefined && !selfRead && identity !== callerIdentity
                 && projection === 'public' && detail === 'summary' && configuredDefault === 'team';
 
-            if (!sqlite && memorySharing === undefined && !implicitTeam) {
-                return emptyPage();
-            }
+            if (!sqlite && memorySharing === undefined && !implicitTeam && !sessionsOnly) return emptyPage();
 
             // Without a request-bound tenant, a cross-session read would span tenants.
             // Unresolved scope therefore answers empty instead of inheriting the session-
@@ -1660,7 +1660,7 @@ class MemoryService extends Base {
 
             // Snapshot WAL before SQL so concurrent projection cannot hide a pending turn.
             const pendingRows = await this._readPendingWalRecencyRows({
-                identity, userId, before, ...(sharing ? {policy} : {})
+                identity, userId, before, ...(sharing || sessionsOnly ? {policy} : {})
             });
             const graphRows = sqlite.prepare(`
                 SELECT memory.id                                            AS id,
@@ -1681,7 +1681,7 @@ class MemoryService extends Base {
             const rows     = [...graphRows, ...pendingRows.filter(row => !graphIds.has(row.id))]
                 .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)) || String(b.id).localeCompare(String(a.id)))
                 .slice(0, boundedLimit);
-            const turns = detail === 'full'
+            const turns = sessionsOnly ? rows.map(projectRecentTurnBase) : detail === 'full'
                 ? await this._hydrateRecentTurnContent(rows, effectiveProjection)
                 : await this._hydrateRecentTurnSummaries(rows);
 

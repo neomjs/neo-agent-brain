@@ -1492,7 +1492,7 @@ paths:
 
   /memories/history:
     get:
-      summary: "Synthesize a temporal Bird View over turn diaries and summaries; use when asking what happened across a time window."
+      summary: "Summarize turns or list observed sessions with sessionsOnly; use when checking activity across a time window."
       operationId: explore_memory_history
       x-neo-tool-tier: read
       x-pass-as-object: true
@@ -1510,9 +1510,13 @@ paths:
         To orient on a stretch of work ("what happened this week") rather than a point recall. Pass a `preset`
         grain (weekly/monthly/quarterly, or the finer daily/3-day) OR an explicit windowStart/windowEnd, not
         both. `partition` is 'unified' (the full maintainer roster, cross-agent de-duplicated) or a single
-        '@<identity>'.
+        '@<identity>'. To list observed sessions without inference, set sessionsOnly for one identity.
       tags: [Memories]
       parameters:
+        - name: sessionsOnly
+          in: query
+          description: Group caller-visible turns for one @identity or @me by Memory Core session.
+          schema: {type: boolean, default: false}
         - name: partition
           in: query
           required: false
@@ -1541,19 +1545,32 @@ paths:
             type: string
       responses:
         '200':
-          description: Bird View envelope synthesized (non-authoritative; narrative withheld on any coverage gap)
+          description: History or observed sessions for the requested window. Incomplete reads withhold the requested result.
           content:
             application/json:
               schema:
                 type: object
                 description: The non-authoritative Bird View envelope. Nothing here is durable — it is a query-time view.
                 properties:
+                  observedSessions:
+                    type: array
+                    nullable: true
+                    description: Caller-visible Memory Core sessions, newest first. Null on incomplete retrieval. Only in sessionsOnly mode.
+                    items:
+                      type: object
+                      properties:
+                        sessionId: {type: string}
+                        lastObservedAt: {type: string}
+                  runningSessionCount:
+                    type: string
+                    enum: [unknown]
+                    description: Only in sessionsOnly mode. A recent turn cannot establish harness liveness.
                   window:
                     type: object
                     description: The resolved half-open window (partition, windowStart, windowEnd, and their ISO forms).
                   coverage:
                     type: object
-                    description: Retrieval completeness — the narrative is withheld unless coverage is provably complete.
+                    description: Retrieval completeness. In sessionsOnly mode, totalResolved counts visible turns, not sessions.
                     properties:
                       totalResolved:
                         type: integer

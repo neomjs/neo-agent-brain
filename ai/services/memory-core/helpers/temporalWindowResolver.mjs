@@ -51,24 +51,11 @@ export function getTemporalWindowPresets() {
  * @param {Date|String|Number} value
  * @returns {Number|null}
  */
-function toEpochMs(value) {
-    if (value === undefined || value === null) return null;
+export function toEpochMs(value) {
+    if (value instanceof Date) value = value.getTime();
+    if (typeof value === 'string') value = Date.parse(value);
 
-    if (value instanceof Date) {
-        const time = value.getTime();
-        return Number.isFinite(time) ? time : null
-    }
-
-    if (typeof value === 'number') {
-        return Number.isFinite(value) ? value : null
-    }
-
-    if (typeof value === 'string') {
-        const time = Date.parse(value);
-        return Number.isFinite(time) ? time : null
-    }
-
-    return null
+    return Number.isFinite(value) ? value : null
 }
 
 /**
