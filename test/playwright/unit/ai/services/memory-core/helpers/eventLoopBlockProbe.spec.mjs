@@ -1,4 +1,5 @@
 import {test, expect}              from '@playwright/test';
+import {mock}                      from 'node:test';
 import {performance}               from 'node:perf_hooks';
 import {createEventLoopBlockProbe} from '../../../../../../../ai/services/memory-core/helpers/eventLoopBlockProbe.mjs';
 
@@ -44,20 +45,41 @@ test.describe('ai/services/memory-core/helpers/eventLoopBlockProbe', () => {
         }
     });
 
-    test('an on-time loop reports nothing', async () => {
+    test('a quiet tick reports nothing and consecutive long windows retain only their own evidence', async () => {
+        let now = 0, probe, tick;
+
         const blocks = [],
-              probe  = createEventLoopBlockProbe({onBlock: block => blocks.push(block), thresholdMs: 150, intervalMs: 20});
+              clock  = mock.method(performance, 'now', () => now),
+              timer  = mock.method(globalThis, 'setInterval', fn => {tick = fn; return {}});
 
         try {
-            probe.callStarted('quiet');
-            await sleep(200);
+            probe = createEventLoopBlockProbe({onBlock: block => blocks.push(block)});
+            probe.callStarted('early');
+            now = 500;
+            tick();
+            now = 5_000;
+            probe.callEnded('early');
+            await probe.trackJob('short', () => {});
+            probe.noteGc(4_890, 110);
+            now = 65_001;
+            tick();
             expect(blocks).toEqual([]);
+
+            probe.noteGc(now - 10, 30);
+            now += 80_000;
+            tick();
+            expect(blocks).toMatchObject([{durationMs: 64_001, gcMs: 120, callIds: ['early', 'job:short:1']}]);
+            now += 500;
+            tick();
+            expect(blocks[1]).toMatchObject({durationMs: 79_500, gcMs: 20, callIds: []});
         } finally {
-            probe.stop()
+            timer.mock.restore();
+            clock.mock.restore();
+            probe?.stop()
         }
     });
 
-    test('a block inside a tracked job names the job, and a block inside an untracked timer names nothing', async () => {
+    test('a tracked job is named, and neither a returned nor a throwing job leaks into an untracked timer', async () => {
         const blocks = [],
               probe  = createEventLoopBlockProbe({onBlock: block => blocks.push(block), thresholdMs: 150, intervalMs: 20});
 
@@ -74,27 +96,12 @@ test.describe('ai/services/memory-core/helpers/eventLoopBlockProbe', () => {
             await expect.poll(() => blocks.length, {timeout: 2_000}).toBe(1);
             expect(blocks[0].callIds).toEqual(['job:drain:1']);
 
-            // the job ended before this block's window opened, so nothing in flight names it
+            await expect(probe.trackJob('canary', () => {throw new Error('canary failed')})).rejects.toThrow('canary failed');
+
+            // Both the completed job and the one that threw must be absent from this later window.
             await new Promise(resolve => setTimeout(() => {busyWait(400); resolve()}, 50));
             await expect.poll(() => blocks.length, {timeout: 2_000}).toBe(2);
             expect(blocks[1].callIds).toEqual([])
-        } finally {
-            probe.stop()
-        }
-    });
-
-    test('a job that throws still ends, so it stops naming later blocks, and its error reaches the caller', async () => {
-        const blocks = [],
-              probe  = createEventLoopBlockProbe({onBlock: block => blocks.push(block), thresholdMs: 150, intervalMs: 20});
-
-        try {
-            await expect(probe.trackJob('canary', () => {throw new Error('canary failed')})).rejects.toThrow('canary failed');
-
-            // a job its throw left open would be in flight across this block and name it
-            await sleep(100);
-            busyWait(400);
-            await expect.poll(() => blocks.length, {timeout: 2_000}).toBe(1);
-            expect(blocks[0].callIds).toEqual([])
         } finally {
             probe.stop()
         }

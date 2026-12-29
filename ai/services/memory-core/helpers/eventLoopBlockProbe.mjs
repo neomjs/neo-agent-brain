@@ -10,7 +10,7 @@
  * other half, whether the CPU went to that query or to the collector.
  *
  * A late tick is reported on the tick after it, so the `gc` performance entries from inside the window
- * have been delivered. The window runs from the last on-time tick to the late one, so it can name a
+ * have been delivered. The window runs from the preceding tick to the late one, so it can name a
  * call that ended up to one interval before the block began.
  *
  * Background work joins the same in-flight set as a job: `trackJob(name, fn)` holds `job:<name>:<n>`
@@ -30,12 +30,6 @@ export const BLOCK_THRESHOLD_MS = 1000;
  * @type {Number}
  */
 export const BLOCK_SAMPLE_INTERVAL_MS = 500;
-
-/**
- * @summary How long an ended call or a GC entry stays attributable to a block found later.
- * @type {Number}
- */
-const ATTRIBUTION_MS = 60 * 1000;
 
 /**
  * @summary Starts sampling event-loop lag and observing `gc` entries.
@@ -87,20 +81,17 @@ export function createEventLoopBlockProbe({onBlock, thresholdMs = BLOCK_THRESHOL
         const time   = performance.now(),
               lateMs = time - lastTick - intervalMs;
 
-        if (pending) {
-            report(pending);
-            pending = null
-        }
-
-        if (lateMs >= thresholdMs) pending = {from: lastTick, to: time, lateMs};
-
+        if (pending) report(pending);
+        pending = lateMs >= thresholdMs ? {from: lastTick, to: time, lateMs} : null;
         lastTick = time;
 
+        const retainFrom = pending?.from ?? time;
+
         for (const [id, call] of calls) {
-            if (call.endedAt !== null && call.endedAt < time - ATTRIBUTION_MS) calls.delete(id)
+            if (call.endedAt !== null && call.endedAt < retainFrom) calls.delete(id)
         }
 
-        while (gcs.length > 0 && gcs[0].endedAt < time - ATTRIBUTION_MS) gcs.shift()
+        while (gcs.length > 0 && gcs[0].endedAt < retainFrom) gcs.shift()
     };
 
     const
