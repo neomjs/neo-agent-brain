@@ -6,6 +6,7 @@
  *
  * It needs no part of the Agent OS besides this repository after `npm install`: no Docker, no plane, no key of ours.
  * It prints each step, then one row for the table of agents, and writes the report where `--out` says.
+ * With --command, install checks the executable in the agent's environment. Hello starts it.
  *
  * The agent gets a handful of small prompts, on the account it is logged in with. An agent that waits for its service,
  * because a free limit is used up for example, often says nothing: the step then fails with "no end of the turn".

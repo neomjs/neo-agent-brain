@@ -10,7 +10,7 @@ import {MCP_SERVERS, mcpCatalogFor, resolveMcpMatrix}               from '../../
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}     from './mcpServers.mjs';
 import {normalizeExpectedPlaneTarget}                               from './mcpWireParsing.mjs';
 import {OPERATOR_PRESENCE_PATH_ENV_VAR, operatorPresenceRecordPath} from './operatorPresenceRecord.mjs';
-import {normalizeAmbientPath}                                       from './ambientPath.mjs';
+import {normalizeAmbientPath, resolveExecutable}                    from './ambientPath.mjs';
 import {deriveAgentInstanceHome}                                    from './deriveAgentInstanceHome.mjs';
 import {toBareIdentity}                                             from '../../daemons/wake/armSeatWakeRoute.mjs';
 import {AUTH_FAILURES, LISTENER_STATE_RELATIVE}                     from '../../scripts/lifecycle/hooks/claude/wakeListenerHook.mjs';
@@ -37,9 +37,9 @@ import {CODEX_HELPER_PROOF_MISSING_REASON, resolveCodexDesktopCapability, runCod
 import {HARNESS_GENERATION_STORE, appBundleOf, assertWaitingTrialGeneration,
         harnessGenerationBinaryPath, isHarnessGenerationId, readHarnessHostGate, selectStartHarnessGeneration} from './harnessGeneration.mjs';
 import {classifyBindingRefusal, finishAntigravityStartRecord} from './antigravityProjectBinding.mjs';
-import {GIT_IDENTITY_ENV, gitIdentityEnv}  from './seatGitIdentity.mjs';
-import {runtimeGenerationPin}              from './runtimeGeneration.mjs';
-import {assertRuntimeGenerationReferences} from './runtimeGenerationLease.mjs';
+import {GIT_IDENTITY_ENV, gitIdentityEnv}                     from './seatGitIdentity.mjs';
+import {runtimeGenerationPin}                                 from './runtimeGeneration.mjs';
+import {assertRuntimeGenerationReferences}                    from './runtimeGenerationLease.mjs';
 import {admissionOwnsBridgeToken, hasGenerationFamily, runWithRuntimePrefetch, shortGenerationId,
         verifyHandoffSurvivors, verifyRecoveredRuntimeSeats} from './runtimeGenerationRecovery.mjs';
 import {BASE_PROCESS_RECORD, SEAT_LEASE_FILE, UNSUPERVISED_EXIT, adoptLeasedSeatRecord, createSeatRuntimeRecord,
@@ -2998,15 +2998,7 @@ class FleetLifecycleService extends Base {
     }
 
     /**
-     * @summary Synchronous, SPAWN-EQUIVALENT executable resolution for the preflight: it mirrors
-     * the exact process-resolution boundary the spawn will hit. Path-shaped commands (absolute OR
-     * relative like `./bin/h`) resolve against the CHILD's cwd — the spawn chdirs before exec, so
-     * a relative command is the child's business, never the Fleet Manager process cwd. Bare
-     * commands scan the CHILD's PATH (the allowlisted one), with relative PATH entries also
-     * cwd-resolved. A candidate must be an EXECUTABLE FILE — mere existence is not executable
-     * discovery: a mode-0644 file would pass an existence check, then die asynchronously on
-     * permission denial AFTER a running status was published. Returns `null` when nothing
-     * resolves, which the preflight converts into a synchronous, named failure.
+     * @summary Checks the launch command before publishing a running process record.
      * @param {String} command    The launch command (absolute/relative path or bare binary name).
      * @param {String} [pathValue] The child env's PATH value.
      * @param {String} [cwd]       The child's working directory; defaults to this process's cwd.
@@ -3014,20 +3006,7 @@ class FleetLifecycleService extends Base {
      * @private
      */
     resolveExecutable(command, pathValue, cwd) {
-        const
-            base       = cwd ?? process.cwd(),
-            candidates = command.includes('/')
-                ? [path.resolve(base, command)]
-                : String(pathValue || '').split(path.delimiter).filter(Boolean).map(dir => path.resolve(base, dir, command));
-
-        for (const candidate of candidates) {
-            try {
-                fs.accessSync(candidate, fs.constants.X_OK);
-                if (fs.statSync(candidate).isFile()) return candidate
-            } catch {}
-        }
-
-        return null
+        return resolveExecutable(command, pathValue, cwd)
     }
 }
 

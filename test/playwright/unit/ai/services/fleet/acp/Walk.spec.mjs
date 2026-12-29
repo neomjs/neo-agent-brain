@@ -11,6 +11,7 @@ import fs              from 'node:fs';
 import os              from 'node:os';
 import path            from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {promisify}     from 'node:util';
 import Neo             from 'neo.mjs/src/Neo.mjs';
 import * as core       from 'neo.mjs/src/core/_export.mjs';
 import Walk            from '../../../../../../../ai/services/fleet/acp/Walk.mjs';
@@ -68,6 +69,55 @@ test.describe('Neo.ai.services.fleet.acp.Walk', () => {
 
         expect(fs.existsSync(root)).toBe(false);
         await expect.poll(() => {try {return process.kill(pid, 0)} catch {return false}}).toBe(false)
+    });
+
+    test('install checks the child PATH without executing the program', async ({}, testInfo) => {
+        const bin     = testInfo.outputPath('bin'),
+              command = process.platform === 'win32' ? 'walk-local.exe' : 'walk-local',
+              marker  = testInfo.outputPath('started'),
+              options = {command, env: {PATH: bin}, only: ['install']},
+              program = path.join(bin, command);
+
+        fs.mkdirSync(bin, {recursive: true});
+        expect(results(await create([], {...options, command: path.basename(process.execPath)}).run()))
+            .toEqual(after('install', 'failed', 'blocked'));
+        expect(results(await create([], {...options, command: bin}).run())).toEqual(after('install', 'failed', 'blocked'));
+
+        fs.writeFileSync(program, `#!${process.execPath}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)}, 'started')\n`, {mode: 0o644});
+        if (process.platform !== 'win32') {
+            expect(results(await create([], options).run())).toEqual(after('install', 'failed', 'blocked'));
+            fs.chmodSync(program, 0o755)
+        }
+
+        expect(results(await create([], options).run())).toEqual(after('install', 'passed', 'skipped'));
+        expect(fs.existsSync(marker)).toBe(false)
+    });
+
+    test('a bare executable on the seat PATH reaches hello', async () => {
+        const walk = create([], {
+            command: path.basename(process.execPath),
+            env    : {PATH: path.dirname(process.execPath)},
+            only   : ['hello']
+        });
+
+        expect(results(await walk.run())).toEqual(after('login', 'skipped', 'skipped'))
+    });
+
+    test('the CLI reports a missing explicit program at install and keeps its path out of the report', async ({}, testInfo) => {
+        const command = testInfo.outputPath('absent-agent'),
+              out     = testInfo.outputPath('check.json'),
+              run     = promisify(execFile)(process.execPath, [
+                  ENTRY, '--agent', 'fixture', '--command', command, '--fresh-home', '--only', 'install', '--out', out
+              ]);
+
+        await expect(run).rejects.toMatchObject({code: 1});
+
+        const raw    = fs.readFileSync(out, 'utf8'),
+              report = JSON.parse(raw);
+
+        expect(results(report)).toEqual(after('install', 'failed', 'blocked'));
+        expect(report.steps[0].note).toContain('--command');
+        expect(raw).not.toContain('absent-agent')
     });
 
     test.describe('with the registry', () => {
