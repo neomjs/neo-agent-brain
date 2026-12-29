@@ -111,14 +111,22 @@ wake        blocked       0 s
 | custom-agent |  | failed | blocked | blocked | blocked | blocked | blocked | blocked | blocked |
 ```
 
-Note that `--only install,hello` leaves the other six steps `skipped` — they are untested until you run the full walk.
+When `install` and `hello` pass, `--only install,hello` leaves the other six steps `skipped` — they are untested until you run the full walk (if a foundation step fails instead, the remaining steps are marked `blocked`).
 
 ### Run the full eight-step walk
 
-Once `install` and `hello` pass, remove `--only` (and drop `--fresh-home` if you want the agent to use an existing local login, or keep `--fresh-home` when you want to test login from scratch). Allow at least ten minutes for the final idle `wake` check, and save the scrubbed JSON report with `--out`:
+Once `install` and `hello` pass, remove `--only` and keep `--fresh-home` when testing login from scratch (or drop `--fresh-home` to reuse an existing local login). Allow at least ten minutes for the final idle `wake` check, and save the scrubbed JSON report with `--out`:
+
+- **Already-installed program** (keeps `--command` and `--fresh-home`):
 
 ```bash
-npm run ai:acp-walk -- --agent <id> --out report.json
+npm run ai:acp-walk -- --agent opencode --command "opencode acp" --fresh-home --out report.json
+```
+
+- **Registry lookup** (omit `--command` so `Walk#install()` fetches the registry entry for that agent ID, such as `opencode`, `gemini`, or `kimi`):
+
+```bash
+npm run ai:acp-walk -- --agent opencode --out report.json
 ```
 
 If the agent is listed in the public ACP registry as an `npx` package or a platform `binary` archive (with `https:` download and optional SHA-256 verification), omitting `--command` lets `Walk#install()` fetch and verify the registry artifact automatically into the temporary folder. If the agent is `uvx`-only, lacks a binary entry for your platform, or is not in the public registry, pass `--command "<program> <args>"` (or `--registry-file <path>` for a local registry JSON file). For a slow local model, raise the per-turn timeout with `--turn <minutes>` (default `3`). Run `npm run ai:acp-walk -- --help` or read [`ai/scripts/diagnostics/acpWalk.mjs`](../../../ai/scripts/diagnostics/acpWalk.mjs) for the full option list.
@@ -149,7 +157,7 @@ In the cockpit, open **Add an agent**. When the Fleet bridge serves the ACP cata
 2. **Complete the seat record** — give the teammate its stable forge account, working repository, and identity (see [Provision Your Own Agent Team](../OwnAgentTeam.md) for handles, PATs, and git commit identity). Saving stores one uniform seat definition (`harnessType: 'acp'`, `acpAgent: '<id>'`, and optional `acpVersion` pin).
 3. **Start the seat and sign in.** Click **Start**. The Fleet resolves or installs the pinned version, allocates an isolated seat home with its own `XDG_*` directories, and launches the agent over ACP stdio. If the agent asks for authentication, the seat enters `login` state and hands login to the vendor's own flow (`startSeatLogin`) — Neo never sees or stores your model subscription.
 
-> **Honest cockpit boundary today:** The Fleet Manager cockpit currently handles picking an agent from the gallery, creating and starting the ACP seat, running vendor login, observing live status/transcript streams, answering queued permission prompts, and delivering A2A mail wakes (`acp-session`). The dedicated interactive chat composer inside the cockpit lives in its own companion epic beside `neomjs/neo-agent-institution#1379`, so today work reaches a running ACP seat via A2A mail wakes (or programmatic `Seat#prompt()`).
+> **Honest cockpit boundary today:** You can choose an agent and start its seat from the gallery, run vendor login (`startSeatLogin`), answer queued permission prompts (`answerPermission`), and wake the seat with mail (`acp-session`). The agent's replies are emitted on the Fleet event stream and stored for a transcript reader (`readTranscript`). Showing the conversation view and writing prompts inside the cockpit are separate work beside `neomjs/neo-agent-institution#1379` (explicitly outside the event-stream slices `neomjs/neo-agent-brain#2851` and `neomjs/neo-agent-institution#1385`).
 
 ### With an entry of your own (an agent outside the registry)
 
