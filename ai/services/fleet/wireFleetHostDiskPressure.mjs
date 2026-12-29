@@ -1,16 +1,18 @@
-import path                        from 'node:path';
-import AiConfig                    from '../../config.mjs';
-import {reconcileHostDiskPressure} from './hostDiskPressure.mjs';
-import {presenceIdentityForAgent}  from './fleetPresenceStateAdapter.mjs';
+import path                                              from 'node:path';
+import AiConfig                                          from '../../config.mjs';
+import {reconcileHostDiskPressure}                       from './hostDiskPressure.mjs';
+import {summarizeKeptReasons, sweepHostThrowawayFolders} from './hostThrowawayCleanup.mjs';
+import {presenceIdentityForAgent}                        from './fleetPresenceStateAdapter.mjs';
 
 /**
  * @module ai/services/fleet/wireFleetHostDiskPressure
- * @summary Wires the host disk-pressure probe into the Fleet host pulse loop.
+ * @summary Wires host throwaway-folder cleanup and host disk-pressure probing into the Fleet host pulse loop.
  *
- * Reads thresholds directly from `AiConfig.fleet.hostDiskPressure` at each invocation,
- * enforces `intervalMs` cooldown so healthy pulses incur zero directory scans, persists episode
- * state atomically via the supplied store, and routes per-seat + summary observations through the
- * existing plane `admit_open_work_wake` intake. Never deletes anything and never fails the pulse.
+ * Reads thresholds and throwaway toggles directly from `AiConfig.fleet.hostDiskPressure` at each invocation,
+ * enforces `intervalMs` cooldown so healthy pulses stay lightweight, runs expiry/pressure throwaway reclamation
+ * ahead of per-seat pressure wakes under the same single-flight `AbortController` and `stop()` drain, persists
+ * episode state and last-sweep metadata atomically via the supplied store, and routes remaining pressure alerts
+ * through `admit_open_work_wake`. Never fails the pulse.
  */
 
 /**
@@ -23,6 +25,7 @@ import {presenceIdentityForAgent}  from './fleetPresenceStateAdapter.mjs';
  * @param {Function} options.admitWake `(observation) => Promise<Object>` plane intake (`admit_open_work_wake`).
  * @param {Function} [options.readPresence] `() => Promise<Object|null>` verbose `who_is_online` reader.
  * @param {Function} [options.isEnabled=() => true] Enablement gate (matches `openWorkWakes`).
+ * @param {Function|null} [options.sweepThrowaway=sweepHostThrowawayFolders] Injectable throwaway sweeper seam for specs (`null` disables).
  * @param {Function} [options.reconcile=reconcileHostDiskPressure] Injectable reconciler seam for specs.
  * @param {Function} [options.now=Date.now] Clock seam.
  * @param {Object} [options.log=console]
@@ -32,11 +35,12 @@ export function wireFleetHostDiskPressure({
     registry,
     store,
     admitWake,
-    readPresence = null,
-    isEnabled    = () => true,
-    reconcile    = reconcileHostDiskPressure,
-    now          = Date.now,
-    log          = console
+    readPresence   = null,
+    isEnabled      = () => true,
+    sweepThrowaway = sweepHostThrowawayFolders,
+    reconcile      = reconcileHostDiskPressure,
+    now            = Date.now,
+    log            = console
 }) {
     let stopped     = false,
         nextCheckAt = 0,
@@ -68,10 +72,35 @@ export function wireFleetHostDiskPressure({
                             identity: presenceIdentityForAgent(agent).trim().toLowerCase(),
                             rootPath: path.join(agentsRoot, agent.id.trim())
                         })),
-                    presence   = !signal.aborted && typeof readPresence === 'function'
+                    priorState = store.load();
+
+                let throwawayResult = null;
+                if (!signal.aborted && AiConfig.fleet.hostDiskPressure.throwaway.enabled && typeof sweepThrowaway === 'function') {
+                    try {
+                        throwawayResult = await sweepThrowaway({
+                            volumePath  : agentsRoot,
+                            seats,
+                            sharedRoot  : AiConfig.fleet.hostDiskPressure.sharedRoot,
+                            minFreeBytes: AiConfig.fleet.hostDiskPressure.minFreeBytes,
+                            dryRun      : AiConfig.fleet.hostDiskPressure.throwaway.dryRun,
+                            minQuietMs  : AiConfig.fleet.hostDiskPressure.throwaway.minQuietMs,
+                            now         : at,
+                            signal,
+                            log
+                        })
+                    } catch (error) {
+                        log.warn(`[fleet:host-throwaway] sweep tick failed: ${error?.message ?? error}`)
+                    }
+                }
+
+                if (signal.aborted) {
+                    return {action: 'aborted', state: priorState ?? {active: false}, throwaway: throwawayResult}
+                }
+
+                const
+                    presence = typeof readPresence === 'function'
                         ? await readPresence().catch(() => null) : null,
-                    priorState = store.load(),
-                    result     = await reconcile({
+                    result   = await reconcile({
                         volumePath    : agentsRoot,
                         seats,
                         sharedRoot    : AiConfig.fleet.hostDiskPressure.sharedRoot,
@@ -85,11 +114,29 @@ export function wireFleetHostDiskPressure({
                         log
                     });
 
-                if (result?.state && (result.persistedProgress || ['opened', 'updated', 'recovered'].includes(result.action))) {
-                    store.save(result.state)
+                const
+                    sweepReceipt = throwawayResult?.summaryLine ? {
+                        at                   : throwawayResult.at,
+                        mode                 : throwawayResult.mode,
+                        freeBeforeBytes      : throwawayResult.freeBeforeBytes,
+                        freeAfterBytes       : throwawayResult.freeAfterBytes,
+                        reclaimedBytes       : throwawayResult.reclaimedBytes,
+                        estimatedRemovedBytes: throwawayResult.estimatedRemovedBytes,
+                        removedCount         : throwawayResult.removed?.length ?? 0,
+                        keptCount            : throwawayResult.kept?.length ?? 0,
+                        keptReasonCounts     : throwawayResult.keptReasonCounts ?? summarizeKeptReasons(throwawayResult.kept ?? []),
+                        summaryLine          : throwawayResult.summaryLine
+                    } : null,
+                    episodeChanged = Boolean(result?.state && (result.persistedProgress || ['opened', 'updated', 'recovered'].includes(result.action)));
+
+                if (episodeChanged || sweepReceipt) {
+                    const
+                        baseState  = result?.state ?? priorState ?? {active: false},
+                        lastSweep  = sweepReceipt ?? priorState?.lastThrowawaySweep;
+                    store.save(lastSweep ? {...baseState, lastThrowawaySweep: lastSweep} : baseState)
                 }
 
-                return result
+                return throwawayResult ? {...result, throwaway: throwawayResult} : result
             } catch (error) {
                 log.warn(`[fleet:host-disk] probe tick failed: ${error?.message ?? error}`);
                 return null

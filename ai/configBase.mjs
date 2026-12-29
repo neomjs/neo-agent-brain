@@ -927,7 +927,37 @@ class ConfigBase extends ConfigProvider {
                      * a missing path on non-macOS hosts degrades silently without failing the probe.
                      * @type {string}
                      */
-                    sharedRoot: leaf('/Users/Shared', 'NEO_FLEET_HOST_DISK_SHARED_ROOT', 'string', {planeMember: false, planeMemberReason: 'host shared scratch root outside the plane, never plane data'})
+                    sharedRoot: leaf('/Users/Shared', 'NEO_FLEET_HOST_DISK_SHARED_ROOT', 'string', {planeMember: false, planeMemberReason: 'host shared scratch root outside the plane, never plane data'}),
+                    /**
+                     * Automatic host-side reclamation of expiry-dated seat throwaway folders (`hostThrowawayCleanup.mjs`).
+                     * Reclaims expired `<seat>/throwaway/<YYYY-MM-DD>` buckets on every probe tick and evicts oldest
+                     * buckets early when host free space drops below `minFreeBytes`, stopping once free space recovers.
+                     * Producers with multi-hour idle gaps between steps should hold a bare `.lock` file inside their
+                     * bucket (or `throwaway/.lock`) until the job completes.
+                     * @type {Object}
+                     */
+                    throwaway: {
+                        /**
+                         * Enables automatic host throwaway-folder sweeping on the Fleet host disk-pressure tick.
+                         * @type {boolean}
+                         */
+                        enabled: leaf(true, 'NEO_FLEET_HOST_DISK_THROWAWAY_ENABLED', 'boolean'),
+                        /**
+                         * Report-only mode for first-run safety (`true` by default): scans, runs all safety guards,
+                         * and logs the one-line summary without deleting any files. Set to `false` once one clean
+                         * live dry-run report has been observed on the host.
+                         * @type {boolean}
+                         */
+                        dryRun: leaf(true, 'NEO_FLEET_HOST_DISK_THROWAWAY_DRY_RUN', 'boolean'),
+                        /**
+                         * Minimum milliseconds since the newest modification anywhere inside a candidate throwaway
+                         * bucket before it is eligible for removal in either phase (`1 hour` default). Protects
+                         * active multi-step jobs (e.g. frame-by-frame renders or Playwright runs) whose files close
+                         * between steps and would otherwise appear idle to `lsof`.
+                         * @type {number}
+                         */
+                        minQuietMs: leaf(60 * 60 * 1000, 'NEO_FLEET_HOST_DISK_THROWAWAY_MIN_QUIET_MS', 'number')
+                    }
                 }
             },
             /**

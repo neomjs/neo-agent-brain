@@ -24,13 +24,22 @@ export const HARNESS_SEGMENT = 'harness';
 export const MEMORY_SEGMENT = 'memory';
 
 /**
+ * The segment under an agent's folder that holds expiry-dated throwaway outputs (`throwaway/<YYYY-MM-DD>/...`)
+ * reclaimed automatically by the Fleet host (`hostThrowawayCleanup.mjs`). No clone owner may take it, so a
+ * checkout can never collide with host-managed throwaway reclamation.
+ * @type {String}
+ */
+export const THROWAWAY_SEGMENT = 'throwaway';
+
+/**
  * What each reserved owner segment holds, for the refusal.
  * @type {Object<String, String>}
  * @private
  */
 const RESERVED_OWNERS = {
-    [HARNESS_SEGMENT]: "an agent's harness homes",
-    [MEMORY_SEGMENT] : "an agent's memory"
+    [HARNESS_SEGMENT]  : "an agent's harness homes",
+    [MEMORY_SEGMENT]   : "an agent's memory",
+    [THROWAWAY_SEGMENT]: "an agent's throwaway outputs"
 };
 
 /**
@@ -66,8 +75,8 @@ export const REPO_FORGES = Object.freeze(['github', 'gitlab']);
  * project in nested groups (untrusted).
  * @returns {String} `<managedRoot>/<agentId>/<owner>/…/<repo>`, absolute, stable, contained.
  * @throws {Error} If `managedRoot` is not an absolute path, `repoSlug` has fewer than two segments, a
- * segment fails {@link assertSeatSegment}, the owner is {@link HARNESS_SEGMENT} or
- * {@link MEMORY_SEGMENT}, or (defense-in-depth) the resolved path escapes `managedRoot`.
+ * segment fails {@link assertSeatSegment}, the owner is {@link HARNESS_SEGMENT}, {@link MEMORY_SEGMENT},
+ * or {@link THROWAWAY_SEGMENT}, or (defense-in-depth) the resolved path escapes `managedRoot`.
  */
 export function deriveAgentRepoPath({managedRoot, agentId, repoSlug} = {}) {
     const root = assertRoot(managedRoot, 'managedRoot', 'deriveAgentRepoPath');
@@ -103,7 +112,7 @@ export function deriveManagedCheckout({agent, managedRoot}) {
 /**
  * @summary Refuse any repo slug that could not name a seat's checkout: `<owner>/<repo>` or deeper (a
  * GitLab project in nested groups), every part a seat segment, and never a reserved owner
- * ({@link HARNESS_SEGMENT}, {@link MEMORY_SEGMENT}). How deep a forge allows is the registration rule's
+ * ({@link HARNESS_SEGMENT}, {@link MEMORY_SEGMENT}, {@link THROWAWAY_SEGMENT}). How deep a forge allows is the registration rule's
  * (`FleetManager`), not the path's: a GitHub slug registers as exactly `<owner>/<repo>`.
  * @param {*} repoSlug
  * @param {String} caller For the error message
