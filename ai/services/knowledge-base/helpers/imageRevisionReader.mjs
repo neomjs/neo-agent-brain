@@ -26,6 +26,8 @@ function readerError(code, message) {
 
 /**
  * @summary Attests one unstamped Brain checkout before its files can carry a Git revision.
+ * Git searches parent directories, so a clean status alone could attest an ignored package
+ * with the enclosing repository's HEAD. At a worktree root Git prints an empty prefix line.
  * @param {Object} options
  * @param {String} options.root Explicit checkout root.
  * @param {Function} [options.runGit=execFileSync] Injectable command for the CLI boundary spec.
@@ -36,8 +38,7 @@ export function resolveCleanBrainCheckoutRevision({root, runGit = execFileSync} 
         throw readerError('KB_CORE_CORPUS_CHECKOUT_REVISION_INVALID', 'Shared core sync requires an explicit Brain checkout root');
     }
 
-    let status;
-    let revision;
+    let identity, status;
 
     try {
         status = String(runGit('git', ['-C', root, 'status', '--porcelain', '--untracked-files=all'], {
@@ -52,15 +53,17 @@ export function resolveCleanBrainCheckoutRevision({root, runGit = execFileSync} 
     }
 
     try {
-        revision = String(runGit('git', ['-C', root, 'rev-parse', 'HEAD'], {
+        identity = String(runGit('git', ['-C', root, 'rev-parse', '--show-prefix', 'HEAD'], {
             encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
-        })).trim();
+        })).trimEnd().split(/\r?\n/u);
     } catch {
         throw readerError('KB_CORE_CORPUS_CHECKOUT_REVISION_INVALID', 'Shared core sync could not resolve an exact Brain checkout revision');
     }
 
-    if (!SHA_PATTERN.test(revision)) {
-        throw readerError('KB_CORE_CORPUS_CHECKOUT_REVISION_INVALID', 'Shared core sync could not resolve an exact Brain checkout revision');
+    const [prefix, revision] = identity;
+
+    if (identity.length !== 2 || prefix !== '' || !SHA_PATTERN.test(revision)) {
+        throw readerError('KB_CORE_CORPUS_CHECKOUT_REVISION_INVALID', 'Shared core sync requires the root of a clean Brain checkout or a stamped image');
     }
 
     return revision;

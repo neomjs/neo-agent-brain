@@ -463,8 +463,9 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
         try {
             const result = await SearchService.ask({query: 'anything'});
 
-            expect(result.answer).toContain('npm run ai:download-kb');
-            expect(result.answer).toContain('npm run ai:sync-kb');
+            expect(result.answer).toContain('npm --prefix cloud run ai:download-kb');
+            expect(result.answer).toContain('node ai/scripts/maintenance/syncKnowledgeBase.mjs');
+            expect(result.answer).toContain('clean Brain checkout');
             expect(result.references).toEqual([]);
             expect(synthesisCalls).toBe(0);
         } finally {
@@ -488,7 +489,7 @@ test.describe('Neo.ai.services.knowledge-base.SearchService', () => {
             expect(result.answer).toContain('get_deployment_state_snapshot');
             expect(result.answer).toContain('tenantRepoSync');
             expect(result.answer).toContain('ingest_source_files');
-            expect(result.answer).not.toContain('npm run ai:download-kb');
+            expect(result.answer).not.toMatch(/ai:download-kb|syncKnowledgeBase\.mjs/u);
             expect(result.references).toEqual([]);
         } finally {
             ChromaManager.getKnowledgeBaseCollection = originalGetCollection;

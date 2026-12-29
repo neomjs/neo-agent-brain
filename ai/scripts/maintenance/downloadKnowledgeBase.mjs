@@ -25,7 +25,8 @@ import {
     assertCollectionScopedArtifact,
     rehydrateArtifactFromV2
 } from './knowledgeBaseArtifact.mjs';
-import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
+import {KB_BULK_SYNC_HINT} from '../../services/knowledge-base/helpers/deploymentMode.mjs';
+import {isEntryModule}     from '../../services/shared/isEntryModule.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -38,7 +39,7 @@ const execFileAsync = promisify(execFile);
  * Runs on every `npm install` via the `prepare` script, so the contract is strictly additive:
  *
  * - **Skip-if-populated:** if the consumer's KB collection already holds records, the download is
- *   skipped entirely (`npm run ai:sync-kb` is the incremental-update path).
+ *   skipped entirely (the source sync handles incremental updates).
  * - **Collection-scoped import:** the artifact is unzipped to a temp dir and ingested via the
  *   canonical SDK (`KB_DatabaseService.manageDatabaseBackup({action: 'import', mode: 'merge'})`).
  *   The data directory is never directory-restored; Memory Core collections are never touched.
@@ -146,7 +147,7 @@ export async function downloadKnowledgeBase({
     const existingCount = await readKbCollectionCount(chromaManager);
 
     if (typeof existingCount === 'number' && existingCount > 0) {
-        logger.log(`✅ Knowledge Base already populated (${existingCount} chunks). Skipping download. Run 'npm run ai:sync-kb' to update incrementally.`);
+        logger.log(`✅ Knowledge Base already populated (${existingCount} chunks). Skipping download. ${KB_BULK_SYNC_HINT}`);
         return {status: 'skipped', reason: 'collection-populated'};
     }
 
@@ -164,7 +165,7 @@ export async function downloadKnowledgeBase({
         if (!response.ok) {
             if (response.status === 404) {
                 logger.warn(`⚠️  Artifact not found (404). This is expected for development versions or before the release asset is uploaded.`);
-                logger.log(`   Build the Knowledge Base locally with 'npm run ai:sync-kb'.`);
+                logger.log(KB_BULK_SYNC_HINT);
                 return {status: 'absent', reason: 'artifact-404'};
             }
             throw new Error(`Download failed: ${response.status} ${response.statusText}`);
@@ -239,7 +240,7 @@ async function warnOnEmbeddingMismatch({extractDir, embeddingConfig, logger}) {
             `⚠️  Embedding mismatch: artifact was built with provider='${meta.embeddingProvider}' dimension=${meta.dimension}, ` +
             `your config uses provider='${localProvider}' dimension=${localDimension}. ` +
             `Imported vectors are used as-is (no re-embedding); recall against new queries may be degraded. ` +
-            `Re-run 'npm run ai:sync-kb' to re-embed against your provider.`
+            KB_BULK_SYNC_HINT
         );
     }
 }

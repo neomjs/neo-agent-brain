@@ -79,7 +79,7 @@ test.describe('syncKnowledgeBase — lease-yield and revision boundary wiring', 
         const calls  = [];
         const runGit = (binary, args) => {
             calls.push({binary, args});
-            return args.includes('status') ? '' : 'a'.repeat(40) + '\n'
+            return args.includes('status') ? '' : '\n' + 'a'.repeat(40) + '\n'
         };
 
         expect(resolveCoreBrainRevision({root, hasStamp: () => true, runGit})).toBeUndefined();
@@ -92,5 +92,11 @@ test.describe('syncKnowledgeBase — lease-yield and revision boundary wiring', 
             root, hasStamp: () => false,
             runGit: (binary, args) => args.includes('status') ? ' M ai/Config.mjs\n' : 'a'.repeat(40)
         })).toThrow(/clean, exact Brain checkout/u);
+
+        expect(() => resolveCoreBrainRevision({
+            root, hasStamp: () => false,
+            runGit: (binary, args) => args.includes('status') ? '' :
+                (args.includes('--show-prefix') ? 'cloud/node_modules/neo-agent-brain/\n' : '') + 'a'.repeat(40) + '\n'
+        })).toThrow(expect.objectContaining({code: 'KB_CORE_CORPUS_CHECKOUT_REVISION_INVALID'}));
     });
 });

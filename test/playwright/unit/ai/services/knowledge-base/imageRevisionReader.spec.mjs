@@ -93,22 +93,46 @@ test.describe('image revision reader (#282)', () => {
         })).rejects.toMatchObject({code: 'KB_IMAGE_READER_ENGINE_IDENTITY_INVALID'});
     });
 
-    test('an unstamped checkout must be clean and match the supplied Brain revision', async () => {
+    /**
+     * @summary Start a clean checkout whose dependencies have their own provenance.
+     * @returns {Function} Git command bound to the fixture root.
+     */
+    async function initCheckout() {
         await fs.rm(path.join(root, '.neo-revision'));
 
         const git = (...args) => execFileSync('git', ['-C', root, ...args], {encoding: 'utf8'}).trim();
 
         git('init', '-q');
+        await fs.writeFile(path.join(root, '.gitignore'), 'node_modules/\n');
         git('add', '-A');
         git('-c', 'user.name=Neo Unit', '-c', 'user.email=unit@example.test',
             'commit', '-qm', 'image-reader-fixture');
+        return git
+    }
 
-        const revision = git('rev-parse', 'HEAD');
-        const options  = {brainRoot: root, roots: ['ai'], tenantId: 'neo-shared', revision};
-        const reader   = await createBrainImageRevisionReader(options);
-        const inferred = await createBrainImageRevisionReader({
-            brainRoot: root, roots: ['ai'], tenantId: 'neo-shared'
-        });
+    test('an unstamped Cloud dependency cannot borrow its enclosing checkout revision', async () => {
+        const git       = await initCheckout(),
+              brainRoot = path.join(root, 'cloud', 'node_modules', 'neo-agent-brain'),
+              options   = {brainRoot, roots: ['ai'], tenantId: 'neo-shared'};
+
+        await imageFixture(brainRoot);
+        await fs.writeFile(path.join(brainRoot, 'ai', 'Two.mjs'), 'export const two = 8;\n');
+        expect(git('status', '--porcelain', '--untracked-files=all')).toBe('');
+        const image = await createBrainImageRevisionReader(options);
+        expect(image.revision).toBe(BRAIN_SHA);
+        expect(await image.readText('ai/Two.mjs')).toBe('export const two = 8;\n');
+
+        await fs.rm(path.join(brainRoot, '.neo-revision'));
+        await expect(createBrainImageRevisionReader(options))
+            .rejects.toMatchObject({code: 'KB_CORE_CORPUS_CHECKOUT_REVISION_INVALID'});
+    });
+
+    test('an unstamped checkout must be clean and match the supplied Brain revision', async () => {
+        const git      = await initCheckout(),
+              revision = git('rev-parse', 'HEAD'),
+              options  = {brainRoot: root, roots: ['ai'], tenantId: 'neo-shared'},
+              reader   = await createBrainImageRevisionReader({...options, revision}),
+              inferred = await createBrainImageRevisionReader(options);
 
         expect(reader.revision).toBe(revision);
         expect(inferred.revision).toBe(revision);

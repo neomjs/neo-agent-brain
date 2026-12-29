@@ -20,6 +20,7 @@ import {
     KB_LifecycleService
 } from '../../services.mjs';
 
+import {KB_BULK_SYNC_HINT}            from '../../services/knowledge-base/helpers/deploymentMode.mjs';
 import {resolveTenantIsolationConfig} from '../../services/knowledge-base/VectorService.mjs';
 import {isChromaConnectionError}      from '../../services/shared/vector/chromaClientPrimitives.mjs';
 
@@ -274,7 +275,7 @@ async function stageLocalCollectionExport({
           recordCount = await countJsonlRecords(jsonlPath);
 
     if (recordCount === 0) {
-        throw new Error(`Knowledge Base collection '${collectionName}' exported 0 records. Run 'npm run ai:sync-kb' before releasing.`);
+        throw new Error(`Knowledge Base collection '${collectionName}' exported 0 records. ${KB_BULK_SYNC_HINT}`);
     }
 
     if (exportResult?.count !== undefined && exportResult.count !== recordCount) {

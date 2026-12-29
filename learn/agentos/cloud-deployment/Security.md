@@ -45,7 +45,7 @@ The boundary rule: **untrusted parsing happens tenant-side; server-side parser e
 
 A security guide must be honest about data-loss blast radius. The two AI substrates have **structurally different** recovery properties:
 
-- **The Knowledge Base is a cache + index over external sources.** Neo's curated KB content regenerates from the Neo repo (`npm run ai:sync-kb`). A cloud tenant's content regenerates from the tenant's own repo via re-push. **A KB wipe is always recoverable** — worst case is orchestrating N tenant re-syncs. The operational cost scales with tenant count; the data-loss risk does not.
+- **The Knowledge Base indexes external sources.** Use [bulk sync](../tooling/KnowledgeBaseMcpApi.md#sync-local-changes) for the shared corpus. A cloud tenant can re-push content from its own repository. Keep the original sources available for recovery.
 - **The Memory Core is a primary store.** Conversations, agent-thoughts, session-summaries are unique runtime artifacts with no external source-of-truth. **An MC wipe between backups is amnesia** — the daily backup daemon minimizes the window but cannot eliminate it.
 
 This asymmetry drives retention policy (see Phase 4 #11628): KB backup is cost-optimization for re-sync orchestration; MC backup is genuine data-loss prevention. A security incident response treats a KB-wipe alert as "orchestrate re-syncs" and an MC-wipe alert as "amnesia event — recover from last backup." Per-substrate alert severity follows from this distinction.

@@ -12,7 +12,7 @@
 
 The KB ingestion substrate splits content acquisition into two roles (see [Overview](./Overview.md)):
 
-- A **Source** locates and reads content from a *territory* it can see on disk — a directory tree, a co-located repo — and feeds it into the **full-corpus build** (`npm run ai:sync-kb`).
+- A **Source** locates and reads content from a *territory* it can see on disk — a directory tree, a co-located repo — and feeds it into the [full-corpus build](../tooling/KnowledgeBaseMcpApi.md#sync-local-changes).
 - A **Parser** transforms one file *format* into chunk content for the **push path** (`ingest_source_files`, `ai:ingest-tenant`). See [Custom Parsers](./CustomParsers.md).
 
 Push and pull need different extension shapes. A tenant pushing content to a remote KB server uses parsers plus `parsed-chunk-v1`. A deployment pulling repositories uses extraction profiles and immutable extractor descriptors. The older `Source` class below still matters to deployments running the legacy full-corpus build; it is not the registration mechanism for a new multi-tenant pull extractor.

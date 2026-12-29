@@ -1,3 +1,6 @@
+/** @summary Bulk indexing requires a tree that can prove its own revision. */
+export const KB_BULK_SYNC_HINT = 'For bulk sync, run `node ai/scripts/maintenance/syncKnowledgeBase.mjs` from the root of a configured clean Brain checkout or stamped Brain image.';
+
 /**
  * @summary Returns true when the Knowledge Base server is running in a remote tenant-ingestion profile.
  *

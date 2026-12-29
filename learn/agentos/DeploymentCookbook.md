@@ -369,13 +369,11 @@ If the template evolves and your local file falls out of shape-parity, the
 `npm run prepare -- --migrate-config` to refresh `ai/config.mjs` from the
 template (drops local edits — re-apply them afterward).
 
-Note that `npm install` deliberately does NOT populate the Knowledge Base:
-the release artifact carries pre-computed embedding vectors and weighs
-hundreds of MB, so fetching it is an explicit opt-in. Run
-`npm --prefix cloud run ai:download-kb` once (release artifact, no re-embedding) or
-`npm --prefix cloud run ai:sync-kb` (build the corpus locally) before relying on
-`ask_knowledge_base`-class tools — an empty collection answers with exactly
-this pointer.
+Installing dependencies leaves the Knowledge Base empty. To load the optional release
+artifact from the checkout root, prepare the independent Cloud package first, then run
+`npm --prefix cloud run ai:download-kb`. The download can be hundreds of MB.
+To index your own checkout instead, follow [bulk sync](./tooling/KnowledgeBaseMcpApi.md#sync-local-changes).
+The copy under `cloud/node_modules` can contain a different revision.
 
 Then start the machine-local orchestrator:
 
@@ -409,12 +407,12 @@ Do not add real local clone paths to `package.json` or
 
 ## Section 8: Healthcheck and Journey Proof
 
-Deployed proof uses MCP tool calls, not a direct HTTP `/healthcheck` route. The
-production compose file runs `node ./buildScripts/ai/mcpHealthcheck.mjs` inside
-the KB and MC containers. That script opens a StreamableHTTP client against the
-local `/mcp` endpoint, calls the existing `healthcheck` tool, and exits non-zero
-unless the payload reports the expected status. Operators can run the same probe
-manually with `npm run ai:mcp-healthcheck`.
+The [Compose probes](https://github.com/neomjs/neo-agent-brain/blob/dev/deploy/cloud/docker-compose.yml) run
+`node ./ai/scripts/diagnostics/mcpHealthcheck.mjs` inside the KB and MC containers.
+They call the MCP `healthcheck` tool over Streamable HTTP. To probe a reachable server
+from the checkout root, use `npm run ai:mcp-healthcheck -- --url <base-url>`.
+The client appends `/mcp` and expects `healthy` by default. The MC container also
+accepts `degraded` for readiness. Check the reported status before relying on it.
 
 The Docker readiness contract is:
 
