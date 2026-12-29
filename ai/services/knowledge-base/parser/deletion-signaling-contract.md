@@ -57,7 +57,7 @@ Robust against missed-delete-signaling (e.g., a hook that skipped tracking delet
 }
 ```
 
-Server compares against tenant's last-known revision (tracked in `KnowledgeBaseTenantConfig` Phase 2E [`#11637`](https://github.com/neomjs/neo/issues/11637)) to derive the deletion set without explicit client signaling. Best for repos with linear history; force-push history rewrites need Phase 4B reconciliation daemon ([`#11640`](https://github.com/neomjs/neo/issues/11640)) to detect the rewrite and trigger full reconciliation.
+Use both revisions only when the deployment supplies a [revision resolver](../IngestionService.mjs). A base without a head reports `KB_REVISION_BOUNDARY_INVALID`. An unwired resolver reports `KB_REVISION_BOUNDARY_UNAVAILABLE`, and one that throws reports `KB_REVISION_BOUNDARY_RESOLVER_FAILED`. Supplying explicit tombstones alongside the pair still requests derivation.
 
 ## Client-side hook patterns
 
@@ -66,20 +66,14 @@ Clients pick the mechanism that fits their workflow:
 | Workflow | Recommended primary | Fallback |
 |---|---|---|
 | Small repos (< 1k files), git-hook-triggered | Manifest snapshot (cheap to enumerate; robust) | Tombstones |
-| Large repos (1k+ files), git-hook-triggered | Tombstones + revision-boundary | Periodic manifest-carrying pushes advance the Phase 4B daemon baseline |
-| Rapid hooks (post-commit fires on every commit) | Revision-boundary only | Periodic manifest-carrying pushes advance the Phase 4B daemon baseline |
+| Large repos (1k+ files), git-hook-triggered | Explicit tombstones from the diff | Periodic complete manifests for reconciliation |
+| Rapid hooks (post-commit fires on every commit) | Explicit tombstones | Revision pair only with a wired resolver |
 
-Phase 3 ([`#11627`](https://github.com/neomjs/neo/issues/11627)) `HookWiring.md` guide documents reference patterns. Phase 3's pre-push hook example demonstrates tombstone + revision-boundary combined.
+The [pre-push example](../../../examples/cloud-deployment/pre-push-hook.sh) reads committed blobs and sends the old path of a rename in `deleted`. It includes `headRevision` and omits `baseRevision`. See [Hook Wiring](../../../../learn/agentos/cloud-deployment/HookWiring.md).
 
-## Multi-mechanism precedence
+## Combined signals
 
-When a single push payload includes multiple mechanisms, the server applies them in order:
-
-1. **Revision-boundary** computes the expected change set
-2. **Tombstones** add explicit deletes (extends the expected set)
-3. **Manifest snapshot** reconciles against the resulting set; surplus chunks → orphans
-
-This precedence means richer payloads override sparser ones — clients that send all three get the most precise deletion handling. Clients that send fewer fields trade precision for payload size.
+The server combines explicit and derived tombstones with surplus paths from a supplied manifest. An error deriving paths can coexist with applied explicit deletions. Check the full summary before retrying.
 
 ## Out of scope
 

@@ -41,23 +41,19 @@ If a deployment deliberately runs unauthenticated for a local demo, pass `--allo
 
 ## The incremental facade — `ingest_source_files`
 
-`ingest_source_files` accepts a push envelope:
+Suppose a push renames `src/gone.mjs` to `src/foo.mjs`. The client sends the new file and a tombstone for the old path in the same `ingest_source_files` call.
 
-```jsonc
+```json
 {
-  "tenantId": "client-org",                  // the client's claim; the server stamps the authoritative value
-  "files": [
-    { "sourcePath": "src/foo.mjs", "content": "<raw file text>" },           // raw — server parses
-    { "sourcePath": "src/bar.mjs", "parsedChunks": [ /* parsed-chunk-v1 */ ] } // client-parsed
-  ],
-  "deleted":          [ { "sourcePath": "src/gone.mjs", "repoSlug": "main-app" } ],
-  "manifestSnapshot": { "repoSlug": "main-app", "pathsAfterPush": [ "src/foo.mjs", "src/bar.mjs" ] },
-  "baseRevision":     "<last-pushed-SHA>",
-  "headRevision":     "<current-SHA>"
+  "tenantId": "client-org",
+  "repoSlug": "main-app",
+  "files": [{ "sourcePath": "src/foo.mjs", "content": "export const value = 1;" }],
+  "deleted": [{ "sourcePath": "src/gone.mjs", "repoSlug": "main-app" }],
+  "headRevision": "<current-SHA>"
 }
 ```
 
-No envelope field is strictly required — the ingestion service validates and returns a structured summary rather than throwing. A `files` entry is resolved to `parsed-chunk-v1` records by one of several paths: a raw `{content}` payload is parsed server-side by a registered parser (`parserId`, default `raw-text`); a `{parsedChunks: [...]}` payload carries client-side parsed records; an entry that is itself a `parsed-chunk-v1` record (`schemaVersion: '1.0.0'`) passes straight through. See [Custom Parsers](./CustomParsers.md) for the parser side.
+For a deletion-only push, send `"files": []`. A `files` entry is resolved to `parsed-chunk-v1` records by one of several paths: a raw `{content}` payload is parsed server-side by a registered parser (`parserId`, default `raw-text`); a `{parsedChunks: [...]}` payload carries client-side parsed records; an entry that is itself a `parsed-chunk-v1` record (`schemaVersion: '1.0.0'`) passes straight through. See [Custom Parsers](./CustomParsers.md) for the parser side.
 
 **The volume gate.** Batch volume is the summed `parsedChunks` length across `files`, counting each raw file as 1. Over `mcpSyncMaxChunks` (default 50), the call refuses *up front* — before embedding — and returns:
 
@@ -75,7 +71,7 @@ A caller branches on `code`: split into sub-threshold `ingest_source_files` call
 
 ## Tenant push client — `npm run ai:kb-push-client`
 
-The push client accepts a single JSON envelope and submits it to the remote MCP endpoint:
+The push client accepts a single JSON envelope and submits it to the remote MCP endpoint. Use `--from-stdin` for a pipe. The client preserves UTF-8 characters across reads and rejects invalid or incomplete byte sequences before sending. To read a file, run
 
 ```bash
 npm run ai:kb-push-client -- \
@@ -102,7 +98,7 @@ Failure signatures a hook/CI job should branch on:
 | `KB_INGEST_VOLUME_EXCEEDED` | Batch exceeds `mcpSyncMaxChunks`. | Split the envelope or use `ai:ingest-tenant` for bulk onboarding/backfill. |
 | HTTP 401 / `Unauthorized` | Token missing, expired, wrong audience/resource, or rejected by proxy/auth middleware. | Refresh the automation identity token and verify `NEO_PUBLIC_URL` / audience wiring. |
 | Tool not listed / MCP call rejected | The endpoint is not the KB MCP server, transport config is wrong, or the deployment gates ingest tools by transport/auth. | Verify `NEO_KB_MCP_URL`, transport, and server config before retrying. |
-| Non-empty `errors` array | The ingestion service accepted the call but one or more files failed validation/parsing. | Fail the hook/CI job and surface the structured `{code, message}` entries. |
+| Non-empty `errors` array | The service reported a failure. Some writes or deletions may already have landed. | Fail the hook/CI job and surface the structured `{code, message}` entries. |
 
 This client is the current #11743 MCP-over-StreamableHTTP answer. A non-MCP HTTP or queue receiver that reuses `KnowledgeBaseIngestionService` remains a future alternative if the MCP client path proves operationally awkward. Server-side ref-only webhook/clone ingestion remains the separate [#11731](https://github.com/neomjs/neo/issues/11731) exploration.
 
@@ -138,32 +134,32 @@ An incremental push carries only *changed* files, so the server cannot infer del
 |---|---|---|---|
 | Tombstones | `deleted` | `[{sourcePath, repoSlug}]` | Cheap, single-record granular; the client tracks its own deletes |
 | Manifest snapshot | `manifestSnapshot` | `{repoSlug, pathsAfterPush: [...]}` | Robust against missed deletes; O(N) payload in post-push file count; durable baseline for daemon reconciliation |
-| Revision boundary | `baseRevision` + `headRevision` | last-pushed + current SHA | Cheapest signal; the server derives the delete set from the tenant's tracked revision |
+| Revision boundary | `baseRevision` + `headRevision` | Previous and current SHA | Requires a server-side resolver. Use only if your deployment supplies one. |
 
-When a payload carries more than one, the server applies them in precedence order — revision-boundary computes the expected change set, tombstones extend it, the manifest reconciles surplus chunks as orphans. **Revision-boundary deletion additionally requires Phase 2E tenant config storage** ([#11637](https://github.com/neomjs/neo/issues/11637)): the resolver that maps a SHA range to deleted paths is wired by that phase; until it lands, a revision-boundary-only payload returns `KB_REVISION_BOUNDARY_UNAVAILABLE`, and tombstones + manifest remain the available signals. The full contract is in [`deletion-signaling-contract.md`](../../../ai/services/knowledge-base/parser/deletion-signaling-contract.md).
+Sending `baseRevision` asks the server to derive deleted paths even if you also sent `deleted`. The [ingestion service](../../../ai/services/knowledge-base/IngestionService.mjs) reports `KB_REVISION_BOUNDARY_UNAVAILABLE` when no resolver is wired. A hook that already computed the diff should send explicit tombstones and omit the base. The head alone identifies the pushed revision without requesting derivation. See the [deletion-signaling contract](../../../ai/services/knowledge-base/parser/deletion-signaling-contract.md).
 
 `manifestSnapshot` is also persisted on the sibling graph node `kb-manifest:<tenantId>` (#11711), keyed by `repoSlug` with its `updatedAt` timestamp. The Phase 4B reconciliation daemon can later classify persisted chunks that are absent from the latest manifest as manifest orphans, but only inside the manifest's freshness window: `metadata.ingestedAt` must be finite and `<= manifest.updatedAt`. Chunks missing `ingestedAt`, or chunks ingested after the manifest was written, are skipped because the manifest cannot speak for content added by a bulk import or a minimal hook after that snapshot.
 
-Enable `reconciliationAutoTombstone` only when the tenant hook topology sends full manifest snapshots at the reconciliation points that should authorize deletes. Tombstone/revision-boundary-only hooks remain safe and cheap; they just should not rely on an older manifest to delete content created after that older manifest until a later manifest-carrying push advances the baseline.
+Enable `reconciliationAutoTombstone` only when your workflow sends complete manifest snapshots at the points that should authorize deletions.
 
 ## Wiring a `pre-push` git hook
 
-A `pre-push` hook is the recommended trigger: it fires once per `git push`, receives the pushed ref range on stdin, and runs before the remote updates. The reference implementation is [`ai/examples/cloud-deployment/pre-push-hook.sh`](../../../ai/examples/cloud-deployment/pre-push-hook.sh); its shape:
+Set `NEO_AGENTOS_RUNTIME_ROOT` to the absolute path of the Brain checkout containing both CLIs. With `NEO_KB_MCP_URL` configured, the [example hook](../../../ai/examples/cloud-deployment/pre-push-hook.sh) handles each ref update before Git updates the remote.
 
-1. Read the pushed ref range (`<local-ref> <local-sha> <remote-ref> <remote-sha>`) from the hook's stdin.
-2. Enumerate changed files — `git diff --name-only --diff-filter=ACMR <remote-sha> <local-sha>` for adds/modifies, `--diff-filter=D` for deletes.
-3. Assemble the envelope — changed files into `files`, deleted paths into `deleted`, the SHA pair into `baseRevision` / `headRevision`.
-4. Submit it — when `NEO_KB_MCP_URL` is configured, pipe the envelope to `ai:kb-push-client`, which calls the remote `ingest_source_files` endpoint; an initial import of an existing repo still goes to the deployment-host bulk CLI. In local `stdio` mode, use the CLI/service path instead; the MCP tool is intentionally hidden.
-5. Inspect the returned summary — a non-empty `errors` array fails the hook so the developer sees it.
+1. Read the local and remote object IDs from Git. Skip branch deletions. Compare a new branch with the empty tree.
+2. Run `git diff --raw --no-abbrev --no-renames -z` over the pushed range. This preserves literal paths and gives a rename both a removal and an addition.
+3. Read the new blobs by object ID. Uncommitted edits stay local. An unreadable range, non-regular destination, NUL-containing blob or invalid UTF-8 stops that ref before submission.
+4. Send changed text in `files`, removed paths in `deleted` and the pushed ID in `headRevision`. An empty diff makes no call.
+5. Check the client exit and the summary. A failed hook stops the push. Check which KB changes landed before retrying.
 
-The example combines **tombstones + revision-boundary** — the precise-but-cheap pair for a hook that already runs `git diff`.
+This example targets small text updates. Use the bulk CLI for a large initial import. Without `NEO_KB_MCP_URL`, the local fallback reads changed files from the working tree and only reports deletions.
 
 ## `post-commit` vs `pre-push`
 
-| Hook | Fires | Best mechanism | Notes |
-|---|---|---|---|
-| `pre-push` | once per `git push` | tombstones + revision-boundary | Recommended default — batches a push's commits, SHA range on stdin |
-| `post-commit` | every commit | revision-boundary only | High frequency; keep payloads minimal. The Phase 4B reconciliation daemon can catch drift only within the last persisted manifest's freshness window; rows ingested after that manifest are skipped until a later manifest-carrying push advances the baseline. |
+| Hook | Fires | Deletion signal |
+|---|---|---|
+| `pre-push` | Once per push, with a range for each ref | Send the removed paths from each diff as tombstones. |
+| `post-commit` | After each commit | Send explicit removals or a complete manifest. A revision pair requires a wired resolver. |
 
 ## Error handling — the structured summary
 
