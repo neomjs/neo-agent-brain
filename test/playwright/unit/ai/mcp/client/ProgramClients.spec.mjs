@@ -2,17 +2,15 @@ import {setup} from '../../../../setup.mjs';
 
 setup({neoConfig: {unitTestMode: true}, appConfig: {name: 'ProgramClientsTest'}});
 
-import {test, expect}                              from '@playwright/test';
-import {spawnSync}                                 from 'node:child_process';
-import Neo                                         from 'neo.mjs/src/Neo.mjs';
-import * as core                                   from 'neo.mjs/src/core/_export.mjs';
-import Client                                      from '../../../../../../ai/mcp/client/Client.mjs';
-import ClientConfig                                from '../../../../../../ai/mcp/client/config.mjs';
-import {recordTurnPresenceOverMcp}                 from '../../../../../../ai/mcp/server/memory-core/helpers/recordTurnPresenceOverMcp.mjs';
-import {buildServerConfig}                         from '../../../../../../ai/scripts/maintenance/communityBatchPushClient.mjs';
-import {createPlaneMailboxClient}                  from '../../../../../../ai/services/fleet/planeMailboxClient.mjs';
-import {planeMcpResources}                         from '../../../../../../ai/services/fleet/mcpWireParsing.mjs';
-import {getTransactionArchive, resetArchiveClient} from '../../../../../../ai/services/neural-link/memoryCoreArchiveClient.mjs';
+import {test, expect}              from '@playwright/test';
+import {spawnSync}                 from 'node:child_process';
+import Neo                         from 'neo.mjs/src/Neo.mjs';
+import * as core                   from 'neo.mjs/src/core/_export.mjs';
+import Client                      from '../../../../../../ai/mcp/client/Client.mjs';
+import {recordTurnPresenceOverMcp} from '../../../../../../ai/mcp/server/memory-core/helpers/recordTurnPresenceOverMcp.mjs';
+import {buildServerConfig}         from '../../../../../../ai/scripts/maintenance/communityBatchPushClient.mjs';
+import {createPlaneMailboxClient}  from '../../../../../../ai/services/fleet/planeMailboxClient.mjs';
+import {planeMcpResources}         from '../../../../../../ai/services/fleet/mcpWireParsing.mjs';
 
 const prefix   = 'https://plane.example.test/install',
       baseUrl  = prefix + '/mc/mcp',
@@ -71,6 +69,16 @@ function plane({legacy = false, fault} = {}) {
     return {calls, fetch};
 }
 
+/** @summary Build one connector client with its own local transport. */
+function batchClient(fetch) {
+    const config = buildServerConfig({url: baseUrl, transport: 'streamable-http'});
+
+    return Neo.create(Client, {
+        connectionConfig: {...config, transportOptions: {...config.transportOptions, fetch}},
+        serverName      : 'community-fixture'
+    });
+}
+
 const expired     = () => new Response(null, {status: 404}),
       expireFirst = ({name, session}) => session === 'session-1' &&
           ['get_graph_scene', 'record_turn_presence', 'admit_community_batch', 'get_nl_transaction'].includes(name) && expired();
@@ -116,10 +124,8 @@ for (const legacy of [false, true]) {
     });
 
     test('community batch uses ' + route + ' through one reconnect', async () => {
-        const fixture          = plane({legacy, fault: expireFirst}),
-              connectionConfig = buildServerConfig({url: baseUrl, transport: 'streamable-http'});
-        connectionConfig.transportOptions.fetch = fixture.fetch;
-        const client = Neo.create(Client, {connectionConfig, serverName: 'community-fixture'});
+        const fixture = plane({legacy, fault: expireFirst}),
+              client  = batchClient(fixture.fetch);
         try {
             await client.ready();
             await client.callTool('admit_community_batch', {});
@@ -132,53 +138,59 @@ for (const legacy of [false, true]) {
     });
 }
 
-test('Neural Link shares one archive reconnect while the named client and seat keep the agent address', async () => {
-    const fixture = plane({fault: expireFirst}),
-          servers = ClientConfig.data.mcpServers,
-          saved   = servers['memory-core'];
-    const named = [];
-
-    await resetArchiveClient();
-    try {
-        servers['memory-core'] = {url: baseUrl, transportType: 'streamable-http', transportOptions: {fetch: fixture.fetch}};
-        const read = () => getTransactionArchive({archiveId: 'fixture'});
-        expect(await Promise.all([read(), read()])).toEqual([{status: 'found'}, {status: 'found'}]);
-        expect(fixture.calls.every(c => c.url === service)).toBe(true);
-        expect(fixture.calls.filter(c => c.name === 'initialize')).toHaveLength(2);
-        expect(fixture.calls.filter(c => c.name === 'get_nl_transaction')).toHaveLength(4);
-
-        for (const clientName of ['Neo.ai.Agent', 'Neo.ai.MCP.CLI']) {
-            const client = Neo.create(Client, {clientName, serverName: 'memory-core'});
-            named.push(client);
-            await client.ready();
-            expect(fixture.calls.filter(c => c.name === 'initialize').at(-1).url).toBe(baseUrl);
-        }
-        expect(servers['memory-core'].url).toBe(baseUrl);
-        expect(planeMcpResources(prefix)['memory-core'].url).toBe(baseUrl);
-    } finally {
-        servers['memory-core'] = saved;
-        await resetArchiveClient();
-        for (const client of named) client.destroy();
-    }
-});
-
-test('the CLI entrypoint lists the named Memory Core resource on the agent route', () => {
+/**
+ * @summary Exercise the unchanged named client configuration with only a fixture
+ * credential. Every fetch, including requests to the built-in loopback URL, stays local.
+ * @param {String} source Program to execute after installing the fetch double.
+ * @returns {Array} Request names and destinations.
+ */
+function namedRequests(source) {
     const probe = `
-        const identity = '@program-fixture', service = 'https://plane.example.test/install/mc/service';
-        const fixture = (${plane.toString()})();
+        import 'neo.mjs/src/Neo.mjs';
+        import 'neo.mjs/src/core/_export.mjs';
+        const identity = '@program-fixture', service = 'http://127.0.0.1:3102/mc/service';
+        const expired = ${expired.toString()};
+        const fixture = (${plane.toString()})({fault: ${expireFirst.toString()}});
         globalThis.fetch = fixture.fetch;
-        process.argv = [process.execPath, 'mcp-cli.mjs', '--server', 'memory-core', '--list-tools'];
         process.on('exit', () => console.log('requests', JSON.stringify(fixture.calls.map(c => [c.name, c.url]))));
-        await import('./ai/mcp/client/mcp-cli.mjs');
+        ${source}
     `;
     const result = spawnSync(process.execPath, ['--input-type=module', '--eval', probe], {
         encoding: 'utf8',
-        env     : {NEO_MCP_REMOTE_TOKEN: 'cli-fixture', UNIT_TEST_MODE: 'true'},
+        env     : {NEO_MCP_REMOTE_TOKEN: 'client-fixture', UNIT_TEST_MODE: 'true'},
         timeout : 10000
     });
 
     expect(result.status, result.stderr).toBe(0);
-    const calls = JSON.parse(result.stdout.split('requests ').at(-1));
+    return JSON.parse(result.stdout.split('requests ').at(-1));
+}
+
+test('Neural Link shares one archive reconnect while the named client and seat keep the agent address', () => {
+    const calls = namedRequests(`
+        const {getTransactionArchive, resetArchiveClient} = await import('./ai/services/neural-link/memoryCoreArchiveClient.mjs');
+        const read = () => getTransactionArchive({archiveId: 'fixture'});
+        const results = await Promise.all([read(), read()]);
+        await resetArchiveClient();
+        if (!results.every(r => r.status === 'found')) throw Error(JSON.stringify(results));
+        const {default: Client} = await import('./ai/mcp/client/Client.mjs');
+        const agent = Neo.create(Client, {serverName: 'memory-core', env: process.env});
+        await agent.ready();
+        await agent.close();
+        agent.destroy();
+    `);
+    const starts = calls.filter(([name]) => name === 'initialize').map(([, url]) => new URL(url).pathname);
+    expect(starts).toEqual(['/mc/service', '/mc/service', '/mc/mcp']);
+    const reads = calls.filter(([name]) => name === 'get_nl_transaction');
+    expect(reads).toHaveLength(4);
+    expect(reads.every(([, url]) => url.endsWith('/mc/service'))).toBe(true);
+    expect(planeMcpResources(prefix)['memory-core'].url).toBe(baseUrl);
+});
+
+test('the CLI entrypoint lists the named Memory Core resource on the agent route', () => {
+    const calls = namedRequests(`
+        process.argv = [process.execPath, 'mcp-cli.mjs', '--server', 'memory-core', '--list-tools'];
+        await import('./ai/mcp/client/mcp-cli.mjs');
+    `);
     expect(calls.some(([name]) => name === 'tools/list')).toBe(true);
     expect(calls.every(([, url]) => url.endsWith('/mc/mcp'))).toBe(true);
 });
@@ -189,9 +201,7 @@ test('closing a program client during a reconnect prevents the retry', async () 
         if (call.name === 'initialize' && sessions === 1) closing = client.close();
         return expireFirst(call);
     }});
-    const connectionConfig = buildServerConfig({url: baseUrl, transport: 'streamable-http'});
-    connectionConfig.transportOptions.fetch = fixture.fetch;
-    client = Neo.create(Client, {connectionConfig, serverName: 'closing-fixture'});
+    client = batchClient(fixture.fetch);
 
     try {
         await client.ready();
