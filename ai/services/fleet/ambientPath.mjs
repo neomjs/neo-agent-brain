@@ -1,9 +1,9 @@
+import fs   from 'node:fs';
 import path from 'node:path';
 
 /**
  * @module ai/services/fleet/ambientPath
- * @summary The `PATH` for commands of an app macOS started. The Dock and the Finder hand an app the system's folders only, so
- * nothing a person installed is found: no `docker`, no `node`.
+ * @summary Fleet child executable lookup and host setup PATH defaults.
  */
 
 const
@@ -26,6 +26,31 @@ export function normalizeAmbientPath(value, toolDirs = TOOL_DIRS) {
     }
 
     return [...new Set([...segments, ...toolDirs])].join(path.delimiter)
+}
+
+/**
+ * @summary Finds an executable file in the child's working directory or search path without starting it.
+ * Explicit paths and relative PATH entries resolve from the child's cwd.
+ * @param {String} command Program path or bare executable name.
+ * @param {String} [pathValue] Child PATH.
+ * @param {String} [cwd] Child working directory.
+ * @returns {String|null} Absolute path, or null if no executable file was found.
+ */
+export function resolveExecutable(command, pathValue, cwd) {
+    const
+        base       = cwd ?? process.cwd(),
+        candidates = command.includes('/') || command.includes(path.sep)
+            ? [path.resolve(base, command)]
+            : String(pathValue || '').split(path.delimiter).filter(Boolean).map(dir => path.resolve(base, dir, command));
+
+    for (const candidate of candidates) {
+        try {
+            fs.accessSync(candidate, fs.constants.X_OK);
+            if (fs.statSync(candidate).isFile()) return candidate
+        } catch {}
+    }
+
+    return null
 }
 
 /**

@@ -8,6 +8,7 @@ import AiConfig            from '../../../config.mjs';
 import Base                from 'neo.mjs/src/core/Base.mjs';
 import Seat                from './Seat.mjs';
 import WalkServer          from './WalkServer.mjs';
+import {resolveExecutable} from '../ambientPath.mjs';
 import {pickAmbientEnv}    from '../deriveHarnessLaunchSpec.mjs';
 import {redactCredentials} from '../redactCredentials.mjs';
 
@@ -262,7 +263,8 @@ class Walk extends Base {
     }
 
     /**
-     * @summary The agent is there: the registry's version, or a program the person has installed.
+     * @summary Checks the supplied executable without starting it, or prepares the registry package.
+     * The hello step verifies that the launched program speaks ACP.
      * @returns {Promise<String|{note: String, result: String}>}
      * @protected
      */
@@ -270,7 +272,20 @@ class Walk extends Base {
         let me = this,
             agent, npx, response;
 
-        if (me.command) return 'a program that is installed here';
+        if (me.command != null) {
+            const
+                {command, cwd, env} = me.seat,
+                pathValue           = {...pickAmbientEnv(), ...env}.PATH,
+                names               = process.platform === 'win32' && !path.extname(command)
+                    ? [command + '.com', command + '.exe']
+                    : [command];
+
+            if (!command.trim() || !names.some(name => resolveExecutable(name, pathValue, cwd))) {
+                throw new Error('No executable found. Check --command and the PATH supplied to the agent.')
+            }
+
+            return 'the executable is available'
+        }
 
         response = await fetch(AiConfig.fleet.acp.registryUrl, {signal: AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs)});
         agent    = (await response.json()).agents.find(({id}) => id === me.agentId);
@@ -403,7 +418,7 @@ class Walk extends Base {
             env            : Object.keys(me.env ?? {}),
             home           : me.freshHome ? 'empty' : "the person's",
             protocolVersion: me.seat.protocolVersion ?? me.protocolVersion,
-            source         : me.command ? 'installed' : 'registry',
+            source         : me.command != null ? 'installed' : 'registry',
             steps,
             system         : `${process.platform} ${process.arch}, Node.js ${process.versions.node}`,
             walk           : 1
