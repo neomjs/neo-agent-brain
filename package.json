@@ -99,7 +99,7 @@
         "@google/generative-ai": "^0.24.1",
         "@modelcontextprotocol/sdk": "^1.32.3",
         "acorn": "^8.19.2",
-        "ajv": "8.20.0",
+        "ajv": "8.21.0",
         "better-sqlite3": "13.2.0",
         "chromadb": "3.5.0",
         "commander": "^15.1.0",
