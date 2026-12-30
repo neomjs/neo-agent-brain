@@ -1508,12 +1508,12 @@ test.describe('Neo.ai.services.github-workflow.IssueService — assignIssue prec
 });
 
 /**
- * @summary Contract coverage for `IssueService.unassignIssue` REST routing.
+ * @summary Contract coverage for `IssueService.unassignIssue` REST routing, `@me` resolution, and post-verify.
  *
- * `unassignIssue` now removes specific assignees via `DELETE /issues/{n}/assignees` (incremental
- * remove, the equivalent of `gh issue edit --remove-assignee`) instead of `execAsync`. Pins the
- * REST call shape, the empty-array BAD_REQUEST guard (no REST call), and structured
- * `GITHUB_API_ERROR` failure handling. Each test stubs `GraphqlService.rest` (hermetic).
+ * `unassignIssue` resolves `@me` aliases via `GET /user`, removes specific assignees via
+ * `DELETE /issues/{n}/assignees` (incremental remove), and post-verifies via `GET_ISSUE_ASSIGNEES`,
+ * failing closed with `UNASSIGN_VERIFICATION_FAILED` if any resolved login remains assigned.
+ * Each test stubs `GraphqlService.rest` and `GraphqlService.query` hermetically.
  *
  * @see Neo.ai.services.github-workflow.IssueService#unassignIssue
  */
@@ -1521,6 +1521,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — unassignIssue RE
     let IssueService;
     let GraphqlService;
     let RepositoryService;
+    let originalQuery;
     let originalRest;
     let originalGetViewerPermission;
 
@@ -1529,22 +1530,36 @@ test.describe('Neo.ai.services.github-workflow.IssueService — unassignIssue RE
         RepositoryService = (await import('../../../../../../ai/services/github-workflow/RepositoryService.mjs')).default;
         IssueService      = (await import('../../../../../../ai/services/github-workflow/IssueService.mjs')).default;
 
+        originalQuery               = GraphqlService.query.bind(GraphqlService);
         originalRest                = GraphqlService.rest.bind(GraphqlService);
         originalGetViewerPermission = RepositoryService.getViewerPermission.bind(RepositoryService);
         RepositoryService.getViewerPermission = async () => ({permission: 'WRITE'});
     });
 
     test.afterAll(() => {
+        GraphqlService.query                  = originalQuery;
         GraphqlService.rest                   = originalRest;
         RepositoryService.getViewerPermission = originalGetViewerPermission;
     });
 
-    test('DELETEs the specified assignees (incremental remove)', async () => {
+    test.beforeEach(() => {
+        GraphqlService.rest = async (method, path) => {
+            throw new Error(`Unexpected GraphqlService.rest call in unassignIssue test: ${method} ${path}`);
+        };
+        GraphqlService.query = async () => {
+            throw new Error('Unexpected GraphqlService.query call in unassignIssue test');
+        };
+    });
+
+    test('DELETEs the specified assignees (incremental remove) and post-verifies', async () => {
         let captured;
         GraphqlService.rest = async (method, path, body) => {
             captured = {method, path, body};
             return {};
         };
+        GraphqlService.query = async () => ({
+            repository: {issue: {assignees: {nodes: [{login: 'other-user'}]}}}
+        });
 
         const result = await IssueService.unassignIssue({issue_number: 11235, assignees: ['tobiu']});
 
@@ -1552,6 +1567,131 @@ test.describe('Neo.ai.services.github-workflow.IssueService — unassignIssue RE
         expect(captured.path).toMatch(/^\/repos\/.+\/.+\/issues\/11235\/assignees$/);
         expect(captured.body.assignees).toEqual(['tobiu']);
         expect(result.message).toContain('Successfully unassigned');
+        expect(result.verifiedAssignees).toEqual(['other-user']);
+    });
+
+    test('resolves @me via GET /user before DELETE and post-verifies empty assignee set', async () => {
+        const restCalls  = [];
+        let   queryCalls = 0;
+
+        GraphqlService.rest = async (method, path, body) => {
+            restCalls.push({method, path, body});
+            if (method === 'GET' && path === '/user') {
+                return {login: 'neo-gemini-julia'};
+            }
+            return {};
+        };
+        GraphqlService.query = async () => {
+            queryCalls++;
+            return {repository: {issue: {assignees: {nodes: []}}}};
+        };
+
+        const result = await IssueService.manageIssueAssignees({
+            issue_number: 11235,
+            assignees   : ['@me'],
+            action      : 'remove'
+        });
+
+        expect(restCalls).toHaveLength(2);
+        expect(restCalls[0]).toEqual({method: 'GET', path: '/user', body: undefined});
+        expect(restCalls[1].method).toBe('DELETE');
+        expect(restCalls[1].path).toMatch(/^\/repos\/.+\/.+\/issues\/11235\/assignees$/);
+        expect(restCalls[1].body).toEqual({assignees: ['neo-gemini-julia']});
+        expect(queryCalls).toBe(1);
+        expect(result.message).toContain('Successfully unassigned');
+        expect(result.message).toContain('neo-gemini-julia');
+        expect(result.verifiedAssignees).toEqual([]);
+    });
+
+    test('resolves only @me in a mixed assignee list and preserves concrete logins', async () => {
+        let capturedDelete;
+
+        GraphqlService.rest = async (method, path, body) => {
+            if (method === 'GET' && path === '/user') {
+                return {login: 'neo-gemini-julia'};
+            }
+            capturedDelete = {method, path, body};
+            return {};
+        };
+        GraphqlService.query = async () => ({
+            repository: {issue: {assignees: {nodes: []}}}
+        });
+
+        const result = await IssueService.unassignIssue({
+            issue_number: 11235,
+            assignees   : ['@me', 'other-user']
+        });
+
+        expect(capturedDelete.method).toBe('DELETE');
+        expect(capturedDelete.body).toEqual({assignees: ['neo-gemini-julia', 'other-user']});
+        expect(result.message).toContain('Successfully unassigned');
+        expect(result.verifiedAssignees).toEqual([]);
+    });
+
+    test('fails closed with UNASSIGN_VERIFICATION_FAILED when post-verify still contains a resolved login (case-insensitive)', async () => {
+        GraphqlService.rest = async (method, path) => {
+            if (method === 'GET' && path === '/user') {
+                return {login: 'neo-gemini-julia'};
+            }
+            return {};
+        };
+        GraphqlService.query = async () => ({
+            repository: {
+                issue: {
+                    assignees: {
+                        nodes: [
+                            {login: 'Neo-Gemini-Julia'},
+                            {login: 'other-user'}
+                        ]
+                    }
+                }
+            }
+        });
+
+        const result = await IssueService.unassignIssue({
+            issue_number: 11235,
+            assignees   : ['@me']
+        });
+
+        expect(result.error).toBe('Unassign Verification Failed');
+        expect(result.code).toBe('UNASSIGN_VERIFICATION_FAILED');
+        expect(result.requestedAssignees).toEqual(['@me']);
+        expect(result.resolvedAssignees).toEqual(['neo-gemini-julia']);
+        expect(result.remainingAssignees).toEqual(['neo-gemini-julia']);
+        expect(result.verifiedAssignees).toEqual(['Neo-Gemini-Julia', 'other-user']);
+    });
+
+    test('returns GITHUB_API_ERROR and skips DELETE when GET /user fails during @me resolution', async () => {
+        let deleteCalled = false;
+        GraphqlService.rest = async (method, path) => {
+            if (method === 'GET' && path === '/user') {
+                throw new Error('GitHub REST request failed: GET /user -> 401 Unauthorized');
+            }
+            deleteCalled = true;
+            return {};
+        };
+
+        const result = await IssueService.unassignIssue({issue_number: 11235, assignees: ['@me']});
+
+        expect(result.code).toBe('GITHUB_API_ERROR');
+        expect(deleteCalled).toBe(false);
+    });
+
+    test('returns GITHUB_API_ERROR and skips DELETE when GET /user returns no login', async () => {
+        let deleteCalled = false;
+        GraphqlService.rest = async (method, path) => {
+            if (method === 'GET' && path === '/user') {
+                return {};
+            }
+            deleteCalled = true;
+            return {};
+        };
+
+        const result = await IssueService.unassignIssue({issue_number: 11235, assignees: ['@me']});
+
+        expect(result.code).toBe('GITHUB_API_ERROR');
+        expect(result.message).toContain('/user returned no login');
+        expect(deleteCalled).toBe(false);
     });
 
     test('rejects an empty assignees array with BAD_REQUEST (no REST call)', async () => {

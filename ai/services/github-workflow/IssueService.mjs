@@ -1315,14 +1315,18 @@ class IssueService extends Base {
     }
 
     /**
-     * Removes one or more specified assignees from a GitHub issue.
-     * This method first verifies that the user has the required permissions (`WRITE`, `MAINTAIN`, or `ADMIN`)
-     * before attempting to modify the issue.
-     * @param {object}   options              The options object
-     * @param {number}   options.issue_number The number of the issue to modify.
-     * @param {string[]} options.assignees    An array of GitHub user logins to unassign.
+     * @summary Removes one or more specified assignees from a GitHub issue with `@me` resolution and post-verify.
+     *
+     * Verifies write permission (`WRITE`, `MAINTAIN`, or `ADMIN`), resolves any `@me` alias via
+     * `GET /user`, removes concrete logins via REST `DELETE /issues/{n}/assignees` (preserving
+     * other assignees), and re-fetches the assignee set to confirm removal; fails closed with
+     * `UNASSIGN_VERIFICATION_FAILED` if any resolved login remains assigned.
+     *
+     * @param {object}   options                    The options object
+     * @param {number}   options.issue_number       The number of the issue to modify.
+     * @param {string[]} options.assignees          An array of GitHub user logins (or `@me`) to unassign.
      * @param {Object}   [options.repositoryTarget] Resolved repository target supplied by the public operation.
-     * @returns {Promise<object>}
+     * @returns {Promise<object>} `{message, verifiedAssignees}` on verified removal, or a structured error.
      */
     async unassignIssue({issue_number, assignees, repositoryTarget}) {
         const target = this.resolveTarget(undefined, repositoryTarget),
@@ -1334,16 +1338,33 @@ class IssueService extends Base {
             return this.buildErrorResult('Bad Request', 'BAD_REQUEST', 'The `assignees` array cannot be empty for an unassign operation.');
         }
 
-        logger.info(`Attempting to unassign ${target.fullName} issue #${issue_number} from: ${assignees.join(', ')}`);
-
         try {
+            const resolvedAssignees = await this.#resolveAssigneeAliases(assignees);
+
+            logger.info(`Attempting to unassign ${target.fullName} issue #${issue_number} from: ${resolvedAssignees.join(', ')}`);
+
             // DELETE removes the specified logins from the issue's assignee set (incremental remove,
             // the equivalent of `gh issue edit --remove-assignee`); other assignees are preserved.
-            await GraphqlService.rest('DELETE', `/repos/${target.owner}/${target.repo}/issues/${issue_number}/assignees`, {assignees});
+            await GraphqlService.rest('DELETE', `/repos/${target.owner}/${target.repo}/issues/${issue_number}/assignees`, {assignees: resolvedAssignees});
 
-            const message = `Successfully unassigned ${assignees.join(', ')} from issue #${issue_number}`;
+            const verifiedAssignees  = await this.#fetchCurrentAssignees(issue_number, target),
+                  remainingSet       = new Set(verifiedAssignees.map(login => login.toLowerCase())),
+                  remainingAssignees = resolvedAssignees.filter(login => remainingSet.has(login.toLowerCase()));
+
+            if (remainingAssignees.length > 0) {
+                const message = `Failed to verify removal of [${remainingAssignees.join(', ')}] from ${target.fullName}#${issue_number}; current assignees: [${verifiedAssignees.join(', ')}].`;
+                logger.warn(`UNASSIGN_VERIFICATION_FAILED on ${target.fullName}#${issue_number}: requested=[${assignees.join(',')}], resolved=[${resolvedAssignees.join(',')}], remaining=[${remainingAssignees.join(',')}], verified=[${verifiedAssignees.join(',')}]`);
+                return this.buildErrorResult('Unassign Verification Failed', 'UNASSIGN_VERIFICATION_FAILED', message, {
+                    requestedAssignees: assignees,
+                    resolvedAssignees,
+                    remainingAssignees,
+                    verifiedAssignees
+                });
+            }
+
+            const message = `Successfully unassigned ${resolvedAssignees.join(', ')} from issue #${issue_number}`;
             logger.info(message);
-            return {message};
+            return {message, verifiedAssignees};
         } catch (error) {
             return this.handleGithubApiError(`Error unassigning from ${target.fullName} issue #${issue_number}:`, error);
         }
