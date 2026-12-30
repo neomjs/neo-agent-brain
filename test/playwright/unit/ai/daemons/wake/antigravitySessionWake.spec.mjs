@@ -47,11 +47,12 @@ import {
     parseAntigravityLoopbackOrigin,
     createAntigravityConversation,
     findAntigravityRotatedConversation,
+    resolveAntigravityRotationModel,
     executeAntigravitySessionRotation
 } from '../../../../../../ai/daemons/wake/antigravitySessionRotation.mjs';
 import {WakeReceiverState}                                          from '../../../../../../ai/daemons/wake/receiverState.mjs';
 import {consumeNativeWakePrompt, dispatchAntigravitySidecarRecords} from '../../../../../../ai/daemons/wake/fleetPrimarySessionWake.mjs';
-import {stagePrimaryWake}                                           from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
+import {isValidPrimarySessionRoute, stagePrimaryWake}               from '../../../../../../ai/daemons/wake/primaryWakeSpool.mjs';
 
 
 function fixtureSummary(id, project, parent = '', depth = 0, fork = '', createdAtMs = null) {
@@ -1599,4 +1600,132 @@ test('Antigravity native rotation primitives validate loopback origin, read last
         db.close();
         fs.rmSync(root, {recursive: true, force: true});
     }
+});
+
+test('resolveAntigravityRotationModel, executeAntigravitySessionRotation, and isValidPrimarySessionRoute preserve XHigh without downgrading (#3074)', async () => {
+    const sunsetId  = '11111111-1111-4111-8111-111111111111';
+    const highRoot  = '22222222-2222-4222-8222-222222222222';
+    const killedId  = '33333333-3333-4333-8333-333333333333';
+    const liveRoot  = '44444444-4444-4444-8444-444444444444';
+    const foreignId = '55555555-5555-4555-8555-555555555555';
+    const newId     = '66666666-6666-4666-8666-666666666666';
+
+    // 1. Seat-declared config.model outranks stale High transcripts without touching transcripts.
+    const readIds  = [];
+    const fromSeat = resolveAntigravityRotationModel({
+        config          : {model: 'gemini-4-neon-xhigh'},
+        record          : {envelope: {payload: {oldSessionId: sunsetId}}},
+        boundTarget     : {threadId: highRoot},
+        roots           : [{threadId: highRoot, killed: false}, {threadId: sunsetId, killed: false}],
+        appDataDir      : '/tmp/agy',
+        readLastRunModel: ({threadId}) => { readIds.push(threadId); return 'gemini-4-neon-high' }
+    });
+    expect(fromSeat).toEqual({model: 'gemini-4-neon-xhigh', modelSource: 'seat-config', modelThreadId: null, invalid: false});
+    expect(readIds).toEqual([]);
+
+    // 2. Malformed seat-declared config.model fails closed (never falls back to transcript or flash/high).
+    for (const badModel of ['   ', 'gemini 4 xhigh', 42]) {
+        expect(resolveAntigravityRotationModel({
+            config          : {model: badModel},
+            record          : {envelope: {payload: {oldSessionId: sunsetId}}},
+            roots           : [{threadId: sunsetId, killed: false}],
+            readLastRunModel: () => 'gemini-4-neon-high'
+        })).toEqual({model: null, modelSource: 'seat-config', modelThreadId: null, invalid: true});
+    }
+
+    // 3. Verified sunsetting oldSessionId beats a newer/extra High root and a High boundTarget.
+    const modelsByThread = {
+        [highRoot] : 'gemini-4-neon-high',
+        [sunsetId] : 'gemini-4-neon-xhigh',
+        [killedId] : 'gemini-4-neon-high',
+        [liveRoot] : 'gemini-4-neon-xhigh',
+        [foreignId]: 'gemini-4-neon-high'
+    };
+    expect(resolveAntigravityRotationModel({
+        config          : {},
+        record          : {envelope: {payload: {oldSessionId: sunsetId}}},
+        boundTarget     : {threadId: highRoot},
+        roots           : [{threadId: highRoot, killed: false}, {threadId: sunsetId, killed: false}],
+        readLastRunModel: ({threadId}) => modelsByThread[threadId] ?? null
+    })).toEqual({model: 'gemini-4-neon-xhigh', modelSource: 'sunset-session', modelThreadId: sunsetId, invalid: false});
+
+    // 4. Foreign oldSessionId outside config.projectId roots is ignored (project isolation).
+    const probedForeign = [];
+    expect(resolveAntigravityRotationModel({
+        config          : {},
+        record          : {envelope: {payload: {oldSessionId: foreignId}}},
+        boundTarget     : null,
+        roots           : [{threadId: killedId, killed: true}, {threadId: liveRoot, killed: false}],
+        readLastRunModel: ({threadId}) => { probedForeign.push(threadId); return modelsByThread[threadId] ?? null }
+    })).toEqual({model: 'gemini-4-neon-xhigh', modelSource: 'project-root', modelThreadId: liveRoot, invalid: false});
+    expect(probedForeign).not.toContain(foreignId);
+    // Live (!killed) roots are checked before killed roots.
+    expect(probedForeign).toEqual([liveRoot]);
+
+    // 5. executeAntigravitySessionRotation fails closed with antigravity-rotation-model-invalid on malformed config.model.
+    let   createCalls = 0, storedAttempt = null;
+    const nowMs       = Date.parse('2026-12-30T21:00:00Z');
+    const badResult   = await executeAntigravitySessionRotation({
+        record: {
+            recordKey     : 'd'.repeat(64),
+            subscriptionId: 'WAKE_SUB:rot',
+            acceptedAt    : new Date(nowMs).toISOString(),
+            envelope      : {eventType: 'session/rotate', payload: {prompt: '/context-recovery fresh', holdUntil: new Date(nowMs + 60_000).toISOString()}}
+        },
+        config          : {agentId: 'neo-gemini-maryam', family: 'antigravity', projectId: 'proj-maryam', model: 'bad model'},
+        live            : {generation: '55:start', workspaceRoot: '/tmp/ws'},
+        sidecar         : {environment: {ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok'}},
+        statePath       : '/tmp/state.json',
+        stateDir        : '/tmp/state',
+        appDataDir      : '/tmp/agy',
+        databasePath    : '/tmp/agy/conversation_summaries.db',
+        nowMs,
+        readPriorAttempt: async () => storedAttempt,
+        writeAttempt    : async next => { storedAttempt = next },
+        transport       : {
+            reconcileAntigravityStarts   : async () => null,
+            listAntigravityProjectRoots  : () => [{threadId: sunsetId, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: nowMs - 60_000}],
+            latestAntigravityWakeTarget  : async () => ({root: true, threadId: sunsetId, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 1}),
+            readAntigravityLastRunModel  : () => 'gemini-4-neon-xhigh',
+            createAntigravityConversation: async () => { createCalls++; return {conversationId: newId, projectId: 'proj-maryam'} }
+        }
+    });
+    expect(badResult).toEqual({status: 'failed', outcomeReason: 'antigravity-rotation-model-invalid'});
+    expect(storedAttempt).toMatchObject({status: 'failed', outcomeReason: 'antigravity-rotation-model-invalid'});
+    expect(createCalls).toBe(0);
+
+    // 6. primarySession.model route validation accepts valid antigravity model and rejects malformed or codex-desktop model.
+    const agyHome   = '/srv/root/agents/neo-gemini-maryam/harness/antigravity';
+    const codexHome = '/srv/root/agents/neo-gpt-emmy/harness/codex-desktop';
+    const agyMeta   = {addressType: 'userDataDir', instanceAddress: agyHome};
+    const codexMeta = {addressType: 'userDataDir', instanceAddress: `${codexHome}/electron-profile`};
+    const baseAgy   = {
+        agentId     : 'neo-gemini-maryam',
+        family      : 'antigravity',
+        instanceHome: agyHome,
+        appBundle   : '/srv/gen/Antigravity.app',
+        projectId   : 'proj-maryam',
+        projectRoot : '/srv/work'
+    };
+    const agyRoute = (admits, primarySession) => ({
+        agentIdentity: '@neo-gemini-maryam',
+        admits,
+        adapterConfig: {primarySession}
+    });
+
+    expect(isValidPrimarySessionRoute(agyRoute('wake/digest', {...baseAgy, model: 'gemini-4-neon-xhigh'}), agyMeta)).toBe(true);
+    expect(isValidPrimarySessionRoute(agyRoute('session/rotate', {...baseAgy, model: 'gemini-4-neon-xhigh'}), agyMeta)).toBe(true);
+    expect(isValidPrimarySessionRoute(agyRoute('session/rotate', {...baseAgy, model: 'gemini 4 xhigh'}), agyMeta)).toBe(false);
+    expect(isValidPrimarySessionRoute(agyRoute('session/rotate', {...baseAgy, model: ''}), agyMeta)).toBe(false);
+    expect(isValidPrimarySessionRoute({
+        agentIdentity: '@neo-gpt-emmy',
+        admits       : 'wake/digest',
+        adapterConfig: {primarySession: {
+            agentId     : 'neo-gpt-emmy',
+            family      : 'codex-desktop',
+            instanceHome: codexHome,
+            appBundle   : '/srv/gen/Codex.app',
+            model       : 'gpt-6-sol'
+        }}
+    }, codexMeta)).toBe(false);
 });

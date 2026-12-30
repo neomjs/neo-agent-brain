@@ -451,6 +451,26 @@ test.describe('Neo.ai.services.fleet.FleetRegistryService.configureAgent — the
             .not.toHaveProperty('model')
     });
 
+    test('an Antigravity seat can declare and withdraw its rotation model without declaring a separate reasoningEffort (#3074)', () => {
+        FleetRegistryService.defineAgent({githubUsername: 'agy-model', harnessType: 'antigravity', credential: PAT});
+
+        const declared = FleetRegistryService.configureAgent({id: 'agy-model', model: 'gemini-4-neon-xhigh'});
+
+        expect(declared).toMatchObject({harnessType: 'antigravity', model: 'gemini-4-neon-xhigh'});
+        expect(declared).not.toHaveProperty('reasoningEffort');
+        expect(JSON.parse(fs.readFileSync(path.join(tmpDir, 'registry.json'), 'utf8')).agents['agy-model'].model)
+            .toBe('gemini-4-neon-xhigh');
+
+        expect(() => FleetRegistryService.configureAgent({id: 'agy-model', reasoningEffort: 'xhigh'}))
+            .toThrow("FleetRegistryService.configureAgent: a 'antigravity' seat takes no declared reasoningEffort: its harness chooses it itself.");
+
+        const withdrawn = FleetRegistryService.configureAgent({id: 'agy-model', model: null});
+
+        expect(withdrawn).not.toHaveProperty('model');
+        expect(JSON.parse(fs.readFileSync(path.join(tmpDir, 'registry.json'), 'utf8')).agents['agy-model'])
+            .not.toHaveProperty('model')
+    });
+
     test('a declaration the harness cannot read, or a value no harness names, refuses before writing', () => {
         FleetRegistryService.defineAgent({githubUsername: 'app-seat', harnessType: 'claude-desktop', credential: PAT});
         FleetRegistryService.defineAgent({githubUsername: 'cli-seat', harnessType: 'claude-code', credential: PAT});

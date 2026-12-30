@@ -1043,7 +1043,8 @@ class FleetManager extends Base {
                             generation  : `${live.pid}:${live.startedAt}`
                         }));
                     }
-                    primarySession = {...primarySession, projectId: receipt.projectId, projectRoot: record.cwd};
+                    const declaredModel = typeof agent.model === 'string' && agent.model.trim() ? agent.model.trim() : null;
+                    primarySession = {...primarySession, projectId: receipt.projectId, projectRoot: record.cwd, ...(declaredModel ? {model: declaredModel} : {})};
                 }
                 if (!isSameRunningLaunch(lifecycle.status(agentId), live)) throw new Error('native wake launch changed during admission');
                 if (agent.harnessType === 'codex-desktop') {

@@ -95,17 +95,20 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect([
             ['claude-code', resolve('claude-code', 'model'), resolve('claude-code', 'reasoningEffort')],
             ['claude-desktop', resolve('claude-desktop', 'model'), resolve('claude-desktop', 'reasoningEffort')],
+            ['antigravity', resolve('antigravity', 'model'), resolve('antigravity', 'reasoningEffort')],
             ['codex', resolve('codex', 'model'), resolve('codex', 'reasoningEffort')],
             ['acp', resolve('acp', 'model'), resolve('acp', 'reasoningEffort')]
         ]).toEqual([
             ['claude-code', 'args', 'args'],
             ['claude-desktop', null, 'claude-env'],
+            ['antigravity', 'antigravity-rotation', null],
             ['codex', 'codex-config', 'codex-config'],
             ['acp', null, null]
         ]);
         expect(resolve('unknown-harness', 'reasoningEffort')).toBeNull();
         expect(resolve('claude-desktop', 'unknown-setting')).toBeNull();
-        expect(resolveHarnessSeatSettings('claude-desktop'), 'legacy callers still see Desktop as unsupported as a pair').toBeNull()
+        expect(resolveHarnessSeatSettings('claude-desktop'), 'legacy callers still see Desktop as unsupported as a pair').toBeNull();
+        expect(resolveHarnessSeatSettings('antigravity'), 'legacy callers still see Antigravity as unsupported as a pair').toBeNull()
     });
 
     test('only the Claude types carry a compact window, and no paired carrier stands in for it', () => {

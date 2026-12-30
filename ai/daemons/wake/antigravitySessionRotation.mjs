@@ -130,6 +130,66 @@ export async function findAntigravityRotatedConversation({projectId, tag, enviro
     finally { cleanup() }
 }
 
+/**
+ * @summary Resolves the explicit Antigravity model ID (including its reasoning effort tier, e.g. `gemini-4-neon-xhigh`)
+ * for `SESSION_ROTATE` without ever silently downgrading.
+ * Precedence:
+ * 1. Seat-declared `config.model` (`'seat-config'`) — fails closed (`invalid: true`) when malformed instead of falling back.
+ * 2. Sunsetting session `record.envelope.payload.oldSessionId` (`'sunset-session'`), only when it is a verified project root.
+ * 3. Current bound wake target `boundTarget.threadId` (`'bound-target'`).
+ * 4. Remaining verified project roots (`'project-root'`), preferring live (`!killed`) roots before killed roots.
+ * @param {Object} options
+ * @param {Object} [options.config]
+ * @param {Object} [options.record]
+ * @param {Object|null} [options.boundTarget]
+ * @param {Object[]} [options.roots=[]]
+ * @param {String} [options.appDataDir]
+ * @param {Function} [options.readLastRunModel]
+ * @returns {{model: String|null, modelSource: 'seat-config'|'sunset-session'|'bound-target'|'project-root'|null, modelThreadId: String|null, invalid: Boolean}}
+ */
+export function resolveAntigravityRotationModel({config, record, boundTarget = null, roots = [], appDataDir,
+    readLastRunModel = readAntigravityLastRunModel} = {}) {
+    if (config?.model !== undefined && config?.model !== null) {
+        const declared = typeof config.model === 'string' ? config.model.trim() : '';
+        if (!MODEL_ID_PATTERN.test(declared)) {
+            return {model: null, modelSource: 'seat-config', modelThreadId: null, invalid: true};
+        }
+        return {model: declared, modelSource: 'seat-config', modelThreadId: null, invalid: false};
+    }
+
+    const tried   = new Set();
+    const readFor = threadId => {
+        if (!threadId || tried.has(threadId)) return null;
+        tried.add(threadId);
+        const raw   = readLastRunModel({appDataDir, threadId});
+        const model = typeof raw === 'string' ? raw.trim() : '';
+        return MODEL_ID_PATTERN.test(model) ? model : null;
+    };
+
+    const projectRoots = Array.isArray(roots) ? roots : [];
+    const oldSessionId = record?.envelope?.payload?.oldSessionId;
+    if (UUID.test(oldSessionId || '') && projectRoots.some(root => root?.threadId === oldSessionId)) {
+        const model = readFor(oldSessionId);
+        if (model) return {model, modelSource: 'sunset-session', modelThreadId: oldSessionId, invalid: false};
+    }
+
+    if (boundTarget?.threadId) {
+        const model = readFor(boundTarget.threadId);
+        if (model) return {model, modelSource: 'bound-target', modelThreadId: boundTarget.threadId, invalid: false};
+    }
+
+    const orderedRoots = [
+        ...projectRoots.filter(root => root?.killed !== true),
+        ...projectRoots.filter(root => root?.killed === true)
+    ];
+    for (const root of orderedRoots) {
+        const model = readFor(root?.threadId);
+        if (model) return {model, modelSource: 'project-root', modelThreadId: root.threadId, invalid: false};
+    }
+
+    return {model: null, modelSource: null, modelThreadId: null, invalid: false};
+}
+
 /** @summary Runs pre-checks (expiry, capability, supersession, busy root, model), creates at-most-once, and holds delivery until `.starts.json` root registration is durably recorded. */
 export async function executeAntigravitySessionRotation({record, config, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs,
     readPriorAttempt, writeAttempt, transport = null}) {
@@ -168,9 +228,9 @@ export async function executeAntigravitySessionRotation({record, config, live, s
             return {status: 'pending', reason: 'native-recipient:rotation-registration-pending', attempt: pendingReg};
         }
 
-        const bindingState = registration.bound === true ? 'bound' : 'deferred';
+        const bindingState                       = registration.bound === true ? 'bound' : 'deferred';
         const {outcomeReason: _cleared, ...rest} = pendingReg;
-        const settled = {...rest, status: 'delivered', registered: true, bound: registration.bound === true, bindingState};
+        const settled                            = {...rest, status: 'delivered', registered: true, bound: registration.bound === true, bindingState};
         await writeAttempt(settled);
         return {status: 'delivered', attempt: settled, bindingState};
     };
@@ -215,25 +275,32 @@ export async function executeAntigravitySessionRotation({record, config, live, s
     const boundTarget = await ops.latestAntigravityWakeTarget({instanceHome: config.instanceHome, appDataDir, databasePath, projectId: config.projectId, projectRoot: live.workspaceRoot, generation: live.generation, statePath});
     if (boundTarget?.status === 'CASCADE_RUN_STATUS_RUNNING') return {status: 'pending', reason: 'native-recipient:rotation-waiting-for-idle'};
 
-    let model = null;
-    for (const threadId of [...new Set([boundTarget?.threadId, ...roots.map(r => r.threadId)].filter(Boolean))]) {
-        model = ops.readAntigravityLastRunModel({appDataDir, threadId});
-        if (model) break;
-    }
-    if (!model) {
-        await writeAttempt({recordKey: record.recordKey, status: 'failed', outcomeReason: 'antigravity-rotation-model-unavailable'});
-        return {status: 'failed', outcomeReason: 'antigravity-rotation-model-unavailable'};
+    const resolved = resolveAntigravityRotationModel({
+        config,
+        record,
+        boundTarget,
+        roots,
+        appDataDir,
+        readLastRunModel: ops.readAntigravityLastRunModel
+    });
+    if (!resolved.model) {
+        const outcomeReason = resolved.invalid ? 'antigravity-rotation-model-invalid' : 'antigravity-rotation-model-unavailable';
+        await writeAttempt({recordKey: record.recordKey, status: 'failed', outcomeReason});
+        return {status: 'failed', outcomeReason};
     }
 
     const attempt = {
-        recordKey: record.recordKey, subscriptionId: record.subscriptionId, generation: live.generation,
-        projectId: config.projectId, nonce: crypto.randomUUID(), tag: `neo-rotate:${record.recordKey}`,
-        model, status: 'unknown', ambiguous: true, attemptedAt: new Date(nowMs).toISOString()
+        recordKey  : record.recordKey, subscriptionId: record.subscriptionId, generation: live.generation,
+        projectId  : config.projectId, nonce: crypto.randomUUID(), tag: `neo-rotate:${record.recordKey}`,
+        model      : resolved.model,
+        modelSource: resolved.modelSource,
+        ...(resolved.modelThreadId ? {modelThreadId: resolved.modelThreadId} : {}),
+        status     : 'unknown', ambiguous: true, attemptedAt: new Date(nowMs).toISOString()
     };
     await writeAttempt(attempt);
 
     try {
-        const created = await ops.createAntigravityConversation({projectId: config.projectId, model, prompt, tags: ['neo-session-rotate', attempt.tag], environment: sidecar.environment, signal: sidecar.signal});
+        const created = await ops.createAntigravityConversation({projectId: config.projectId, model: resolved.model, prompt, tags: ['neo-session-rotate', attempt.tag], environment: sidecar.environment, signal: sidecar.signal});
         return registerAndSettle(attempt, created.conversationId);
     } catch (error) {
         if (error?.definitiveRefusal === true) {
