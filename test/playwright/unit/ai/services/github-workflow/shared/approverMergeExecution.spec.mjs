@@ -536,7 +536,7 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
         }
 
-        // (c) Remote repo variable missing (404) -> APPROVER_MERGE_SWITCH_OFF (door shut by default), 0 readiness reads, 0 PUTs.
+        // (c) Remote repo variable missing (404) -> default-open kill-switch, merges cleanly with 2 uncached switch reads.
         {
             const {rest, calls} = makeRest({switchHandler: () => { throw switchHttpError(404, 'Not Found'); }});
             let   reads         = 0;
@@ -553,17 +553,17 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
                 isEnabled        : () => true
             });
 
-            expect(receipt.merged).toBe(false);
-            expect(receipt.attempted).toBe(false);
-            expect(receipt.attempts).toBe(0);
-            expect(receipt.reasons.map(r => r.code)).toEqual(['APPROVER_MERGE_SWITCH_OFF']);
-            expect(receipt.summary).toContain(APPROVER_MERGE_SWITCH_REPO);
-            expect(receipt.summary).toContain(APPROVER_MERGE_SWITCH_VARIABLE);
-            expect(reads).toBe(0);
-            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
+            expect(receipt.merged).toBe(true);
+            expect(receipt.attempted).toBe(true);
+            expect(receipt.sha).toBe(MERGE_SHA);
+            expect(receipt.attempts).toBe(1);
+            expect(receipt.reasons).toEqual([]);
+            expect(reads).toBe(1);
+            expect(calls.filter(c => c.path === APPROVER_MERGE_SWITCH_PATH)).toHaveLength(2);
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(1);
         }
 
-        // (d) Remote repo variable set to anything other than 'on' ('off', 'false', '', 'true', null) -> APPROVER_MERGE_SWITCH_OFF.
+        // (d) Remote repo variable explicitly set to anything other than 'on' ('off', 'false', '', 'true', null) -> APPROVER_MERGE_SWITCH_OFF.
         for (const value of ['off', 'false', '', 'true', null, undefined]) {
             const {rest, calls} = makeRest({switchHandler: () => ({value})});
             let   reads         = 0;
@@ -581,6 +581,8 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             });
 
             expect(receipt.reasons.map(r => r.code), String(value)).toEqual(['APPROVER_MERGE_SWITCH_OFF']);
+            expect(receipt.summary, String(value)).toContain(APPROVER_MERGE_SWITCH_REPO);
+            expect(receipt.summary, String(value)).toContain(APPROVER_MERGE_SWITCH_VARIABLE);
             expect(reads, String(value)).toBe(0);
             expect(calls.filter(c => c.method === 'PUT'), String(value)).toHaveLength(0);
         }
@@ -608,10 +610,10 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             expect(calls.filter(c => c.method === 'PUT'), err.message).toHaveLength(0);
         }
 
-        // (f) Remote repo variable 'on' at entry, flipped to 'off' right before PUT /merge -> 0 PUTs (zero caching!).
-        {
+        // (f) Remote repo variable absent (404) or 'on' at entry, created/flipped to 'off' right before PUT /merge -> 0 PUTs (zero caching!).
+        for (const firstRead of [() => ({value: ' ON '}), () => { throw switchHttpError(404, 'Not Found'); }]) {
             const {rest, calls} = makeRest({
-                switchHandler: callNum => ({value: callNum === 1 ? ' ON ' : 'off'})
+                switchHandler: callNum => callNum === 1 ? firstRead() : {value: 'off'}
             });
 
             const receipt = await executeApproverMerge({

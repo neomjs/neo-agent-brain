@@ -7219,9 +7219,29 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             });
         }
 
-        // 3. Remote switch missing (404) -> review commits 200, autoMerge fails closed with 0 readiness reads & 0 PUTs.
+        // 3a. Remote switch missing (404) -> default-open kill-switch: review commits 200 and merges pinned to HEAD.
         {
             const fx     = makeFixture({switchError: new Error(`GitHub REST request failed: GET ${SWITCH_PATH} -> 404 Not Found`)});
+            const result = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                head_sha : HEAD,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fx.deps);
+
+            expect(result.error).toBeUndefined();
+            expect(result.autoMerge.merged).toBe(true);
+            expect(result.autoMerge.attempted).toBe(true);
+            expect(result.autoMerge.sha).toBe(MERGE_SHA);
+            expect(result.autoMerge.reasons).toEqual([]);
+            expect(fx.getCounts().switchReads).toBe(2);
+            expect(fx.getCounts().mergePuts).toHaveLength(1);
+        }
+
+        // 3b. Remote switch explicitly 'off' -> review commits 200, autoMerge fails closed with 0 readiness reads & 0 PUTs.
+        {
+            const fx     = makeFixture({switchValue: 'off'});
             const result = await PullRequestService.managePrReview({
                 action   : 'create',
                 pr_number: PR_NUM,

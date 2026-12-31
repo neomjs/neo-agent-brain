@@ -1140,7 +1140,7 @@ paths:
       x-annotations:
         readOnlyHint: false
       description: |
-        Create or update a PR review (`create`: `pr_number`, `state`, `body`, optional `head_sha`; `update`: `review_id`, `body`). Submitting `APPROVED` with `head_sha` may squash-merge immediately (`autoMerge`, gated by `NEO_APPROVER_MERGE_ENABLED=on` and `NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`); omitting `head_sha` records approval without merging (`APPROVAL_HEAD_SHA_REQUIRED` -> `merge_approved_pull_request`), while a moved head refuses before review creation (`HEAD_SHA_MISMATCH`).
+        Create or update a PR review (`create`: `pr_number`, `state`, `body`, optional `head_sha`; `update`: `review_id`, `body`). Submitting `APPROVED` with `head_sha` may squash-merge immediately (`autoMerge`, gated by `NEO_APPROVER_MERGE_ENABLED` kill-switch (default-on) and `NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`); omitting `head_sha` records approval without merging (`APPROVAL_HEAD_SHA_REQUIRED` -> `merge_approved_pull_request`), while a moved head refuses before review creation (`HEAD_SHA_MISMATCH`).
 
         Enforces `.agents/skills/pr-review/SKILL.md` templates, host-file disposition, and `escalated: #N @maintainer` debt routes (`ARCHITECTURE_DEBT_UNROUTED` / `ARCHITECTURE_DEBT_UNVERIFIED`). APPROVED checks `acknowledgedRequestChanges` and mergeability (`PR_MERGE_CONFLICT` / `PR_MERGEABILITY_UNAVAILABLE`). REQUEST_CHANGES allows two submitted RCs max unless `reviewBudgetOverrideReason` is set; CREATE forbids `[review-budget-managed]` / `[review-budget-override]` markers and rejects them before GitHub access.
       tags: [Pull Requests]
@@ -1371,7 +1371,7 @@ paths:
       description: |
         Re-checks live strict merge-readiness and approver-merge eligibility for a standing cross-family approval on an exact unchanged head commit (`head_sha`), then executes a commit-pinned REST squash merge (`PUT /merge` with `sha: head_sha`).
 
-        Performs one fresh live readiness read with zero retries, writes no review, and releases no `[MERGE_HOLD]` stop. Gated at entry and pre-merge by both the per-seat leaf (`NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`) and the live uncached org-wide repo variable `NEO_APPROVER_MERGE_ENABLED=on` on `neomjs/neo-agent-brain` (fails closed: `APPROVER_MERGE_SWITCH_OFF` / `APPROVER_MERGE_SWITCH_UNREADABLE`). Re-evaluates `BASE_NOT_DEFAULT`, `GOVERNED_PATH`, `STOP`, `TALK_INCOMPLETE`, checks, and mergeability under the unchanged head.
+        Performs one fresh live readiness read with zero retries, writes no review, and releases no `[MERGE_HOLD]` stop. Gated at entry and pre-merge by both the per-seat leaf (`NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`) and the live uncached org-wide repo variable `NEO_APPROVER_MERGE_ENABLED` on `neomjs/neo-agent-brain` (default-on when absent/404 or `'on'`; explicit non-`'on'` fails closed with `APPROVER_MERGE_SWITCH_OFF`, non-404 read errors with `APPROVER_MERGE_SWITCH_UNREADABLE`). Re-evaluates `BASE_NOT_DEFAULT`, `GOVERNED_PATH`, `STOP`, `TALK_INCOMPLETE`, checks, and mergeability under the unchanged head.
       tags: [Pull Requests]
       parameters:
         - name: pr_number

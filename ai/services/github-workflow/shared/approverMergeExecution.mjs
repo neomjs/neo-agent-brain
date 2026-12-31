@@ -13,8 +13,9 @@
  * 1. Per-seat reactive AiConfig leaf (`aiConfig.pullRequest.approverMergeEnabled`, `NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED`)
  *    evaluated via `aiConfig.refreshEnv()` — `false` returns `APPROVER_MERGE_DISABLED` with zero API calls.
  * 2. Live org-wide GitHub repository variable `NEO_APPROVER_MERGE_ENABLED` on `neomjs/neo-agent-brain`
- *    read uncached via the bound REST client — fails closed (`APPROVER_MERGE_SWITCH_OFF` unless value is `'on'`;
- *    `APPROVER_MERGE_SWITCH_UNREADABLE` on any non-404 read failure).
+ *    read uncached via the bound REST client — enabled by default when absent (`HTTP 404`) or set to `'on'`;
+ *    any other explicit value fails closed (`APPROVER_MERGE_SWITCH_OFF`), and any non-404 read failure
+ *    fails closed (`APPROVER_MERGE_SWITCH_UNREADABLE`).
  */
 
 import aiConfig from '../../../mcp/server/github-workflow/config.mjs';
@@ -27,7 +28,7 @@ export const APPROVER_MERGE_SWITCH_REPO = 'neomjs/neo-agent-brain';
 
 /**
  * GitHub Actions repository variable name controlling org-wide approver auto-merge.
- * Only the exact value `'on'` (case-insensitive, trimmed) opens the door.
+ * Absent (`HTTP 404`) or `'on'` (case-insensitive, trimmed) allows execution; any other explicit value stops it.
  * @type {String}
  */
 export const APPROVER_MERGE_SWITCH_VARIABLE = 'NEO_APPROVER_MERGE_ENABLED';
@@ -174,11 +175,11 @@ function extractHttpStatus(error) {
 }
 
 /**
- * @summary Reads the live uncached org-wide GitHub repository variable kill-switch and fails closed.
+ * @summary Reads the live uncached org-wide GitHub repository variable kill-switch.
  *
- * Only a response whose string `value` trims and lowercases to `'on'` allows merge execution.
- * A missing variable (`404`) or any other value returns `APPROVER_MERGE_SWITCH_OFF`; any non-404
- * transport or permission failure returns `APPROVER_MERGE_SWITCH_UNREADABLE`.
+ * Absent (`HTTP 404`) or a string `value` trimming and lowercasing to `'on'` allows merge execution.
+ * Any other explicit value returns `APPROVER_MERGE_SWITCH_OFF`; any non-404 transport or permission
+ * failure fails closed with `APPROVER_MERGE_SWITCH_UNREADABLE`.
  *
  * @param {Object} options
  * @param {Function|undefined} options.rest Bound GitHub REST client.
@@ -197,13 +198,7 @@ async function readLiveRemoteSwitch({rest, readRemoteSwitch}) {
         const status = extractHttpStatus(error);
 
         if (status === 404) {
-            return {
-                open  : false,
-                reason: {
-                    code   : 'APPROVER_MERGE_SWITCH_OFF',
-                    message: `Repository variable ${APPROVER_MERGE_SWITCH_VARIABLE} on ${APPROVER_MERGE_SWITCH_REPO} is absent (HTTP 404); failing closed.`
-                }
-            };
+            return {open: true, reason: null};
         }
 
         return {
@@ -407,7 +402,7 @@ function buildSummary({mode, prNumber, merged, alreadyMerged = false, mergedBy =
                   return 'Per-seat approver auto-merge is disabled; the operator can re-enable NEO_MCP_GITHUB_APPROVER_MERGE_ENABLED or merge manually.';
               }
               if (codes.has('APPROVER_MERGE_SWITCH_OFF')) {
-                  return `Org-wide approver-merge switch (${APPROVER_MERGE_SWITCH_REPO} variable ${APPROVER_MERGE_SWITCH_VARIABLE}) is off or absent; the operator can set it to 'on' or merge manually.`;
+                  return `Org-wide approver-merge switch (${APPROVER_MERGE_SWITCH_REPO} variable ${APPROVER_MERGE_SWITCH_VARIABLE}) is explicitly disabled; the operator can remove it, set it to 'on', or merge manually.`;
               }
               if (codes.has('APPROVER_MERGE_SWITCH_UNREADABLE')) {
                   return `Org-wide approver-merge switch (${APPROVER_MERGE_SWITCH_REPO} variable ${APPROVER_MERGE_SWITCH_VARIABLE}) could not be read; failing closed until readable or the operator merges.`;
