@@ -2417,7 +2417,8 @@ class ConfigBase extends ConfigProvider {
                     windowMs                   : leaf(3 * HOUR_MS, 'NEO_SESSION_ROTATION_WINDOW_MS', 'number'),
                     /**
                      * Minimum time between two rotation requests of one seat. A second receipt inside it
-                     * is refused with its reason, so a seat that sunsets in a loop is not rotated in one.
+                     * waits until the interval passes (a prompt or successor meanwhile still refuses), so a
+                     * seat that sunsets in a loop gets at most one rotation per interval.
                      * @type {Number}
                      */
                     minIntervalMs              : leaf(HOUR_MS / 2, 'NEO_SESSION_ROTATION_MIN_INTERVAL_MS', 'number'),

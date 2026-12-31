@@ -218,6 +218,24 @@ const histories = [
     }],
     ['the same beside a live turn (#2592)', 'wait: live-turn', db => {
         chain(db); handover(db, 'rX', 31, {key: 'kB', turn: 'tB3', origin: 'mcB2'}); interval(db, 'live', {started: 32, progress: 4})
+    }],
+    ['a refused receipt answered by writer C hands the predecessor to C so C\'s handover requests despite an unclosed earlier turn (#3076)', 'request', db => {
+        chain(db);
+        handover(db, 'rB', 55, {key: 'kB', turn: 'tB3', origin: 'mcB1', rotation: {state: 'refused', reason: 'minimum-interval', refusedAt: at(54), oldSessionId: 'mcB1'}});
+        save(db, 'b3', 54.5, 'mcB1', 'kB', 'tB3');
+        marker(db, 'mC', 45, 'rB', 'kC', 'tC1');
+        save(db, 'c1', 44, 'mcC1', 'kC', 'tC1');
+        interval(db, 'tC2', {started: 35, progress: 30, key: 'kC'});
+        handover(db, 'rC', 20, {key: 'kC', turn: 'tC3', origin: 'mcC1'});
+        save(db, 'c3', 19, 'mcC1', 'kC', 'tC3');
+        interval(db, 'tC3', {started: 22, progress: 19, closed: true, key: 'kC'})
+    }],
+    ['a refused receipt that nobody answered leaves the predecessor as it was (#3076)', 'wait: writer-close-pending', db => {
+        chain(db);
+        handover(db, 'rB', 55, {key: 'kB', turn: 'tB3', origin: 'mcB1', rotation: {state: 'refused', reason: 'minimum-interval', refusedAt: at(54), oldSessionId: 'mcB1'}});
+        save(db, 'b3', 54.5, 'mcB1', 'kB', 'tB3');
+        handover(db, 'rC', 20, {key: 'kC', turn: 'tC1', origin: 'mcC1'});
+        save(db, 'c1', 19, 'mcC1', 'kC', 'tC1')
     }]
 ];
 
@@ -237,6 +255,18 @@ test.describe('ai/daemons/wake/sunsetReceipt — the writer stamp', () => {
             db.close();
         });
     }
+
+    test('AC-4 (#3076): an unanswered refused receipt preserves the earlier predecessor timestamp verbatim', () => {
+        const db = graph();
+        chain(db);
+        handover(db, 'rB', 55, {key: 'kB', turn: 'tB3', origin: 'mcB1', rotation: {state: 'refused', reason: 'minimum-interval', refusedAt: at(54), oldSessionId: 'mcB1'}});
+        save(db, 'b3', 54.5, 'mcB1', 'kB', 'tB3');
+        handover(db, 'rC', 20, {key: 'kC', turn: 'tC1', origin: 'mcC1'});
+        save(db, 'c1', 19, 'mcC1', 'kC', 'tC1');
+
+        expect(readSunsetReceipt(db, SEAT, {sinceIso: SINCE, nowIso: at(0)}).predecessor).toEqual({successorAt: at(140)});
+        db.close();
+    });
 });
 
 test.describe('ai/daemons/wake/sunsetReceipt — the wake time a handover stores (#1880)', () => {

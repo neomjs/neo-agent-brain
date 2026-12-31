@@ -462,10 +462,7 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
                 state       : 'refused',
                 reason      : verdict.reason,
                 refusedAt   : nowIso,
-                oldSessionId: read.oldSessionId,
-                ...(verdict.reason === 'minimum-interval'
-                    ? {nextEligibleAt: new Date(Date.parse(read.lastRequestedAt) + minIntervalMs).toISOString()}
-                    : {})
+                oldSessionId: read.oldSessionId
             });
             writeLog('INFO', `[Orchestrator] session-rotation: refused for ${identity} (${verdict.reason}), receipt ${receipt.id}`);
             outcome.refused++;

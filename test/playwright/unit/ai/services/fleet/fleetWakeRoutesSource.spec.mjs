@@ -327,9 +327,9 @@ test.describe('fleetWakeRoutesSource — the decomposed per-seat wake-route read
             listActiveSubscriptionObservations: () => observations
         }).readWakeRoutes()).seats.find(seat => seat.agentIdentity === '@neo-fable-clio').rotation;
 
-        expect(await rotationOf([{identity: '@neo-fable-clio', lastPollAt: null, rotation: record}])).toEqual({...record, nextEligibleAt: null});
-        expect(await rotationOf([{identity: '@neo-fable-clio', lastPollAt: null, rotation: {state: 'refused', reason: 'minimum-interval', receiptId: 'MESSAGE:receipt-2', decidedAt: '2026-11-14T00:20:00.000Z', oldSessionId: 'session-old', nextEligibleAt: '2026-11-14T01:00:00.000Z'}}]))
-            .toMatchObject({state: 'refused', reason: 'minimum-interval', newSessionId: null, nextEligibleAt: '2026-11-14T01:00:00.000Z'});
+        expect(await rotationOf([{identity: '@neo-fable-clio', lastPollAt: null, rotation: record}])).toEqual(record);
+        expect(await rotationOf([{identity: '@neo-fable-clio', lastPollAt: null, rotation: {state: 'refused', reason: 'prompted-after-receipt', receiptId: 'MESSAGE:receipt-2', decidedAt: '2026-11-14T00:20:00.000Z', oldSessionId: 'session-old'}}]))
+            .toEqual({state: 'refused', reason: 'prompted-after-receipt', receiptId: 'MESSAGE:receipt-2', decidedAt: '2026-11-14T00:20:00.000Z', oldSessionId: 'session-old', newSessionId: null});
         expect(await rotationOf([{identity: '@neo-fable-clio', lastPollAt: null, rotation: {state: 'incomplete', reason: 'no-fresh-session'}}]))
             .toMatchObject({state: 'incomplete', reason: 'no-fresh-session'});
         expect(await rotationOf([{identity: '@neo-fable-clio', lastPollAt: null, rotation: null}])).toEqual({state: 'none', reason: null});
@@ -643,7 +643,7 @@ test.describe('fleetWakeRoutesSource — the decomposed per-seat wake-route read
 
     test('readRotationRoutes projects seat rotations without invoking presence, arming, delivery, or failure reads (#2120)', async () => {
         const
-            record       = {state: 'completed', reason: null, receiptId: 'MESSAGE:r21', decidedAt: '2026-08-03T19:45:00.000Z', oldSessionId: 's-1', newSessionId: 's-2', nextEligibleAt: null},
+            record       = {state: 'completed', reason: null, receiptId: 'MESSAGE:r21', decidedAt: '2026-08-03T19:45:00.000Z', oldSessionId: 's-1', newSessionId: 's-2'},
             unusedCalls  = [],
             recordUnused = name => () => { unusedCalls.push(name); throw new Error(`${name} must not run`) },
             source       = harness({

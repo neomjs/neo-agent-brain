@@ -276,23 +276,23 @@ test.describe('readActiveWakeSubscriptionObservations — each armed seat\'s rot
 
     test('the decision on an armed seat\'s newest receipt, stamped by its own state; an unarmed seat, an undecided receipt and a day-old one read none', async () => {
         const
-            db             = graph(),
-            completedAt    = hoursAgo(1),
-            refusedAt      = hoursAgo(2),
-            nextEligibleAt = hoursAgo(-1)
+            db          = graph(),
+            completedAt = hoursAgo(1),
+            refusedAt   = hoursAgo(2)
 
         ;['@done', '@refused', '@undecided', '@stale'].forEach(identity => route(db, identity, 'SESSION_ROTATE'))
         route(db, '@unarmed', 'SENT_TO_ME')
 
         receipt(db, 'MESSAGE:done',      '@done',      hoursAgo(3),  {state: 'completed', eventId: 'e1', oldSessionId: 's-old', requestedAt: hoursAgo(3), completedAt, newSessionId: 's-new', heldMessages: 2})
-        receipt(db, 'MESSAGE:refused',   '@refused',   hoursAgo(3),  {state: 'refused', reason: 'minimum-interval', oldSessionId: 's-1', refusedAt, nextEligibleAt})
+        // historical refused records may still carry a legacy nextEligibleAt field; the reader omits it cleanly
+        receipt(db, 'MESSAGE:refused',   '@refused',   hoursAgo(3),  {state: 'refused', reason: 'minimum-interval', oldSessionId: 's-1', refusedAt, nextEligibleAt: hoursAgo(-1)})
         receipt(db, 'MESSAGE:undecided', '@undecided', hoursAgo(1),  null)
         receipt(db, 'MESSAGE:stale',     '@stale',     hoursAgo(25), {state: 'completed', completedAt: hoursAgo(24.5), oldSessionId: 'a', newSessionId: 'b'})
         receipt(db, 'MESSAGE:unarmed',   '@unarmed',   hoursAgo(1),  {state: 'completed', completedAt: hoursAgo(1), oldSessionId: 'a', newSessionId: 'b'})
 
         expect(await observe(db)).toEqual({
-            '@done'     : {state: 'completed', reason: null, receiptId: 'MESSAGE:done', decidedAt: completedAt, oldSessionId: 's-old', newSessionId: 's-new', nextEligibleAt: null},
-            '@refused'  : {state: 'refused', reason: 'minimum-interval', receiptId: 'MESSAGE:refused', decidedAt: refusedAt, oldSessionId: 's-1', newSessionId: null, nextEligibleAt},
+            '@done'     : {state: 'completed', reason: null, receiptId: 'MESSAGE:done', decidedAt: completedAt, oldSessionId: 's-old', newSessionId: 's-new'},
+            '@refused'  : {state: 'refused', reason: 'minimum-interval', receiptId: 'MESSAGE:refused', decidedAt: refusedAt, oldSessionId: 's-1', newSessionId: null},
             '@undecided': null,
             '@stale'    : null,
             '@unarmed'  : null
@@ -311,6 +311,6 @@ test.describe('readActiveWakeSubscriptionObservations — each armed seat\'s rot
         const rotations = await observe(db)
 
         expect(rotations['@broken']).toEqual({state: null})
-        expect(rotations['@fine']).toEqual({state: 'requested', reason: null, receiptId: 'MESSAGE:fine', decidedAt: requestedAt, oldSessionId: 's', newSessionId: null, nextEligibleAt: null})
+        expect(rotations['@fine']).toEqual({state: 'requested', reason: null, receiptId: 'MESSAGE:fine', decidedAt: requestedAt, oldSessionId: 's', newSessionId: null})
     })
 })

@@ -207,9 +207,9 @@ function receiptReadStart(db, identity, {sinceIso, nowIso}) {
  * earliest marker whose `inReplyTo` names the receipt or one of its amendments; a marker replying to any
  * other message changes nothing.
  *
- * A handover sent after a requested rotation's successor marker has a predecessor: the old session may
- * still write, and no Memory Core id proves which generation did (a reconnect mints a new one, and a fresh
- * session can inherit the old one).
+ * A handover sent after a successor marker that answered an earlier receipt (whether its rotation was
+ * requested or not) has a predecessor: the old session may still write, and no Memory Core id proves which
+ * generation did (a reconnect mints a new one, and a fresh session can inherit the old one).
  *
  * The receipt count is the summary lane's stamp, else the subject's own, else `'missing'`: a deferred
  * summary run never holds a rotation.
@@ -255,9 +255,8 @@ function receiptReadStart(db, identity, {sinceIso, nowIso}) {
  * the marker carries no sender session and a memory saved after it may be another session's;
  * `liveTurnUntil` is the latest `expiresAt` among the unexpired active intervals while the receipt's
  * turn has no close, else `null`; `writerClosedAt` is that close, else `null`; `lastRequestedAt` is the
- * newest rotation request among the seat's
- * OTHER self-messages in the range; `predecessor` is `{successorAt}` for a receipt sent after a requested
- * rotation's successor marker, else `null`.
+ * newest rotation request among the seat's OTHER self-messages in the range; `predecessor` is
+ * `{successorAt}` for a receipt sent after a successor marker that answered an earlier receipt, else `null`.
  */
 export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso = new Date().toISOString()}) {
     const bare     = identity.replace(/^@/, ''),
@@ -281,8 +280,8 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
     // the current receipt's rotation is open, and before its first successor marker, amends it; a same-writer
     // handover sent before any rotation request folds into the current receipt (re-pointing `receipt` to the
     // newest turn so writer-stamp close stays on the turn that actually saved); any other handover starts a
-    // receipt of its own. One sent after a requested rotation's marker has a predecessor that may still write,
-    // so its writer must differ provably from that rotation's old session.
+    // receipt of its own. One sent after an answered receipt's marker has a predecessor that may still write,
+    // so its writer must differ provably from that earlier session.
     const runEnd     = notes.findIndex(message => !isHandover(message)),
           run        = (runEnd === -1 ? notes : notes.slice(0, runEnd)).toReversed(),
           markers    = messages.filter(isMarker).toReversed(),
@@ -311,11 +310,13 @@ export function readSunsetReceipt(db, identity, {sinceIso: lookbackIso, nowIso =
             continue
         }
 
-        if (rotation?.requestedAt) {
-            if (!TERMINAL_ROTATION_STATES.includes(rotation.state)) open = {receipt, chain, marker};
-            // a request that found no successor ends the lineage; one that did is the next receipt's predecessor
-            predecessor       = marker && marker.properties.sentAt <= at ? {successorAt: marker.properties.sentAt} : null;
-            predecessorMarker = predecessor ? marker : null
+        const answered = marker && marker.properties.sentAt <= at;
+
+        if (rotation?.requestedAt || answered) {
+            if (rotation?.requestedAt && !TERMINAL_ROTATION_STATES.includes(rotation.state)) open = {receipt, chain, marker};
+            // a request that found no successor ends the lineage; any answered receipt hands the predecessor on
+            predecessor       = answered ? {successorAt: marker.properties.sentAt} : null;
+            predecessorMarker = answered ? marker : null
         }
 
         receipt = handover;
