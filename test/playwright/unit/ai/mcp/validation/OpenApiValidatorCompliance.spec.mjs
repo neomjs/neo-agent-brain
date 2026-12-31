@@ -1,9 +1,10 @@
-import {test, expect}  from '@playwright/test';
-import Ajv             from 'ajv';
-import fs              from 'fs';
-import path            from 'path';
-import {fileURLToPath} from 'url';
-import * as yaml       from 'js-yaml';
+import {test, expect}           from '@playwright/test';
+import {AjvJsonSchemaValidator} from '@modelcontextprotocol/sdk/validation/ajv';
+import Ajv                      from 'ajv';
+import fs                       from 'fs';
+import path                     from 'path';
+import {fileURLToPath}          from 'url';
+import * as yaml                from 'js-yaml';
 import {buildZodSchema,
         buildOutputZodSchema,
         toOpenApiJsonSchema} from '../../../../../../ai/mcp/validation/openApiValidator.mjs';
@@ -1485,5 +1486,92 @@ test.describe('OpenApiValidator: strict-client JSON-Schema compliance', () => {
                 `${opId} must report 'repository' in unrecognized_keys`
             ).toBe(true);
         }
+    });
+
+    test('nullable oneOf schemas accept null without emitting AJV-invalid nullable without type', () => {
+        const yamlPath     = path.join(repoRoot, 'ai/mcp/server/github-workflow/openapi.yaml');
+        const doc          = yaml.load(fs.readFileSync(yamlPath, 'utf8'));
+        const sdkValidator = new AjvJsonSchemaValidator();
+        const findOp       = id => Object.values(doc.paths || {})
+            .flatMap(pathItem => Object.values(pathItem))
+            .find(op => op?.operationId === id);
+
+        const baseReceipt = {
+            attempted    : false,
+            merged       : false,
+            sha          : null,
+            head         : '85688a29050d5a1aee68f4ff3c7e856796d233b5',
+            branchDeleted: null,
+            mergedBy     : null,
+            review       : null,
+            stopObserved : false,
+            checksVerdict: null,
+            attempts     : 0,
+            reasons      : [{code: 'APPROVER_MERGE_SWITCH_OFF', message: 'switch off'}],
+            summary      : 'Approval recorded; PR left open.'
+        };
+
+        const cases = [
+            {
+                opId   : 'manage_pr_review',
+                extract: schema => schema.properties.autoMerge.properties.branchDeleted,
+                build  : branchDeleted => ({
+                    message  : 'Successfully created APPROVED review on PR #3078',
+                    prNumber : 3078,
+                    reviewId : 'PRR_1',
+                    state    : 'APPROVED',
+                    url      : 'https://github.com/neomjs/neo-agent-brain/pull/3078',
+                    autoMerge: {...baseReceipt, branchDeleted}
+                })
+            },
+            {
+                opId   : 'merge_approved_pull_request',
+                extract: schema => schema.properties.branchDeleted,
+                build  : branchDeleted => ({
+                    message : baseReceipt.summary,
+                    prNumber: 3078,
+                    ...baseReceipt,
+                    branchDeleted
+                })
+            }
+        ];
+
+        for (const {opId, extract, build} of cases) {
+            const zodSchema  = buildOutputZodSchema(doc, findOp(opId));
+            const jsonSchema = toOpenApiJsonSchema(zodSchema);
+            const propSchema = extract(jsonSchema);
+            const validate   = sdkValidator.getValidator(jsonSchema);
+
+            expect(propSchema.nullable, `${opId} branchDeleted must not emit nullable without type`).toBeUndefined();
+            expect(Array.isArray(propSchema.anyOf), `${opId} branchDeleted must emit anyOf`).toBe(true);
+
+            for (const validValue of [null, true, false, 'repo-managed']) {
+                const payload = build(validValue);
+                expect(zodSchema.safeParse(payload).success, `${opId} Zod must accept ${JSON.stringify(validValue)}`).toBe(true);
+                expect(validate(payload).valid, `${opId} MCP SDK AJV must accept ${JSON.stringify(validValue)}`).toBe(true);
+            }
+
+            for (const invalidValue of ['unexpected', 42]) {
+                const payload = build(invalidValue);
+                expect(zodSchema.safeParse(payload).success, `${opId} Zod must reject ${JSON.stringify(invalidValue)}`).toBe(false);
+                expect(validate(payload).valid, `${opId} MCP SDK AJV must reject ${JSON.stringify(invalidValue)}`).toBe(false);
+            }
+        }
+    });
+
+    test('oneOf schemas preserve description and default metadata', () => {
+        const memoryDoc = yaml.load(fs.readFileSync(path.join(repoRoot, 'ai/mcp/server/memory-core/openapi.yaml'), 'utf8'));
+        const findOp    = id => Object.values(memoryDoc.paths || {})
+            .flatMap(pathItem => Object.values(pathItem))
+            .find(op => op?.operationId === id);
+
+        const handoff = toOpenApiJsonSchema(buildZodSchema(memoryDoc, findOp('get_sandman_handoff')));
+
+        expect(handoff.properties.sections.default).toEqual(['goldenPath']);
+        expect(handoff.properties.sections.description).toContain('Handoff sections');
+
+        const markRead = toOpenApiJsonSchema(buildZodSchema(memoryDoc, findOp('mark_read')));
+
+        expect(markRead.properties.messageId.description).toContain('One message id');
     });
 });

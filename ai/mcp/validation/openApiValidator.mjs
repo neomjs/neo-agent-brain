@@ -181,13 +181,17 @@ function buildZodSchemaFromNode(doc, schema, opts = {}) {
         return buildZodSchemaFromNode(doc, resolveRef(doc, schema.$ref), opts);
     }
 
+    let zodSchema;
     if (schema.oneOf) {
         const options = schema.oneOf.map(s => buildZodSchemaFromNode(doc, s, opts));
-        return z.union(options);
-    }
 
-    let zodSchema;
-    if (schema.type === 'object') {
+        // Append z.null() rather than .nullable() so OpenAPI 3.0 never emits nullable without type.
+        if (schema.nullable) {
+            options.push(z.null());
+        }
+
+        zodSchema = z.union(options);
+    } else if (schema.type === 'object') {
         const shape            = {};
         const hasProperties    = !!schema.properties;
         const hasAdditionalDef = schema.additionalProperties !== undefined;
@@ -301,7 +305,7 @@ function buildZodSchemaFromNode(doc, schema, opts = {}) {
         zodSchema = literals.length === 1 ? literals[0] : z.union(literals);
     }
 
-    if (schema.nullable) {
+    if (schema.nullable && !schema.oneOf) {
         zodSchema = zodSchema.nullable();
     }
 
