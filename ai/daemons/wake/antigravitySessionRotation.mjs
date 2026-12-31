@@ -134,11 +134,12 @@ export async function findAntigravityRotatedConversation({projectId, tag, enviro
  * @summary Resolves the explicit Antigravity model ID (including its reasoning effort tier, e.g. `gemini-4-neon-xhigh`)
  * for `SESSION_ROTATE` without ever silently downgrading.
  * Precedence:
- * 1. Seat-declared `config.model` (`'seat-config'`) — fails closed (`invalid: true`) when malformed instead of falling back.
+ * 1. Seat-declared `declaredModel` from rotation route `adapterConfig.model` (`'seat-config'`) — fails closed (`invalid: true`) when malformed instead of falling back.
  * 2. Sunsetting session `record.envelope.payload.oldSessionId` (`'sunset-session'`), only when it is a verified project root.
  * 3. Current bound wake target `boundTarget.threadId` (`'bound-target'`).
  * 4. Remaining verified project roots (`'project-root'`), preferring live (`!killed`) roots before killed roots.
  * @param {Object} options
+ * @param {String|null} [options.declaredModel]
  * @param {Object} [options.config]
  * @param {Object} [options.record]
  * @param {Object|null} [options.boundTarget]
@@ -147,10 +148,11 @@ export async function findAntigravityRotatedConversation({projectId, tag, enviro
  * @param {Function} [options.readLastRunModel]
  * @returns {{model: String|null, modelSource: 'seat-config'|'sunset-session'|'bound-target'|'project-root'|null, modelThreadId: String|null, invalid: Boolean}}
  */
-export function resolveAntigravityRotationModel({config, record, boundTarget = null, roots = [], appDataDir,
+export function resolveAntigravityRotationModel({declaredModel, config, record, boundTarget = null, roots = [], appDataDir,
     readLastRunModel = readAntigravityLastRunModel} = {}) {
-    if (config?.model !== undefined && config?.model !== null) {
-        const declared = typeof config.model === 'string' ? config.model.trim() : '';
+    const rawDeclared = declaredModel !== undefined ? declaredModel : config?.model;
+    if (rawDeclared !== undefined && rawDeclared !== null) {
+        const declared = typeof rawDeclared === 'string' ? rawDeclared.trim() : '';
         if (!MODEL_ID_PATTERN.test(declared)) {
             return {model: null, modelSource: 'seat-config', modelThreadId: null, invalid: true};
         }
@@ -191,7 +193,7 @@ export function resolveAntigravityRotationModel({config, record, boundTarget = n
 }
 
 /** @summary Runs pre-checks (expiry, capability, supersession, busy root, model), creates at-most-once, and holds delivery until `.starts.json` root registration is durably recorded. */
-export async function executeAntigravitySessionRotation({record, config, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs,
+export async function executeAntigravitySessionRotation({record, config, declaredModel, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs,
     readPriorAttempt, writeAttempt, transport = null}) {
     const ops = {
         parseAntigravityLoopbackOrigin, reconcileAntigravityStarts, listAntigravityProjectRoots,
@@ -276,6 +278,7 @@ export async function executeAntigravitySessionRotation({record, config, live, s
     if (boundTarget?.status === 'CASCADE_RUN_STATUS_RUNNING') return {status: 'pending', reason: 'native-recipient:rotation-waiting-for-idle'};
 
     const resolved = resolveAntigravityRotationModel({
+        declaredModel,
         config,
         record,
         boundTarget,

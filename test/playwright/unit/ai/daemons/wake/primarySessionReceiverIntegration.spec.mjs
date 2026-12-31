@@ -1884,8 +1884,7 @@ test.describe('signed native wake receiver integration', () => {
                       instanceHome: agyHome,
                       appBundle   : agyBundle,
                       projectId   : 'proj-maryam',
-                      projectRoot : '/fixture/work',
-                      ...(model !== undefined ? {model} : {})
+                      projectRoot : '/fixture/work'
                   },
                   agySidecar = {
                       appPid      : 501,
@@ -1915,7 +1914,7 @@ test.describe('signed native wake receiver integration', () => {
                         signingKey           : key,
                         admits               : 'session/rotate',
                         harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: agyHome},
-                        adapterConfig        : {attemptTimeoutMs: 30_000, primarySession: agyConfig}
+                        adapterConfig        : {attemptTimeoutMs: 30_000, primarySession: agyConfig, ...(model !== undefined ? {model} : {})}
                     }
                 }
             };
@@ -2299,9 +2298,9 @@ test.describe('signed native wake receiver integration', () => {
             expect((await state.list('delivered'))[0].expectedRecipient.threadId).toBe(ctx.newThread);
         });
 
-        test('preserves Extra High via seat-declared primarySession.model and sunsetting oldSessionId despite extra High roots (#3074)', async () => {
+        test('preserves Extra High via rotation adapterConfig.model beside primarySession and sunsetting oldSessionId despite extra High roots (#3074)', async () => {
             let now = Date.parse('2026-12-30T14:00:00Z');
-            // 1. Seat-declared primarySession.model overrides stale High transcripts end-to-end.
+            // 1. Seat-declared rotation adapterConfig.model overrides stale High transcripts end-to-end.
             const declaredCtx     = await setupAntigravityRotation({clockFn: () => now, screenLocked: true, model: 'gemini-4-neon-xhigh'});
             const declaredCreated = [];
             const extraHighRoot   = '1ee5d941-1111-4111-8111-111111111111';
@@ -2356,6 +2355,30 @@ test.describe('signed native wake receiver integration', () => {
                 model        : 'gemini-4-neon-xhigh',
                 modelSource  : 'sunset-session',
                 modelThreadId: sunsetCtx.oldThread
+            });
+
+            // 3. Malformed rotation adapterConfig.model keeps the manifest loadable and fails closed during rotation (no silent downgrade).
+            const badCtx     = await setupAntigravityRotation({clockFn: () => now, screenLocked: true, model: 'bad model'});
+            const badCreated = [];
+            expect((await badCtx.postRotation({receiptId: 'MESSAGE:xhigh-bad-3', oldSessionId: badCtx.oldThread, holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: badCtx.rotSub, route: manifest.routes[badCtx.rotSub],
+                sidecar             : badCtx.agySidecar, inspectResident: badCtx.agyResident, appDataDir: badCtx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots       : () => [{threadId: badCtx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                    latestAntigravityWakeTarget       : async () => null,
+                    readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                    createAntigravityConversation     : async req => { badCreated.push(req); return {conversationId: sunsetNewId, projectId: req.projectId} },
+                    registerAntigravityRotatedRoot    : async req => ({registered: true, bound: true, threadId: req.threadId}),
+                    findAntigravityRotatedConversation: async () => ({found: false})
+                }
+            });
+            await receiver.drain();
+            expect(badCreated).toHaveLength(0);
+            expect(JSON.parse(await fs.readFile(attemptFile, 'utf8'))).toMatchObject({
+                status       : 'failed',
+                outcomeReason: 'antigravity-rotation-model-invalid'
             });
         });
     });

@@ -2226,12 +2226,8 @@ test.describe('FleetManager native wake canary', () => {
                 wakeReceiverStateDir    : stateDir,
                 prepareFleetNativeWake  : async () => ({state: 'prepared', completed: ['hooks', 'sidecar']})
             };
-            const wakePrimary = [];
-            const rotPrimary  = [];
-            FleetManager.wakeArmFn     = async ({primarySession}) => {
-                wakePrimary.push(primarySession);
-                return {state: primarySession?.projectId === projectId ? 'ready' : 'unarmed'}
-            };
+            const rotPrimary = [];
+            FleetManager.wakeArmFn     = async ({primarySession}) => ({state: primarySession?.projectId === projectId ? 'ready' : 'unarmed'});
             FleetManager.rotationArmFn = async ({primarySession, routeClass}) => {
                 rotPrimary.push({primarySession, routeClass});
                 return primarySession?.projectId === projectId ? {state: 'ready', adapter: 'primary-session'} : null
@@ -2241,16 +2237,6 @@ test.describe('FleetManager native wake canary', () => {
             expect(activated.wakeRoute).toEqual({state: 'ready'});
             expect(activated.rotationRoute).toEqual({state: 'ready', adapter: 'primary-session'});
             expect(rotPrimary[0]).toMatchObject({routeClass: 'rotation', primarySession: {family: 'antigravity', projectId, projectRoot: workspace}});
-            expect(rotPrimary[0].primarySession).not.toHaveProperty('model');
-            expect(wakePrimary[0]).not.toHaveProperty('model');
-
-            // A declared Antigravity seat model rides primarySession onto both wake and rotation routes.
-            agent.model = 'gemini-4-neon-xhigh';
-            const withModel = await FleetManager.startAgent('fixture', {activateNativeWake: true, expectedStartedAt: startedAt});
-            expect(withModel.rotationRoute).toEqual({state: 'ready', adapter: 'primary-session'});
-            expect(rotPrimary[1].primarySession).toMatchObject({family: 'antigravity', projectId, projectRoot: workspace, model: 'gemini-4-neon-xhigh'});
-            expect(wakePrimary[1]).toMatchObject({family: 'antigravity', projectId, projectRoot: workspace, model: 'gemini-4-neon-xhigh'});
-            delete agent.model;
 
             await initializeAntigravityStarts({databasePath, appDataDir, projectId, generation, statePath, stateDir, agentId: 'fixture'});
             await observeAntigravitySessionStart({databasePath, appDataDir, projectId, projectRoot: workspace, generation, statePath, stateDir, agentId: 'fixture', input: {conversationId: olderChat, workspacePaths: [workspace]}});

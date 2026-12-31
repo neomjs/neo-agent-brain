@@ -772,7 +772,7 @@ export async function drainAntigravityRotationRecord({state, stateDir, manifestP
         if (!isDeepStrictEqual((await readPrivate(manifestPath))?.routes?.[subscriptionId], current)) return writeStatus('native-recipient:awaiting-readiness');
 
         const outcome = await executeAntigravitySessionRotation({
-            record, config, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs: resolveClockMs(now),
+            record, config, declaredModel: current.adapterConfig?.model, live, sidecar, statePath, stateDir, appDataDir, databasePath, nowMs: resolveClockMs(now),
             readPriorAttempt: () => readPrivate(attemptPath),
             writeAttempt    : payload => writeFileAtomic(attemptPath, JSON.stringify(payload), {mode: 0o600, fsync: true}),
             transport       : antigravityTransport

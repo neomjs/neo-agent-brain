@@ -34,9 +34,8 @@ import {deriveHarnessWakeAddress}                          from '../../services/
 const keyPattern             = /^[a-f0-9]{64}$/;
 const uuid                   = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const SEAT_ID                = /^(?!\.{1,2}$)(?!-)[a-z0-9._-]{1,100}$/;
-const MODEL_ID_PATTERN       = /^[a-z0-9][a-z0-9._:/-]{0,127}$/i;
 const PRIMARY_SESSION_FIELDS = Object.freeze([
-    'instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot', 'model',
+    'instanceHome', 'appBundle', 'agentId', 'family', 'projectId', 'projectRoot',
     'hookNodePath', 'hookModulePath', 'hookLauncherPath'
 ]);
 
@@ -133,7 +132,6 @@ export function isValidPrimarySessionRoute(route, metadata) {
         !/^@[a-z0-9][a-z0-9-]*$/.test(route?.agentIdentity || '') ||
         (config.projectRoot !== undefined && !isCanonicalPath(config.projectRoot)) ||
         (config.projectId !== undefined && (typeof config.projectId !== 'string' || !config.projectId)) ||
-        (config.model !== undefined && (config.family !== 'antigravity' || typeof config.model !== 'string' || !MODEL_ID_PATTERN.test(config.model))) ||
         metadata?.addressType !== 'userDataDir' || seat?.instanceHome !== config.instanceHome) {
         return false;
     }

@@ -602,6 +602,18 @@ test.describe('armFleetSeatWake — the rotation route class', () => {
         }]);
         expect(run.armCalls[0].adapterConfigById).toEqual({'WAKE_SUB:minted': {primarySession: agyConfig}});
 
+        // A declared Antigravity seat model travels beside primarySession on the rotation route only,
+        // keeping primarySession's closed key list intact for older receivers.
+        const declaredAgent = {...agyAgent, model: 'gemini-4-neon-xhigh'},
+              rotWithModel  = arm({agent: declaredAgent, instanceHome: agyHome, plane: fakePlane({proof: {ok: true, identity: '@neo-gemini-maryam'}}), primarySession: agyConfig, routeClass: 'rotation'}),
+              wakeWithModel = arm({agent: declaredAgent, instanceHome: agyHome, plane: fakePlane({proof: {ok: true, identity: '@neo-gemini-maryam'}}), primarySession: agyConfig, routeClass: 'wake'});
+
+        expect((await rotWithModel.result).state).toBe('ready');
+        expect(rotWithModel.armCalls[0].adapterConfigById).toEqual({'WAKE_SUB:minted': {primarySession: agyConfig, model: 'gemini-4-neon-xhigh'}});
+        expect(rotWithModel.armCalls[0].adapterConfigById['WAKE_SUB:minted'].primarySession).not.toHaveProperty('model');
+        expect((await wakeWithModel.result).state).toBe('ready');
+        expect(wakeWithModel.armCalls[0].adapterConfigById).toEqual({'WAKE_SUB:minted': {primarySession: agyConfig}});
+
         // Missing projectId/projectRoot fails closed without subscribing.
         const missingProject = arm({
             agent         : agyAgent,
