@@ -547,13 +547,12 @@ function rotationRow(rotation) {
     if (!ROTATION_STATES.includes(rotation.state)) return {state: 'unknown', reason: 'rotation record unreadable'};
 
     return {
-        state         : rotation.state,
-        reason        : ReadModel.toNonEmptyString(rotation.reason),
-        receiptId     : ReadModel.toNonEmptyString(rotation.receiptId),
-        decidedAt     : ReadModel.toNonEmptyString(rotation.decidedAt),
-        oldSessionId  : ReadModel.toNonEmptyString(rotation.oldSessionId),
-        newSessionId  : ReadModel.toNonEmptyString(rotation.newSessionId),
-        nextEligibleAt: ReadModel.toNonEmptyString(rotation.nextEligibleAt)
+        state       : rotation.state,
+        reason      : ReadModel.toNonEmptyString(rotation.reason),
+        receiptId   : ReadModel.toNonEmptyString(rotation.receiptId),
+        decidedAt   : ReadModel.toNonEmptyString(rotation.decidedAt),
+        oldSessionId: ReadModel.toNonEmptyString(rotation.oldSessionId),
+        newSessionId: ReadModel.toNonEmptyString(rotation.newSessionId)
     }
 }
 

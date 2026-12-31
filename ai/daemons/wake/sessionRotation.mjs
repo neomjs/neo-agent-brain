@@ -919,8 +919,8 @@ export function holdsWakes({read, hasRotationRoute, now, windowMs, seatSleep = n
  *   successor marker shows no close by the seat's newest saver. Nothing then tells the successor's own sunset
  *   from the predecessor's late writer, so the receipt stays pending until a close attributes it or that wait
  *   ends; no marker age decides it. A stamped turn that saved before its handover is closed a few minutes after
- *   it (`releaseByWriterStamp`). The minimum interval delays a wake time too: it refuses only a receipt
- *   without one, since a refusal is final and the seat would sleep through its time.
+ *   it (`releaseByWriterStamp`). The minimum interval delays any receipt until `lastRequestedAt + minIntervalMs`,
+ *   with or without a wake time; a prompt or a successor meanwhile still refuses.
  * - `none`: no receipt, or one already settled.
  *
  * The receipt count never holds a rotation: the read always carries counts or `'missing'`, and both
@@ -971,7 +971,7 @@ export function decideRotation({read, now, windowMs, minIntervalMs, deliveredWit
     if (pastWindow)                     return {action: 'incomplete', reason: 'receipt-not-consumed'};
     if (isAsleep(read, now, {seatSleep, manualWokenAt, heldUntil}) && !earlyWaker) return {action: 'wait', reason: 'asleep'};
     if (read.lastRequestedAt && now - Date.parse(read.lastRequestedAt) < minIntervalMs) {
-        return {action: (read.receipt.wakeAt || seatSleep?.asleep) ? 'wait' : 'refuse', reason: 'minimum-interval'}
+        return {action: 'wait', reason: 'minimum-interval'}
     }
     if (read.liveTurnUntil) return {action: 'wait', reason: 'live-turn'};
     if (read.predecessor && !read.writerClosedAt) {

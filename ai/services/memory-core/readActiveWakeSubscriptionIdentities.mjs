@@ -118,8 +118,8 @@ const UNREADABLE_ROTATION = Object.freeze({state: null})
  * {@link UNREADABLE_ROTATION}, so one unreadable receipt never darkens the rest of the wake axis.
  * @param {Object} sqlite The graph's `better-sqlite3` handle.
  * @param {Number} [now=Date.now()]
- * @returns {Function} `identity => Object|null`: `{state, reason, receiptId, decidedAt, oldSessionId, newSessionId,
- *     nextEligibleAt}`, or `null` for none.
+ * @returns {Function} `identity => Object|null`: `{state, reason, receiptId, decidedAt, oldSessionId, newSessionId}`,
+ *     or `null` for none.
  * @private
  */
 function seatRotationReader(sqlite, now = Date.now()) {
@@ -142,13 +142,12 @@ function seatRotationReader(sqlite, now = Date.now()) {
                   record = read?.receipt.sessionRotation
 
             return record ? {
-                state         : record.state ?? null,
-                reason        : record.reason ?? null,
-                receiptId     : read.receipt.id,
-                decidedAt     : record[DECIDED_AT[record.state]] ?? null,
-                oldSessionId  : record.oldSessionId ?? null,
-                newSessionId  : record.newSessionId ?? null,
-                nextEligibleAt: record.nextEligibleAt ?? null
+                state       : record.state ?? null,
+                reason      : record.reason ?? null,
+                receiptId   : read.receipt.id,
+                decidedAt   : record[DECIDED_AT[record.state]] ?? null,
+                oldSessionId: record.oldSessionId ?? null,
+                newSessionId: record.newSessionId ?? null
             } : null
         } catch {
             return UNREADABLE_ROTATION

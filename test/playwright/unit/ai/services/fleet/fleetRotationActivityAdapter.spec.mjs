@@ -13,8 +13,8 @@ const read = (seats, options = {}) => readFleetRotationActivitySnapshot({readWak
 test.describe('fleetRotationActivityAdapter — the rotation slot of the Fleet activity history', () => {
     test('each seat with a record is one event, newest first, identified by its receipt and state; quiet seats emit nothing', async () => {
         const snapshot = await read([
-            seat('ada',  {state: 'completed', reason: null, receiptId: 'MESSAGE:r1', decidedAt: '2026-11-14T00:30:00.000Z', oldSessionId: 's-old', newSessionId: 's-new', nextEligibleAt: null}),
-            seat('clio', {state: 'refused', reason: 'minimum-interval', receiptId: 'MESSAGE:r2', decidedAt: '2026-11-14T00:40:00.000Z', oldSessionId: 's-c', newSessionId: null, nextEligibleAt: '2026-11-14T02:00:00.000Z'}),
+            seat('ada',  {state: 'completed', reason: null, receiptId: 'MESSAGE:r1', decidedAt: '2026-11-14T00:30:00.000Z', oldSessionId: 's-old', newSessionId: 's-new'}),
+            seat('clio', {state: 'refused', reason: 'prompted-after-receipt', receiptId: 'MESSAGE:r2', decidedAt: '2026-11-14T00:40:00.000Z', oldSessionId: 's-c', newSessionId: null}),
             seat('vega', {state: 'none', reason: null}),
             seat('grace', {state: 'unobserved', reason: null})
         ]);
@@ -24,7 +24,7 @@ test.describe('fleetRotationActivityAdapter — the rotation slot of the Fleet a
             [`${FLEET_COCKPIT_SOURCES.rotation}:MESSAGE:r2:refused`,   'session-rotation', 'clio', '2026-11-14T00:40:00.000Z'],
             [`${FLEET_COCKPIT_SOURCES.rotation}:MESSAGE:r1:completed`, 'session-rotation', 'ada',  '2026-11-14T00:30:00.000Z']
         ]);
-        expect(snapshot.events[1].payload).toEqual({receiptId: 'MESSAGE:r1', state: 'completed', reason: null, oldSessionId: 's-old', newSessionId: 's-new', nextEligibleAt: null});
+        expect(snapshot.events[1].payload).toEqual({receiptId: 'MESSAGE:r1', state: 'completed', reason: null, oldSessionId: 's-old', newSessionId: 's-new'});
 
         const limited = await read([
             seat('ada',  {state: 'requested', receiptId: 'MESSAGE:r3', decidedAt: '2026-11-14T00:50:00.000Z'}),

@@ -50,12 +50,11 @@ export async function readFleetRotationActivitySnapshot({readWakeRoutes, limit =
                 agentId,
                 occurredAt: rotation.decidedAt,
                 payload   : {
-                    receiptId     : rotation.receiptId,
-                    state         : rotation.state,
-                    reason        : rotation.reason,
-                    oldSessionId  : rotation.oldSessionId,
-                    newSessionId  : rotation.newSessionId,
-                    nextEligibleAt: rotation.nextEligibleAt
+                    receiptId   : rotation.receiptId,
+                    state       : rotation.state,
+                    reason      : rotation.reason,
+                    oldSessionId: rotation.oldSessionId,
+                    newSessionId: rotation.newSessionId
                 }
             }))
             .sort((left, right) => String(right.occurredAt ?? '').localeCompare(String(left.occurredAt ?? '')))

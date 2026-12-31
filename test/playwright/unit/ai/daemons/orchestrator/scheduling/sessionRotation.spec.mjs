@@ -319,19 +319,49 @@ test.describe('session-rotation lane (#1383)', () => {
         expect(sent).toHaveLength(1)
     });
 
-    test('AC-5: a second request of one seat inside the minimum interval is refused with its reason; 42 minutes apart passes', async () => {
+    test('AC-5: a second request of one seat inside the minimum interval waits with its reason and requests once the interval passes; a prompt or successor meanwhile still refuses (#3076)', async () => {
         const tooSoon = createGraph();
 
         insertRoute(tooSoon);
         insertSelfMessage(tooSoon, 'MESSAGE:first', 20, {sessionRotation: {state: 'completed', requestedAt: at(19)}});
         insertSelfMessage(tooSoon, 'MESSAGE:second', 5);
 
-        const refused = await runLane(tooSoon);
+        const waited = await runLane(tooSoon);
 
-        expect(refused.sent).toEqual([]);
-        expect(refused.notes).toEqual([]);
-        expect(rotationOf(tooSoon, 'MESSAGE:second')).toMatchObject({state: 'refused', reason: 'minimum-interval', nextEligibleAt: at(19 - 30)});
-        expect(refused.logs.some(({message}) => message.includes('minimum-interval'))).toBe(true);
+        expect(waited.sent).toEqual([]);
+        expect(waited.notes).toEqual([]);
+        expect(waited.outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
+        expect(rotationOf(tooSoon, 'MESSAGE:second')).toBeUndefined();
+        expect(waited.logs.some(({message}) => message.includes('waiting') && message.includes('minimum-interval'))).toBe(true);
+        expect(holdsSeatWakes(tooSoon, SEAT, {now: NOW, windowMs: WINDOW_MS})).toBe(true);
+
+        // One millisecond before lastRequestedAt + minIntervalMs still waits; the first run at or after requests it.
+        const stillWaiting = await runLane(tooSoon, {now: NOW + (MIN_GAP_MS - 19 * MIN) - 1});
+        expect(stillWaiting.sent).toEqual([]);
+        expect(stillWaiting.outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
+
+        const rotated = await runLane(tooSoon, {now: NOW + (MIN_GAP_MS - 19 * MIN)});
+        expect(rotated.sent).toHaveLength(1);
+        expect(rotationOf(tooSoon, 'MESSAGE:second')).toMatchObject({state: 'requested'});
+
+        // A prompt or a successor marker during the minimum-interval wait still refuses the receipt.
+        const prompted = createGraph();
+        insertRoute(prompted);
+        insertSelfMessage(prompted, 'MESSAGE:first', 20, {sessionRotation: {state: 'completed', requestedAt: at(19)}});
+        insertSelfMessage(prompted, 'MESSAGE:second', 5);
+        expect((await runLane(prompted)).outcome).toMatchObject({waiting: 1, refused: 0});
+        insertInterval(prompted, 'human-turn', {startedAgo: 2, progressAgo: 1, expiresIn: -0.5, status: 'terminal'});
+        expect((await runLane(prompted)).outcome).toMatchObject({requested: 0, refused: 1});
+        expect(rotationOf(prompted, 'MESSAGE:second')).toMatchObject({state: 'refused', reason: 'prompted-after-receipt'});
+
+        const succeeded = createGraph();
+        insertRoute(succeeded);
+        insertSelfMessage(succeeded, 'MESSAGE:first', 20, {sessionRotation: {state: 'completed', requestedAt: at(19)}});
+        insertSelfMessage(succeeded, 'MESSAGE:second', 5);
+        expect((await runLane(succeeded)).outcome).toMatchObject({waiting: 1, refused: 0});
+        insertSuccessor(succeeded, 'MESSAGE:manual-succ', 2, 'MESSAGE:second');
+        expect((await runLane(succeeded)).outcome).toMatchObject({requested: 0, refused: 1});
+        expect(rotationOf(succeeded, 'MESSAGE:second')).toMatchObject({state: 'refused', reason: 'successor-present'});
 
         const apart = createGraph();
 
@@ -1338,7 +1368,7 @@ test.describe('session-rotation lane: an amendment is not a new receipt, and the
         expect(rotationOf(db, 'MESSAGE:addendum')).toBeUndefined()
     });
 
-    test('a handover sent after the receipt settled is a new receipt: inside the minimum interval it is refused, past it the request goes', async () => {
+    test('a handover sent after the receipt settled is a new receipt: inside the minimum interval it waits, past it the request goes (#3076)', async () => {
         const settled = minutesAgo => ({...OPEN, state: 'completed', requestedAt: at(minutesAgo), deliveredAt: at(minutesAgo), completedAt: at(minutesAgo - 2)});
 
         const tooSoon = createGraph();
@@ -1347,8 +1377,15 @@ test.describe('session-rotation lane: an amendment is not a new receipt, and the
         insertSelfMessage(tooSoon, 'MESSAGE:receipt', 21, {sessionRotation: settled(20)});
         insertSelfMessage(tooSoon, 'MESSAGE:next', 5); // the fresh session's own sunset
 
-        expect((await runLane(tooSoon)).sent).toEqual([]);
-        expect(rotationOf(tooSoon, 'MESSAGE:next')).toMatchObject({state: 'refused', reason: 'minimum-interval'});
+        const waited = await runLane(tooSoon);
+        expect(waited.sent).toEqual([]);
+        expect(waited.outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
+        expect(waited.logs.some(({message}) => message.includes('minimum-interval'))).toBe(true);
+        expect(rotationOf(tooSoon, 'MESSAGE:next')).toBeUndefined();
+
+        const afterInterval = await runLane(tooSoon, {now: NOW + (MIN_GAP_MS - 20 * MIN)});
+        expect(afterInterval.sent).toHaveLength(1);
+        expect(rotationOf(tooSoon, 'MESSAGE:next')).toMatchObject({state: 'requested'});
 
         const apart = createGraph();
 
@@ -1774,11 +1811,19 @@ test.describe('session-rotation lane: a handover names its wake time (#1880)', (
         expect(sent[0].envelope.payload.receiptMessageId).toBe('MESSAGE:second')
     });
 
-    test('a handover without a wake time minutes after a long sleep is refused inside the minimum interval, as ever', async () => {
+    test('a handover without a wake time minutes after a long sleep waits out the minimum interval and requests once eligible (#3076)', async () => {
         const db = await sunsetAfterWaking();
 
-        expect((await pass(db, 9 * HOUR + 10 * MIN)).outcome).toMatchObject({requested: 0, refused: 1});
-        expect(rotationOf(db, 'MESSAGE:second')).toMatchObject({reason: 'minimum-interval', nextEligibleAt: later(9 * HOUR + MIN_GAP_MS)})
+        const waited = await pass(db, 9 * HOUR + 10 * MIN);
+        expect(waited.outcome).toMatchObject({requested: 0, refused: 0, waiting: 1});
+        expect(waitedFor(waited)).toEqual(['minimum-interval', 'MESSAGE:second']);
+        expect(rotationOf(db, 'MESSAGE:second')).toBeUndefined();
+
+        save(db, 'second-close', 9 * HOUR + 9 * MIN + 10 * 1000, OTHER, 'second');
+
+        const {sent} = await pass(db, 9 * HOUR + MIN_GAP_MS);
+        expect(sent).toHaveLength(1);
+        expect(sent[0].envelope.payload.receiptMessageId).toBe('MESSAGE:second')
     });
 
     test('a request older than the lookback holds no later handover, whoever wrote it', async () => {
