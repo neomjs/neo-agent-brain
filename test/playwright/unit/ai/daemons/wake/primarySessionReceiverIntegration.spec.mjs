@@ -1867,7 +1867,7 @@ test.describe('signed native wake receiver integration', () => {
     });
 
     test.describe('Antigravity native SESSION_ROTATE integration (#2443)', () => {
-        async function setupAntigravityRotation({clockFn, screenLocked = true} = {}) {
+        async function setupAntigravityRotation({clockFn, screenLocked = true, model} = {}) {
             await new Promise(resolve => server.close(resolve));
             const rotSub     = 'WAKE_SUB:agy-rot',
                   wakeSub    = 'WAKE_SUB:agy-wake',
@@ -1914,7 +1914,7 @@ test.describe('signed native wake receiver integration', () => {
                         signingKey           : key,
                         admits               : 'session/rotate',
                         harnessTargetMetadata: {adapter: 'primary-session', addressType: 'userDataDir', instanceAddress: agyHome},
-                        adapterConfig        : {attemptTimeoutMs: 30_000, primarySession: agyConfig}
+                        adapterConfig        : {attemptTimeoutMs: 30_000, primarySession: agyConfig, ...(model !== undefined ? {model} : {})}
                     }
                 }
             };
@@ -1934,14 +1934,14 @@ test.describe('signed native wake receiver integration', () => {
             await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
             url = `http://127.0.0.1:${server.address().port}/wake`;
 
-            const postRotation = async ({receiptId = 'MESSAGE:handover-1', prompt = '/context-recovery fresh', holdUntil} = {}) => {
+            const postRotation = async ({receiptId = 'MESSAGE:handover-1', oldSessionId = 'old-mc-session', prompt = '/context-recovery fresh', holdUntil} = {}) => {
                 const body = JSON.stringify({
                     schemaVersion : '1.0',
                     eventType     : 'session/rotate',
                     eventId       : `session-rotate:${receiptId}`,
                     subscriptionId: rotSub,
                     agentIdentity : agySeat,
-                    payload       : {receiptMessageId: receiptId, oldSessionId: 'old-mc-session', reason: 'sunset_restart', prompt, ...(holdUntil ? {holdUntil} : {})},
+                    payload       : {receiptMessageId: receiptId, oldSessionId, reason: 'sunset_restart', prompt, ...(holdUntil ? {holdUntil} : {})},
                     emittedAt     : new Date((clockFn || Date.now)()).toISOString()
                 });
                 const signature = crypto.createHmac('sha256', key).update(body).digest('hex');
@@ -2296,6 +2296,90 @@ test.describe('signed native wake receiver integration', () => {
             await receiver.drain();
             expect(recoveredCreates).toBe(1);
             expect((await state.list('delivered'))[0].expectedRecipient.threadId).toBe(ctx.newThread);
+        });
+
+        test('preserves Extra High via rotation adapterConfig.model beside primarySession and sunsetting oldSessionId despite extra High roots (#3074)', async () => {
+            let now = Date.parse('2026-12-30T14:00:00Z');
+            // 1. Seat-declared rotation adapterConfig.model overrides stale High transcripts end-to-end.
+            const declaredCtx     = await setupAntigravityRotation({clockFn: () => now, screenLocked: true, model: 'gemini-4-neon-xhigh'});
+            const declaredCreated = [];
+            const extraHighRoot   = '1ee5d941-1111-4111-8111-111111111111';
+            expect((await declaredCtx.postRotation({receiptId: 'MESSAGE:xhigh-declared-1', oldSessionId: declaredCtx.oldThread, holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: declaredCtx.rotSub, route: manifest.routes[declaredCtx.rotSub],
+                sidecar             : declaredCtx.agySidecar, inspectResident: declaredCtx.agyResident, appDataDir: declaredCtx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots       : () => [
+                        {threadId: extraHighRoot, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 30_000},
+                        {threadId: declaredCtx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}
+                    ],
+                    latestAntigravityWakeTarget       : async () => ({root: true, threadId: extraHighRoot, status: 'CASCADE_RUN_STATUS_IDLE', startSequence: 2}),
+                    readAntigravityLastRunModel       : () => 'gemini-4-neon-high',
+                    createAntigravityConversation     : async req => { declaredCreated.push(req); return {conversationId: declaredCtx.newThread, projectId: req.projectId} },
+                    registerAntigravityRotatedRoot    : async req => ({registered: true, bound: true, threadId: req.threadId}),
+                    findAntigravityRotatedConversation: async () => ({found: false})
+                }
+            });
+            await receiver.drain();
+            expect(declaredCreated).toHaveLength(1);
+            expect(declaredCreated[0]).toMatchObject({projectId: 'proj-maryam', model: 'gemini-4-neon-xhigh'});
+            const attemptFile = path.join(stateDir, 'primary-sessions', 'neo-gemini-maryam.json.rotate.json');
+            expect(JSON.parse(await fs.readFile(attemptFile, 'utf8'))).toMatchObject({model: 'gemini-4-neon-xhigh', modelSource: 'seat-config'});
+
+            // 2. Without seat-declared model, sunsetting oldSessionId XHigh wins over a newer extra High root when boundTarget is null.
+            const sunsetCtx     = await setupAntigravityRotation({clockFn: () => now, screenLocked: true});
+            const sunsetCreated = [];
+            const sunsetNewId   = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+            expect((await sunsetCtx.postRotation({receiptId: 'MESSAGE:xhigh-sunset-2', oldSessionId: sunsetCtx.oldThread, holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: sunsetCtx.rotSub, route: manifest.routes[sunsetCtx.rotSub],
+                sidecar             : sunsetCtx.agySidecar, inspectResident: sunsetCtx.agyResident, appDataDir: sunsetCtx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots       : () => [
+                        {threadId: extraHighRoot, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 30_000},
+                        {threadId: sunsetCtx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}
+                    ],
+                    latestAntigravityWakeTarget       : async () => null,
+                    readAntigravityLastRunModel       : ({threadId}) => threadId === sunsetCtx.oldThread ? 'gemini-4-neon-xhigh' : 'gemini-4-neon-high',
+                    createAntigravityConversation     : async req => { sunsetCreated.push(req); return {conversationId: sunsetNewId, projectId: req.projectId} },
+                    registerAntigravityRotatedRoot    : async req => ({registered: true, bound: true, threadId: req.threadId}),
+                    findAntigravityRotatedConversation: async () => ({found: false})
+                }
+            });
+            await receiver.drain();
+            expect(sunsetCreated).toHaveLength(1);
+            expect(sunsetCreated[0]).toMatchObject({projectId: 'proj-maryam', model: 'gemini-4-neon-xhigh'});
+            expect(JSON.parse(await fs.readFile(attemptFile, 'utf8'))).toMatchObject({
+                model        : 'gemini-4-neon-xhigh',
+                modelSource  : 'sunset-session',
+                modelThreadId: sunsetCtx.oldThread
+            });
+
+            // 3. Malformed rotation adapterConfig.model keeps the manifest loadable and fails closed during rotation (no silent downgrade).
+            const badCtx     = await setupAntigravityRotation({clockFn: () => now, screenLocked: true, model: 'bad model'});
+            const badCreated = [];
+            expect((await badCtx.postRotation({receiptId: 'MESSAGE:xhigh-bad-3', oldSessionId: badCtx.oldThread, holdUntil: new Date(now + 60_000).toISOString()})).status).toBe(202);
+            await receiver.drain();
+            await drainAntigravityRotationRecord({
+                state, stateDir, manifestPath, subscriptionId: badCtx.rotSub, route: manifest.routes[badCtx.rotSub],
+                sidecar             : badCtx.agySidecar, inspectResident: badCtx.agyResident, appDataDir: badCtx.agyDataDir, now: () => now,
+                antigravityTransport: {
+                    listAntigravityProjectRoots       : () => [{threadId: badCtx.oldThread, status: 'CASCADE_RUN_STATUS_IDLE', killed: false, createdAtMs: now - 60_000}],
+                    latestAntigravityWakeTarget       : async () => null,
+                    readAntigravityLastRunModel       : () => 'gemini-4-neon-xhigh',
+                    createAntigravityConversation     : async req => { badCreated.push(req); return {conversationId: sunsetNewId, projectId: req.projectId} },
+                    registerAntigravityRotatedRoot    : async req => ({registered: true, bound: true, threadId: req.threadId}),
+                    findAntigravityRotatedConversation: async () => ({found: false})
+                }
+            });
+            await receiver.drain();
+            expect(badCreated).toHaveLength(0);
+            expect(JSON.parse(await fs.readFile(attemptFile, 'utf8'))).toMatchObject({
+                status       : 'failed',
+                outcomeReason: 'antigravity-rotation-model-invalid'
+            });
         });
     });
 });

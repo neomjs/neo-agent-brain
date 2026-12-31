@@ -249,6 +249,10 @@ export async function armFleetSeatWake({
         if (!binding?.ok) return unarmed(`the seat's plane credential is not proven on this plane: ${binding?.reason ?? 'no reason given'}`);
     }
 
+    const rotationModel = routeClass === 'rotation' && primarySession?.family === 'antigravity' &&
+        typeof agent?.model === 'string' && agent.model.trim()
+        ? agent.model.trim()
+        : null;
     const client  = createClient({baseUrl: plan.resources['memory-core'].url, credential});
     const publish = () => armRoute({
         listSubscriptions: async () => (await client.callTool('manage_wake_subscription', {action: 'list'}))?.subscriptions,
@@ -256,7 +260,9 @@ export async function armFleetSeatWake({
         tuple            : isSelfOwning
             ? {identity}
             : {identity, instanceAddress: address.instanceAddress, instanceType: address.addressType},
-        adapterConfigById    : primarySession && subscriptionId ? {[subscriptionId]: {primarySession}} : undefined,
+        adapterConfigById    : primarySession && subscriptionId
+            ? {[subscriptionId]: {primarySession, ...(rotationModel ? {model: rotationModel} : {})}}
+            : undefined,
         desiredSubscriptionId: subscriptionId,
         desiredAdapter       : dispatch.adapter,
         logger

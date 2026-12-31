@@ -13,8 +13,10 @@
  * `seatSettings` is where the type reads a seat's declared model and reasoning effort at launch: `'args'`
  * (`--model` / `--effort`), `'codex-config'` (`model` / `model_reasoning_effort` in its `config.toml`), or `null`
  * where Fleet cannot set both. `seatSettingOverrides` names the carrier of a single field: Claude Desktop
- * accepts effort through `CLAUDE_CODE_EFFORT_LEVEL`, while its model remains app-owned, and both Claude types
- * read a declared compact window from the checkout's `.claude/settings.local.json` (`'claude-settings'`). Consumers
+ * accepts effort through `CLAUDE_CODE_EFFORT_LEVEL`, while its model remains app-owned, both Claude types
+ * read a declared compact window from the checkout's `.claude/settings.local.json` (`'claude-settings'`), and
+ * Antigravity accepts a declared model (which carries its reasoning effort tier, e.g. `gemini-4-neon-xhigh`)
+ * for native `SESSION_ROTATE` conversation creation (`'antigravity-rotation'`). Consumers
  * offering individual fields use {@link resolveHarnessSeatSetting}; paired readers stay conservative.
  * `ownsProcess: true` marks a protocol-driven harness whose seat owns its own process, session, and MCP handover
  * rather than relying on product-specific config files and external process templates.
@@ -26,7 +28,7 @@ export const HARNESS_TYPES = Object.freeze([
     Object.freeze({type: 'claude-code',      label: 'Claude Code',      tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'cli', seatSettings: 'args', seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings'})}),
     Object.freeze({type: 'claude-desktop',   label: 'Claude',           tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings', reasoningEffort: 'claude-env'})}),
     Object.freeze({type: 'kimi-code',        label: 'Kimi Code',        tenantMcpTarget: true,  modelFamily: 'kimi',   product: 'kimi-code',   runsAs: 'cli', seatSettings: null}),
-    Object.freeze({type: 'antigravity',      label: 'Antigravity',      tenantMcpTarget: true,  modelFamily: 'gemini', product: 'antigravity', runsAs: 'app', seatSettings: null}),
+    Object.freeze({type: 'antigravity',      label: 'Antigravity',      tenantMcpTarget: true,  modelFamily: 'gemini', product: 'antigravity', runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({model: 'antigravity-rotation'})}),
     Object.freeze({type: 'acp',              label: 'ACP Agent',        tenantMcpTarget: true,  modelFamily: null,     product: 'acp',         runsAs: 'cli', seatSettings: null, ownsProcess: true}),
     Object.freeze({type: 'native-neo',       label: 'Native',           tenantMcpTarget: false, modelFamily: null,     product: 'native-neo',  runsAs: null,  seatSettings: null})
 ]);
@@ -142,7 +144,7 @@ export function resolveHarnessSeatSettings(type) {
  * harnesses refuse rather than inherit a capability.
  * @param {String} type Harness key.
  * @param {'model'|'reasoningEffort'|'compactWindow'} field Declared setting.
- * @returns {'args'|'codex-config'|'claude-env'|'claude-settings'|null} The carrier, or no supported write path.
+ * @returns {'args'|'codex-config'|'claude-env'|'claude-settings'|'antigravity-rotation'|null} The carrier, or no supported write path.
  */
 export function resolveHarnessSeatSetting(type, field) {
     const entry = HARNESS_TYPES.find(item => item.type === type);

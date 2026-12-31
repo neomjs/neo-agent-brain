@@ -2024,10 +2024,10 @@ test.describe('FleetManager native wake canary', () => {
         // A running seat that already holds a published ready route keeps being woken on refusal:
         // preserve the ready route and say so instead of claiming it remains unarmed.
         const runningStatus = {
-            id           : 'fixture', running: true, pid: 42, startedAt: 'birth',
-            instanceHome : '/managed/fixture/harness/codex-desktop', launchCommand: '/app/bin',
+            id               : 'fixture', running: true, pid: 42, startedAt: 'birth',
+            instanceHome     : '/managed/fixture/harness/codex-desktop', launchCommand: '/app/bin',
             harnessGeneration: {generationId: 'g'},
-            wakeRoute    : {state: 'ready', adapter: 'primary-session', subscriptionId: 'WAKE_SUB:live-native'}
+            wakeRoute        : {state: 'ready', adapter: 'primary-session', subscriptionId: 'WAKE_SUB:live-native'}
         };
         FleetManager.lifecycleService = lifecycleWithStarts({
             getInstanceRoot     : () => '/managed',
