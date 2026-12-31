@@ -237,7 +237,7 @@ test.describe('writeValidatedManifest', () => {
             const target     = path.join(dir, 'routes.json'),
                   {manifest} = buildWakeReceiverManifest({subscriptions: [webhookSubscription], instance: INSTANCE});
 
-            manifest.routes[webhookSubscription.id].harnessTargetMetadata.adapter = 'test-adapter';
+            manifest.routes[webhookSubscription.id].harnessTargetMetadata = {adapter: 'tmux'};
 
             await expect(writeValidatedManifest({manifest, targetPath: target}))
                 .rejects.toThrow(/Refusing to publish a manifest the receiver rejects/i);
@@ -1118,5 +1118,63 @@ test.describe('buildWakeReceiverManifest — session rotation routes', () => {
             instance         : agyInstance,
             adapterConfigById: {[rotSub.id]: {primarySession: {...agyConfig, projectId: ''}}}
         })).toThrow(/No deliverable subscriptions/);
-    })
+    });
+
+    test('writeValidatedManifest publishes when a peer route carries a retired production adapter, and still refuses malformed served routes', async () => {
+        const dir          = await mkdtemp(path.join(os.tmpdir(), 'neo-manifest-unknown-adapter-')),
+              target       = path.join(dir, 'routes.json'),
+              retiredSub   = 'WAKE_SUB:retired-opencode',
+              healthySub   = 'WAKE_SUB:healthy-tmux',
+              originalWarn = console.warn,
+              warnings     = [];
+
+        console.warn = (...args) => warnings.push(args.join(' '));
+
+        try {
+            const mixedManifest = {
+                schemaVersion: 1,
+                routes       : {
+                    [healthySub]: {
+                        agentIdentity        : '@neo-opus-ada',
+                        signingKey           : 'a'.repeat(64),
+                        harnessTargetMetadata: {adapter: 'tmux', tmuxSession: 'ada'},
+                        adapterConfig        : {attemptTimeoutMs: 1000}
+                    },
+                    [retiredSub]: {
+                        agentIdentity        : '@neo-kimi-phoebe',
+                        signingKey           : 'b'.repeat(64),
+                        harnessTargetMetadata: {adapter: 'opencode-server'},
+                        adapterConfig        : {attemptTimeoutMs: 1000}
+                    }
+                }
+            };
+
+            await writeValidatedManifest({manifest: mixedManifest, targetPath: target});
+            expect(existsSync(target)).toBe(true);
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain(retiredSub);
+            expect(warnings[0]).toContain('opencode-server');
+
+            // A malformed route of a served adapter still fails staging validation and refuses publication.
+            const malformedTarget   = path.join(dir, 'malformed-routes.json'),
+                  malformedManifest = {
+                      schemaVersion: 1,
+                      routes       : {
+                          [healthySub]: {
+                              agentIdentity        : '@neo-opus-ada',
+                              signingKey           : 'a'.repeat(64),
+                              harnessTargetMetadata: {adapter: 'tmux'},
+                              adapterConfig        : {attemptTimeoutMs: 1000}
+                          }
+                      }
+                  };
+
+            await expect(writeValidatedManifest({manifest: malformedManifest, targetPath: malformedTarget}))
+                .rejects.toThrow(/Refusing to publish a manifest the receiver rejects/i);
+            expect(existsSync(malformedTarget)).toBe(false);
+        } finally {
+            console.warn = originalWarn;
+            await rm(dir, {force: true, recursive: true});
+        }
+    });
 });

@@ -549,14 +549,27 @@ test.describe('ai/daemons/wake/receiver', () => {
         expect(warnings.join('\n')).toMatch(/skipping retired route.*OpenCode/i);
     });
 
-    test('rejects test adapters and incomplete production routes in a disk manifest', async () => {
-        const manifestPath = path.join(stateDir, 'invalid-routes.json');
-        const invalid      = structuredClone(manifest);
-        invalid.routes[subscriptionId].harnessTargetMetadata = {adapter: 'test'};
-        await fs.writeFile(manifestPath, JSON.stringify(invalid), {mode: 0o600});
+    test('skips unknown or retired production adapters beside healthy routes and still rejects malformed served routes', async () => {
+        const manifestPath = path.join(stateDir, 'mixed-routes.json');
+        const retiredSub   = 'WAKE_SUB:retired-opencode';
+        const mixed        = structuredClone(manifest);
+        const warnings     = [];
 
-        await expect(loadWakeReceiverManifest(manifestPath)).rejects.toThrow('unsupported production adapter');
+        mixed.routes[retiredSub] = {
+            signingKey           : 'b'.repeat(64),
+            agentIdentity        : '@neo-kimi-phoebe',
+            harnessTargetMetadata: {adapter: 'opencode-server'},
+            adapterConfig        : {attemptTimeoutMs: 100}
+        };
+        await fs.writeFile(manifestPath, JSON.stringify(mixed), {mode: 0o600});
 
+        const loaded = await loadWakeReceiverManifest(manifestPath, {logger: {warn: line => warnings.push(line)}});
+        expect(Object.keys(loaded.routes)).toEqual([subscriptionId]);
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toContain(retiredSub);
+        expect(warnings[0]).toContain('opencode-server');
+
+        const invalid = structuredClone(manifest);
         invalid.routes[subscriptionId].harnessTargetMetadata = {adapter: 'tmux'};
         await fs.writeFile(manifestPath, JSON.stringify(invalid), {mode: 0o600});
         await expect(loadWakeReceiverManifest(manifestPath)).rejects.toThrow('explicit tmux session');
@@ -859,6 +872,67 @@ test.describe('ai/daemons/wake/receiver — manifest reload', () => {
         await fs.chmod(manifestPath, 0o600);
         expect(await receiver.reload()).toBe(2);
         expect(await probe(peer)).toBe(401);
+    });
+
+    test('startWakeReceiver and reload skip an unknown production adapter with one warning while serving healthy routes', async () => {
+        const retiredRoute = {
+            ...route('@neo-kimi-phoebe'),
+            harnessTargetMetadata: {adapter: 'opencode-server'}
+        };
+        const bootWarnings = [],
+              bootManifest = path.join(dir, 'boot-unknown.json'),
+              bootStaging  = `${bootManifest}.staging`,
+              writeBoot    = async routes => {
+                  await fs.writeFile(bootStaging, JSON.stringify({schemaVersion: 1, routes}), {mode: 0o600});
+                  await fs.chmod(bootStaging, 0o600);
+                  await fs.rename(bootStaging, bootManifest);
+              },
+              probeOn        = async (port, subscriptionId) => (await fetch(`http://127.0.0.1:${port}/wake`, {
+                  method : 'POST',
+                  headers: {
+                      'content-type'              : 'application/json',
+                      'x-neo-wake-subscription-id': subscriptionId,
+                      'x-neo-wake-schema-version' : '1.0',
+                      'x-neo-wake-signature'      : 'deadbeef'
+                  },
+                  body: '{}'
+              })).status;
+
+        await writeBoot({[mine]: route('@neo-opus-ada'), [third]: retiredRoute});
+
+        const started = await startWakeReceiver({
+            manifestPath       : bootManifest,
+            stateDir           : path.join(dir, 'state-unknown'),
+            host               : '127.0.0.1',
+            port               : await freePort(),
+            logger             : {error() {}, warn: line => bootWarnings.push(line), log() {}},
+            reconcileIntervalMs: 60_000
+        });
+
+        try {
+            const port = started.server.address().port;
+
+            // Start serves the healthy route and warns once for the skipped unknown adapter.
+            expect(await probeOn(port, mine)).toBe(401);
+            expect(await probeOn(port, third)).toBe(404);
+            expect(bootWarnings).toHaveLength(1);
+            expect(bootWarnings[0]).toContain(third);
+            expect(bootWarnings[0]).toContain('opencode-server');
+
+            // Reload adopts a newly added healthy peer beside the unknown adapter and warns once more.
+            bootWarnings.length = 0;
+            await writeBoot({[mine]: route('@neo-opus-ada'), [peer]: route('@neo-gpt-emmy'), [third]: retiredRoute});
+            expect(await started.reload()).toBe(2);
+            expect(await probeOn(port, mine)).toBe(401);
+            expect(await probeOn(port, peer)).toBe(401);
+            expect(await probeOn(port, third)).toBe(404);
+            expect(bootWarnings).toHaveLength(1);
+            expect(bootWarnings[0]).toContain(third);
+            expect(bootWarnings[0]).toContain('opencode-server');
+        } finally {
+            await started.stopWatchingManifest?.();
+            await new Promise(resolve => started.server.close(resolve));
+        }
     });
 
     test('a published route goes live with NO signal, restart, or reload() call', async () => {

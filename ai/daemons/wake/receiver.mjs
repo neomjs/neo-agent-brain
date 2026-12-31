@@ -271,9 +271,10 @@ const STEP_WATCHDOG_INTERVAL_MS = 5 * 1000;
 /**
  * @summary Loads a 0600 route manifest without leaking signing keys into logs or state records.
  *
- * Retired `osascript` wake routes and legacy adapterless routes are omitted with a warning naming
- * the subscription and reason so one stale route on an upgraded host never prevents the receiver
- * from serving healthy peers; malformed native, rotation, or active routes still fail closed.
+ * Routes with an unknown or retired production adapter, retired `osascript` wake routes, and
+ * legacy adapterless routes are omitted with a warning naming the subscription and reason so one
+ * stale or newer-version route on a host never prevents the receiver from serving healthy peers;
+ * malformed routes of served adapters still fail closed.
  *
  * @param {String} manifestPath Absolute JSON manifest path.
  * @param {Object} [options={}]
@@ -323,8 +324,12 @@ export async function loadWakeReceiverManifest(manifestPath, {fsModule = fs, log
             continue;
         }
 
+        if (!PRODUCTION_ADAPTERS.has(adapter)) {
+            skipRoute('skipping route', `has unsupported production adapter '${adapter}'`);
+            continue;
+        }
+
         assertRoute(subscriptionId, [
-            [!PRODUCTION_ADAPTERS.has(adapter), `has unsupported production adapter '${adapter}'`],
             [route.admits !== undefined && ![WAKE_DIGEST_EVENT_TYPE, SESSION_ROTATE_EVENT_TYPE].includes(route.admits), `admits unsupported envelope type '${route.admits}'`]
         ]);
 
