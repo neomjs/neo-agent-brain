@@ -4,10 +4,10 @@
  * predicate (`neo.mjs/buildScripts/util/contributorStanding.mjs`).
  *
  * Keeps one source of truth for the six cold-ready clauses, repository stock ceilings, runner-pressure
- * holds, evidence-shelf-first replenishment, and observation falsifiers without introducing a second
+ * holds, read-only ready-count telemetry, and observation falsifiers without introducing a second
  * heuristic, cron job, or read-side mutation path. Freshness bounds share {@link openWorkFreshness}
- * so stale or unavailable observations fail closed to hold or drain rather than surfacing a low-water
- * refill signal.
+ * so stale or unavailable observations fail closed to hold or drain rather than surfacing healthy
+ * promotion capacity.
  */
 
 import {
@@ -60,15 +60,19 @@ export const RUNWAY_STOCK_QUERY = `
 `;
 
 const
-    ALLOWED_ACTIONS = new Set(['drain', 'hold', 'none', 'refill-from-evidence-shelf']),
-    ALLOWED_BANDS   = new Set(['green', 'orange', 'red', 'unknown']),
-    ALLOWED_SIGNALS = new Set(['drain-red', 'healthy', 'hold-runner-pressure', 'hold-unknown', 'low-water']),
-    ALLOWED_STATES  = new Set(['complete', 'stale', 'unknown']),
-    REPO_SLUG       = /^[\w.-]{1,100}\/[\w.-]{1,100}$/,
-    MAX_NUMBERS     = 200,
-    MAX_REASONS     = 50,
-    MAX_REPAIRS     = 100,
-    MAX_TEXT        = 200;
+    ALLOWED_ACTIONS     = new Set(['drain', 'hold', 'none']),
+    ALLOWED_BANDS       = new Set(['green', 'orange', 'red', 'unknown']),
+    ALLOWED_SIGNALS     = new Set(['drain-red', 'healthy', 'hold-runner-pressure', 'hold-unknown']),
+    ALLOWED_STATES      = new Set(['complete', 'stale', 'unknown']),
+    RETIRED_ADVICE_KEYS = Object.freeze([
+        'belowLowWater', 'capacityAllowsRefill', 'evidenceShelfFirst', 'isQuota', 'lowWater',
+        'lowWaterThreshold', 'needsRefill', 'recommendedRefillRange', 'targetMax', 'targetMin'
+    ]),
+    REPO_SLUG           = /^[\w.-]{1,100}\/[\w.-]{1,100}$/,
+    MAX_NUMBERS         = 200,
+    MAX_REASONS         = 50,
+    MAX_REPAIRS         = 100,
+    MAX_TEXT            = 200;
 
 /**
  * @summary Classifies repository capacity into `red`, `orange`, `green`, or `unknown` from canonical stock and runner guards.
@@ -181,7 +185,7 @@ export async function readCanonicalRunway({
             repo,
             runner,
             search: (q, pageSize, page = 1) => rest(
-                `/search/issues?q=${encodeURIComponent(q)}&per_page=${encodeURIComponent(pageSize)}&page=${encodeURIComponent(page)}`
+                `/search/issues?q=${encodeURIComponent(q)}&advanced_search=true&per_page=${encodeURIComponent(pageSize)}&page=${encodeURIComponent(page)}`
             ),
             stock
         })
@@ -309,22 +313,13 @@ function failClosedSummary({
         runner            : runnerView,
         runway            : {
             action                          : redStock ? 'drain' : 'hold',
-            belowLowWater                   : null,
-            capacityAllowsRefill            : false,
+            capacityAllowsPromotion         : false,
             captureShelfOnRed               : redStock ? shelf : null,
             evidenceShelf                   : shelf,
-            evidenceShelfFirst              : false,
-            isQuota                         : false,
-            lowWater                        : null,
-            lowWaterThreshold               : COLD_READY_RUNWAY_POLICY.lowWaterThreshold,
             meaningfulCandidateChecks       : [...COLD_READY_MEANINGFUL_CANDIDATE_CHECKS],
-            needsRefill                     : false,
             promoteOnlyThroughExplicitTriage: true,
             reasons                         : uniq,
-            recommendedRefillRange          : {max: 0, min: 0},
-            signal                          : redStock ? 'drain-red' : 'hold-unknown',
-            targetMax                       : COLD_READY_RUNWAY_POLICY.targetMax,
-            targetMin                       : COLD_READY_RUNWAY_POLICY.targetMin
+            signal                          : redStock ? 'drain-red' : 'hold-unknown'
         },
         deduplication      : deduplication ?? {distinctCount: 0, duplicateCount: 0, rawCount: 0},
         proseBlockerRepairs: Array.isArray(proseBlockerRepairs) ? proseBlockerRepairs.slice(0, MAX_REPAIRS) : [],
@@ -379,7 +374,7 @@ function verifyRunwayCoherence(raw) {
             events          : [],
             id              : number,
             isPrivate       : false,
-            labels          : [{name: 'good first issue'}, {name: 'help wanted'}],
+            labels          : [{name: 'help wanted'}],
             number,
             openPullRequests: [],
             repository,
@@ -458,35 +453,14 @@ function verifyRunwayCoherence(raw) {
         return {expected, band: expectedBand, error: `runway.runway.action '${advice.action}' contradicts Engine evaluation '${expectedAdvice.action}'`}
     }
 
-    if (advice.needsRefill !== expectedAdvice.needsRefill) {
-        return {expected, band: expectedBand, error: `runway.runway.needsRefill (${advice.needsRefill}) contradicts Engine evaluation (${expectedAdvice.needsRefill})`}
+    if (advice.capacityAllowsPromotion !== expectedAdvice.capacityAllowsPromotion) {
+        return {expected, band: expectedBand, error: `runway.runway.capacityAllowsPromotion (${advice.capacityAllowsPromotion}) contradicts Engine evaluation (${expectedAdvice.capacityAllowsPromotion})`}
     }
 
-    if (advice.lowWater !== expectedAdvice.lowWater) {
-        return {expected, band: expectedBand, error: `runway.runway.lowWater (${advice.lowWater}) contradicts Engine evaluation (${expectedAdvice.lowWater})`}
-    }
-
-    if (advice.belowLowWater !== undefined && advice.belowLowWater !== expectedAdvice.belowLowWater) {
-        return {expected, band: expectedBand, error: `runway.runway.belowLowWater (${advice.belowLowWater}) contradicts Engine evaluation (${expectedAdvice.belowLowWater})`}
-    }
-
-    if (advice.capacityAllowsRefill !== undefined && advice.capacityAllowsRefill !== expectedAdvice.capacityAllowsRefill) {
-        return {expected, band: expectedBand, error: `runway.runway.capacityAllowsRefill (${advice.capacityAllowsRefill}) contradicts Engine evaluation (${expectedAdvice.capacityAllowsRefill})`}
-    }
-
-    if (advice.evidenceShelfFirst !== undefined && advice.evidenceShelfFirst !== expectedAdvice.evidenceShelfFirst) {
-        return {expected, band: expectedBand, error: `runway.runway.evidenceShelfFirst (${advice.evidenceShelfFirst}) contradicts Engine evaluation (${expectedAdvice.evidenceShelfFirst})`}
-    }
-
-    if (advice.isQuota === true) {
-        return {expected, band: expectedBand, error: 'runway.runway.isQuota must be false'}
-    }
-
-    if (advice.recommendedRefillRange !== undefined && (
-        advice.recommendedRefillRange?.min !== expectedAdvice.recommendedRefillRange.min ||
-        advice.recommendedRefillRange?.max !== expectedAdvice.recommendedRefillRange.max
-    )) {
-        return {expected, band: expectedBand, error: 'runway.runway.recommendedRefillRange contradicts Engine evaluation'}
+    for (const key of RETIRED_ADVICE_KEYS) {
+        if (advice[key] !== undefined) {
+            return {expected, band: expectedBand, error: `runway.runway.${key} is retired in contract version ${COLD_READY_CONTRACT_VERSION}`}
+        }
     }
 
     return {expected, band: expectedBand, error: null}
@@ -495,7 +469,7 @@ function verifyRunwayCoherence(raw) {
 /**
  * @summary Projects a raw canonical Engine runway result (or retained summary) into the compact,
  * freshness-guarded Fleet open-work runway envelope. Stale, unavailable, or internally contradictory
- * observations never emit a low-water refill cue; they downgrade to drain (when stock is red) or hold-unknown.
+ * observations never report healthy promotion capacity; they downgrade to drain (when stock is red) or hold-unknown.
  * @param {Object|null} raw Raw `evaluateColdReadyRunway` output or retained summary.
  * @param {Object} [options]
  * @param {Number} [options.now=Date.now()] Current clock in epoch ms.
@@ -656,7 +630,6 @@ export function projectRunwaySummary(raw, {
         runner            : structuredClone(raw.runner),
         runway            : {
             ...runwayBlock,
-            isQuota: false,
             reasons: Array.isArray(runwayBlock.reasons)
                 ? runwayBlock.reasons.filter(r => typeof r === 'string').map(r => r.slice(0, MAX_TEXT)).slice(0, MAX_REASONS)
                 : []

@@ -206,6 +206,8 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         expect(guide).toContain('never automatic merge or automatic closure');
         expect(guide).toContain('https://github.com/neomjs/neo/blob/dev/CONTRIBUTING.md');
         expect(guide).toContain('learn/agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims.md');
+        expect(guide).toContain('https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+-is%3Ablocked+label%3A%22good+first+issue%22');
+        expect(guide).toContain('https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+-is%3Ablocked+label%3A%22help+wanted%22');
 
         // Negative guards: superseded 3-day / comment-reset / first-PR-race rules must never return
         expect(guide).not.toMatch(/a claim lasts 3 days/i);
