@@ -169,37 +169,38 @@ class Database extends Base {
             }
 
             if (delta.invalidEdges.length > 0) {
-                let edgeIdsToRemove = [],
-                    indexedEdgeRefs = new Set();
-                delta.invalidEdges.forEach(edgeRef => {
-                    let edgeId = typeof edgeRef === 'string' ? edgeRef : edgeRef.id;
-                    let edge   = this.edges.get(edgeId);
+                const edgeIds  = new Set(),
+                      edgeRefs = [],
+                      touched  = {source: new Set(), target: new Set()};
 
-                    let source = edge ? edge.source : (edgeRef.source || null);
-                    let target = edge ? edge.target : (edgeRef.target || null);
+                for (const edgeRef of delta.invalidEdges) {
+                    // The map, not get(): an edge that leaves the cache needs no record, and making one searches all items
+                    const id   = typeof edgeRef === 'string' ? edgeRef : edgeRef.id,
+                          edge = this.edges.map.get(id) ?? edgeRef;
 
-                    if (source) this.vicinityLoadedNodes.delete(source);
-                    if (target) this.vicinityLoadedNodes.delete(target);
+                    edgeIds.add(id);
 
-                    edgeIdsToRemove.push(edgeId);
-                    if (edge) indexedEdgeRefs.add(edge);
-
-                    // The Store map owns only one object per id, but a prior refresh can leave an older
-                    // same-id object reachable exclusively from an index Set. Collect every indexed copy.
-                    for (const [property, value] of [['source', source], ['target', target]]) {
-                        if (!value) continue;
-
-                        this.edges.getByIndex(property, value)
-                            .filter(indexedEdge => indexedEdge.id === edgeId)
-                            .forEach(indexedEdge => indexedEdgeRefs.add(indexedEdge))
+                    for (const property of ['source', 'target']) {
+                        if (edge[property]) {
+                            touched[property].add(edge[property]);
+                            this.vicinityLoadedNodes.delete(edge[property])
+                        }
                     }
-                });
+                }
 
-                this.edges.remove(edgeIdsToRemove);
-                // Drop the exact references observed before removal as well. A refreshed Store map can
-                // point at a newer object while a secondary index still retains the prior object; without
-                // this cleanup the subsequent lazy reload double-counts the same persisted edge.
-                this.edges.updateIndexMaps?.(null, [...indexedEdgeRefs]);
+                // The Store map owns only one object per id, but a prior refresh can leave an older same-id object
+                // reachable from an index Set alone; a later lazy reload would then count that edge twice. Each node
+                // is read once: a peer holds tens of thousands of edges, and the daily decay changes most of them.
+                for (const property of ['source', 'target']) {
+                    for (const value of touched[property]) {
+                        for (const edge of this.edges.getByIndex(property, value)) {
+                            edgeIds.has(edge.id) && edgeRefs.push(edge)
+                        }
+                    }
+                }
+
+                this.edges.remove([...edgeIds]);
+                this.edges.updateIndexMaps?.(null, edgeRefs)
             }
             this.lastSyncId = delta.lastLogId;
         } finally {
