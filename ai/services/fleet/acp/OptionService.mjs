@@ -1,5 +1,4 @@
-import Base                 from 'neo.mjs/src/core/Base.mjs';
-import FleetRegistryService from '../FleetRegistryService.mjs';
+import SeatService          from './SeatService.mjs';
 import {
     hasForgedOptionProvenanceKey,
     isValidOptionValue
@@ -46,10 +45,10 @@ function isNonEmptyString(value) {
  * - `optionChange`: `{actor, agentId, category, changeKind, name, optionId, previousValue, reason, sessionId, value}`
  * - `optionDeferredSettled`: `{agentId, error?, ok, optionId, reason, status, value}` fired when a queued mid-turn option change finishes, fails, or is cancelled.
  * @class Neo.ai.services.fleet.acp.OptionService
- * @extends Neo.core.Base
+ * @extends Neo.ai.services.fleet.acp.SeatService
  * @singleton
  */
-class OptionService extends Base {
+class OptionService extends SeatService {
     /**
      * @member {Boolean} observable=true
      * @static
@@ -66,12 +65,7 @@ class OptionService extends Base {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true,
-        /**
-         * Optional `FleetRegistryService` collaborator override for tests (`operatesSeat`).
-         * @member {Object|null} registry=null
-         */
-        registry: null
+        singleton: true
     }
 
     /**
@@ -80,24 +74,6 @@ class OptionService extends Base {
      * @protected
      */
     seats = new Map()
-
-    /**
-     * @summary Authorizes an admitted principal to manage options for `seatId`.
-     * @param {String}      seatId
-     * @param {String}      principal
-     * @param {Object|null} [registryOverride=null]
-     * @returns {{ok: Boolean, reason?: String}}
-     * @protected
-     */
-    authorizeViewer(seatId, principal, registryOverride=null) {
-        const
-            registry = registryOverride ?? this.registry ?? FleetRegistryService,
-            check    = registry?.operatesSeat?.(principal, seatId);
-
-        if (check?.operates) return {ok: true};
-
-        return {ok: false, reason: check?.reason ?? 'unauthorized'}
-    }
 
     /**
      * @summary Detaches all registered seats on destroy.
@@ -132,14 +108,8 @@ class OptionService extends Base {
         }
 
         const
-            seatId    = agentId.trim(),
-            principal = admission?.ownerPrincipal;
-
-        if (!isNonEmptyString(principal)) {
-            return {agentId: seatId, ok: false, reason: 'no-principal', status: 'refused'}
-        }
-
-        const auth = this.authorizeViewer(seatId, principal, registry);
+            seatId = agentId.trim(),
+            auth   = this.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {agentId: seatId, ok: false, reason: auth.reason, status: 'refused'}
@@ -251,15 +221,9 @@ class OptionService extends Base {
         }
 
         const
-            seatId    = agentId.trim(),
-            optId     = optionId.trim(),
-            principal = admission?.ownerPrincipal;
-
-        if (!isNonEmptyString(principal)) {
-            return {agentId: seatId, ok: false, optionId: optId, reason: 'no-principal', status: 'refused'}
-        }
-
-        const auth = this.authorizeViewer(seatId, principal, registry);
+            seatId = agentId.trim(),
+            optId  = optionId.trim(),
+            auth   = this.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {agentId: seatId, ok: false, optionId: optId, reason: auth.reason, status: 'refused'}
@@ -272,7 +236,7 @@ class OptionService extends Base {
         }
 
         const result = await entry.seat.setOption({
-            actor    : principal,
+            actor    : auth.actor,
             confirmed: confirmed === true,
             optionId : optId,
             value
