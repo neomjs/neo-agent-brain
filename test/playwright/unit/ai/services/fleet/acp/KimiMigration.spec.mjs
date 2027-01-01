@@ -5,24 +5,24 @@ setup({
     appConfig: {name: 'KimiAcpMigrationTest'}
 });
 
-import {test, expect}                                                       from '@playwright/test';
-import fs                                                                   from 'node:fs';
-import fsp                                                                  from 'node:fs/promises';
-import os                                                                   from 'node:os';
-import path                                                                 from 'node:path';
-import {fileURLToPath}                                                      from 'node:url';
-import Neo                                                                  from 'neo.mjs/src/Neo.mjs';
-import * as core                                                            from 'neo.mjs/src/core/_export.mjs';
-import FleetLifecycleService                                                from '../../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
-import FleetRegistryService                                                 from '../../../../../../../ai/services/fleet/FleetRegistryService.mjs';
-import SeatOperatorRegistryService                                          from '../../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
-import {startAgentProvisioned}                                              from '../../../../../../../ai/services/fleet/startAgentProvisioned.mjs';
-import InstallService                                                       from '../../../../../../../ai/services/fleet/acp/InstallService.mjs';
-import LoginService                                                         from '../../../../../../../ai/services/fleet/acp/LoginService.mjs';
-import PermissionService                                                    from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
-import RegistryService                                                      from '../../../../../../../ai/services/fleet/acp/RegistryService.mjs';
-import SeatStreamHub                                                        from '../../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
-import WakeService                                                          from '../../../../../../../ai/services/fleet/acp/WakeService.mjs';
+import {test, expect}              from '@playwright/test';
+import fs                          from 'node:fs';
+import fsp                         from 'node:fs/promises';
+import os                          from 'node:os';
+import path                        from 'node:path';
+import {fileURLToPath}             from 'node:url';
+import Neo                         from 'neo.mjs/src/Neo.mjs';
+import * as core                   from 'neo.mjs/src/core/_export.mjs';
+import FleetLifecycleService       from '../../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import FleetRegistryService        from '../../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import SeatOperatorRegistryService from '../../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
+import {startAgentProvisioned}     from '../../../../../../../ai/services/fleet/startAgentProvisioned.mjs';
+import InstallService              from '../../../../../../../ai/services/fleet/acp/InstallService.mjs';
+import LoginService                from '../../../../../../../ai/services/fleet/acp/LoginService.mjs';
+import PermissionService           from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
+import RegistryService             from '../../../../../../../ai/services/fleet/acp/RegistryService.mjs';
+import SeatStreamHub               from '../../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
+import WakeService                 from '../../../../../../../ai/services/fleet/acp/WakeService.mjs';
 import {
     createAcpPresenceWriter,
     installAcpAgentForSeat,
@@ -33,13 +33,13 @@ import {
     isLegacyHarnessType,
     normalizeLegacySeatEntries
 }                                                                           from '../../../../../../../ai/services/fleet/acp/legacyDefinitions.mjs';
-import {ACP_AGENT_QUIRKS, applyAcpAgentQuirks}                              from '../../../../../../../ai/services/fleet/acp/quirks/index.mjs';
-import {buildTerminalLoginEnv}                                              from '../../../../../../../ai/services/fleet/acp/loginHelpers.mjs';
-import {deriveAgentInstanceHome}                                            from '../../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
-import {SEAT_LEASE_FILE}                                                    from '../../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
-import {deriveHarnessLaunchSpec, resolveRemoteMcpCapabilityProbe}           from '../../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
-import {prepareManagedAgentWorkspace}                                       from '../../../../../../../ai/services/fleet/prepareManagedAgentWorkspace.mjs';
-import {resolveHarnessType}                                                 from '../../../../../../../src/fleet/contract/harnessTypes.mjs';
+import {ACP_AGENT_QUIRKS, applyAcpAgentQuirks}                    from '../../../../../../../ai/services/fleet/acp/quirks/index.mjs';
+import {buildTerminalLoginEnv}                                    from '../../../../../../../ai/services/fleet/acp/loginHelpers.mjs';
+import {deriveAgentInstanceHome}                                  from '../../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
+import {SEAT_LEASE_FILE}                                          from '../../../../../../../ai/services/fleet/FleetLifecycleService.mjs';
+import {deriveHarnessLaunchSpec, resolveRemoteMcpCapabilityProbe} from '../../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs';
+import {prepareManagedAgentWorkspace}                             from '../../../../../../../ai/services/fleet/prepareManagedAgentWorkspace.mjs';
+import {resolveHarnessType}                                       from '../../../../../../../src/fleet/contract/harnessTypes.mjs';
 
 const AGENT_FIXTURE = fileURLToPath(new URL('../fixtures/acpAgent.mjs', import.meta.url));
 
@@ -147,7 +147,7 @@ test.describe.serial('Kimi Code ACP migration continuity & quirks', () => {
     }
 
     async function collectRecall(seat) {
-        const chunks = [];
+        const chunks   = [];
         const onUpdate = ({replay, update}) => {
             if (!replay && update?.sessionUpdate === 'agent_message_chunk') {
                 chunks.push(update.content?.text ?? '')
@@ -393,11 +393,11 @@ test.describe.serial('Kimi Code ACP migration continuity & quirks', () => {
                 legacyHarnessType: 'kimi-code',
                 mcpServers       : {'memory-core': false, 'knowledge-base': false}
             },
-            targetRepoRoot  : migratedRepo,
-            instanceRoot    : agentsRoot,
+            targetRepoRoot    : migratedRepo,
+            instanceRoot      : agentsRoot,
             agentosRuntimeRoot: runtimeRoot,
             residentMcpEnv,
-            hydrateWorkspace: async () => ({status: 'skipped'})
+            hydrateWorkspace  : async () => ({status: 'skipped'})
         });
 
         const freshPrepared = await prepareManagedAgentWorkspace({
@@ -407,11 +407,11 @@ test.describe.serial('Kimi Code ACP migration continuity & quirks', () => {
                 acpAgent   : 'kimi-code',
                 mcpServers : {'memory-core': false, 'knowledge-base': false}
             },
-            targetRepoRoot  : freshRepo,
-            instanceRoot    : agentsRoot,
+            targetRepoRoot    : freshRepo,
+            instanceRoot      : agentsRoot,
             agentosRuntimeRoot: runtimeRoot,
             residentMcpEnv,
-            hydrateWorkspace: async () => ({status: 'skipped'})
+            hydrateWorkspace  : async () => ({status: 'skipped'})
         });
 
         expect(migratedPrepared.instanceHome).toBe(migratedHome);
@@ -534,20 +534,32 @@ test.describe.serial('Kimi Code ACP migration continuity & quirks', () => {
         // Pure classifier checks: indeterminate/transient errors MUST NOT look like missing sessions
         expect(isProvenMissingSessionError({code: -32603, message: 'session/load: Temporary busy, try again', method: 'session/load'})).toBe(false);
         expect(isProvenMissingSessionError({code: -32603, message: 'session/resume: Internal error', method: 'session/resume'})).toBe(false);
+        expect(isProvenMissingSessionError({code: -32603, message: 'session/load: Session database missing a required column', method: 'session/load'}, 'amber')).toBe(false);
+        expect(isProvenMissingSessionError({code: -32603, message: 'session/resume: Session database missing a required column', method: 'session/resume'}, 'amber')).toBe(false);
+        expect(isProvenMissingSessionError({code: -32602, message: 'session/load: Session database is missing', method: 'session/load'}, 'amber')).toBe(false);
         expect(isProvenMissingSessionError({code: -32800, message: 'session/load: timed out', method: 'session/load'})).toBe(false);
         expect(isProvenMissingSessionError({code: null,   message: 'session/load: the agent closed its output', method: 'session/load'})).toBe(false);
         expect(isProvenMissingSessionError({code: -32601, message: 'session/resume: Method not found', method: 'session/resume'})).toBe(false);
         expect(isProvenMissingSessionError({code: -32002, message: 'session/load: File not found: /repo/missing.json', method: 'session/load'}, 'legacy-amber-sess')).toBe(false);
+        expect(isProvenMissingSessionError({code: -32002, message: 'session/load: File not found: /fixture/amber/preferences.json', method: 'session/load'}, 'amber')).toBe(false);
+        expect(isProvenMissingSessionError({code: -32002, message: 'session/resume: File not found: /fixture/amber/preferences.json', method: 'session/resume'}, 'amber')).toBe(false);
         expect(isProvenMissingSessionError({code: 'ENOENT', message: 'session/load: ENOENT: no such file or directory, open \'/etc/missing.toml\'', method: 'session/load'}, 'legacy-amber-sess')).toBe(false);
+        expect(isProvenMissingSessionError({code: 'ENOENT', message: 'session/load: ENOENT: no such file or directory, open \'/fixture/amber/preferences.json\'', method: 'session/load'}, 'amber')).toBe(false);
         expect(isProvenMissingSessionError({code: -32002, message: 'session/load: Session not found', method: 'session/load'}, 'legacy-amber-sess')).toBe(true);
+        expect(isProvenMissingSessionError({code: -32002, message: 'session/load: Session amber not found', method: 'session/load'}, 'amber')).toBe(true);
         expect(isProvenMissingSessionError({code: -32002, message: 'session/load: Resource not found', method: 'session/load', data: {sessionId: 'legacy-amber-sess'}}, 'legacy-amber-sess')).toBe(true);
         expect(isProvenMissingSessionError({code: 'ENOENT', message: 'session/load: ENOENT: no such file \'legacy-amber-sess.session.json\'', method: 'session/load'}, 'legacy-amber-sess')).toBe(true);
         expect(isProvenMissingSessionError({code: -32602, message: 'session/resume: Session not found', method: 'session/resume'})).toBe(true);
 
-        // (a) + (b): Test transient JSON-RPC -32603 on BOTH session/load and session/resume, then recovery on retry
+        // (a) + (b): Test indeterminate errors (-32603 busy, -32603 schema/db missing column, and -32002 unrelated file path
+        // containing the session id) on BOTH session/load and session/resume, then recovery on retry
         for (const mode of [
-            {name: 'load',   method: 'session/load',   extraFlags: []},
-            {name: 'resume', method: 'session/resume', extraFlags: ['--resume']}
+            {name: 'load-busy',       method: 'session/load',   extraFlags: [],           code: -32603, message: 'Temporary busy, try again',                       sessionId: 'legacy-amber-sess'},
+            {name: 'resume-busy',     method: 'session/resume', extraFlags: ['--resume'], code: -32603, message: 'Temporary busy, try again',                       sessionId: 'legacy-amber-sess'},
+            {name: 'load-db-col',     method: 'session/load',   extraFlags: [],           code: -32603, message: 'Session database missing a required column',      sessionId: 'amber'},
+            {name: 'resume-db-col',   method: 'session/resume', extraFlags: ['--resume'], code: -32603, message: 'Session database missing a required column',      sessionId: 'amber'},
+            {name: 'load-file-id',    method: 'session/load',   extraFlags: [],           code: -32002, message: 'File not found: /fixture/amber/preferences.json', sessionId: 'amber'},
+            {name: 'resume-file-id',  method: 'session/resume', extraFlags: ['--resume'], code: -32002, message: 'File not found: /fixture/amber/preferences.json', sessionId: 'amber'}
         ]) {
             const
                 seatId     = `iris-transient-${mode.name}`,
@@ -558,42 +570,42 @@ test.describe.serial('Kimi Code ACP migration continuity & quirks', () => {
             await fsp.mkdir(repoDir,  {recursive: true});
             await fsp.mkdir(seatHome, {recursive: true});
 
-            // Reinstall disposable version with one-shot -32603 fault on the target method
+            // Reinstall disposable version with one-shot indeterminate fault on the target method
             await installService.uninstall({id: 'kimi-code', version: '2.11.1'}).catch(() => {});
             await installOfflineKimiAcp({
                 extraFlags: mode.extraFlags,
                 faultSpec : {
-                    code      : -32603,
-                    message   : 'Temporary busy, try again',
-                    method    : mode.method,
+                    code   : mode.code,
+                    message: mode.message,
+                    method : mode.method,
                     onceMarker
                 }
             });
 
             seedLegacyKimiSeat({id: seatId, credential: `ghp_transient_${mode.name}`});
             fs.writeFileSync(path.join(seatHome, 'wake-envelope.json'), JSON.stringify({
-                sessionId: 'legacy-amber-sess',
+                sessionId: mode.sessionId,
                 cwd      : repoDir
             }));
-            fs.writeFileSync(path.join(repoDir, 'legacy-amber-sess.session.json'), JSON.stringify({
+            fs.writeFileSync(path.join(repoDir, `${mode.sessionId}.session.json`), JSON.stringify({
                 said: [{role: 'agent', value: 'amber'}],
                 word: 'amber'
             }));
 
-            // First start hits transient -32603 -> MUST fail start cleanly without session/new or registry overwrite
-            await expect(FleetLifecycleService.start(seatId, {cwd: repoDir})).rejects.toThrow(/Temporary busy, try again/);
+            // First start hits indeterminate fault -> MUST fail start cleanly without session/new or registry overwrite
+            await expect(FleetLifecycleService.start(seatId, {cwd: repoDir})).rejects.toThrow(mode.message);
 
             expect(FleetRegistryService.getAgent(seatId).sessionId).toBeUndefined();
-            expect(fs.readdirSync(repoDir).filter(f => f.endsWith('.session.json'))).toEqual(['legacy-amber-sess.session.json']);
+            expect(fs.readdirSync(repoDir).filter(f => f.endsWith('.session.json'))).toEqual([`${mode.sessionId}.session.json`]);
             expect(FleetLifecycleService.status(seatId).state).toBe('failed');
 
-            // Retry after transient fault cleared -> reloads original session and recalls "amber"
+            // Retry after indeterminate fault cleared -> reloads original session and recalls "amber"
             const recovered = await FleetLifecycleService.start(seatId, {cwd: repoDir});
             const seat      = FleetLifecycleService.getSeat(seatId);
 
             expect(recovered.state).toBe('running');
-            expect(seat.sessionId).toBe('legacy-amber-sess');
-            expect(FleetRegistryService.getAgent(seatId).sessionId).toBe('legacy-amber-sess');
+            expect(seat.sessionId).toBe(mode.sessionId);
+            expect(FleetRegistryService.getAgent(seatId).sessionId).toBe(mode.sessionId);
             expect(await collectRecall(seat)).toBe('amber');
 
             await FleetLifecycleService.stop(seatId);
@@ -677,11 +689,11 @@ test.describe.serial('Kimi Code ACP migration continuity & quirks', () => {
             convergeGitIdentity: async () => ({state: 'converged'}),
             readModelCatalog   : async () => null,
             tenantService      : {
-                bindSeatPlaneCredential   : async () => ({ok: true}),
-                probeSeatPlaneCredential  : async () => ({
-                    ok       : true,
-                    identity : '@neo-kimi-iris',
-                    plane    : {id: 'neo-local-plane', dataRoot: '/app/.neo-ai-data'}
+                bindSeatPlaneCredential : async () => ({ok: true}),
+                probeSeatPlaneCredential: async () => ({
+                    ok      : true,
+                    identity: '@neo-kimi-iris',
+                    plane   : {id: 'neo-local-plane', dataRoot: '/app/.neo-ai-data'}
                 }),
                 resolveSeatPlaneCredential: () => ({
                     credential: 'seat-plane-token',

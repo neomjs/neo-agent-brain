@@ -30,25 +30,76 @@ import {applyAcpAgentQuirks}                                                    
  */
 
 const
-    activePinGeneration            = new Map(),
-    inFlightStarts                 = new WeakMap(),
-    pendingAttemptPromises         = new WeakMap(),
-    RUNNING_SEAT_STATES            = new Set(['asks', 'busy', 'idle', 'login', 'starting']),
-    ACP_RESOURCE_NOT_FOUND_CODE    = -32002,
-    MISSING_SESSION_DATA_PATTERN   = /^(?:no_such_session|session_not_found)$/i,
-    MISSING_SESSION_MSG_PATTERN    = /\b(?:session|conversation)\b[^.\n]*\b(?:not found|does not exist|doesn't exist|no longer exists|missing|unknown|deleted)\b|\b(?:no such|unknown|missing)\s+(?:session|conversation)\b/i;
+    activePinGeneration          = new Map(),
+    inFlightStarts               = new WeakMap(),
+    pendingAttemptPromises       = new WeakMap(),
+    RUNNING_SEAT_STATES          = new Set(['asks', 'busy', 'idle', 'login', 'starting']),
+    ACP_RESOURCE_NOT_FOUND_CODE  = -32002,
+    ACP_INVALID_PARAMS_CODE      = -32602,
+    MISSING_SESSION_DATA_PATTERN = /^(?:no_such_session|session_not_found)$/i,
+    MISSING_SESSION_MSG_PATTERN  = /^(?:(?:no such|unknown|missing)\s+(?:session|conversation)\b|(?:session|conversation)(?:\s+id)?\s+(?:not found|was not found|does not exist|doesn't exist|no longer exists|is missing|is unknown|was deleted)\b)/i;
 
 let nextGeneration = 0;
 
 /**
+ * @summary Escapes a literal identifier for exact regex matching.
+ * @param {String} value
+ * @returns {String}
+ * @private
+ */
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * @summary Reports whether a session error message directly names `requestedId` as missing,
+ * rejecting arbitrary nouns (e.g. `"Session database missing..."`) or unrelated paths containing
+ * `requestedId` as a directory segment (e.g. `"/fixture/amber/preferences.json"`).
+ * @param {String} message
+ * @param {String} requestedId
+ * @returns {Boolean}
+ * @private
+ */
+function matchesMissingSessionMessage(message, requestedId) {
+    if (MISSING_SESSION_MSG_PATTERN.test(message)) {
+        return true
+    }
+
+    if (!requestedId) return false;
+
+    const escaped = escapeRegExp(requestedId);
+
+    return new RegExp(
+        `^(?:session|conversation)(?:\\s+id)?\\s+['"\`]?${escaped}['"\`]?\\s+(?:not found|was not found|does not exist|doesn't exist|no longer exists|is missing|is unknown|was deleted)\\b`,
+        'i'
+    ).test(message)
+}
+
+/**
+ * @summary Reports whether an `ENOENT` error message specifically names `<requestedId>.session.json`
+ * as the missing file basename rather than an unrelated file under a path containing `requestedId`.
+ * @param {String} message
+ * @param {String} requestedId
+ * @returns {Boolean}
+ * @private
+ */
+function isMissingSessionFileMessage(message, requestedId) {
+    if (!requestedId) return false;
+
+    const escaped = escapeRegExp(requestedId);
+
+    return new RegExp(`(?:^|[/\\\\'"])${escaped}\\.session\\.json(?:['"\\s,)]|$)`).test(message)
+}
+
+/**
  * @summary Reports whether a failed `session/load` or `session/resume` error proves the target
  * session is absent on the agent side, as opposed to a transient or indeterminate failure (such as
- * JSON-RPC `-32603` busy/internal errors, timeouts, transport disconnects, or a bare `-32002` /
- * `ENOENT` for an unrelated file) where abandoning the saved conversation would lose history
- * permanently.
+ * JSON-RPC `-32603` internal/database errors, timeouts, transport disconnects, or `-32002` /
+ * `ENOENT` for an unrelated file whose path happens to contain the session id) where abandoning
+ * the saved conversation would lose history permanently.
  * @param {*}           error            Error thrown by `Seat#start()` / `Connection#request()`.
- * @param {String|null} [sessionId=null] Requested session identifier, used to confirm file-level
- *                                       `ENOENT` / `-32002` errors actually name the missing session.
+ * @param {String|null} [sessionId=null] Requested session identifier, used to confirm structured
+ *                                       `data.sessionId` or exact `<sessionId>.session.json` `ENOENT`.
  * @returns {Boolean}
  */
 export function isProvenMissingSessionError(error, sessionId = null) {
@@ -61,32 +112,26 @@ export function isProvenMissingSessionError(error, sessionId = null) {
         dataCode      = data ? (data.code ?? data.reason ?? null) : null,
         dataSessionId = typeof data?.sessionId === 'string' ? data.sessionId.trim() : '',
         rawMessage    = typeof error.message === 'string' ? error.message : '',
-        message       = rawMessage.replace(/^session\/(?:load|resume)\s*:\s*/i, ''),
-        requestedId   = typeof sessionId === 'string' ? sessionId.trim() : '',
-        namesSession  = Boolean(requestedId && (message.includes(requestedId) || dataSessionId === requestedId));
+        message       = rawMessage.replace(/^session\/(?:load|resume)\s*:\s*/i, '').trim(),
+        requestedId   = typeof sessionId === 'string' ? sessionId.trim() : '';
 
     if (typeof dataCode === 'string' && MISSING_SESSION_DATA_PATTERN.test(dataCode.trim())) {
         return true
     }
 
     if (error.code === ACP_RESOURCE_NOT_FOUND_CODE) {
-        return MISSING_SESSION_MSG_PATTERN.test(message) || namesSession
+        return Boolean((requestedId && dataSessionId === requestedId) || matchesMissingSessionMessage(message, requestedId))
     }
 
     if (error.code === 'ENOENT') {
-        return namesSession || MISSING_SESSION_MSG_PATTERN.test(message)
+        return isMissingSessionFileMessage(message, requestedId) || matchesMissingSessionMessage(message, requestedId)
     }
 
-    if (
-        error.code == null ||
-        error.code === ERROR_CODES.cancelled ||
-        error.code === ERROR_CODES.authRequired ||
-        error.code === ERROR_CODES.methodNotFound
-    ) {
-        return false
+    if (error.code === ACP_INVALID_PARAMS_CODE) {
+        return matchesMissingSessionMessage(message, requestedId)
     }
 
-    return MISSING_SESSION_MSG_PATTERN.test(message)
+    return false
 }
 
 /**
@@ -126,10 +171,10 @@ export function createAcpPresenceWriter({
 
         return recordTurnPresence({
             action,
-            baseUrl   : resolvedBaseUrl,
+            baseUrl: resolvedBaseUrl,
             credential,
             identity,
-            source    : payload.source ?? 'acp',
+            source : payload.source ?? 'acp',
             writerKey,
             ...(payload.capacity !== undefined      ? {capacity: payload.capacity}           : {}),
             ...(payload.note !== undefined          ? {note: payload.note}                   : {}),
@@ -165,9 +210,9 @@ function createMissingAcpInstallError({acpAgent, agent, entry, requestedVersion}
     return Object.assign(new Error(message), {
         acpAgent,
         availableVersion,
-        code             : 'ACP_AGENT_NOT_INSTALLED',
+        code           : 'ACP_AGENT_NOT_INSTALLED',
         distributionMethod,
-        installRequired  : true,
+        installRequired: true,
         legacyHarnessType,
         packageSpec,
         requestedVersion
@@ -700,9 +745,9 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             pat
         }),
         seatEnv           = applyAcpAgentQuirks({
-            acpAgent    : agent.acpAgent,
+            acpAgent: agent.acpAgent,
             instanceHome,
-            env         : {
+            env     : {
                 XDG_CONFIG_HOME: instanceHome,
                 XDG_DATA_HOME  : instanceHome,
                 XDG_CACHE_HOME : path.join(instanceHome, 'cache'),
