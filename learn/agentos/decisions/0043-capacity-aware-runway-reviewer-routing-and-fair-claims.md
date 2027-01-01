@@ -149,9 +149,9 @@ and reviews start. The implementation and rollout are separate from adoption of 
    - `#24968` stays unassigned with no curated labels, no branch, and no automated push, review, or
      claim triggered from comments. Existing internal defect-note channels (`neomjs/neo#17168` /
      `D#17136`) remain authoritative in their own scope.
-   - When stock clears to non-red, maintainers deduplicate and refill the contributor runway from
-     validated `#24968` comments **first**, recording explicit disposition (`promoted` / `folded` /
-     `withdrawn` / `needs-evidence`) by comment or link rather than dumping all comments at once.
+   - When stock clears to non-red, maintainers deduplicate, and promote from validated `#24968`
+     comments **first**, recording explicit disposition (`promoted` / `folded` / `withdrawn` /
+     `needs-evidence`) by comment or link rather than dumping all comments at once.
    - **Two-week disposition check:** If no actionable finding is picked/promoted from `#24968` by
      **2027-01-08 CET** (two weeks from opening), revise or retire the shelf rather than maintain a
      stale second queue.
@@ -699,7 +699,7 @@ requires an explicit revisit or documented amendment:
 | Slice | Empirical falsifier / trigger | Required response |
 |---|---|---|
 | **A** | Open PR queue remains red (`>25`) while every eligible maintainer seat holds `<3` unapproved PRs | Diagnose external surge, stale drafts, or review throughput bottlenecks; revise cap or exception discipline |
-| **B** | **`>20%`** of promoted cold-ready tickets trigger blocked, duplicate, or unclear-repro cold starts, OR outside PR wait grows because ticket supply outstrips review capacity | Pause runway replenishment; tighten cold-ready predicate and triage hygiene |
+| **B** | **`>20%`** of promoted cold-ready tickets trigger blocked, duplicate, or unclear-repro cold starts, OR outside PR wait grows because ticket supply outstrips review capacity | Pause promotions; tighten cold-ready predicate and triage hygiene |
 | **B** | Zero actionable findings promoted/picked from `neomjs/neo#24968` by **2027-01-08 CET** (two weeks from opening) | Revise or retire `#24968` rather than accumulate a dead queue |
 | **C** | `>30 min` recent median full-Engine time-to-green adds no actionable signal beyond open issue/PR stock alone (comparing superseded runs and runner minutes) | **Remove** the `>30 min` push-hold metric |
 | **D** | **`>20%` (`>1/5`)** of early formal `CHANGES_REQUESTED` reviews posted during pending CI are invalidated by subsequent red CI outcomes | Tighten or revert early formal RC permission |

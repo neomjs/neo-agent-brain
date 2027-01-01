@@ -752,13 +752,32 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 expectedReason: 'malformed-runway-projection'
             },
             {
-                name          : 'retired v2 numeric quota field attached to v3 payload',
-                payload       : {...validHealthy, runway: {...validHealthy.runway, needsRefill: true, lowWaterThreshold: 5}},
+                name          : 'capacityAllowsPromotion false beside healthy signal under v3',
+                payload       : {...validHealthy, runway: {...validHealthy.runway, capacityAllowsPromotion: false}},
                 expectedAction: 'hold',
                 expectedSignal: 'hold-unknown',
                 expectedBand  : 'unknown',
                 expectedReason: 'inconsistent-runway-projection'
-            }
+            },
+            ...[
+                ['belowLowWater', true],
+                ['capacityAllowsRefill', true],
+                ['evidenceShelfFirst', true],
+                ['isQuota', false],
+                ['lowWater', true],
+                ['lowWaterThreshold', 5],
+                ['needsRefill', true],
+                ['recommendedRefillRange', [10, 15]],
+                ['targetMax', 15],
+                ['targetMin', 10]
+            ].map(([key, value]) => ({
+                name          : `retired v2 quota field ${key} attached to v3 payload`,
+                payload       : {...validHealthy, runway: {...validHealthy.runway, [key]: value}},
+                expectedAction: 'hold',
+                expectedSignal: 'hold-unknown',
+                expectedBand  : 'unknown',
+                expectedReason: 'inconsistent-runway-projection'
+            }))
         ];
 
         for (const scenario of contradictions) {
