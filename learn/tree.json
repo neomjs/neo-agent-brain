@@ -31,6 +31,7 @@
         {"name": "Shared KB/MC Team Deployment",                  "parentId": "AgentOS",                          "id": "agentos/SharedDeployment"},
         {"name": "Model Providers: Local vs Remote",              "parentId": "AgentOS",                          "id": "agentos/ModelProviders"},
         {"name": "Provision Your Own Agent Team",                 "parentId": "AgentOS",                          "id": "agentos/OwnAgentTeam"},
+        {"name": "Give Your Agent a Seat",                        "parentId": "AgentOS",                          "id": "agentos/agents/GiveYourAgentASeat"},
         {"name": "Deployment Cookbook",                           "parentId": "AgentOS",                          "id": "agentos/DeploymentCookbook"},
         {"name": "The aiConfig Configuration Model",              "parentId": "AgentOS",                          "id": "agentos/AiConfigModel"},
         {"name": "Agent Identity Graph Schema",                   "parentId": "AgentOS",                          "id": "agentos/IdentitySchema"},

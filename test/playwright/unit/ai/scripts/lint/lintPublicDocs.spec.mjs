@@ -98,20 +98,22 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
         }
     });
 
-    test('the live neomjs/neo-agent-brain manifest admits all 109 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
+    test('the live neomjs/neo-agent-brain manifest admits all 110 Stage-1 + Stage-2 docs and excludes measurements and v13-path', () => {
         const result = lintPublicDocs();
 
-        expect(result.entryCount).toBe(109);
+        expect(result.entryCount).toBe(110);
 
         const byPrefix = prefix => result.routes.filter(r => r.startsWith(prefix));
         const subdirs  = ['/learn/agentos/tooling/', '/learn/agentos/cloud-deployment/', '/learn/agentos/decisions/',
-            '/learn/agentos/process/', '/learn/agentos/wake-substrate/', '/learn/agentos/incidents/'];
+            '/learn/agentos/process/', '/learn/agentos/wake-substrate/', '/learn/agentos/incidents/',
+            '/learn/agentos/agents/'];
         const coreRoutes = result.routes.filter(r =>
             r.startsWith('/learn/agentos/') && !subdirs.some(prefix => r.startsWith(prefix))
         );
 
         expect(byPrefix('/learn/benefits/brain/')).toHaveLength(6);
         expect(coreRoutes).toHaveLength(25);
+        expect(byPrefix('/learn/agentos/agents/')).toHaveLength(1);
         expect(byPrefix('/learn/agentos/decisions/')).toHaveLength(33);
         expect(byPrefix('/learn/agentos/process/')).toHaveLength(4);
         expect(byPrefix('/learn/agentos/wake-substrate/')).toHaveLength(3);
@@ -134,6 +136,7 @@ test.describe('ai/scripts/lint/lint-public-docs', () => {
             '/learn/agentos/CodeExecution',
             '/learn/agentos/IdentitySchema',
             '/learn/agentos/ModelStats',
+            '/learn/agentos/agents/GiveYourAgentASeat',
             '/learn/agentos/decisions/0019-aiconfig-reactive-provider-ssot',
             '/learn/agentos/decisions/0043-capacity-aware-runway-reviewer-routing-and-fair-claims',
             '/learn/agentos/decisions/0044-an-acp-agent-takes-a-seat',
