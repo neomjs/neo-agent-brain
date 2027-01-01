@@ -826,6 +826,7 @@ class MemoryCoreRecorderService extends Base {
             safeSinceMs = Number.isFinite(sinceMs) && sinceMs > 0 ? sinceMs : config.toolTelemetry.aggregateWindowMs,
             safeLimit   = Number.isFinite(limit) && limit > 0 ? limit : config.toolTelemetry.aggregateLimit,
             sinceTs     = Date.now() - safeSinceMs,
+            // Named, or SQLite groups over the index on `tool` and reads the whole log, months of it, for one day
             rows        = this.db.prepare(`
                 SELECT tool,
                        COUNT(*) AS calls,
@@ -834,7 +835,7 @@ class MemoryCoreRecorderService extends Base {
                        MAX(duration_ms) AS max_duration_ms,
                        ROUND(AVG(duration_ms), 2) AS avg_duration_ms,
                        MAX(timestamp) AS last_seen_at
-                  FROM mc_tool_call_log
+                  FROM mc_tool_call_log INDEXED BY idx_mc_tool_call_log_timestamp
                  WHERE timestamp >= @sinceTs
                    AND completed_at IS NOT NULL
                  GROUP BY tool

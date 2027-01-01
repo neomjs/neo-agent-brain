@@ -387,6 +387,27 @@ test.describe('Neo.ai.services.memory-core.MemoryCoreRecorderService', () => {
         expect(JSON.stringify(metrics)).not.toContain('safe');
     });
 
+    test('reads the calls of the asked time by their time, not the whole log', () => {
+        const {db}       = MemoryCoreRecorderService,
+              statements = [];
+
+        db.prepare = sql => {
+            statements.push(sql);
+            return Object.getPrototypeOf(db).prepare.call(db, sql)
+        };
+
+        try {
+            MemoryCoreRecorderService.getMemoryCoreToolMetrics({sinceMs: 60_000, limit: 10})
+        } finally {
+            delete db.prepare
+        }
+
+        const [perTool] = statements.filter(sql => sql.includes('GROUP BY tool')),
+              plan      = db.prepare(`EXPLAIN QUERY PLAN ${perTool}`).all({sinceTs: Date.now(), limit: 10}).map(step => step.detail);
+
+        expect(plan[0]).toBe('SEARCH mc_tool_call_log USING INDEX idx_mc_tool_call_log_timestamp (timestamp>?)')
+    });
+
     test('projects bounded provider activity beside unchanged tool metrics', () => {
         const now      = Date.now();
         const queuedId = MemoryCoreRecorderService.beginProviderActivity({
