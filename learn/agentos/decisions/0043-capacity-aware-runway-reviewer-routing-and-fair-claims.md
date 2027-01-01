@@ -411,6 +411,10 @@ and reviews start. The implementation and rollout are separate from adoption of 
 | 4 | `neomjs/devindex` | Thin `claim-responder.yml` (`@0e6e9dd6`, moved from `@fba8cd2f`); verified absent: no `merge-comment.yml` or `CONTRIBUTING.md` | **Automated:** daily `.github/dependabot.yml` `github-actions` group + `dependabot-automerge.yml` (moved daily 22–26 Dec; `#261` merged by `app/github-actions` on 26 Dec 02:05 UTC, ~2.5 min after opening, onto a 10-min-old `neomjs/neo` `dev` commit) | `neomjs/devindex#259` |
 | 5 | `neomjs/create-app` | Thin `claim-responder.yml` on `main` (`@7cb40d9b`) + `CONTRIBUTING.md`; verified absent: no `merge-comment.yml` | **Manual only:** no `.github/dependabot.yml` or `dependabot-automerge.yml` (placed manually 27 Nov in `#83`) | Post-cut adoption leaf to be filed under `neomjs/neo#24965` (blocked by `neomjs/neo#24978`, blocking `neomjs/neo-agent-brain#2581`) once v14.3 clears |
 
+   - **Since 30 December 2026 no pin moves by itself.** GitHub's updater finds no newer commit for a
+     workflow of `neomjs/neo` pinned to a commit ("Latest version is" stays empty in its log). Until it
+     does again, whoever changes a called workflow moves all callers in the same rollout, by hand
+     (`neomjs/neo-agent-brain#3093`). What follows describes the automatic way.
    - **Operational consequence (SHA pin ≠ frozen consumer):** Because Dependabot's daily
      `github-actions` group tracks the newest commit on `neomjs/neo` `dev` and
      `dependabot-automerge.yml` (`reusable-dependabot-automerge.yml`) hands green PRs to GitHub
