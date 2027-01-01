@@ -1510,4 +1510,106 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             expect(calls.filter(c => c.method === 'PUT'), label).toHaveLength(0);
         }
     });
+
+    test('#3102: approval-lag retries merge cleanly with skipped optional checks, non-approver reports VIEWER_NOT_QUALIFYING_APPROVER even on not-green checksVerdict, and checksNotGreen never emits empty reasons', async () => {
+        // 1. Approval-lag retry succeeds when checksVerdict is green alongside skipped non-required jobs.
+        {
+            const {rest, calls} = makeRest(),
+                  delays        = [];
+            let   reads         = 0;
+
+            const receipt = await executeApproverMerge({
+                mode             : 'approval',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                submittedReview  : {submittedAt: AT_10},
+                readReadiness    : async () => {
+                    reads++;
+                    if (reads === 1) {
+                        return readyObservation({
+                            verdict      : 'not-merge-ready',
+                            checksGreen  : true,
+                            checksVerdict: 'green',
+                            checks       : {total: 59, byState: {skipped: 3, success: 56}, failing: [], pending: []},
+                            approverMerge: {allowed: false, head: HEAD, review: null, reasons: [{code: 'APPROVAL_NOT_ON_HEAD', message: 'not yet observed'}]}
+                        });
+                    }
+                    return readyObservation({
+                        checksGreen  : true,
+                        checksVerdict: 'green',
+                        checks       : {total: 59, byState: {skipped: 3, success: 56}, failing: [], pending: []}
+                    });
+                },
+                rest,
+                isEnabled        : () => true,
+                waitFn           : async ms => { delays.push(ms); }
+            });
+
+            expect(receipt.merged).toBe(true);
+            expect(receipt.attempts).toBe(2);
+            expect(delays).toEqual([350]);
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(1);
+        }
+
+        // 2. Non-approver re-check reports VIEWER_NOT_QUALIFYING_APPROVER even when checksVerdict is 'not-green'.
+        {
+            const {rest, calls} = makeRest();
+            const receipt       = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                readReadiness    : async () => readyObservation({
+                    checksGreen  : true,
+                    checksVerdict: 'not-green',
+                    blockers     : [],
+                    approverMerge: {
+                        allowed: true,
+                        head   : HEAD,
+                        review : {login: 'neo-gpt-euclid', family: 'gpt', submittedAt: AT_10, commit: HEAD},
+                        reasons: []
+                    }
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt.merged).toBe(false);
+            expect(receipt.attempts).toBe(1);
+            expect(receipt.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
+        }
+
+        // 3. Deterministic checksNotGreen without explicit blockers never returns empty reasons: [].
+        {
+            const {rest, calls} = makeRest();
+            const receipt       = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                readReadiness    : async () => readyObservation({
+                    verdict      : 'not-merge-ready',
+                    checksGreen  : true,
+                    checksVerdict: 'not-green',
+                    blockers     : [],
+                    approverMerge: {allowed: false, head: HEAD, review: null, reasons: []}
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt.merged).toBe(false);
+            expect(receipt.reasons.map(r => r.code)).toEqual(['CHECKS_NOT_GREEN']);
+            expect(receipt.summary).toContain('Waiting on CI checks');
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
+        }
+    });
 });
