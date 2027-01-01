@@ -37,6 +37,7 @@ import {
 } from './taskAuthority.mjs';
 import {acquireAuthorityLease}            from './authorityLease.mjs';
 import {inspectHeavyMaintenanceLeaseSync} from './services/heavyMaintenanceLeasePrimitives.mjs';
+import {recordProcessStart, resolveProcessStartRevision} from '../../services/shared/processStartRecord.mjs';
 
 /**
  * Resolves a deployment-aware boolean toggle from `AiConfig.orchestrator.localOnly[key]`.
@@ -595,6 +596,20 @@ export class OrchestratorBase extends Base {
         process.once('exit', () => this.authorityLease?.release());
 
         this.writeAuthorityReceipt();
+
+        // The update reminder reads this record, never the checkout's HEAD: the commit this host-edge
+        // process runs, captured once now. Written after the refusal gates so a refused boot writes nothing.
+        if (this.authorityProfile === 'host-edge') {
+            try {
+                await recordProcessStart({
+                    stateDir : this.dataDir,
+                    component: 'host-edge',
+                    revision : resolveProcessStartRevision()
+                });
+            } catch (error) {
+                this.writeLog('WARN', `[Orchestrator] host-edge start record write failed: ${error.message}`);
+            }
+        }
 
         // Prune stale daily-rotated archives so the data dir doesn't accrue them unboundedly.
         pruneOldDailyLogs({dir: path.dirname(this.logFile), baseName: path.basename(this.logFile)});

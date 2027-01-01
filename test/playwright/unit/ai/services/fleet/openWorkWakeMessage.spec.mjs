@@ -1,6 +1,10 @@
 import {expect, test} from '@playwright/test';
+import fs             from 'node:fs';
+import path           from 'node:path';
+import {load as loadYaml} from 'js-yaml';
 import {
     OPEN_WORK_WAKE_REASONS,
+    UPDATE_COMPONENTS,
     composeOpenWorkWake,
     mergeEpisodeOf,
     unblockedEpisodeOf,
@@ -439,6 +443,23 @@ test.describe('openWorkWakeMessage — the composed wake (#1536, #1607, #1609)',
             expect(relay.task.id).toBe('open-work:' + JSON.stringify(['acme/app', 7, HEAD, SEAT, kind, INSTANT, DOROTHY]));
             expect(relay.task.id).not.toBe(direct.task.id);
             expect(relay.body, 'the carrier only asks (#2593)').not.toContain('your review')
+        }
+    })
+
+    test('UPDATE_COMPONENTS and the openapi updates enum name the same components, and both name the wake receiver and host edge (#3077)', () => {
+        const schema = loadYaml(fs.readFileSync(path.resolve('ai/mcp/server/memory-core/openapi.yaml'), 'utf8')),
+              enumValues = schema.paths['/mailbox/open-work/admit'].post.requestBody.content['application/json']
+                  .schema.properties.updates.items.properties.component.enum,
+              maxItems = schema.paths['/mailbox/open-work/admit'].post.requestBody.content['application/json']
+                  .schema.properties.updates.maxItems;
+
+        expect(enumValues).toEqual([...UPDATE_COMPONENTS]);
+        expect(maxItems).toBe(UPDATE_COMPONENTS.length);
+        for (const component of ['wake-receiver', 'host-edge']) expect(UPDATE_COMPONENTS).toContain(component);
+
+        for (const component of UPDATE_COMPONENTS) {
+            const row = {component, revision: HEAD, ageHours: 24, behindBy: 1};
+            expect(validateOpenWorkObservation(update({updates: [row]})).errors).toEqual([])
         }
     })
 });

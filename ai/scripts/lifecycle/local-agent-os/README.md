@@ -70,7 +70,11 @@ valid deployment — you simply do not get wakes.
 **Two processes, and neither one starts the other.** The host edge and the wake
 receiver are independent: a host running only the host edge accepts no wakes, and
 nothing on that host reports a problem, because from its side there is nothing to
-report. Run both, or decide deliberately to run one.
+report. Run both, or decide deliberately to run one. The deployment update
+reminder watches both processes through the start record each writes in its own
+state directory, so a host running a commit behind `dev` is named in the
+reminder; updating the checkout and restarting either process stays a person's
+step.
 
 They do **not** have the same platform reach. `hostEdge.mjs` runs anywhere Node
 runs. `receiver.mjs` is **POSIX-only**, and not by convention — it refuses to
@@ -578,7 +582,7 @@ assert_daemon_path() {  # $1 = installed plist, then the commands its agent runs
     env PATH="${daemon_path}" /bin/sh -c 'command -v "$1" >/dev/null' _ "$c" || { echo "FAIL: ${c} does not resolve on the PATH of ${plist}"; return 1; }
   done
 }
-assert_daemon_path "${NEO_WAKE_PLIST}" ps osascript || exit 1
+assert_daemon_path "${NEO_WAKE_PLIST}" ps osascript git || exit 1
 
 # Same class of silent failure, a different dimension: a substituted root that does not
 # carry the entrypoint passes both `lint` and the placeholder check, and the agent then
