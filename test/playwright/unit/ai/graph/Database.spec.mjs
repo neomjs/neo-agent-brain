@@ -1018,6 +1018,55 @@ test.describe('Neo.ai.graph.Database', () => {
         dbSecondary.destroy();
     });
 
+    test('a change to every edge of one node reads that node once, and no older copy of an edge stays in the index', async () => {
+        const count   = 200,
+              reads   = [],
+              storage = Neo.create(SQLite, {dbPath});
+
+        await storage.initAsync();
+
+        const graph = Neo.create(Database, {id: 'hub-reader', storage});
+
+        graph.addNode({id: 'hub'});
+
+        for (let i = 0; i < count; i++) {
+            graph.addNode({id: `leaf-${i}`});
+            graph.addEdge({id: `edge-${i}`, source: `leaf-${i}`, target: 'hub', type: 'AUTHORED_BY', properties: {weight: 1}})
+        }
+
+        const {edges}      = graph,
+              {getByIndex} = edges;
+
+        // What a refresh can leave behind: an older object in the index that the map no longer holds
+        edges.updateIndexMaps([{id: 'edge-0', source: 'leaf-0', target: 'hub', type: 'AUTHORED_BY'}], null);
+        expect(edges.getByIndex('target', 'hub')).toHaveLength(count + 1);
+
+        // Another process ages the graph, as the daily decay does
+        const other = new BetterSqlite(dbPath);
+        other.exec("UPDATE Edges SET data = json_set(data, '$.properties.weight', 0.98)");
+        other.close();
+
+        edges.getByIndex = (property, value) => {
+            reads.push(`${property} ${value}`);
+            return getByIndex.call(edges, property, value)
+        };
+
+        graph.syncCache();
+        edges.getByIndex = getByIndex;
+
+        expect(reads.filter(read => read === 'target hub')).toHaveLength(1);
+        expect(reads).toHaveLength(count + 1);
+        expect(edges.count).toBe(0);
+        expect(edges.getByIndex('target', 'hub')).toEqual([]);
+        expect(edges.getByIndex('source', 'leaf-0')).toEqual([]);
+
+        graph.getAdjacentNodes('hub');
+        expect(edges.getByIndex('target', 'hub')).toHaveLength(count);
+        expect(edges.get('edge-0').properties.weight).toBe(0.98);
+
+        graph.destroy()
+    });
+
     test('should replay GraphLog mutations even on fresh boot when lastSyncId is 0 (Bug A)', async () => {
         if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath);
 
