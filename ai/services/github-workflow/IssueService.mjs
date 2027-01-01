@@ -8,6 +8,7 @@ import {applyCommentSelector}                                                   
 import {projectConversationTrust}                                                                                                                                                                                                  from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}                                                                                                                                                                                                   from './shared/repositoryTarget.mjs';
 import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                           from './shared/issueStockAdmission.mjs';
+import {appendSelfClaimReasonFooter, evaluatePublicSelfClaim, persistSelfClaimAuditComment, validateSelfClaimReason}                                                                                                               from './shared/selfClaimGuard.mjs';
 import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, GET_REPO_OPEN_STOCK, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
 import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                       from './queries/pullRequestQueries.mjs';
 import {
@@ -376,10 +377,11 @@ class IssueService extends Base {
      * @param {string[]} options.assignees             Array of GitHub logins to assign, or empty array to clear all.
      * @param {boolean}  [options.requireUnassigned=true] Precondition gate — reject add if non-empty without `acknowledgedReassign`.
      * @param {string}   [options.acknowledgedReassign] Reason-bearing override for strict replacement; required when assignees are non-empty and `requireUnassigned: true`.
+     * @param {Object}   [options.selfClaimReason] Structured maintainer self-claim reason `{category, detail}` for public-repo non-epic seat assignments.
      * @param {Object}   [options.repositoryTarget] Resolved repository target supplied by `manageIssueAssignees`.
-     * @returns {Promise<object>} Success message + `verifiedAssignees` (post-verify state), or structured error (e.g., `ASSIGNEE_CONFLICT` with `currentAssignees` + `attemptedAssignees` for caller introspection).
+     * @returns {Promise<object>} Success message + `verifiedAssignees` + `selfClaimReason` (when persisted) or `selfClaimAuditWarning` (when comment persistence failed), or structured error.
      */
-    async assignIssue({issue_number, assignees, requireUnassigned = true, acknowledgedReassign, repositoryTarget}) {
+    async assignIssue({issue_number, assignees, requireUnassigned = true, acknowledgedReassign, selfClaimReason, repositoryTarget}) {
         const target = this.resolveTarget(undefined, repositoryTarget),
               denied = await this.requireWritePermission(target, 'assign');
 
@@ -398,9 +400,12 @@ class IssueService extends Base {
                 return {message};
             }
 
-            // ADD MODE: precondition + post-verify gate.
-            // Step 1 — precondition fetch: who is currently assigned?
-            const currentAssignees = await this.#fetchCurrentAssignees(issue_number, target);
+            const selfClaimValidation = validateSelfClaimReason(selfClaimReason);
+            if (!selfClaimValidation.valid) return this.buildErrorResult('Invalid Self-Claim Reason', selfClaimValidation.code, selfClaimValidation.message);
+
+            // ADD MODE: precondition + E.1 self-claim + post-verify gate (single GraphQL read).
+            const issueState       = await this.#fetchIssueAssigneeState(issue_number, target),
+                  currentAssignees = issueState.assignees;
 
             // Step 2 — conflict gate: reject blind-add to occupied issue unless explicit override.
             if (currentAssignees.length > 0 && requireUnassigned && !acknowledgedReassign) {
@@ -412,13 +417,12 @@ class IssueService extends Base {
                 return this.buildErrorResult('Assignee Conflict', 'ASSIGNEE_CONFLICT', conflictMessage, {currentAssignees, attemptedAssignees: assignees});
             }
 
-            // Step 3 — mutate: PATCH replaces the full assignee set. The conflict gate above
-            // guarantees we only reach here on an unassigned issue (fresh add) OR an acknowledged
-            // override (strict replacement) — replacing the set is the correct semantics for both,
-            // atomically (no intermediate empty state the prior clear-then-add carried). `@me` is
-            // normalized to the authenticated login first (REST takes concrete logins).
             const isOverride        = currentAssignees.length > 0 && acknowledgedReassign,
-                  resolvedAssignees = await this.#resolveAssigneeAliases(assignees);
+                  resolvedAssignees = await this.#resolveAssigneeAliases(assignees),
+                  isPrivate         = typeof issueState.isPrivate === 'boolean' ? issueState.isPrivate : RepositoryService.getCachedRepositoryVisibility(target.fullName),
+                  selfClaimVerdict  = evaluatePublicSelfClaim({assignees: resolvedAssignees, existingAssignees: currentAssignees, labels: issueState.labels, isPrivate, selfClaimReason: selfClaimValidation.normalized, repo: target.fullName});
+
+            if (!selfClaimVerdict.allowed) return this.buildErrorResult(selfClaimVerdict.error, selfClaimVerdict.code, selfClaimVerdict.message, selfClaimVerdict.details);
 
             logger.info(isOverride
                 ? `Strict-replacement override on ${target.fullName}#${issue_number} (reason: "${acknowledgedReassign}"): replacing [${currentAssignees.join(',')}] with [${assignees.join(',')}]`
@@ -429,11 +433,18 @@ class IssueService extends Base {
             // Step 5 — post-verify: re-fetch and confirm the resulting assignee state.
             const verifiedAssignees = await this.#fetchCurrentAssignees(issue_number, target);
 
-            // Step 6 — audit-trail comment for overrides.
-            // Persists the reason as a GitHub-visible artifact (issue comment); reason must NOT be lost.
-            if (isOverride) {
-                await this.#createReassignAuditComment(issue_number, currentAssignees, assignees, acknowledgedReassign, target);
-            }
+            // Step 6 — audit-trail comments (override and/or persisted selfClaimReason).
+            if (isOverride) await this.#createReassignAuditComment(issue_number, currentAssignees, assignees, acknowledgedReassign, target);
+            const selfClaimAudit = selfClaimVerdict.persist ? await persistSelfClaimAuditComment({
+                postComment       : (subjectId, body) => GraphqlService.query(ADD_COMMENT, {subjectId, body}),
+                getIssueNodeId    : () => this.getIssueNodeId(issue_number, target),
+                issueNumber       : issue_number,
+                matchedMaintainers: selfClaimVerdict.matchedMaintainers,
+                selfClaimReason   : selfClaimVerdict.selfClaimReason,
+                repoFullName      : target.fullName,
+                issueNodeId       : issueState.issueNodeId,
+                logger
+            }) : null;
 
             const successMessage = isOverride
                 ? `Successfully reassigned issue #${issue_number} to ${assignees.join(', ')} (strict-replacement override; previous: [${currentAssignees.join(', ')}])`
@@ -443,11 +454,27 @@ class IssueService extends Base {
             return {
                 message: successMessage,
                 verifiedAssignees,
-                ...(isOverride ? {acknowledgedReassign, previousAssignees: currentAssignees} : {})
+                ...(isOverride ? {acknowledgedReassign, previousAssignees: currentAssignees} : {}),
+                ...(selfClaimAudit?.persisted ? {selfClaimReason: selfClaimVerdict.selfClaimReason} : {}),
+                ...(selfClaimAudit?.warning ? {selfClaimAuditWarning: selfClaimAudit.warning} : {})
             };
         } catch (error) {
             return this.handleGithubApiError(`Error updating assignees for ${target.fullName} issue #${issue_number}:`, error);
         }
+    }
+
+    /**
+     * @summary Fetches current assignees, labels, node ID, and repository visibility in one query.
+     * @param {number} issueNumber
+     * @param {Object} repositoryTarget Resolved repository target.
+     * @returns {Promise<{assignees: string[], labels: string[], issueNodeId: string|null, isPrivate: boolean|null}>}
+     * @private
+     */
+    async #fetchIssueAssigneeState(issueNumber, repositoryTarget) {
+        const data  = await GraphqlService.query(GET_ISSUE_ASSIGNEES, {owner: repositoryTarget.owner, repo: repositoryTarget.repo, number: issueNumber, maxAssignees: aiConfig.issueSync.maxAssigneesPerIssue}),
+              repo  = data?.repository,
+              issue = repo?.issue;
+        return {assignees: (issue?.assignees?.nodes || []).map(n => n.login), labels: (issue?.labels?.nodes || []).map(n => n.name), issueNodeId: issue?.id ?? null, isPrivate: typeof repo?.isPrivate === 'boolean' ? repo.isPrivate : null};
     }
 
     /**
@@ -459,13 +486,7 @@ class IssueService extends Base {
      * @private
      */
     async #fetchCurrentAssignees(issueNumber, repositoryTarget) {
-        const data = await GraphqlService.query(GET_ISSUE_ASSIGNEES, {
-            owner       : repositoryTarget.owner,
-            repo        : repositoryTarget.repo,
-            number      : issueNumber,
-            maxAssignees: aiConfig.issueSync.maxAssigneesPerIssue
-        });
-        return (data?.repository?.issue?.assignees?.nodes || []).map(n => n.login);
+        return (await this.#fetchIssueAssigneeState(issueNumber, repositoryTarget)).assignees;
     }
 
     /**
@@ -598,25 +619,29 @@ class IssueService extends Base {
      *     to attach atomically after issue creation. Each entry specifies the org-level project number.
      * @param {String} [options.repo] Optional bare name or owner/name repository target.
      * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}` for governed repositories.
+     * @param {Object} [options.selfClaimReason] Optional structured `E.1` maintainer self-claim reason `{category, detail}` for public-repo non-epic seat assignments.
      * @param {Object} [dependencies] Optional test/seam overrides (`ceilings`).
      * @returns {Promise<object>} A promise that resolves to the new issue's data or a structured error.
-     *     On success: `{ issueNumber, url, admission?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
+     *     On success: `{ issueNumber, url, admission?, selfClaimReason?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
      */
-    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException}, {ceilings} = {}) {
+    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException, selfClaimReason}, {ceilings} = {}) {
         const target = this.resolveTarget(repo);
 
         if (target.error) return target;
 
         logger.info(`Attempting to create GitHub issue in ${target.fullName}: "${title}"`);
 
-        const ceiling = resolveIssueStockCeiling(target.owner, target.repo, ceilings);
-        let   admission;
+        const ceiling             = resolveIssueStockCeiling(target.owner, target.repo, ceilings),
+              selfClaimValidation = validateSelfClaimReason(selfClaimReason);
+        let   admission, persistedSelfClaimReason, stockRepoIsPrivate = null;
 
         if (ceiling && !validateAdmissionException(admissionException).valid) {
             const {error, message, code, admission: record} = evaluateIssueStockAdmission({admissionException, repo: target.fullName, ceiling});
             logger.warn(message);
             return this.buildErrorResult(error, code, message, {admission: record});
         }
+
+        if (!selfClaimValidation.valid) return this.buildErrorResult('Invalid Self-Claim Reason', selfClaimValidation.code, selfClaimValidation.message);
 
         // Permission check is only required if we are trying to assign users.
         if (assignees?.length) {
@@ -626,10 +651,12 @@ class IssueService extends Base {
 
         if (ceiling) {
             const evaluation = await checkRepoIssueStockAdmission({
-                queryRepoStock: () => GraphqlService.query(GET_REPO_OPEN_STOCK, {owner: target.owner, repo: target.repo}),
-                repo          : target.fullName,
-                ceiling,
-                admissionException
+                queryRepoStock: async () => {
+                    const data = await GraphqlService.query(GET_REPO_OPEN_STOCK, {owner: target.owner, repo: target.repo});
+                    if (typeof data?.repository?.isPrivate === 'boolean') stockRepoIsPrivate = data.repository.isPrivate;
+                    return data;
+                },
+                repo: target.fullName, ceiling, admissionException
             });
 
             if (!evaluation.admitted) {
@@ -645,10 +672,18 @@ class IssueService extends Base {
 
         try {
             if (assignees?.length) {
-                // `@me` is a gh-CLI alias the create_issue contract advertises (assigns the authenticated
-                // user); the REST issues endpoint expects concrete logins, so normalize it first. Inside
-                // the try so an alias-resolution failure returns the structured error rather than throwing.
+                // `@me` is a gh-CLI alias the create_issue contract advertises; normalize before REST & E.1 checks.
                 payload.assignees = await this.#resolveAssigneeAliases(assignees);
+
+                const isPrivate        = typeof stockRepoIsPrivate === 'boolean' ? stockRepoIsPrivate : RepositoryService.getCachedRepositoryVisibility(target.fullName),
+                      selfClaimVerdict = evaluatePublicSelfClaim({assignees: payload.assignees, labels, isPrivate, selfClaimReason: selfClaimValidation.normalized, repo: target.fullName});
+
+                if (!selfClaimVerdict.allowed) return this.buildErrorResult(selfClaimVerdict.error, selfClaimVerdict.code, selfClaimVerdict.message, selfClaimVerdict.details);
+
+                if (selfClaimVerdict.persist) {
+                    payload.body             = appendSelfClaimReasonFooter(payload.body, selfClaimVerdict.selfClaimReason, selfClaimVerdict.matchedMaintainers);
+                    persistedSelfClaimReason = selfClaimVerdict.selfClaimReason;
+                }
             }
 
             const issue       = await GraphqlService.rest('POST', `/repos/${target.owner}/${target.repo}/issues`, payload),
@@ -658,7 +693,7 @@ class IssueService extends Base {
             if (!issueNumber) throw new Error('Could not resolve the new issue number from the GitHub REST response.');
 
             logger.info(`Successfully created GitHub issue ${target.fullName}#${issueNumber}: ${issueUrl}`);
-            created = admission ? {issueNumber, url: issueUrl, admission} : {issueNumber, url: issueUrl};
+            created = {issueNumber, url: issueUrl, ...(admission ? {admission} : {}), ...(persistedSelfClaimReason ? {selfClaimReason: persistedSelfClaimReason} : {})};
         } catch (error) {
             return this.handleGithubApiError(`Error creating GitHub issue in ${target.fullName}:`, error);
         }
@@ -998,10 +1033,11 @@ class IssueService extends Base {
      * @param {string}   options.action                The action to perform: 'add' or 'remove'.
      * @param {boolean}  [options.requireUnassigned=true] Precondition gate for `action: 'add'` — reject if non-empty without `acknowledgedReassign`.
      * @param {string}   [options.acknowledgedReassign] Reason-bearing override for `action: 'add'`; strict-replacement.
+     * @param {Object}   [options.selfClaimReason]      Structured `E.1` reason `{category, detail}` for public-repo non-epic maintainer seat claims.
      * @param {String}   [options.repo]                 Optional bare name or owner/name repository target.
      * @returns {Promise<object>}
      */
-    async manageIssueAssignees({issue_number, assignees, action, requireUnassigned, acknowledgedReassign, repo}) {
+    async manageIssueAssignees({issue_number, assignees, action, requireUnassigned, acknowledgedReassign, selfClaimReason, repo}) {
         const target = this.resolveTarget(repo);
         if (target.error) return target;
 
@@ -1009,7 +1045,7 @@ class IssueService extends Base {
         if (actionError) return actionError;
 
         return action === 'add'
-            ? this.assignIssue({issue_number, assignees, requireUnassigned, acknowledgedReassign, repositoryTarget: target})
+            ? this.assignIssue({issue_number, assignees, requireUnassigned, acknowledgedReassign, selfClaimReason, repositoryTarget: target})
             : this.unassignIssue({issue_number, assignees, repositoryTarget: target});
     }
 

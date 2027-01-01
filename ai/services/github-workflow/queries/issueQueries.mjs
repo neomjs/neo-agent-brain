@@ -586,7 +586,14 @@ export const GET_ISSUE_PARENT = `
 export const GET_ISSUE_ASSIGNEES = `
     query GetIssueAssignees($owner: String!, $repo: String!, $number: Int!, $maxAssignees: Int!) {
         repository(owner: $owner, name: $repo) {
+            isPrivate
             issue(number: $number) {
+                id
+                labels(first: 50) {
+                    nodes {
+                        name
+                    }
+                }
                 assignees(first: $maxAssignees) {
                     nodes {
                         login
@@ -652,6 +659,7 @@ export const GET_ISSUE_CONVERSATION = `
 export const GET_REPO_OPEN_STOCK = `
   query GetRepoOpenStock($owner: String!, $repo: String!) {
     repository(owner: $owner, name: $repo) {
+      isPrivate
       issues(states: OPEN) {
         totalCount
       }

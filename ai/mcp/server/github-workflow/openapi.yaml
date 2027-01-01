@@ -1018,6 +1018,8 @@ paths:
                     assignees, assigns the new set, and posts an audit-trail comment on the
                     issue capturing this reason. Required when overriding an existing assignment.
                   example: "context-exhaustion handoff from peer who session-sunsetted"
+                selfClaimReason:
+                  $ref: '#/components/schemas/SelfClaimReason'
       responses:
         '200':
           description: Assignees updated successfully. Response includes `verifiedAssignees` (post-verify state) and, for override paths, `acknowledgedReassign` + `previousAssignees`.
@@ -1629,6 +1631,8 @@ paths:
                       type: string
                       minLength: 1
                       description: Accountable owner handle or login for the exception.
+                selfClaimReason:
+                  $ref: '#/components/schemas/SelfClaimReason'
       responses:
         '201':
           description: Issue created successfully.
@@ -3163,6 +3167,23 @@ components:
           description: The permission level of the viewer.
           enum: [ADMIN, MAINTAIN, WRITE, TRIAGE, READ]
           example: WRITE
+
+    SelfClaimReason:
+      type: object
+      additionalProperties: false
+      required:
+        - category
+        - detail
+      description: Structured E.1 reason required when assigning a maintainer seat to a non-epic public-repo issue (persisted on GitHub; separate from admissionException).
+      properties:
+        category:
+          type: string
+          enum: [live-blocker, blocks-wave, maintainer-only-surface, operator-directed]
+          description: Allowed E.1 self-claim category.
+        detail:
+          type: string
+          minLength: 1
+          description: Concise factual justification for the maintainer seat claim.
 
     Issue:
       type: object

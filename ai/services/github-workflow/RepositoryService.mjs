@@ -47,6 +47,13 @@ class RepositoryService extends Base {
     viewerPermissions = new Map();
 
     /**
+     * Repository-qualified visibility cache (`owner/name -> isPrivate`), populated alongside
+     * `viewerPermissions` from the same `GET_VIEWER_PERMISSION` round-trip (zero extra calls).
+     * @member {Map<String,Boolean>}
+     */
+    repoVisibilities = new Map();
+
+    /**
      * The authenticated user's GitHub login, cached alongside the permission it was fetched with.
      *
      * The permission answers "may this seat act?"; the login answers "which seat is acting?" — and a
@@ -83,6 +90,10 @@ class RepositoryService extends Base {
                   home       = resolveRepositoryTarget(undefined, {owner: aiConfig.owner, repo: aiConfig.repo});
 
             this.viewerPermissions.set(target.fullName, permission);
+
+            if (typeof data.repository?.isPrivate === 'boolean') {
+                this.repoVisibilities.set(target.fullName, data.repository.isPrivate);
+            }
 
             if (target.fullName === home.fullName) {
                 this.viewerPermission = permission;
@@ -131,6 +142,15 @@ class RepositoryService extends Base {
         }
 
         return {permission};
+    }
+
+    /**
+     * @summary Returns the cached `isPrivate` flag for `repoFullName`, or `null` when unknown.
+     * @param {String} repoFullName Repository coordinate (`owner/name`).
+     * @returns {Boolean|null}
+     */
+    getCachedRepositoryVisibility(repoFullName) {
+        return this.repoVisibilities.has(repoFullName) ? this.repoVisibilities.get(repoFullName) : null;
     }
 
     /**

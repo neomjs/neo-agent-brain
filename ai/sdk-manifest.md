@@ -79,13 +79,14 @@ This manifest defines the public API for the Neo.mjs AI Infrastructure SDK. Agen
 **Domain:** Repository management, issues, and PRs.
 
 ### GH_IssueService
-- **`async createIssue({ title, body, labels?, assignees?, projects?, repo?, admissionException? })`**
-  - **Returns:** `{ issueNumber, url, admission?, projectAttachments?, projectAttachWarnings? }` (or typed refusal `{ error, message, code, admission }` when governed-repo queue pressure or unknown stock holds creation; initially `neomjs/neo`)
+- **`async createIssue({ title, body, labels?, assignees?, projects?, repo?, admissionException?, selfClaimReason? })`**
+  - **Returns:** `{ issueNumber, url, admission?, selfClaimReason?, projectAttachments?, projectAttachWarnings? }` (or typed refusal `{ error, message, code, admission?, details? }` when governed-repo queue pressure, unknown stock, public-repo self-claim policy, or unknown visibility holds creation; initially `neomjs/neo` for stock)
 - **`async listIssues({ limit, state?, labels?, assignee? })`**
 - **`async createComment({ issue_number, pr_number, body, agent })`**
 - **`async addLabels(issueNumber, labels)`**
 - **`async removeLabels(issueNumber, labels)`**
-- **`async assignIssue({ issue_number, assignees })`**
+- **`async assignIssue({ issue_number, assignees, requireUnassigned?, acknowledgedReassign?, selfClaimReason? })`**
+  - **Returns:** `{ message, verifiedAssignees?, selfClaimReason?, selfClaimAuditWarning? }` (or typed refusal `{ error, message, code, details? }` on assignee conflict, public-repo self-claim policy, or unknown visibility)
 - **`async updateIssueRelationship({ relationship_type, child_issue, parent_issue })`**
 
 ### GH_PullRequestService
