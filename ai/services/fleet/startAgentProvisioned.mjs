@@ -8,6 +8,7 @@ import {createSeatPatOwner, createSeatPlaneOwner, createTenantBearerOwner, serve
     from './launchCredentialOwners.mjs';
 import {launchRefusalOf}                      from '../../../src/fleet/contract/launchAuthority.mjs';
 import {isSelfOwningHarness}                  from '../../../src/fleet/contract/harnessTypes.mjs';
+import {createAcpPresenceWriter}              from './acp/seatLifecycle.mjs';
 import {mcpCatalogFor, resolveMcpMatrix}      from '../../../src/fleet/contract/mcpServers.mjs';
 import {prepareManagedAgentWorkspace}         from './prepareManagedAgentWorkspace.mjs';
 import {resolveSeatPlaneTarget}               from './resolveSeatPlaneTarget.mjs';
@@ -271,6 +272,8 @@ async function spawnPermitted({lifecycleService, registry, agent, instanceRoot, 
  * @param {Function} [options.acquireRuntimeReferences] Existing runtime-parent lease acquisition; test seam.
  * @param {Function} [options.probeAntigravityRuntimeFn] Re-probe seam for the selected Antigravity binary.
  * @param {Function} [options.prepareNativeWake] Optional wake-only preparation after workspace validation.
+ * @param {Function|null} [options.recordPresence=null] Optional presence writer override for self-owning ACP seats.
+ * @param {Function|null} [options.recordTurnPresence=null] Optional MCP turn-presence transport seam for ACP seats.
  * @param {Object}   [options.tenantService]     Remote tenant authority. Lazily imports the real
  *                                              singleton only for an opted-in remote seat.
  * @param {Number}   [options.admissionMark]    The non-Stop admission revocation mark, read where the managed
@@ -392,6 +395,8 @@ async function provisionAgent({
     bindProject = bindAntigravityProject,
     acquireRuntimeReferences = waitForRuntimeGenerationReferences,
     probeAntigravityRuntimeFn = probeAntigravityRuntime,
+    recordPresence = null,
+    recordTurnPresence = null,
     readParticipation = null,
     tenantService = null,
     admissionMark = null,
@@ -603,7 +608,12 @@ async function provisionAgent({
         await readOffered();
 
         return spawnPermitted({lifecycleService, registry, agent, instanceRoot:instanceRoot ?? lifecycleService.getInstanceRoot?.(),
-            agentId, readParticipation, startOptions: {resolvedCredential, startSignal}});
+            agentId, readParticipation, startOptions: {
+                resolvedCredential,
+                startSignal,
+                ...(typeof recordPresence === 'function' ? {recordPresence} : {}),
+                ...(typeof recordTurnPresence === 'function' ? {recordTurnPresence} : {})
+            }});
     }
 
     // The identity the seat's commits carry, resolved before anything is cloned or bound: without one, every commit
@@ -1088,6 +1098,16 @@ async function provisionAgent({
                 ...(isSelfOwningHarness(agent.harnessType) ? {
                     acpServerPlan     : prepared.mcpPlan,
                     agentosRuntimeRoot: prepared.agentosRuntimeRoot,
+                    presenceBaseUrl   : remotePlan?.resources?.['memory-core']?.url ?? '',
+                    recordPresence    : typeof recordPresence === 'function'
+                        ? recordPresence
+                        : createAcpPresenceWriter({
+                            agentId,
+                            baseUrl   : remotePlan?.resources?.['memory-core']?.url ?? '',
+                            credential: resolvedMcpCredential ?? '',
+                            identity  : expectedAgentIdentity(agent),
+                            ...(typeof recordTurnPresence === 'function' ? {recordTurnPresence} : {})
+                        }),
                     ...(nodePath ? {nodePath} : {})
                 } : {}),
                 ...(antigravityStartContext ? {resolvedProcessEnvironment: antigravityStartContext.processEnvironment} : {}),

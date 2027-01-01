@@ -1,5 +1,4 @@
 import fs              from 'node:fs';
-import os              from 'node:os';
 import path            from 'node:path';
 import process         from 'node:process';
 import {createRequire} from 'node:module';
@@ -14,7 +13,11 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *
  * @summary Per-seat session-cost reporter for the swarm's harness seats.
  *
- * Aggregates the harness-local token ledgers into one per-seat, per-day table:
+ * Aggregates the three harness-local token ledgers into one per-seat, per-day table:
+ *   - acp: explicit seat usage directory (`daily.jsonl` written by `acp/usageStore.mjs`,
+ *     daily-aggregated turn and token counters with no home-directory fallback; renders
+ *     `unmeasured` for `gaps>warm` because daily lines carry neither per-call timestamps nor
+ *     model identity).
  *   - antigravity: explicit `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`
  *     (`PLANNER_RESPONSE` + `CHECKPOINT` steps), `<root>/conversation_summaries.db`
  *     (`(root + child)` recursive lineage + optional workspace filter), and optional
@@ -91,7 +94,7 @@ export const WARM_WINDOWS = {
  * @type {Object<String,Boolean>}
  */
 export const LEDGER_READERS = {
-    'acp'           : false,
+    'acp'           : true,
     'antigravity'   : true,
     'claude-code'   : true,
     'claude-desktop': false,
@@ -609,6 +612,117 @@ export function collectClaudeRecords(rootDir, {flag = '--claude-root'} = {}) {
 }
 
 /**
+ * @summary Parses an ACP seat `usage/daily.jsonl` ledger written by `acp/usageStore.mjs` into
+ * seatCostReport usage records. Skips malformed lines and days where the ACP agent reported no
+ * token counters, preserving turn counts in `calls` and keeping `family: null` so `gaps>warm`
+ * honestly renders `unmeasured`.
+ * @param {String} content Raw UTF-8 text of `daily.jsonl`.
+ * @returns {Array<{time:Number, calls:Number, freshInput:Number, cacheRead:Number, cacheWrite:Number, output:Number, coldPrefills:Number, family:null}>}
+ */
+export function parseAcpUsageLedger(content) {
+    const records = [];
+
+    for (const line of String(content || '').split('\n')) {
+        const trimmed = line.trim();
+
+        if (!trimmed) continue;
+
+        try {
+            const rec = JSON.parse(trimmed);
+
+            if (!rec || typeof rec !== 'object' || Array.isArray(rec)) continue;
+            if (typeof rec.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(rec.date)) continue;
+
+            const time = Date.parse(`${rec.date}T00:00:00.000Z`);
+
+            if (!Number.isFinite(time)) continue;
+
+            const t = rec.tokens;
+
+            if (!t || typeof t !== 'object' || Array.isArray(t)) continue;
+
+            const hasPresentCounter = [t.input, t.cachedRead, t.cachedWrite, t.output, t.thought]
+                .some(v => v !== undefined && v !== null);
+
+            if (!hasPresentCounter) continue;
+
+            const freshInput = parseTokenCount(t.input);
+            const cacheRead  = parseTokenCount(t.cachedRead);
+            const cacheWrite = parseTokenCount(t.cachedWrite);
+            const output     = parseTokenCount(t.output);
+            const thought    = parseTokenCount(t.thought);
+
+            if (freshInput === null || cacheRead === null || cacheWrite === null || output === null || thought === null) {
+                continue
+            }
+
+            const calls = Number.isInteger(rec.turns) && rec.turns > 0 ? rec.turns : 1;
+
+            records.push({
+                time,
+                calls,
+                freshInput,
+                cacheRead,
+                cacheWrite,
+                output      : output + thought,
+                coldPrefills: 0,
+                family      : null
+            })
+        } catch {}
+    }
+
+    return records
+}
+
+/**
+ * @summary Collects ACP usage records from an explicit seat usage directory (`<dir>/daily.jsonl`)
+ * or seat root (`<dir>/usage/daily.jsonl`) with no home-directory fallback and sanitized errors.
+ * @param {String} rootDir
+ * @param {Object} [options]
+ * @param {String} [options.flag='--acp-root']
+ * @returns {Array<Object>}
+ */
+export function collectAcpUsageRecords(rootDir, {flag = '--acp-root'} = {}) {
+    let stat;
+
+    try {
+        stat = fs.statSync(rootDir);
+    } catch (error) {
+        throw new Error(`cannot read ${flag} directory (${error?.code || 'ERR_FS'})`);
+    }
+
+    if (!stat.isDirectory()) {
+        throw new Error(`${flag} path is not a directory`);
+    }
+
+    const candidates = [
+        path.join(rootDir, 'daily.jsonl'),
+        path.join(rootDir, 'usage', 'daily.jsonl')
+    ];
+
+    for (const candidate of candidates) {
+        let entryStat;
+
+        try {
+            entryStat = fs.lstatSync(candidate);
+        } catch (error) {
+            if (error?.code === 'ENOENT') continue;
+            throw new Error(`cannot read ${flag} ledger (${error?.code || 'ERR_FS'})`);
+        }
+
+        if (entryStat.isSymbolicLink() || !entryStat.isFile()) continue;
+
+        try {
+            return parseAcpUsageLedger(fs.readFileSync(candidate, 'utf8'));
+        } catch (error) {
+            throw new Error(`cannot read ${flag} ledger (${error?.code || 'ERR_FS'})`);
+        }
+    }
+
+    return []
+}
+
+/**
  * Buckets records per UTC day and computes inter-call gap incidence against the seat's
  * warm window: each idle period longer than the window contributes exactly one over-window
  * gap (the call that pays cold rates after it).
@@ -621,12 +735,13 @@ export function bucketByDay(records, warmWindowMs) {
     const byDay = new Map();
 
     for (const r of records) {
-        const day = dayOf(r.time);
-        const b   = byDay.get(day) || {...blankBucket(), gapsOverWindow: 0};
+        const day   = dayOf(r.time);
+        const b     = byDay.get(day) || {...blankBucket(), gapsOverWindow: 0};
+        const calls = Number.isInteger(r.calls) && r.calls > 0 ? r.calls : 1;
 
-        b.calls++;
-        if (r.role === 'child') b.childCalls++;
-        else                    b.rootCalls++;
+        b.calls += calls;
+        if (r.role === 'child') b.childCalls += calls;
+        else                    b.rootCalls  += calls;
 
         b.freshInput   += r.freshInput;
         b.cacheRead    += r.cacheRead;
@@ -769,10 +884,12 @@ export function renderReport(seats, {ablation = false} = {}) {
 const USAGE = `Usage: node ai/scripts/diagnostics/seatCostReport.mjs [flags]
 
 Per-seat per-day session-cost table from the harness-local token ledgers
-(antigravity transcript.jsonl + conversation_summaries.db; claude-code session
-JSONL transcripts).
+(acp daily.jsonl; antigravity transcript.jsonl + conversation_summaries.db;
+claude-code session JSONL transcripts).
 
 Ledger flags:
+  --acp-root <dir>                      explicit ACP seat usage directory (no homedir default)
+  --acp-seat <seat>=<dir>               repeatable named ACP seat + explicit usage directory
   --antigravity-root <dir>              explicit Antigravity appDataDir (no homedir default)
   --antigravity-seat <seat>=<dir>[#flt] repeatable named Antigravity seat + optional workspace filter
   --claude-root <dir>                   explicit Claude Code projects/transcripts directory (no homedir default)
@@ -835,9 +952,27 @@ function parseClaudeSeatSpec(spec) {
     return {seat, rootDir, flag: '--claude-seat'}
 }
 
+function parseAcpSeatSpec(spec) {
+    const eqIndex = spec.indexOf('=');
+
+    if (eqIndex <= 0 || eqIndex === spec.length - 1) {
+        throw new Error('invalid --acp-seat spec (expected <seat>=<dir>)');
+    }
+
+    const seat    = spec.slice(0, eqIndex).trim();
+    const rootDir = spec.slice(eqIndex + 1).trim();
+
+    if (!seat || !rootDir) {
+        throw new Error('invalid --acp-seat spec (expected <seat>=<dir>)');
+    }
+
+    return {seat, rootDir, flag: '--acp-seat'}
+}
+
 function parseArgs(argv) {
     const options = {
         ablation        : false,
+        acpSeats        : [],
         antigravitySeats: [],
         claudeSeats     : [],
         from            : null,
@@ -854,6 +989,8 @@ function parseArgs(argv) {
         else if (arg === '--help' || arg === '-h')   options.help = true;
         else if (arg === '--from')                   options.from = requireArgValue(argv, ++i, arg);
         else if (arg === '--to')                     options.to = requireArgValue(argv, ++i, arg);
+        else if (arg === '--acp-root')               options.acpSeats.push({seat: 'acp', rootDir: requireArgValue(argv, ++i, arg), flag: '--acp-root'});
+        else if (arg === '--acp-seat')               options.acpSeats.push(parseAcpSeatSpec(requireArgValue(argv, ++i, arg)));
         else if (arg === '--antigravity-root')       options.antigravitySeats.push({seat: 'antigravity', rootDir: requireArgValue(argv, ++i, arg), workspaceFilter: null});
         else if (arg === '--antigravity-seat')       options.antigravitySeats.push(parseAntigravitySeatSpec(requireArgValue(argv, ++i, arg)));
         else if (arg === '--claude-root')            options.claudeSeats.push({seat: 'claude', rootDir: requireArgValue(argv, ++i, arg), flag: '--claude-root'});
@@ -891,6 +1028,14 @@ function main() {
         }
 
         const seats = [];
+
+        for (const spec of options.acpSeats) {
+            seats.push(buildSeat(
+                spec.seat,
+                'acp',
+                collectAcpUsageRecords(spec.rootDir, {flag: spec.flag})
+            ));
+        }
 
         for (const spec of options.antigravitySeats) {
             seats.push(buildSeat(
@@ -930,7 +1075,7 @@ function main() {
             ? `filesystem error (${error.code || 'ERR_FS'}${error.syscall ? `, ${error.syscall}` : ''})`
             : redactSensitiveTokens(error?.message);
         console.error(`Error: ${safeMessage}`);
-        console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--claude-root <dir>] [--claude-seat <seat>=<dir>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
+        console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--acp-root <dir>] [--acp-seat <seat>=<dir>] [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--claude-root <dir>] [--claude-seat <seat>=<dir>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
         process.exit(1);
     }
 }

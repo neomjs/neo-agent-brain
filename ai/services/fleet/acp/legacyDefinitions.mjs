@@ -45,7 +45,24 @@ export function normalizeLegacySeatEntries(entries, migrations = LEGACY_HARNESS_
     let   migrated = false;
 
     for (const [id, rawDef] of Object.entries(entries || {})) {
-        if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef) || !Object.hasOwn(migrations, rawDef.harnessType)) {
+        if (!rawDef || typeof rawDef !== 'object' || Array.isArray(rawDef)) {
+            agents.set(id, rawDef);
+            continue
+        }
+
+        if (!Object.hasOwn(migrations, rawDef.harnessType)) {
+            if (rawDef.harnessType === 'acp' && Object.hasOwn(rawDef, 'legacyHarnessType')) {
+                const candidate = typeof rawDef.legacyHarnessType === 'string' ? rawDef.legacyHarnessType.trim() : '';
+                const allowed   = candidate && Object.hasOwn(migrations, candidate) ? migrations[candidate] : null;
+
+                if (!allowed || allowed.acpAgent !== rawDef.acpAgent) {
+                    const cleaned = {...rawDef};
+                    delete cleaned.legacyHarnessType;
+                    agents.set(id, cleaned);
+                    continue
+                }
+            }
+
             agents.set(id, rawDef);
             continue
         }

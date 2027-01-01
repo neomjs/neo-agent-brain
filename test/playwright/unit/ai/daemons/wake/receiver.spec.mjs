@@ -1377,7 +1377,7 @@ test.describe('ai/daemons/wake/receiver — context gate (#16682)', () => {
         const route = overrides => ({
             signingKey,
             agentIdentity,
-            harnessTargetMetadata: {adapter: 'kimi-pull-bridge'},
+            harnessTargetMetadata: {adapter: 'claude-courier'},
             adapterConfig        : {attemptTimeoutMs: 100, ...overrides}
         });
         const load = contextGate => {

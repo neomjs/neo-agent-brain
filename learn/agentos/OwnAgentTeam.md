@@ -385,15 +385,15 @@ start on fresh ephemeral loopback ports with empty in-memory Streamable HTTP ses
     e.g., `codex` / `codex resume --last`, `claude`, or reopened `codex-desktop`). Launching a fresh
     process from a plain shell without `NEO_MCP_REMOTE_TOKEN` fails bearer auth because the managed
     config references the environment variable rather than persisting the secret on disk.
-- **Self-owning ACP seats (`acp`, including OpenCode):**
-  An ACP seat's child process ends when the Fleet host quits rather than outliving the cockpit, so
-  reopening the cockpit and starting the seat opens fresh MCP sessions automatically without any
-  detached-seat reconnect step.
   - **Automated proof boundary:** `ownModeMcpPlane.spec.mjs` proves that `loopbackPlaneIngress`
     rebinds the same origin and `seat-tokens/registry.json`, that running `stdioToStreamableHttp.mjs`
     child bridges auto-renew across rotated ephemeral backend ports, and that a fresh
     `StreamableHTTPClientTransport` handshake carrying the unchanged seat bearer succeeds; the
     per-harness steps above are operator recovery guidance for live direct clients.
+- **Self-owning ACP seats (`acp`, including OpenCode and Kimi Code):**
+  An ACP seat's child process ends when the Fleet host quits rather than outliving the cockpit, so
+  reopening the cockpit and starting the seat opens fresh MCP sessions automatically without any
+  detached-seat reconnect step.
 
 ### Bring an existing agent into a Fleet seat
 

@@ -1865,8 +1865,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
         expect(probeCalls.map(call => call.args)).toEqual([
             ['mcp', 'add', '--help'],
             ['mcp', 'add', '--help'],
-            ['mcp', 'add', '--help'],
-            ['--version']
+            ['mcp', 'add', '--help']
         ])
     });
 

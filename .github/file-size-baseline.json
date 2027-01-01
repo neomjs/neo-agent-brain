@@ -11,7 +11,7 @@
 
     "ai/services/fleet/FleetLifecycleService.mjs": 1313,
 
-    "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 1527,
+    "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 1358,
 
     "ai/services/github-workflow/PullRequestService.mjs": 2266,
 
@@ -27,7 +27,7 @@
 
     "ai/services/memory-core/MemoryService.mjs": 1610,
 
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1265,
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1262,
 
     "ai/services/memory-core/helpers/standaloneSqliteIndex.mjs": 1184
 }

@@ -11,9 +11,11 @@ import {
     bucketByDay,
     buildSeat,
     classifyProviderFamily,
+    collectAcpUsageRecords,
     collectAntigravityRecords,
     collectClaudeRecords,
     isColdPrefill,
+    parseAcpUsageLedger,
     parseAntigravityTranscript,
     parseClaudeTranscript,
     readAntigravityConversationModel,
@@ -21,6 +23,7 @@ import {
     redactSensitiveTokens,
     renderReport
 } from '../../../../../../ai/scripts/diagnostics/seatCostReport.mjs';
+import {recordTurnInLedger} from '../../../../../../ai/services/fleet/acp/usageStore.mjs';
 import {
     writeSyntheticAntigravityFixture,
     writeSyntheticClaudeFixture
@@ -97,8 +100,8 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         const seat   = buildSeat('ada', 'claude-code', collectClaudeRecords(claudeFixture.rootDir));
         const report = renderReport([seat]);
 
-        expect(report).toContain('Ledger coverage: readers exist for antigravity, claude-code');
-        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): acp, claude-desktop, codex.');
+        expect(report).toContain('Ledger coverage: readers exist for acp, antigravity, claude-code');
+        expect(report).toContain('NO ledger reader (the harness produces no rows — a missing source, distinct from `unmeasured`): claude-desktop, codex.');
     });
 
     test('the LEDGER_READERS roster is a conscious-update pin — a wrong value goes red', () => {
@@ -109,7 +112,7 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         // `claude-code` now has a verified 1h warm-window reading (Ada 2026-08-09, Grace
         // 2026-12-06); `claude-desktop` remains reader-less and unmeasured.
         expect(LEDGER_READERS).toEqual({
-            'acp'           : false,
+            'acp'           : true,
             'antigravity'   : true,
             'claude-code'   : true,
             'claude-desktop': false,
@@ -144,6 +147,8 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
     test('CLI --help exits 0 and documents --ablation and the public flags (AC-4)', () => {
         const output = execFileSync('node', [scriptPath, '--help'], {encoding: 'utf8'});
 
+        expect(output).toContain('--acp-root');
+        expect(output).toContain('--acp-seat');
         expect(output).toContain('--antigravity-root');
         expect(output).toContain('--antigravity-seat');
         expect(output).toContain('--claude-root');
@@ -488,5 +493,82 @@ test.describe('seatCostReport — harness ledger aggregation', () => {
         expect(failed.status).toBe(1);
         expect(failed.stderr).not.toContain(sampleUuid);
         expect(failed.stderr).not.toContain('/Users/alice');
+    });
+
+    test('acp usage ledger reader consumes daily.jsonl from usageStore, aggregates turns, and renders unmeasured warm gaps', () => {
+        const acpSeatDir  = path.join(fixtureDir, 'acp-iris');
+        const acpUsageDir = path.join(acpSeatDir, 'usage');
+
+        recordTurnInLedger({
+            agentId   : 'iris',
+            dir       : acpUsageDir,
+            durationMs: 1200,
+            endedAt   : '2026-12-28T10:00:00.000Z',
+            tokens    : {cachedRead: 8_000, cachedWrite: 500, input: 1_200, output: 300, thought: 100, total: 10_100},
+            turnId    : 'turn-1'
+        });
+        recordTurnInLedger({
+            agentId   : 'iris',
+            dir       : acpUsageDir,
+            durationMs: 900,
+            endedAt   : '2026-12-28T11:30:00.000Z',
+            tokens    : {cachedRead: 2_000, cachedWrite: 0, input: 800, output: 200, thought: 0, total: 3_000},
+            turnId    : 'turn-2'
+        });
+        // A day with no reported tokens must be skipped cleanly instead of inventing zeros
+        recordTurnInLedger({
+            agentId   : 'iris',
+            dir       : acpUsageDir,
+            durationMs: 400,
+            endedAt   : '2026-12-29T09:00:00.000Z',
+            tokens    : null,
+            turnId    : 'turn-3'
+        });
+
+        const directRecords = collectAcpUsageRecords(acpUsageDir);
+        const rootRecords   = collectAcpUsageRecords(acpSeatDir);
+
+        expect(directRecords).toEqual(rootRecords);
+        expect(directRecords).toHaveLength(1);
+        expect(directRecords[0]).toMatchObject({
+            calls     : 2,
+            freshInput: 2_000,
+            cacheRead : 10_000,
+            cacheWrite: 500,
+            output    : 600,
+            family    : null
+        });
+
+        // Malformed lines and negative counters are ignored
+        expect(parseAcpUsageLedger([
+            'not-json',
+            JSON.stringify({date: '2026-12-28', turns: 1, tokens: {input: -5, output: 10}}),
+            JSON.stringify({date: '2026-12-28', turns: 3, tokens: {input: 100, output: 50}})
+        ].join('\n'))).toHaveLength(1);
+
+        const mdOut = execFileSync('node', [scriptPath, '--acp-seat', `iris=${acpUsageDir}`], {encoding: 'utf8'});
+
+        expect(mdOut).toContain('| 2026-12-28 | iris | 2 | 2,000 | 10,000 | 500 | 600 | 13,100 | 0.01% | unmeasured |');
+        expect(mdOut).toContain('Ledger coverage: readers exist for acp, antigravity, claude-code');
+        expect(mdOut).not.toContain(acpUsageDir);
+
+        const jsonOut = JSON.parse(execFileSync('node', [scriptPath, '--acp-root', acpSeatDir, '--json'], {encoding: 'utf8'}));
+
+        expect(jsonOut.acp).toMatchObject({
+            family : null,
+            harness: 'acp',
+            days   : {
+                '2026-12-28': {calls: 2, freshInput: 2_000, cacheRead: 10_000, cacheWrite: 500, output: 600}
+            }
+        });
+
+        const sampleUuid = '095892f3-027f-47aa-8092-a13ae31f72ca';
+        const missing    = spawnSync('node', [scriptPath, '--acp-root', `/Users/alice/missing-${sampleUuid}`], {encoding: 'utf8'});
+
+        expect(missing.status).toBe(1);
+        expect(missing.stderr).toContain('--acp-root');
+        expect(missing.stderr).toContain('ENOENT');
+        expect(missing.stderr).not.toContain(sampleUuid);
+        expect(missing.stderr).not.toContain('/Users/alice')
     });
 });

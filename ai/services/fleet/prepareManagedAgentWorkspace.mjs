@@ -35,7 +35,6 @@ import {
     editJsonObjectProperties,
     findDirectJsonProperty,
     findJsonObjectRange,
-    jsonPropertyRanges,
     normalizeJsonc,
     recoverLaunchProfileGrants
 } from './launchProfileCustody.mjs';
@@ -84,13 +83,11 @@ import {
     LAUNCHER_ENTRYPOINT,
     MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS as MCP_SERVER_DESCRIPTORS,
     createManagedAgentWorkspacePlan,
-    createRemoteServerMap,
     launchRowEnvNames,
     localizePlan,
     previousNodeRuntimePlan,
     previousPlacementPlan,
     previousVocabularyPlans,
-    selectEnabledSeatServers,
     validateManagedAgentWorkspacePlan
 } from './managedAgentWorkspacePlan.mjs';
 import {LAUNCH_GRANT_ENV_VAR, LAUNCH_ISSUER_ENV_VAR, isLaunchIdentity} from './mcpLaunchAdmission.mjs';
