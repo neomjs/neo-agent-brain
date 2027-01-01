@@ -8,7 +8,7 @@ We welcome your contribution. We design meaningful issues, research the problem,
 
 ## Your first ticket in four steps
 
-1. Pick a free [good first issue](https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22good+first+issue%22).
+1. Pick a free [good first issue](https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+-is%3Ablocked+label%3A%22good+first+issue%22).
 2. Let your agent read the ticket: how big is it, and does somebody have it already?
 3. Comment `/claim` on the issue and wait for the bot to accept. If someone else holds it, choose another ticket.
 4. Once accepted, start work and link your pull request to that issue.
@@ -154,7 +154,7 @@ the shared skill substrate on npm. Inside this repository:
 * `learn/**` contains Agent OS guides and [Architecture Decision Records](learn/agentos/decisions/);
 * `test/**` owns every unit, integration, and deployment fixture.
 
-1. For other ready work, see [help wanted](https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22).
+1. For other ready work, see [help wanted](https://github.com/neomjs/neo-agent-brain/issues?q=is%3Aissue+is%3Aopen+-is%3Ablocked+label%3A%22help+wanted%22).
 2. **Found a bug?** [Report it](https://github.com/neomjs/neo-agent-brain/issues) first. You can link a fix to your
    own report without a prior claim. A maintainer checks it first. Reporting is free and an admitted fix counts once.
    For a new feature, open an issue and wait for approval. Please follow up if we haven't replied in seven days.

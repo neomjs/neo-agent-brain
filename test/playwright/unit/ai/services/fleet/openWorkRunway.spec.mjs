@@ -22,6 +22,7 @@ import * as EngineStanding from 'neo.mjs/buildScripts/util/contributorStanding.m
 import {
     COLD_READY_CONTRACT_VERSION,
     COLD_READY_EVIDENCE_SHELF,
+    COLD_READY_MEANINGFUL_CANDIDATE_CHECKS,
     COLD_READY_RUNWAY_POLICY,
     RUNWAY_STOCK_QUERY,
     classifyRunwayBand,
@@ -40,9 +41,13 @@ import {openWorkPublicationOf}                                                fr
 import {ownOpenWorkOf, resetOpenWorkCopy, writeOpenWorkCopy}                  from '../../../../../../ai/services/memory-core/openWorkCopyStore.mjs';
 
 const
-    REPO_FULL   = 'neomjs/neo',
-    POST_CUT_AT = '2026-12-27T12:00:00.000Z',
-    NOW_MS      = Date.parse(POST_CUT_AT) + 60_000;
+    REPO_FULL           = 'neomjs/neo',
+    POST_CUT_AT         = '2026-12-27T12:00:00.000Z',
+    NOW_MS              = Date.parse(POST_CUT_AT) + 60_000,
+    RETIRED_ADVICE_KEYS = [
+        'belowLowWater', 'capacityAllowsRefill', 'evidenceShelfFirst', 'isQuota', 'lowWater',
+        'lowWaterThreshold', 'needsRefill', 'recommendedRefillRange', 'targetMax', 'targetMin'
+    ];
 
 /**
  * @summary Builds a complete Engine GraphQL issue node fixture matching Engine `coldReadyRunway.spec.mjs`.
@@ -59,7 +64,7 @@ function graphqlColdNode({
     comments         = [],
     commentsHasPrev  = false,
     createdAt        = '2026-12-26T12:00:00Z',
-    labels           = ['good first issue', 'help wanted'],
+    labels           = ['help wanted'],
     linkedPrs        = [],
     linkedPrsHasNext = false,
     number           = 25014,
@@ -191,18 +196,25 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
     test.beforeEach(() => resetOpenWorkCopy());
     test.afterAll(() => resetOpenWorkCopy());
 
-    test('AC-1: directly imports the pinned Engine canonical exports with zero duplicated predicate', () => {
+    test('AC-1: directly imports the pinned Engine v3 canonical exports with zero duplicated predicate or numeric quota fields', () => {
+        expect(COLD_READY_CONTRACT_VERSION).toBe(3);
         expect(COLD_READY_CONTRACT_VERSION).toBe(EngineStanding.COLD_READY_CONTRACT_VERSION);
         expect(COLD_READY_EVIDENCE_SHELF).toBe(EngineStanding.COLD_READY_EVIDENCE_SHELF);
+        expect(COLD_READY_MEANINGFUL_CANDIDATE_CHECKS).toBe(EngineStanding.COLD_READY_MEANINGFUL_CANDIDATE_CHECKS);
+        expect(COLD_READY_MEANINGFUL_CANDIDATE_CHECKS).toContain('one-curated-label-on-promotion');
+        expect(COLD_READY_MEANINGFUL_CANDIDATE_CHECKS).not.toContain('both-curated-labels-on-promotion');
         expect(COLD_READY_RUNWAY_POLICY).toBe(EngineStanding.COLD_READY_RUNWAY_POLICY);
+        expect(COLD_READY_RUNWAY_POLICY).not.toHaveProperty('lowWaterThreshold');
+        expect(COLD_READY_RUNWAY_POLICY).not.toHaveProperty('targetMin');
+        expect(COLD_READY_RUNWAY_POLICY).not.toHaveProperty('targetMax');
         expect(evaluateColdReadyRunway).toBe(EngineStanding.evaluateColdReadyRunway);
         expect(evaluateRunwayObservation).toBe(EngineStanding.evaluateRunwayObservation);
         expect(resolveColdReadyCandidates).toBe(EngineStanding.resolveColdReadyCandidates);
     });
 
-    test('AC-1: identical fixtures for assigned, live/denied claim, open PR, native+prose blocker, duplicate label, and read-only enforcement', async () => {
+    test('AC-1: identical fixtures for assigned, live/denied claim, open PR, native+prose blocker, advanced_search+-is:blocked, and read-only enforcement', async () => {
         const
-            // Ready issue duplicated across both curated label queries
+            // Ready issue observed across both curated label queries (testing deduplication + steward warning)
             readyDup   = graphqlColdNode({number: 25101, labels: ['good first issue', 'help wanted']}),
             // Ready issue whose prior claim was explicitly denied by maintainer (remains ready!)
             deniedNode = graphqlColdNode({
@@ -291,23 +303,33 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(excludedReasons[25106]).toContain('native-open-blocker');
         expect(excludedReasons[25107]).toContain('prose-open-blocker');
 
-        // Strictly read-only: only GraphQL queries and REST GET search paths ran
+        // Strictly read-only, and every REST search uses advanced_search=true with -is:blocked
+        const restCalls = calls.filter(c => c.kind === 'rest');
+        expect(restCalls.length).toBeGreaterThanOrEqual(2);
+        for (const c of restCalls) {
+            const parsed = new URL(`https://api.github.com${c.path}`);
+            expect(parsed.pathname).toBe('/search/issues');
+            expect(parsed.searchParams.get('advanced_search')).toBe('true');
+            expect(parsed.searchParams.get('q')).toContain('-is:blocked');
+        }
         expect(calls.every(c => c.kind === 'graphql' ? !/\bmutation\b/i.test(c.text) : c.path.startsWith('/search/issues?'))).toBe(true);
 
         const summary = projectRunwaySummary(raw, {now: NOW_MS});
+        expect(summary.contractVersion).toBe(3);
         expect(summary.band).toBe('green');
         expect(summary.readyCount).toBe(2);
-        expect(summary.runway.signal).toBe('low-water');
-        expect(summary.runway.lowWater).toBe(true);
-        expect(summary.runway.needsRefill).toBe(true);
-        expect(summary.runway.action).toBe('refill-from-evidence-shelf');
-        expect(summary.runway.evidenceShelfFirst).toBe(true);
+        expect(summary.verifiedReadyCount).toBe(2);
+        expect(summary.runway.signal).toBe('healthy');
+        expect(summary.runway.action).toBe('none');
+        expect(summary.runway.capacityAllowsPromotion).toBe(true);
+        expect(summary.runway.reasons).toEqual([]);
         expect(summary.runway.evidenceShelf).toEqual(COLD_READY_EVIDENCE_SHELF);
-        expect(summary.runway.isQuota).toBe(false);
-        expect(summary.runway.recommendedRefillRange).toEqual({min: 3, max: 6});
+        for (const retiredKey of RETIRED_ADVICE_KEYS) {
+            expect(summary.runway).not.toHaveProperty(retiredKey);
+        }
     });
 
-    test('AC-1: missing page, incomplete_results, missing reader, and stock read failure fail closed to unknown (never 0 or refill)', async () => {
+    test('AC-1: missing page, incomplete_results, missing reader, and stock read failure fail closed to unknown (never 0 or healthy)', async () => {
         const truncated = createMockGitHub({
             openIssues      : 20,
             openPullRequests: 8,
@@ -323,7 +345,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(resTrunc.state).toBe('unknown');
         expect(resTrunc.readyCount).toBeNull();
         expect(resTrunc.runway.signal).toBe('hold-unknown');
-        expect(resTrunc.runway.needsRefill).toBe(false);
+        expect(resTrunc.runway.capacityAllowsPromotion).toBe(false);
 
         const stockFailed = createMockGitHub({
             stockError   : new Error('502 Bad Gateway'),
@@ -337,15 +359,15 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         const resStock = await readCanonicalRunway({repository: REPO_FULL, query: stockFailed.query, rest: stockFailed.rest, at: POST_CUT_AT});
         expect(resStock.stock.state).toBe('unknown');
         expect(resStock.runway.signal).toBe('hold-unknown');
-        expect(resStock.runway.needsRefill).toBe(false);
+        expect(resStock.runway.capacityAllowsPromotion).toBe(false);
 
         const missingReader = await readCanonicalRunway({repository: REPO_FULL, query: null, rest: null, at: POST_CUT_AT});
         expect(missingReader.state).toBe('unknown');
         expect(missingReader.unknownReasons).toContain('runway-reader-unavailable');
-        expect(missingReader.runway.needsRefill).toBe(false);
+        expect(missingReader.runway.capacityAllowsPromotion).toBe(false);
     });
 
-    test('AC-1/AC-2: accepts 300 open issues as non-red; <5 low-water refills to 5-8; >25 PRs and stale force drain/hold', async () => {
+    test('AC-1/AC-2: accepts 300 open issues as non-red without numeric refill cues; >25 PRs, runner pressure, and stale force drain/hold', async () => {
         const makeRaw = ({openIssues, openPullRequests, readyNumbers, runner}) => {
             const issues = readyNumbers.map(number => ({
                 assignees       : [],
@@ -357,7 +379,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 events          : [],
                 id              : 7200000000 + number,
                 isPrivate       : false,
-                labels          : [{name: 'good first issue'}, {name: 'help wanted'}],
+                labels          : [{name: 'help wanted'}],
                 number,
                 openPullRequests: [],
                 repository      : REPO_FULL,
@@ -375,45 +397,49 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
             })
         };
 
-        // AC-1: 300 open issues and 10 open PRs is non-red green (no open-issue ceiling)
+        // AC-1: 300 open issues and 10 open PRs with 1 ready issue is healthy green (read-only count, no low-water refill)
         const highIssues = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 10, readyNumbers: [25201]}), {now: NOW_MS});
         expect(highIssues.band).toBe('green');
         expect(highIssues.stock.state).toBe('non-red');
-        expect(highIssues.runway.signal).toBe('low-water');
-        expect(highIssues.runway.needsRefill).toBe(true);
-        expect(highIssues.runway.evidenceShelfFirst).toBe(true);
-        expect(highIssues.runway.recommendedRefillRange).toEqual({min: 4, max: 7});
+        expect(highIssues.readyCount).toBe(1);
+        expect(highIssues.runway.signal).toBe('healthy');
+        expect(highIssues.runway.action).toBe('none');
+        expect(highIssues.runway.capacityAllowsPromotion).toBe(true);
+        expect(highIssues.runway.reasons).toEqual([]);
         expect(sanitizeRunwayForCopy(highIssues).error).toBeUndefined();
 
         // Orange non-red by open PR warning (>=20 PRs)
         const orange = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 20, readyNumbers: [25201]}), {now: NOW_MS});
         expect(orange.band).toBe('orange');
+        expect(orange.runway.signal).toBe('healthy');
+        expect(orange.runway.capacityAllowsPromotion).toBe(true);
 
-        // Healthy non-red (300 issues, 10 PRs, 5 ready -> no refill)
-        const healthy = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 10, readyNumbers: [25201, 25202, 25203, 25204, 25205]}), {now: NOW_MS});
-        expect(healthy.band).toBe('green');
-        expect(healthy.runway.signal).toBe('healthy');
-        expect(healthy.runway.needsRefill).toBe(false);
-        expect(healthy.runway.lowWater).toBe(false);
+        // Zero ready issues under non-red capacity still reports healthy telemetry honestly without refill quotas
+        const zeroReady = projectRunwaySummary(makeRaw({openIssues: 300, openPullRequests: 10, readyNumbers: []}), {now: NOW_MS});
+        expect(zeroReady.band).toBe('green');
+        expect(zeroReady.readyCount).toBe(0);
+        expect(zeroReady.runway.signal).toBe('healthy');
+        expect(zeroReady.runway.action).toBe('none');
+        expect(zeroReady.runway.capacityAllowsPromotion).toBe(true);
 
-        // AC-2: Red by open PRs (26 > 25, 0 ready -> drain, NEVER refill)
+        // AC-2: Red by open PRs (26 > 25, 0 ready -> drain)
         const redPrs = projectRunwaySummary(makeRaw({openIssues: 30, openPullRequests: 26, readyNumbers: []}), {now: NOW_MS});
         expect(redPrs.band).toBe('red');
         expect(redPrs.runway.signal).toBe('drain-red');
         expect(redPrs.runway.action).toBe('drain');
-        expect(redPrs.runway.needsRefill).toBe(false);
+        expect(redPrs.runway.capacityAllowsPromotion).toBe(false);
         expect(redPrs.runway.captureShelfOnRed).toEqual(COLD_READY_EVIDENCE_SHELF);
 
-        // Runner pressure (>30 min median -> hold-runner-pressure, no refill)
+        // Runner pressure (>30 min median -> hold-runner-pressure)
         const runnerRed = projectRunwaySummary(
             makeRaw({openIssues: 30, openPullRequests: 10, readyNumbers: [25201], runner: {medianMinutes: 34, sampleSize: 12}}),
             {now: NOW_MS}
         );
         expect(runnerRed.runway.signal).toBe('hold-runner-pressure');
         expect(runnerRed.runway.action).toBe('hold');
-        expect(runnerRed.runway.needsRefill).toBe(false);
+        expect(runnerRed.runway.capacityAllowsPromotion).toBe(false);
 
-        // Stale non-red low-water (>5 min old -> downgrades to stale hold, strips refill cue!)
+        // Stale non-red (>5 min old -> downgrades to stale hold, clears capacityAllowsPromotion)
         const staleNonRed = projectRunwaySummary(
             makeRaw({openIssues: 30, openPullRequests: 10, readyNumbers: [25201]}),
             {now: Date.parse(POST_CUT_AT) + 6 * 60_000}
@@ -423,9 +449,11 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(staleNonRed.readyCount).toBeNull();
         expect(staleNonRed.runway.signal).toBe('hold-unknown');
         expect(staleNonRed.runway.action).toBe('hold');
-        expect(staleNonRed.runway.needsRefill).toBe(false);
-        expect(staleNonRed.runway.lowWater).toBeNull();
+        expect(staleNonRed.runway.capacityAllowsPromotion).toBe(false);
         expect(staleNonRed.unknownReasons).toContain('runway-observation-stale');
+        for (const retiredKey of RETIRED_ADVICE_KEYS) {
+            expect(staleNonRed.runway).not.toHaveProperty(retiredKey);
+        }
 
         // Stale red still directs drain (26 open PRs)
         const staleRed = projectRunwaySummary(
@@ -436,7 +464,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(staleRed.band).toBe('red');
         expect(staleRed.runway.signal).toBe('drain-red');
         expect(staleRed.runway.action).toBe('drain');
-        expect(staleRed.runway.needsRefill).toBe(false);
+        expect(staleRed.runway.capacityAllowsPromotion).toBe(false);
 
         // Unavailable (>60 min old) fails closed completely
         const unavailable = projectRunwaySummary(
@@ -445,23 +473,23 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         );
         expect(unavailable.state).toBe('unknown');
         expect(unavailable.runway.signal).toBe('hold-unknown');
-        expect(unavailable.runway.needsRefill).toBe(false);
+        expect(unavailable.runway.capacityAllowsPromotion).toBe(false);
         expect(classifyRunwayBand({complete: false, stock: {state: 'non-red'}, runner: {state: 'not-evaluated'}})).toBe('unknown');
     });
 
-    test('AC-3: end-to-end wireFleetOpenWorkSource -> openWorkProducer -> fleetOpenWorkSource -> openWorkCopyStore -> ownOpenWorkOf matches Engine output', async () => {
+    test('AC-3: end-to-end wireFleetOpenWorkSource -> openWorkProducer -> fleetOpenWorkSource -> openWorkCopyStore -> ownOpenWorkOf matches Engine v3 output', async () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'open-work-runway-'));
 
         try {
             const
-                node1         = graphqlColdNode({number: 25301, labels: ['good first issue', 'help wanted']}),
-                node2         = graphqlColdNode({number: 25302, labels: ['help wanted']}),
-                {query, rest} = createMockGitHub({
+                node1                = graphqlColdNode({number: 25301, labels: ['good first issue']}),
+                node2                = graphqlColdNode({number: 25302, labels: ['help wanted']}),
+                {query, rest, calls} = createMockGitHub({
                     openIssues      : 35,
                     openPullRequests: 14,
                     searchByLabel   : {
                         'good first issue': {total_count: 1, incomplete_results: false, items: [{id: 7200025301, number: 25301}]},
-                        'help wanted'     : {total_count: 2, incomplete_results: false, items: [{id: 7200025301, number: 25301}, {id: 7200025302, number: 25302}]}
+                        'help wanted'     : {total_count: 1, incomplete_results: false, items: [{id: 7200025302, number: 25302}]}
                     },
                     nodesByNumber: {25301: node1, 25302: node2}
                 }),
@@ -490,6 +518,14 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 const state = await wired.pulse();
                 expect(state.runway).toBeDefined();
 
+                const restSearchCalls = calls.filter(c => c.kind === 'rest' && c.path.startsWith('/search/issues?'));
+                expect(restSearchCalls.length).toBeGreaterThanOrEqual(2);
+                for (const c of restSearchCalls) {
+                    const parsed = new URL(`https://api.github.com${c.path}`);
+                    expect(parsed.searchParams.get('advanced_search')).toBe('true');
+                    expect(parsed.searchParams.get('q')).toContain('-is:blocked');
+                }
+
                 const
                     readNow    = Date.parse(POST_CUT_AT) + 30_000,
                     source     = createFleetOpenWorkSource({producer: wired.producer, now: () => readNow}),
@@ -499,17 +535,17 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                     pub        = openWorkPublicationOf(state, {now: () => readNow});
 
                 expect(fleetView.state).toBe('ok');
-                expect(fleetView.runway.contractVersion).toBe(2);
+                expect(fleetView.runway.contractVersion).toBe(3);
                 expect(fleetView.runway.repository).toBe(REPO_FULL);
                 expect(fleetView.runway.state).toBe('complete');
                 expect(fleetView.runway.band).toBe('green');
                 expect(fleetView.runway.readyCount).toBe(2);
                 expect(fleetView.runway.readyNumbers).toEqual([25301, 25302]);
-                expect(fleetView.runway.deduplication).toEqual({distinctCount: 2, duplicateCount: 1, rawCount: 3});
-                expect(fleetView.runway.runway.signal).toBe('low-water');
-                expect(fleetView.runway.runway.action).toBe('refill-from-evidence-shelf');
-                expect(fleetView.runway.runway.evidenceShelfFirst).toBe(true);
-                expect(fleetView.runway.runway.isQuota).toBe(false);
+                expect(fleetView.runway.deduplication).toEqual({distinctCount: 2, duplicateCount: 0, rawCount: 2});
+                expect(fleetView.runway.runway.signal).toBe('healthy');
+                expect(fleetView.runway.runway.action).toBe('none');
+                expect(fleetView.runway.runway.capacityAllowsPromotion).toBe(true);
+                expect(fleetView.runway.runway.reasons).toEqual([]);
 
                 // Per-seat narrowed Fleet read and merged projection keep the exact same runway
                 expect(seatView.runway).toEqual(fleetView.runway);
@@ -524,7 +560,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 expect(ownStale.state).toBe('stale');
                 expect(ownStale.runway.state).toBe('stale');
                 expect(ownStale.runway.runway.signal).toBe('hold-unknown');
-                expect(ownStale.runway.runway.needsRefill).toBe(false);
+                expect(ownStale.runway.runway.capacityAllowsPromotion).toBe(false);
 
                 // Parity against direct Engine evaluation on the exact same issues
                 const directEngine = evaluateColdReadyRunway({
@@ -538,6 +574,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 expect(ownFresh.runway.readyNumbers).toEqual(directEngine.readyNumbers);
                 expect(ownFresh.runway.runway.signal).toBe(directEngine.runway.signal);
                 expect(ownFresh.runway.runway.action).toBe(directEngine.runway.action);
+                expect(ownFresh.runway.runway.capacityAllowsPromotion).toBe(directEngine.runway.capacityAllowsPromotion);
             } finally {
                 await wired.stop()
             }
@@ -546,7 +583,7 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         }
     });
 
-    test('AC-3: observation falsifiers (>20% invalid starts, increased response wait, incomplete data) and copy-store validation', async () => {
+    test('AC-3: observation falsifiers (>20% invalid starts, increased response wait, incomplete data) and copy-store v3 validation', async () => {
         const
             baseRaw = evaluateColdReadyRunway({
                 at        : POST_CUT_AT,
@@ -578,22 +615,23 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(incompleteObs.observation.status).toBe('unknown');
         expect(incompleteObs.observation.adjust).toBeNull();
 
-        // AC-3: contract version 1 summary is refused with a sentence naming both versions (1 and 2); OpenAPI advertises the accepted version
-        const v1Error = sanitizeRunwayForCopy({contractVersion: 1}).error;
-        expect(v1Error).toMatch(/\b1\b.*\b2\b/);
+        // AC-3: contract versions 1 and 2 are refused with sentences naming both versions; OpenAPI advertises v3
+        const v2Error = sanitizeRunwayForCopy({contractVersion: 2}).error;
+        expect(v2Error).toMatch(/\b2\b.*\b3\b/);
+        expect(sanitizeRunwayForCopy({contractVersion: 1}).error).toMatch(/\b1\b.*\b3\b/);
         expect(sanitizeRunwayForCopy({...invalidExceeded, readyNumbers: [-1]}).error).toMatch(/readyNumbers/);
         expect(() => writeOpenWorkCopy('@operator', {
             observedAt: POST_CUT_AT,
             coverage  : 'complete',
             tracked   : ['@ada'],
             seats     : {'@ada': {authored: [], reviewing: []}},
-            runway    : {contractVersion: 1}
-        }, {isAgent: () => true, now: NOW_MS})).toThrow(/contractVersion 1.*2/);
+            runway    : {contractVersion: 2}
+        }, {isAgent: () => true, now: NOW_MS})).toThrow(/contractVersion 2.*3/);
         const advertised = Number(fs.readFileSync(path.resolve('ai/mcp/server/memory-core/openapi.yaml'), 'utf8').match(/runway:[\s\S]{0,200}contractVersion:\s*(\d+)/)?.[1]);
         expect(advertised).toBe(COLD_READY_CONTRACT_VERSION);
         writeOpenWorkCopy('@operator', {
             observedAt: POST_CUT_AT, coverage: 'complete', tracked: ['@ada'],
-            seats: {'@ada': {authored: [], reviewing: []}}, runway: {...projectRunwaySummary(baseRaw, {now: NOW_MS}), contractVersion: advertised}
+            seats     : {'@ada': {authored: [], reviewing: []}}, runway: {...projectRunwaySummary(baseRaw, {now: NOW_MS}), contractVersion: advertised}
         }, {isAgent: () => true, now: NOW_MS});
         expect(ownOpenWorkOf('@ada', {now: NOW_MS}).runway.contractVersion).toBe(COLD_READY_CONTRACT_VERSION);
 
@@ -621,30 +659,13 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(projection.coverage).toBe('complete');
         expect(projection.runway.state).toBe('unknown');
         expect(projection.runway.runway.signal).toBe('hold-unknown');
-        expect(projection.runway.runway.needsRefill).toBe(false);
+        expect(projection.runway.runway.capacityAllowsPromotion).toBe(false);
         expect(RUNWAY_STOCK_QUERY).toContain('openPullRequests');
     });
 
-    test('AC-2: rejects contradictory retained refill advice at writeOpenWorkCopy (preserving prior copy) and fails closed in projectRunwaySummary', () => {
+    test('AC-2: rejects contradictory retained advice and retired v2 quota fields at writeOpenWorkCopy (preserving prior copy) and fails closed in projectRunwaySummary', () => {
         const
-            makeReadyIssue = number => ({
-                assignees       : [],
-                blockedBy       : [],
-                blocking        : [],
-                body            : 'Verified issue.',
-                comments        : [],
-                created_at      : '2026-12-26T12:00:00Z',
-                events          : [],
-                id              : 7200000000 + number,
-                isPrivate       : false,
-                labels          : [{name: 'good first issue'}, {name: 'help wanted'}],
-                number,
-                openPullRequests: [],
-                repository      : REPO_FULL,
-                state           : 'open',
-                user            : {id: 1, login: 'neo-gemini-julia', type: 'User'}
-            }),
-            validLowWater = projectRunwaySummary(evaluateColdReadyRunway({
+            validHealthy = projectRunwaySummary(evaluateColdReadyRunway({
                 at        : POST_CUT_AT,
                 complete  : true,
                 issues    : [],
@@ -666,13 +687,6 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
                 runner    : {medianMinutes: 35, sampleSize: 10},
                 stock     : {openIssues: 300, openPullRequests: 16}
             }),
-            healthyFiveResult = evaluateColdReadyRunway({
-                at        : POST_CUT_AT,
-                complete  : true,
-                issues    : [25401, 25402, 25403, 25404, 25405].map(makeReadyIssue),
-                repository: REPO_FULL,
-                stock     : {openIssues: 300, openPullRequests: 16}
-            }),
             envelope = runway => ({
                 observedAt: POST_CUT_AT,
                 coverage  : 'complete',
@@ -687,52 +701,83 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
         expect(absentRead.state).toBe('ok');
         expect(absentRead.runway).toBeUndefined();
 
-        // Control 2: genuine low-water writes cleanly and reads back with refill-from-evidence-shelf
-        writeOpenWorkCopy('@operator', envelope(validLowWater), {isAgent: () => true, now: NOW_MS});
+        // Control 2: genuine healthy v3 summary writes cleanly and reads back with capacityAllowsPromotion=true
+        writeOpenWorkCopy('@operator', envelope(validHealthy), {isAgent: () => true, now: NOW_MS});
         const validRead = ownOpenWorkOf('@neo-gemini-julia', {now: NOW_MS});
         expect(validRead.runway.state).toBe('complete');
-        expect(validRead.runway.runway.signal).toBe('low-water');
-        expect(validRead.runway.runway.action).toBe('refill-from-evidence-shelf');
-        expect(validRead.runway.runway.needsRefill).toBe(true);
+        expect(validRead.runway.runway.signal).toBe('healthy');
+        expect(validRead.runway.runway.action).toBe('none');
+        expect(validRead.runway.runway.capacityAllowsPromotion).toBe(true);
 
-        // Control 3: aging the valid low-water copy past 300_000 ms downgrades to stale hold
+        // Control 3: aging the valid copy past 300_000 ms downgrades to stale hold
         const agedRead = ownOpenWorkOf('@neo-gemini-julia', {now: Date.parse(POST_CUT_AT) + 300_001});
         expect(agedRead.state).toBe('stale');
         expect(agedRead.runway.state).toBe('stale');
         expect(agedRead.runway.runway.signal).toBe('hold-unknown');
         expect(agedRead.runway.runway.action).toBe('hold');
-        expect(agedRead.runway.runway.needsRefill).toBe(false);
+        expect(agedRead.runway.runway.capacityAllowsPromotion).toBe(false);
 
-        // Contradictory publications: retained low-water advice paired with conflicting evidence
+        // Contradictory publications: retained healthy advice or retired v2 quota fields paired with conflicting evidence
         const contradictions = [
             {
-                name          : 'unknown completeness with retained refill',
-                payload       : {...validLowWater, state: 'unknown', complete: false, readyCount: null, readyNumbers: []},
+                name          : 'unknown completeness with retained healthy capacity',
+                payload       : {...validHealthy, state: 'unknown', complete: false, readyCount: null, readyNumbers: []},
                 expectedAction: 'hold',
                 expectedSignal: 'hold-unknown',
-                expectedBand  : 'unknown'
+                expectedBand  : 'unknown',
+                expectedReason: 'inconsistent-runway-projection'
             },
             {
-                name          : 'red stock with retained refill',
-                payload       : {...validLowWater, band: 'red', stock: structuredClone(redStockResult.stock)},
+                name          : 'red stock with retained healthy capacity',
+                payload       : {...validHealthy, band: 'red', stock: structuredClone(redStockResult.stock)},
                 expectedAction: 'drain',
                 expectedSignal: 'drain-red',
-                expectedBand  : 'red'
+                expectedBand  : 'red',
+                expectedReason: 'inconsistent-runway-projection'
             },
             {
-                name          : 'red runner with retained refill',
-                payload       : {...validLowWater, runner: structuredClone(redRunnerResult.runner)},
+                name          : 'red runner with retained healthy capacity',
+                payload       : {...validHealthy, runner: structuredClone(redRunnerResult.runner)},
                 expectedAction: 'hold',
                 expectedSignal: 'hold-unknown',
-                expectedBand  : 'unknown'
+                expectedBand  : 'unknown',
+                expectedReason: 'inconsistent-runway-projection'
             },
             {
-                name          : 'ready count at or above threshold (5) with retained refill',
-                payload       : {...validLowWater, readyCount: healthyFiveResult.readyCount, readyNumbers: [...healthyFiveResult.readyNumbers]},
+                name          : 'retired low-water signal and refill-from-evidence-shelf action under v3',
+                payload       : {...validHealthy, runway: {...validHealthy.runway, signal: 'low-water', action: 'refill-from-evidence-shelf'}},
                 expectedAction: 'hold',
                 expectedSignal: 'hold-unknown',
-                expectedBand  : 'unknown'
-            }
+                expectedBand  : 'unknown',
+                expectedReason: 'malformed-runway-projection'
+            },
+            {
+                name          : 'capacityAllowsPromotion false beside healthy signal under v3',
+                payload       : {...validHealthy, runway: {...validHealthy.runway, capacityAllowsPromotion: false}},
+                expectedAction: 'hold',
+                expectedSignal: 'hold-unknown',
+                expectedBand  : 'unknown',
+                expectedReason: 'inconsistent-runway-projection'
+            },
+            ...[
+                ['belowLowWater', true],
+                ['capacityAllowsRefill', true],
+                ['evidenceShelfFirst', true],
+                ['isQuota', false],
+                ['lowWater', true],
+                ['lowWaterThreshold', 5],
+                ['needsRefill', true],
+                ['recommendedRefillRange', [10, 15]],
+                ['targetMax', 15],
+                ['targetMin', 10]
+            ].map(([key, value]) => ({
+                name          : `retired v2 quota field ${key} attached to v3 payload`,
+                payload       : {...validHealthy, runway: {...validHealthy.runway, [key]: value}},
+                expectedAction: 'hold',
+                expectedSignal: 'hold-unknown',
+                expectedBand  : 'unknown',
+                expectedReason: 'inconsistent-runway-projection'
+            }))
         ];
 
         for (const scenario of contradictions) {
@@ -745,16 +790,15 @@ test.describe('openWorkRunway — canonical Engine cold-ready runway in Fleet op
 
             // Prior valid publication remains untouched on read after the refused write
             const preserved = ownOpenWorkOf('@neo-gemini-julia', {now: NOW_MS});
-            expect(preserved.runway, scenario.name).toEqual(validLowWater);
+            expect(preserved.runway, scenario.name).toEqual(validHealthy);
 
-            // Direct projection boundary also fails closed to coherent drain or hold (never refill)
+            // Direct projection boundary also fails closed to coherent drain or hold (never healthy)
             const projected = projectRunwaySummary(scenario.payload, {now: NOW_MS});
             expect(projected.band, scenario.name).toBe(scenario.expectedBand);
             expect(projected.runway.action, scenario.name).toBe(scenario.expectedAction);
             expect(projected.runway.signal, scenario.name).toBe(scenario.expectedSignal);
-            expect(projected.runway.needsRefill, scenario.name).toBe(false);
-            expect(projected.runway.lowWater, scenario.name).toBeNull();
-            expect(projected.unknownReasons, scenario.name).toContain('inconsistent-runway-projection');
+            expect(projected.runway.capacityAllowsPromotion, scenario.name).toBe(false);
+            expect(projected.unknownReasons, scenario.name).toContain(scenario.expectedReason);
         }
     });
 });

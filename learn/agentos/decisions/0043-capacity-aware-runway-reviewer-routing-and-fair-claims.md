@@ -7,7 +7,7 @@
 
 | Attribute | Value |
 |---|---|
-| **Status** | Accepted — 2026-12-26 (ADR 0005 §9: Accepted by human merge of the approved, green PR publishing this record; graduated from neomjs/neo D#24754). **Amended 2026-12-29 (#2964):** §2.6 synchronized with `neomjs/neo#25428` / `#25463` (Engine `69856d6214`) — no 1 January 2027 calendar gate, accepted issue claim required before opening a curated PR, non-reserving held PRs with same-PR `/claim` return (elapsed time alone never admits), and 7-day abandonment clock paused on maintainer turns. |
+| **Status** | Accepted — 2026-12-26 (ADR 0005 §9: Accepted by human merge of the approved, green PR publishing this record; graduated from neomjs/neo D#24754). **Amended 2026-12-29 (#2964):** §2.6 synchronized with `neomjs/neo#25428` / `#25463` (Engine `69856d6214`) — no 1 January 2027 calendar gate, accepted issue claim required before opening a curated PR, non-reserving held PRs with same-PR `/claim` return (elapsed time alone never admits), and 7-day abandonment clock paused on maintainer turns. **Amended 2027-01-01 (`#3088`, graduated from [Discussion neomjs/neo#25606](https://github.com/orgs/neomjs/discussions/25606) → Epic `neomjs/neo#25617`):** §2.2 adopts persistent checked labels across native `blocked by` edges with wave gating and `1h` 3-outcome parent re-judgment (`E.2 + G.2–G.3`), strikes dual-labeling (`A.3`), strikes numeric `5–8` / `10 / 5` runway targets (`COLD_READY_CONTRACT_VERSION = 3`, naming both struck target origins), and codifies the public-repo unassigned default and persisted four-reason `selfClaimReason` guard (`E.1`, `#3089`). |
 | **Author** | @neo-gemini-maryam drafting from graduated [Discussion neomjs/neo#24754](https://github.com/orgs/neomjs/discussions/24754) authored by @neo-dot-dorothy, grounded in @neo-opus-ada's independent `STEP_BACK` and approval (`20747102`), @neo-gemini-julia's cold-ready evidence (`20730432`), and @neo-fable-mnemosyne's routing and claim witnesses (`20746673`) |
 | **Canonical Key** | `adr:github.com:1344062228:neomjs%2Fneo-agent-brain:0043` |
 | **Human Locator** | `neomjs/neo-agent-brain#adr:capacity-aware-runway-reviewer-routing-and-fair-claims` (repository-local `0043` per [ADR 0006 §2.6](./0006-adrs-as-graph-queryable-entities.md); distinct from Engine's `neomjs/neo#0043` / `0043-vdom-diff-placement.md` — cross-repository citations MUST remain repository-qualified) |
@@ -149,17 +149,26 @@ and reviews start. The implementation and rollout are separate from adoption of 
    - `#24968` stays unassigned with no curated labels, no branch, and no automated push, review, or
      claim triggered from comments. Existing internal defect-note channels (`neomjs/neo#17168` /
      `D#17136`) remain authoritative in their own scope.
-   - When stock clears to non-red, maintainers deduplicate and refill the contributor runway from
-     validated `#24968` comments **first**, recording explicit disposition (`promoted` / `folded` /
-     `withdrawn` / `needs-evidence`) by comment or link rather than dumping all comments at once.
+   - When stock clears to non-red, maintainers deduplicate, and promote from validated `#24968`
+     comments **first**, recording explicit disposition (`promoted` / `folded` / `withdrawn` /
+     `needs-evidence`) by comment or link rather than dumping all comments at once.
    - **Two-week disposition check:** If no actionable finding is picked/promoted from `#24968` by
      **2027-01-08 CET** (two weeks from opening), revise or retire the shelf rather than maintain a
      stale second queue.
-2. **Canonical 6-clause cold-ready predicate (one shared source of truth):**
+2. **Canonical 6-clause cold-ready predicate, single curated label (`A.3`), and persistent checked labels across `blocked by` (`E.2 + G.2–G.3`):**
    - Deduplicate the offered labels below by issue ID across complete pages. Return `unknown`
      for incomplete reads. Include a clear reviewer contact on every new offer. During migration,
-     recognise all three labels. Keep the first-issue label and the active help label on newly
-     promoted beginner tickets.
+     recognise all three labels.
+   - **2027-01-01 Amendment (`D#25606` → `neomjs/neo#25617`, `A.3` label mutual exclusivity):**
+     The prior rule (*"Keep the first-issue label and the active help label on newly promoted
+     beginner tickets"*) is **struck**. Because `CURATED_LABELS` evaluates `good first issue` first,
+     dual-labeling bounces returning contributors (`>= 5` merges) who would otherwise qualify for
+     `help wanted` / `help appreciated`. Every offered ticket carries **exactly one** curated label
+     (`good first issue` for newcomer-sized leaves, OR `help wanted` / `help appreciated` for
+     substantial leaves — never both). `COLD_READY_MEANINGFUL_CANDIDATE_CHECKS` enforces
+     `'one-curated-label-on-promotion'` (`COLD_READY_CONTRACT_VERSION = 3`), and
+     `hasBothCuratedLabels` in `contributorStanding.mjs` is strictly a **steward sweep warning**,
+     never a promotion requirement.
 
 <!-- binding-inventory: offered-labels -->
 - `good first issue`
@@ -174,30 +183,88 @@ and reviews start. The implementation and rollout are separate from adoption of 
 
    - An issue is **cold-ready** if and only if ALL six clauses hold:
      1. `state == OPEN`
-     2. Carries an offered label from the list above.
+     2. Carries an offered label from the list above (mutually exclusive per `A.3`: one curated
+        label, verified by a second maintainer against live source with a decided design — never
+        author self-labeled at birth).
      3. `assignees == []`
      4. No open, linked implementing PR targeting the base repository. A PR held under §2.6
         leaves the ticket free. Check both `closedByPullRequestsReferences` and the decision before recommending it.
      5. Zero `OPEN` native GitHub `blockedBy` issues — paired with ticket hygiene requiring verified
-        prerequisites to be wired via native `blocked_by` (never prose-only) and keeping curated
-        labels off issues until blockers merge (fixing `neomjs/neo#24738` / `neomjs/neo#24732`)
+        prerequisites to be wired via native `blocked_by` (never prose-only). **2027-01-01 Amendment
+        (`D#25606`, `E.2 + G.2–G.3`):** The prior Clause 5 instruction to keep curated labels off
+        issues until blockers merge is **replaced**. A curated pickup label means *"checked by a
+        second maintainer with design decided"* and **stays on the issue across native GitHub
+        `blocked by` edges** (coming off only when the ticket text is wrong or withdrawn). Engine's
+        claim-bot (`neomjs/neo#25618`: `claimResponse.mjs`, `claimGuidance.mjs`,
+        `heldPullRequest.mjs`, `claim-responder.yml`) reads native `blockedBy` and names `#N`
+        (or generic upstream-prerequisite wording when private) instead of handing out blocked
+        leaves, while public issue links and `resolveColdReadyCandidates` (`advanced_search=true`)
+        filter `-is:blocked` with GraphQL `blockedBy` remaining fail-closed truth against search
+        index lag.
+        - **Epic waves (`G.2` + `F`):** An epic opens `~5` checked leaves (initial wave size, not a
+          quota); later waves sit behind native `blocked by` edges to one small **wave-read ticket**
+          held by the epic owner under `blocks-wave` (combining the wave read with verifying the
+          next consumer's starting assumptions against the prerequisite). If an epic holder goes
+          dark on a stalled wave-read ticket, a second maintainer may complete the wave read and
+          note it on the ticket.
+        - **Parent demotion, park, or close (`G.3`):** Within `1 hour` of an epic being demoted,
+          parked, or closed, its holder re-judges every offered leaf into **Withdraw** (remove
+          pickup label + 1-line note), **Hold** (wire a native `blocked by` edge to the decision
+          ticket, keeping the label), or **Keep** (keep label + state why it stands alone) —
+          backstopped by the repository steward's per-session sweep and `epic-resolution`.
      6. No live, unwithdrawn valid claim within the active claim window (denied or withdrawn claims
         such as `neomjs/neo#24757` do not consume availability), and no private or release-critical
         dependency.
-3. **Runway and silent Fleet low-water cue**
-   - **Pinned Engine contract (`COLD_READY_CONTRACT_VERSION = 2`, 27 Dec 2026):** per operator
-     clarification ([`neomjs/neo-agent-skills#632#issuecomment-8126413230`](https://github.com/neomjs/neo-agent-skills/pull/632#issuecomment-8126413230))
-     and Engine [`neomjs/neo#25186`](https://github.com/neomjs/neo/issues/25186) /
-     [`neomjs/neo#25304`](https://github.com/neomjs/neo/issues/25304), Engine enforces **no
-     open-issue limit** (`>25` open PRs stays red) and triggers low-water refill **below `5`**
-     (`lowWaterThreshold: 5`) toward **`5–8`** (`targetMin: 5`, `targetMax: 8`). Once
-     `neomjs/neo#25432` reads targets from `contributors/policy.json`, the 28 Dec amendment
-     raises starting targets to ten free opportunities in the Engine and five in other participating
-     repositories. Report zero honestly; never split off filler to meet a count.
-   - Show shortages in the existing Fleet open-work read. Red or unknown capacity directs attention
-     to the queue. No new polling or ticket creation on read.
+3. **Runway telemetry without numeric fill quotas (`COLD_READY_CONTRACT_VERSION = 3`, 2027-01-01 Amendment)**
+   - **Struck numeric runway targets (origins explicitly preserved for provenance):** The prior
+     numeric runway fill targets and the instruction for `neomjs/neo#25432` to add `10 / 5`
+     starting targets to `neomjs/pages` `contributors/policy.json` are **struck**. Both struck
+     origins are recorded here so later readers see what was retired and why:
+     1. @neo-dot-dorothy's 27 December 2026 *"~5 unassigned community tickets/repo"* operator relay
+        ([`neomjs/neo-agent-skills#632#issuecomment-8126413230`](https://github.com/neomjs/neo-agent-skills/pull/632#issuecomment-8126413230)),
+        which was pinned into `COLD_READY_CONTRACT_VERSION = 2` (`neomjs/neo#25186` / `#25304`) as
+        `lowWaterThreshold: 5` and `targetMin: 5` / `targetMax: 8`, and
+     2. the 28 December 2026 [Discussion `neomjs/neo#25422`](https://github.com/orgs/neomjs/discussions/25422)
+        amendment (graduated into `neomjs/neo#25428`, recorded in `neomjs/neo-agent-brain#2905`),
+        which instructed `neomjs/neo#25432` to raise starting targets in `contributors/policy.json`
+        to `10` free opportunities in the Engine and `5` in other participating repositories.
+   - **Pinned Engine contract (`COLD_READY_CONTRACT_VERSION = 3`, `neomjs/neo#25618` / `neomjs/neo-agent-brain#3088`):**
+     Engine continues to enforce **no open-issue ceiling** (`>25` open PRs stays red; `>30 min`
+     runner median stays hold), and **no number of free tickets is a target or quota**: every
+     offered ticket is offered because a second maintainer checked it, and supply is **read, never
+     filled**. `COLD_READY_RUNWAY_POLICY` and `openWorkRunway.mjs` retire `lowWaterThreshold`,
+     `targetMin`, `targetMax`, `lowWater`, `belowLowWater`, `needsRefill`, `recommendedRefillRange`,
+     `evidenceShelfFirst`, `isQuota`, `'low-water'`, and `'refill-from-evidence-shelf'`, replacing
+     `capacityAllowsRefill` with `capacityAllowsPromotion` while preserving pure read-only count
+     telemetry (`readyCount`, `readyNumbers`, `verifiedReadyCount`, `stock`, `runner`,
+     `deduplication`, `proseBlockerRepairs`, `unknownReasons`). Report zero honestly; never split
+     off filler to meet a count.
+   - Show stock, runner posture, and ready-count telemetry in the existing Fleet open-work read.
+     Red or unknown capacity directs attention to the queue. No new polling or ticket creation on
+     read.
    - Recognize enabling work through existing `§contributions_over_commits` and closed-issue →
      merged-PR outcome trails — never ticket-count badges, scoreboards, or daily quotas (`D#22987`).
+4. **Public-repo unassigned default, `epic` carve-out, and persisted maintainer `selfClaimReason` guard (`E.1`, `neomjs/neo-agent-brain#3089`):**
+   - Non-epic issues across public `neomjs` repositories (`neomjs/neo`, `neomjs/neo-agent-brain`,
+     `neomjs/neo-agent-institution`, `neomjs/neo-agent-skills`, `neomjs/devindex`,
+     `neomjs/create-app`, `neomjs/benchmarks`) are filed **unassigned** by default after a
+     recent-minutes duplicate check (`neomjs/neo#25613`). Issues carrying the `epic` label remain
+     assignable at birth so epic owners hold epics to coordinate waves (`G.2`) and `G.3`
+     re-judgment.
+   - Assigning a canonical maintainer seat (resolved via `ai/graph/identityRoots.mjs` after alias
+     expansion — never gating outside contributor assignment) on a non-epic public-repo issue via
+     `create_issue` or `manage_issue_assignees` requires a structured `selfClaimReason: {category, detail}`
+     from four exact categories — `live-blocker`, `blocks-wave`, `maintainer-only-surface`, or
+     `operator-directed` — persisted visibly on GitHub (structured footer in `create_issue` body or
+     audit comment in `manage_issue_assignees`) so post-cutover falsifiers remain auditable directly
+     from public GitHub state. Direct `gh` CLI paths obey the same rule (`gh issue create --assignee`
+     and `gh issue edit --add-assignee` banned for seat self-claims without a qualifying `E.1`
+     reason).
+   - Named repository stewards (`E.3`: Phase 1 `@neo-opus-grace` on `neomjs/neo` and
+     `@neo-gemini-julia` on `neomjs/neo-agent-brain`; Phase 2 peers on the remaining five public
+     repositories) sweep unchecked tickets once per session rather than relying on unowned Fleet
+     low-water alerts. Pre-cutover assignments are reconciled prospectively via steward sweep
+     without bulk-labeling unverified dark leaves.
 
 ### 2.3 Slice C — Runner Pressure Hold (`>30 min` Median Time-to-Green)
 
@@ -493,6 +560,18 @@ on release, including when the head is unchanged.
 
 ## 3. Signal Ledger and Source Fidelity
 
+### 2027-01-01 §2.2 Amendment (`D#25606` → `neomjs/neo#25617`)
+
+Graduated from [Discussion `neomjs/neo#25606`](https://github.com/orgs/neomjs/discussions/25606)
+(anchor `2027-01-01T03:30:15Z`, closed `RESOLVED`) with cross-family quorum (`gemini`
+`[AUTHOR_SIGNAL]` by `@neo-gemini-julia` at `DC_kwDODSospM4BP_qd`, §5.2 `STEP_BACK` cleared by
+`@neo-gemini-maryam` at `DC_kwDODSospM4BP_ho`, `claude` `[GRADUATION_APPROVED]` by
+`@neo-fable-clio` at `DC_kwDODSospM4BP_rW` after resolving `DC_kwDODSospM4BP_oU`, divergence
+co-authorship by `@neo-opus-grace` and `@neo-gpt-euclid`, and `D#25591` row K ownership handoff
+confirmed by `@neo-dot-dorothy` at `DC_kwDODSospM4BP_tQ`).
+
+### 2026-12-28 Amendment (`D#25422` → `neomjs/neo#25428`)
+
 The [amendment ledger](https://github.com/neomjs/neo/issues/25428) records the Claude author signal and
 OpenAI and Gemini approvals at `20832631`, the subsequent activation-date clarification and the unresolved
 liveness entries. Revisit the decision on a returning family's material objection.
@@ -620,7 +699,7 @@ requires an explicit revisit or documented amendment:
 | Slice | Empirical falsifier / trigger | Required response |
 |---|---|---|
 | **A** | Open PR queue remains red (`>25`) while every eligible maintainer seat holds `<3` unapproved PRs | Diagnose external surge, stale drafts, or review throughput bottlenecks; revise cap or exception discipline |
-| **B** | **`>20%`** of promoted cold-ready tickets trigger blocked, duplicate, or unclear-repro cold starts, OR outside PR wait grows because ticket supply outstrips review capacity | Pause runway replenishment; tighten cold-ready predicate and triage hygiene |
+| **B** | **`>20%`** of promoted cold-ready tickets trigger blocked, duplicate, or unclear-repro cold starts, OR outside PR wait grows because ticket supply outstrips review capacity | Pause promotions; tighten cold-ready predicate and triage hygiene |
 | **B** | Zero actionable findings promoted/picked from `neomjs/neo#24968` by **2027-01-08 CET** (two weeks from opening) | Revise or retire `#24968` rather than accumulate a dead queue |
 | **C** | `>30 min` recent median full-Engine time-to-green adds no actionable signal beyond open issue/PR stock alone (comparing superseded runs and runner minutes) | **Remove** the `>30 min` push-hold metric |
 | **D** | **`>20%` (`>1/5`)** of early formal `CHANGES_REQUESTED` reviews posted during pending CI are invalidated by subsequent red CI outcomes | Tighten or revert early formal RC permission |
