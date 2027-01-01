@@ -46,9 +46,8 @@ const
      * hostile to tooling and to diffing a projection against its origin.
      */
     HARNESS_TARGETS = Object.freeze({
-        'claude'   : '.claude/hooks',
-        'codex'    : '.codex/hooks',
-        'kimi-code': '.kimi-code/hooks'
+        'claude': '.claude/hooks',
+        'codex' : '.codex/hooks'
     }),
     /**
      * The census's **deleted config artifacts**, enumerated one by one rather than swept.
@@ -72,10 +71,7 @@ const
      * {@link CLAUDE_SETTINGS} states that split; this table is only for configs written out whole.
      */
     HARNESS_CONFIGS = Object.freeze({
-        'codex'    : Object.freeze([{source: 'hooks.json', target: '.codex/hooks.json'}]),
-        'kimi-code': Object.freeze([
-            {source: 'turn-presence.example.toml', target: '.kimi-code/hooks/turn-presence.example.toml'}
-        ])
+        'codex': Object.freeze([{source: 'hooks.json', target: '.codex/hooks.json'}])
     }),
     /**
      * The Claude seat's two halves, which live in different repositories on purpose.
@@ -304,13 +300,10 @@ const ESM_SPECIFIER = /(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(\.\.?\/[^'
  * relative to the projected artifact. The two are indistinguishable by shape, so position is the
  * only honest discriminator:
  *
- * - `kimi-code/wakeEnvelopeHook.mjs`: `path.resolve(import.meta.dirname, '../..')` is the target
- *   checkout root the seat reads its `.env` from. Rewritten, the seat read the Brain runtime's
- *   `ai/scripts/lifecycle` instead — a projected hook resolving another repository's state.
  * - `codex/codex-context.mjs`: `new URL('../CODEX.md', import.meta.url)` is the target's own context
  *   file. Rewritten, every seat was handed the Brain's copy.
  *
- * Both hooks projected, both ran, neither reported a problem — the failure mode was a *wrong* answer
+ * The hook projected, ran, and reported no problem — the failure mode was a *wrong* answer
  * rather than a missing one, which no presence check can see. Render the real corpus to validate
  * these paths rather than relying only on authored fixtures.
  * @param {String} contents Source text.
@@ -475,7 +468,7 @@ export function findOrphans(runtimeRoot, targetRepoRoot) {
  * This runs the acceptance direction the rest of the projector cannot: every other condition starts
  * from a source and asks where it landed. This one starts from what the *harness will actually
  * execute* and asks whether anything placed it. The failure this catches is a seat
- * config naming `.kimi-code/hooks/turnPresenceHook.mjs` while no repository contained the file, and
+ * config naming a projected hook while no repository contained the file, and
  * the harness reporting nothing at all when it silently ran none of it.
  *
  * Only `.mjs` references are collected. The commands also interpolate the checkout's `.env`, which

@@ -552,49 +552,6 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
     });
 
     test.describe('probeSessionContext (#16682 context gate)', () => {
-        const kimiRecord = () => record('kimi-pull-bridge');
-
-        test('reads the kimi seat from the wire.jsonl tail, newest usage line wins', async () => {
-            const wireLines = [
-                JSON.stringify({usage: {inputOther: 5_000, inputCacheRead: 100_000}, time: 1_786_190_000_000}),
-                JSON.stringify({usage: {inputOther: 4_900, inputCacheRead: 438_000}, time: 1_786_190_600_000}),
-                '' // trailing newline of a jsonl tail
-            ].join('\n');
-            const kimiFs = {
-                readFile  : async () => JSON.stringify({sessionId: 'session_abc', cwd: '/seat'}),
-                readdir   : async () => ['wd_neo_1'],
-                pathExists: async () => true,
-                stat      : async () => ({size: wireLines.length + 262_000}), // forces the tail-read branch
-                open      : async () => ({
-                    read : async buffer => { buffer.write(wireLines); },
-                    close: async () => {}
-                })
-            };
-
-            const probe = await probeSessionContext(kimiRecord(), {homedir: () => '/home/seat', fs: kimiFs});
-
-            expect(probe).toEqual({
-                contextTokens : 442_900,
-                lastActivityAt: 1_786_190_600_000,
-                sessionId     : 'session_abc'
-            });
-        });
-
-        test('a kimi wire ledger without usage lines fails open to null', async () => {
-            const kimiFs = {
-                readFile  : async () => JSON.stringify({sessionId: 'session_abc', cwd: '/seat'}),
-                readdir   : async () => ['wd_neo_1'],
-                pathExists: async () => true,
-                stat      : async () => ({size: 100}),
-                open      : async () => ({
-                    read : async buffer => { buffer.write('{"noUsage":true}\n'); },
-                    close: async () => {}
-                })
-            };
-
-            expect(await probeSessionContext(kimiRecord(), {homedir: () => '/home/seat', fs: kimiFs})).toBeNull();
-        });
-
         test('adapters without local context authority (osascript, tmux, test) return null', async () => {
             for (const adapter of ['osascript', 'tmux', 'test']) {
                 expect(await probeSessionContext(record(adapter), {})).toBeNull();

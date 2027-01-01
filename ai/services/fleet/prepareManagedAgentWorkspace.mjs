@@ -75,7 +75,7 @@ import {
     writeProjectionReceipt,
     writtenStatus
 } from './residentFile.mjs';
-import {KIMI_SEAT_SERVERS, generateKimiSeatConfig}                                            from './generateKimiSeatConfig.mjs';
+import {isLegacyHarnessType}                                                            from './acp/legacyDefinitions.mjs';
 import {ANTIGRAVITY_MEMORY_FILE, ANTIGRAVITY_MCP_WORKSPACE_FILE, generateAntigravityMcpFiles} from './generateAntigravityMcpFiles.mjs';
 import {registerAntigravityProject}                                                           from './antigravityProjectRegistry.mjs';
 import {classifyAntigravityRuntimeFingerprint}                                                from './probeAntigravityRuntime.mjs';
@@ -238,6 +238,7 @@ async function applyManagedAgentWorkspacePlanUnchecked({
     instanceRoot: rawInstanceRoot,
     previousInstanceRoot = null,
     previousAgentId = null,
+    legacyHarnessType = null,
     agentosRuntimeRoot: rawAgentosRuntimeRoot,
     nodePath = process.execPath,
     runtime = process,
@@ -262,11 +263,20 @@ async function applyManagedAgentWorkspacePlanUnchecked({
         targetRepoRoot     = path.resolve(rawTargetRepoRoot),
         instanceRoot       = path.resolve(rawInstanceRoot),
         agentosRuntimeRoot = path.resolve(rawAgentosRuntimeRoot),
-        {agent}            = logicalPlan,
+        {agent}            = logicalPlan;
+
+    if (legacyHarnessType !== null && (!isLegacyHarnessType(legacyHarnessType) || agent.harnessType !== 'acp')) {
+        throw unsupported(`legacyHarnessType '${legacyHarnessType}' is only valid for migrated ACP seats`)
+    }
+
+    const
+        effectiveLegacy    = legacyHarnessType ?? (agent.harnessType === 'acp' && isLegacyHarnessType(agent.legacyHarnessType) ? agent.legacyHarnessType : null),
+        homeHarnessType    = effectiveLegacy ?? agent.harnessType,
         instanceHome       = deriveInstanceHome({
             instanceRoot,
-            agentId    : agent.id,
-            harnessType: agent.harnessType
+            agentId          : agent.id,
+            harnessType      : agent.harnessType,
+            ...(effectiveLegacy ? {legacyHarnessType: effectiveLegacy} : {})
         }),
         plan               = bindManagedAgentWorkspacePlan({
             logicalPlan,
@@ -280,7 +290,7 @@ async function applyManagedAgentWorkspacePlanUnchecked({
             previousAgentId,
             instanceRoot,
             targetRepoRoot,
-            agent,
+            agent: {...agent, harnessType: homeHarnessType},
             deriveInstanceHome
         }),
         checkResidentHome  = () => assertNoSymlinkSegments({
@@ -455,7 +465,8 @@ export async function prepareManagedAgentWorkspace({
     return applyManagedAgentWorkspacePlan({
         ...applyOptions,
         plan,
-        repoSlug: agent.metadata?.repo?.repoSlug ?? null,
+        legacyHarnessType: agent.legacyHarnessType ?? null,
+        repoSlug         : agent.metadata?.repo?.repoSlug ?? null,
         repoTrust
     })
 }
@@ -574,8 +585,6 @@ async function prepareHarnessArtifacts(params) {
         case 'codex':
         case 'codex-desktop':
             return prepareCodexArtifacts(params);
-        case 'kimi-code':
-            return {artifacts: await prepareKimiArtifacts(params)};
         case 'claude-code':
             return {artifacts: await prepareClaudeJsonArtifact(params)};
         case 'claude-desktop':
@@ -694,7 +703,7 @@ async function convergeSeatInstructions({agent, targetRepoRoot, instanceRoot, in
 
 /**
  * @summary Creates the seat-owned memory folder and fills only missing Codex/Antigravity birth files. Claude's
- * `autoMemoryDirectory` pins the same folder; Kimi scaffolds through its generator.
+ * `autoMemoryDirectory` pins the same folder.
  * Imported and bearer-authored files stay untouched. A relocated Claude pin follows the seat.
  * @param {Object}      options
  * @param {Object}      options.agent          Fleet registry agent definition.
@@ -706,18 +715,6 @@ async function convergeSeatInstructions({agent, targetRepoRoot, instanceRoot, in
  * @private
  */
 async function convergeSeatMemory({agent, targetRepoRoot, instanceRoot, previous, fileSystem}) {
-    if (agent.harnessType === 'kimi-code') {
-        const legacyDir = path.join(deriveAgentInstanceHome({instanceRoot, agentId: agent.id, harnessType: agent.harnessType}), 'memory');
-
-        await assertNoSymlinkSegments({rootPath: instanceRoot, targetPath: legacyDir, fileSystem, label: 'legacy seat memory'});
-
-        const entries = await ignoreEnoent(fileSystem.readdir(legacyDir), []);
-
-        if (entries.length) {
-            throw divergentArtifact(legacyDir, 'seat memory', 'legacy harness memory must be moved into the seat memory folder before preparation')
-        }
-    }
-
     const memoryDir = deriveAgentMemoryDir({instanceRoot, agentId: agent.id}),
           artifacts = [await ensureDirectoryArtifact(memoryDir, instanceRoot, fileSystem, {mode: 0o700})];
 
@@ -1521,189 +1518,6 @@ async function convergeClaudeRepositoryTrust({agent, instanceHome, claudeConfigR
 }
 
 /**
- * @summary Render current, legacy-transport, runtime-legacy, prior-env-placement, and rehomed file sets
- * for Kimi seat preparation.
- * @private
- */
-function renderSeatConfigSets({agent, instanceRoot, targetRepoRoot, instanceHome, agentosRuntimeRoot, plan, allPlan = plan, extraLegacyPlans = [], previous, catalog, generate, extraOptions}) {
-    if (selectEnabledSeatServers(catalog, allPlan, NEO_MCP_NAME_PREFIX).length === 0) {
-        throw unsupported(`harness '${agent.harnessType}' has no enabled MCP servers to wire`)
-    }
-
-    const
-        servers       = selectEnabledSeatServers(catalog, plan, NEO_MCP_NAME_PREFIX),
-        remoteServers = createRemoteServerMap(plan),
-        environment   = allPlan[0].environment,
-        optionsAt     = placement => ({
-            agentosRuntimeRoot,
-            targetRepoRoot: placement.targetRepoRoot,
-            seatEnvFile   : seatEnvFilePath(path.join(placement.instanceRoot, placement.agentId ?? agent.id)),
-            memoryDir     : deriveAgentMemoryDir({instanceRoot: placement.instanceRoot, agentId: placement.agentId ?? agent.id}),
-            nodeBinary    : allPlan[0].command,
-            servers,
-            ...extraOptions(placement)
-        }),
-        options       = optionsAt({targetRepoRoot, instanceHome, instanceRoot}),
-        legacyEnv     = {seatEnvFile: path.join(targetRepoRoot, '.env')},
-        renderFiles   = (overrides = {}, {base = options, remote = true, withEnv = true} = {}) => generate({
-            ...base, ...overrides,
-            ...(environment ? {environment: withEnv ? environment : {}} : {}),
-            ...(remote ? {remoteServers} : {})
-        }).files,
-        extraLegacy   = extraLegacyPlans.flatMap(legacyPlan => {
-            const legacyServers = selectEnabledSeatServers(catalog, legacyPlan, NEO_MCP_NAME_PREFIX),
-                  legacyOpts    = {servers: legacyServers, allowEmptyServers: legacyServers.length === 0};
-            return [renderFiles(legacyOpts), renderFiles(legacyOpts, {remote: false}), renderFiles({...legacyOpts, ...legacyEnv})]
-        });
-
-    return {
-        options,
-        files                  : renderFiles(),
-        legacyFiles            : renderFiles({}, {remote: false}),
-        runtimeLegacyFiles     : environment && renderFiles({}, {withEnv: false}),
-        runtimeLegacyStdioFiles: environment && renderFiles({}, {remote: false, withEnv: false}),
-        placementLegacyFiles   : [
-            renderFiles(legacyEnv),
-            renderFiles(legacyEnv, {remote: false}),
-            ...(environment ? [renderFiles(legacyEnv, {withEnv: false})] : []),
-            ...extraLegacy
-        ],
-        previousFiles          : previous && rehomeFiles(
-            renderFiles({}, {base: optionsAt(previous)}),
-            previous,
-            {targetRepoRoot, instanceHome}
-        )
-    }
-}
-
-async function prepareKimiArtifacts(params) {
-    const sets = renderSeatConfigSets({
-        ...params,
-        catalog     : KIMI_SEAT_SERVERS,
-        generate    : generateKimiSeatConfig,
-        extraOptions: placement => ({kimiHome: placement.instanceHome})
-    });
-
-    return convergeSeatConfigFiles({
-        ...sets, repoPath: params.targetRepoRoot, instanceHome: params.instanceHome, memoryDir: sets.options.memoryDir, fileSystem: params.fileSystem,
-        policies: [
-            {match: /config\.toml$/, ownedProjection: source => scanKimiOwnedToml(source).projection, relocatableLines: source => scanKimiOwnedToml(source).lines, ownedLabel: 'default_permission_mode,default_model,[[permission.rules]],[[hooks]]'},
-            {match: /\.kimi-code\/mcp\.json$/, ownedProjection: claudeJsonOwnedProjection, relocatableLines: source => linesStartingWithin(source, jsonPropertyRanges(source, ['mcpServers'], isNeoMcpName)), ownedLabel: 'mcpServers."neo-mjs-*"', transport: {adapter: 'kimi-code', containerName: 'mcpServers'}},
-            {match: /hooks\/identityAnchorHook\.mjs$/, ownedProjection: wholeFileOwnedProjection, relocatableLines: everyLine, ownedLabel: 'generated identity-anchor hook'}
-        ]
-    });
-}
-
-/**
- * Converge a generator's emission list against the workspace: each file lands under the policy
- * its path matches (Fleet-owned projection, fail-closed on divergence) or falls through to the
- * create-only bearer default — an existing file of ANY content reports MATCH untouched (the
- * seat's own authorship is never a divergence), an absent file is created from the template.
- * A relocated seat's `previousFiles` (the generator's rendering at its previous home) move first.
- * @private
- */
-async function convergeSeatConfigFiles({files, legacyFiles, runtimeLegacyFiles, runtimeLegacyStdioFiles, placementLegacyFiles, previousFiles, repoPath, instanceHome, memoryDir, fileSystem, policies}) {
-    const artifacts = [];
-
-    for (const file of files) {
-        const
-            contentAt         = list => list?.find(entry => entry.path === file.path)?.content,
-            policy            = policies.find(entry => entry.match.test(file.path)),
-            legacyContent     = contentAt(legacyFiles),
-            placementContents = (placementLegacyFiles || []).map(contentAt).filter(Boolean),
-            common            = {
-                filePath       : file.path,
-                desiredContent : file.content,
-                ownedProjection: policy ? policy.ownedProjection : createOnlyOwnedProjection,
-                ownedLabel     : policy ? policy.ownedLabel      : 'create-only bearer memory layer',
-                trustedRoot    : file.path.startsWith(memoryDir + path.sep) ? memoryDir
-                    : file.path.startsWith(repoPath + path.sep) ? repoPath : instanceHome,
-                fileSystem
-            },
-            relocationCandidates = policy ? [contentAt(previousFiles), ...(!policy.transport ? placementContents : [])].filter(Boolean) : [];
-        let moved = false;
-
-        for (const previousContent of relocationCandidates) {
-            if (await relocateGeneratedText({...common, previousContent, relocatableLines: policy.relocatableLines})) {
-                moved = true;
-                break
-            }
-        }
-        const converged = policy?.transport
-            ? await convergeTransportArtifact({
-                ...common,
-                legacyContent,
-                runtimeLegacyContent     : contentAt(runtimeLegacyFiles),
-                runtimeLegacyStdioContent: contentAt(runtimeLegacyStdioFiles),
-                placementLegacyContent   : placementContents,
-                mergeTransport           : (existing, desired, names) => mergeJsonTransport(existing, desired, policy.transport.containerName, names),
-                adapter                  : policy.transport.adapter,
-                instanceHome,
-                remote                   : file.content !== legacyContent
-            })
-            : [await convergeTextArtifact(common)];
-
-        markUpdatedIfMatched(converged[0], moved);
-
-        artifacts.push(...converged)
-    }
-
-    return artifacts;
-}
-
-/**
- * @summary Moves one generated file with its relocated seat. When the file's Fleet-owned projection is
- * still exactly the generator's rendering at the previous home, each generated line that changed between
- * the two renderings is replaced by its new line, but only inside the ranges the policy owns
- * (`relocatableLines`). The same line anywhere else, in an entry the operator added for instance, stays
- * as it was. Nothing is written unless the result projects to the current rendering; then convergence
- * decides, as on any Start.
- * @param {Object}   options
- * @param {String}   options.filePath         The file at the seat's current home.
- * @param {String}   options.previousContent  The generator's rendering at the previous home.
- * @param {String}   options.desiredContent   Its rendering here.
- * @param {Function} options.ownedProjection  The file's Fleet-owned projection.
- * @param {Function} options.relocatableLines `(source, {previousContent, desiredContent}) => Set<Number>`, the
- *     indexes of the lines the Fleet owns in `source`.
- * @param {String}   options.trustedRoot      The root no path segment may leave by a symlink.
- * @param {Object}   options.fileSystem       Promise filesystem seam.
- * @returns {Promise<Boolean>} Whether the file was rewritten.
- * @private
- */
-async function relocateGeneratedText({filePath, previousContent, desiredContent, ownedProjection, relocatableLines, trustedRoot, fileSystem}) {
-    const
-        existing   = await readTrustedText({filePath, trustedRoot, fileSystem, label: 'relocated seat file'}),
-        projectsTo = (source, rendering) => sameJson(ownedProjection(source), ownedProjection(rendering));
-
-    if (existing === null || projectsTo(existing, desiredContent) || !projectsTo(existing, previousContent)) return false;
-
-    const
-        before = previousContent.split('\n'),
-        after  = desiredContent.split('\n'),
-        moves  = new Map();
-
-    if (before.length !== after.length) return false;
-
-    for (const [index, line] of before.entries()) {
-        if (line === after[index]) continue;
-        // one previous line rendered two ways has no single new line
-        if (moves.has(line) && moves.get(line) !== after[index]) return false;
-
-        moves.set(line, after[index])
-    }
-
-    const
-        owned     = relocatableLines(existing, {previousContent, desiredContent}),
-        relocated = existing.split('\n').map((line, index) => owned.has(index) ? moves.get(line) ?? line : line).join('\n');
-
-    if (!projectsTo(relocated, desiredContent)) return false;
-
-    await publishTextAtomically({filePath, content: relocated, fileSystem});
-
-    return true
-}
-
-/**
  * @summary Brings an Antigravity memory loader up to date while it is still a Fleet rendering ({@link
  * isAntigravityMemoryLoader}). A seat move, a rename, a new login or a newer loader text changes what Fleet
  * renders, so such a file is replaced. Any other content is left to the convergence, which refuses it.
@@ -1791,63 +1605,6 @@ function createOnlyOwnedProjection() {
  */
 function wholeFileOwnedProjection(source) {
     return source;
-}
-
-/**
- * @summary Scan Kimi `config.toml` once for Fleet-owned scalars, array-of-tables blocks, and relocatable line indices.
- * Harness-owned additions the seat's first login writes (provider tables) sit outside the projection.
- * @private
- */
-function scanKimiOwnedToml(source) {
-    const result = {blocks: [], scalars: {}},
-          lines  = new Set();
-    let   current = null;
-
-    source.split(/\r?\n/).forEach((line, index) => {
-        const trimmed = line.trim();
-
-        if (/^\[\[[^\]]+\]\]$/.test(trimmed)) {
-            current = [trimmed];
-            result.blocks.push(current);
-            lines.add(index);
-            return
-        }
-        if (/^\[[^\]]+\]$/.test(trimmed)) { current = null; return }
-        if (current) {
-            lines.add(index);
-            if (trimmed && !trimmed.startsWith('#')) current.push(trimmed);
-            return
-        }
-
-        const scalar = trimmed.match(/^(default_permission_mode|default_model)\s*=\s*(.*)$/);
-        if (scalar) {
-            lines.add(index);
-            if (scalar[2]) result.scalars[scalar[1]] = scalar[2].trim()
-        }
-    });
-
-    return {projection: canonicalize(result), lines}
-}
-
-/**
- * @summary The lines whose first non-blank character lies inside one of the ranges.
- * @param {String}     source
- * @param {Number[][]} ranges `[start, end]` offsets.
- * @returns {Set<Number>}
- * @private
- */
-function linesStartingWithin(source, ranges) {
-    const owned  = new Set();
-    let   offset = 0;
-
-    source.split('\n').forEach((line, index) => {
-        const first = offset + line.length - line.trimStart().length;
-
-        ranges.some(([start, end]) => first >= start && first < end) && owned.add(index);
-        offset += line.length + 1
-    });
-
-    return owned
 }
 
 /**

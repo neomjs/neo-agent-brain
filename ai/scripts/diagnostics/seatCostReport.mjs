@@ -14,7 +14,7 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *
  * @summary Per-seat session-cost reporter for the swarm's harness seats.
  *
- * Aggregates the three harness-local token ledgers into one per-seat, per-day table:
+ * Aggregates the harness-local token ledgers into one per-seat, per-day table:
  *   - antigravity: explicit `<root>/brain/<id>/.system_generated/logs/transcript.jsonl`
  *     (`PLANNER_RESPONSE` + `CHECKPOINT` steps), `<root>/conversation_summaries.db`
  *     (`(root + child)` recursive lineage + optional workspace filter), and optional
@@ -25,14 +25,6 @@ import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
  *     `cache_creation_input_tokens` + `1h`/`5m` breakdown, `output_tokens`), excluding
  *     `isSidechain`, `isApiErrorMessage`, and `<synthetic>` replies, deduplicated by
  *     `message.id` (falling back to `uuid`) with no home-directory fallback.
- *   - kimi-code: `~/.kimi-code/sessions/<wd>/<session>/agents/main/wire.jsonl` `usage.record`
- *     lines (`inputOther` / `inputCacheRead` / `inputCacheCreation` / `output`, plus `model`
- *     for provider-family classification). Consecutive records that are identical on every
- *     consumed field (including `time` AND `model`) are wire double-writes and are deduped;
- *     a same-time/same-tokens pair whose model disagrees is two real records (a mid-session
- *     provider switch) and both are kept. The `agents/main`
- *     scope is contractual: subagent wires are excluded —
- *     empirically 1 usage record across 32 wires on the reference machine (2026-08-08 census).
  *
  * Harnesses without a ledger reader produce NO rows and are named on the report's coverage
  * line ({@link LEDGER_READERS}) — a missing source must be as visible as a missing measurement.
@@ -103,8 +95,7 @@ export const LEDGER_READERS = {
     'antigravity'   : true,
     'claude-code'   : true,
     'claude-desktop': false,
-    'codex'         : false,
-    'kimi-code'     : true
+    'codex'         : false
 };
 
 /**
@@ -163,7 +154,7 @@ function parseTokenCount(value) {
  * returns `null` — the honest signal that renders `unmeasured` downstream.
  *
  * @param {Object}   [identity]
- * @param {String}   [identity.model]      wire / transcript `model` field (e.g. `kimi-code/k3`, `gemini-4-carbon`)
+ * @param {String}   [identity.model]      transcript `model` field (e.g. `kimi/k3`, `gemini-4-carbon`)
  * @param {String}   [identity.providerID] optional provider identifier (e.g. `kimi-for-coding`)
  * @param {String}   [identity.modelID]    optional model identifier (e.g. `k3`)
  * @returns {'kimi'|'claude'|'gpt'|'gemini'|null}
@@ -202,48 +193,6 @@ export function resolveSeatFamily(records) {
     }
 
     return winner
-}
-
-/**
- * Parses kimi-code `wire.jsonl` content into usage records, deduping consecutive
- * double-written lines (identical on every consumed field including `time` AND `model` —
- * a model-disagreeing pair is a provider switch, not a double-write). Each record keeps
- * its `model` identity for provider-family classification.
- *
- * @param {String} content
- * @returns {Array<{time:Number, freshInput:Number, cacheRead:Number, cacheWrite:Number, output:Number, model:String, family:(String|null)}>}
- */
-export function parseKimiWire(content) {
-    const records = [];
-    let   prev    = null;
-
-    for (const line of content.split('\n')) {
-        if (!line.includes('"type":"usage.record"')) continue;
-
-        try {
-            const rec = JSON.parse(line);
-            const u   = rec.usage || {};
-            const row = {
-                time      : rec.time,
-                freshInput: u.inputOther         || 0,
-                cacheRead : u.inputCacheRead     || 0,
-                cacheWrite: u.inputCacheCreation || 0,
-                output    : u.output             || 0,
-                model     : rec.model            || '',
-                family    : classifyProviderFamily({model: rec.model})
-            };
-
-            const isDupe = prev && prev.time === row.time
-                && prev.freshInput === row.freshInput && prev.cacheRead === row.cacheRead
-                && prev.cacheWrite  === row.cacheWrite && prev.output    === row.output
-                && prev.model      === row.model;
-
-            if (!isDupe) records.push(row);
-            prev = row;
-        } catch {}
-    }
-
-    return records
 }
 
 /**
@@ -821,17 +770,13 @@ const USAGE = `Usage: node ai/scripts/diagnostics/seatCostReport.mjs [flags]
 
 Per-seat per-day session-cost table from the harness-local token ledgers
 (antigravity transcript.jsonl + conversation_summaries.db; claude-code session
-JSONL transcripts; kimi-code wire.jsonl).
+JSONL transcripts).
 
 Ledger flags:
   --antigravity-root <dir>              explicit Antigravity appDataDir (no homedir default)
   --antigravity-seat <seat>=<dir>[#flt] repeatable named Antigravity seat + optional workspace filter
   --claude-root <dir>                   explicit Claude Code projects/transcripts directory (no homedir default)
   --claude-seat <seat>=<dir>            repeatable named Claude Code seat + explicit transcripts directory
-  --kimi-root <dir>                     kimi-code sessions root (default ~/.kimi-code/sessions);
-                                        collects agents/main/wire.jsonl per session
-  --fixtures <dir>                      read fixture files (kimi-wire.jsonl), e.g.
-                                        the spec suite's deterministic synthetic fixtures
 
 Report flags:
   --from YYYY-MM-DD      include only days on/after this date
@@ -909,8 +854,6 @@ function parseArgs(argv) {
         else if (arg === '--help' || arg === '-h')   options.help = true;
         else if (arg === '--from')                   options.from = requireArgValue(argv, ++i, arg);
         else if (arg === '--to')                     options.to = requireArgValue(argv, ++i, arg);
-        else if (arg === '--kimi-root')              options.kimiRoot = requireArgValue(argv, ++i, arg);
-        else if (arg === '--fixtures')               options.fixtures = requireArgValue(argv, ++i, arg);
         else if (arg === '--antigravity-root')       options.antigravitySeats.push({seat: 'antigravity', rootDir: requireArgValue(argv, ++i, arg), workspaceFilter: null});
         else if (arg === '--antigravity-seat')       options.antigravitySeats.push(parseAntigravitySeatSpec(requireArgValue(argv, ++i, arg)));
         else if (arg === '--claude-root')            options.claudeSeats.push({seat: 'claude', rootDir: requireArgValue(argv, ++i, arg), flag: '--claude-root'});
@@ -919,32 +862,6 @@ function parseArgs(argv) {
     }
 
     return options
-}
-
-/**
- * Collects kimi-code usage records from the contractual source set: each session's
- * `agents/main/wire.jsonl`. Subagent wires are excluded by contract (the source ticket names this
- * source set); the 2026-08-08 census found exactly 1 usage record across all 32 wires
- * outside agents/main on the reference machine.
- */
-function collectKimiRecords(root) {
-    const records = [];
-
-    for (const wd of fs.readdirSync(root)) {
-        const wdDir = path.join(root, wd);
-
-        if (!fs.statSync(wdDir).isDirectory()) continue;
-
-        for (const session of fs.readdirSync(wdDir)) {
-            const wire = path.join(wdDir, session, 'agents/main/wire.jsonl');
-
-            if (fs.existsSync(wire)) {
-                records.push(...parseKimiWire(fs.readFileSync(wire, 'utf8')));
-            }
-        }
-    }
-
-    return records
 }
 
 /**
@@ -973,24 +890,7 @@ function main() {
             return;
         }
 
-        const seats               = [];
-        const hasAntigravityFlags = options.antigravitySeats.length > 0;
-        const hasClaudeFlags      = options.claudeSeats.length > 0;
-        const hasKimiFlags        = Boolean(options.kimiRoot);
-
-        if (options.fixtures) {
-            const wireContent = fs.readFileSync(path.join(options.fixtures, 'kimi-wire.jsonl'), 'utf8');
-
-            seats.push(
-                buildSeat('iris', 'kimi-code', parseKimiWire(wireContent))
-            );
-        } else if ((!hasAntigravityFlags && !hasClaudeFlags) || hasKimiFlags) {
-            const kimiRoot = options.kimiRoot || path.join(os.homedir(), '.kimi-code/sessions');
-
-            seats.push(
-                buildSeat('iris', 'kimi-code', collectKimiRecords(kimiRoot))
-            );
-        }
+        const seats = [];
 
         for (const spec of options.antigravitySeats) {
             seats.push(buildSeat(
@@ -1031,7 +931,6 @@ function main() {
             : redactSensitiveTokens(error?.message);
         console.error(`Error: ${safeMessage}`);
         console.error('Usage: node ai/scripts/diagnostics/seatCostReport.mjs [--antigravity-root <dir>] [--antigravity-seat <seat>=<dir>[#<filter>]] [--claude-root <dir>] [--claude-seat <seat>=<dir>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--ablation] [--json] [--help]');
-        console.error('  defaults read the live harness ledgers; --fixtures <dir> reads fixture files (kimi-wire.jsonl)');
         process.exit(1);
     }
 }

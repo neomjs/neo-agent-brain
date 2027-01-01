@@ -15,6 +15,7 @@ import PermissionService                                                        
 import AcpRegistryService                                                       from './RegistryService.mjs';
 import Seat                                                                     from './Seat.mjs';
 import WakeService                                                              from './WakeService.mjs';
+import {isLegacyHarnessType}                                                    from './legacyDefinitions.mjs';
 import {applyAcpAgentQuirks}                                                    from './quirks/index.mjs';
 
 /**
@@ -33,6 +34,31 @@ const
     RUNNING_SEAT_STATES    = new Set(['asks', 'busy', 'idle', 'login', 'starting']);
 
 let nextGeneration = 0;
+
+/**
+ * @summary Reads the persisted `sessionId` written by a retired harness's `wake-envelope.json`
+ * inside `instanceHome` so a migrated seat continues its existing conversation on its first ACP
+ * start before `registry.json` carries `sessionId`. Ignores envelopes targeting another `cwd` and
+ * fails open to `null` when absent or malformed.
+ * @param {String|null|undefined} instanceHome Resolved seat harness home directory.
+ * @param {String|null|undefined} cwd          Working directory the seat is starting in.
+ * @returns {String|null}
+ */
+function readLegacyWakeEnvelopeSessionId(instanceHome, cwd) {
+    if (typeof instanceHome !== 'string' || !instanceHome) return null;
+
+    try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(instanceHome, 'wake-envelope.json'), 'utf8'));
+
+        if (typeof parsed?.cwd === 'string' && parsed.cwd.trim() && typeof cwd === 'string' && cwd) {
+            if (path.resolve(parsed.cwd.trim()) !== path.resolve(cwd)) return null
+        }
+
+        return typeof parsed?.sessionId === 'string' && parsed.sessionId.trim() ? parsed.sessionId.trim() : null
+    } catch {
+        return null
+    }
+}
 
 /**
  * @summary Resolves the five ACP host service collaborators and optional test launch override.
@@ -444,17 +470,19 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
     const
-        instanceHome     = resolveAcpInstanceHome({instanceRoot, agentId: id, agent}),
-        seatRoot         = agent.seatHome || path.resolve(instanceRoot, id),
-        transcriptDir    = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),
-        usageDir         = opts.usageDir      ?? path.join(seatRoot, 'usage'),
-        cwd              = opts.cwd           ?? seatRoot,
-        initialSessionId = typeof agent.sessionId === 'string' && agent.sessionId.trim()
-            ? agent.sessionId.trim()
-            : readLegacyWakeEnvelopeSessionId({agent, instanceHome}),
-        needsBridge      = Array.isArray(opts.acpServerPlan) && opts.acpServerPlan.some(row => row.key === 'neural-link' && row.enabled),
-        bridgeToken      = needsBridge ? registry.mintBridgeToken(id)?.token ?? null : null,
-        serverPlan       = buildAcpServerPlan({
+        instanceHome      = resolveAcpInstanceHome({instanceRoot, agentId: id, agent}),
+        seatRoot          = agent.seatHome || path.resolve(instanceRoot, id),
+        transcriptDir     = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),
+        usageDir          = opts.usageDir      ?? path.join(seatRoot, 'usage'),
+        cwd               = opts.cwd           ?? seatRoot,
+        explicitSessionId = typeof agent.sessionId === 'string' && agent.sessionId.trim() ? agent.sessionId.trim() : null,
+        envelopeSessionId = !explicitSessionId && !opts.skipLegacyWakeEnvelope && isLegacyHarnessType(agent.legacyHarnessType)
+            ? readLegacyWakeEnvelopeSessionId({agent, instanceHome})
+            : null,
+        initialSessionId  = explicitSessionId ?? envelopeSessionId,
+        needsBridge       = Array.isArray(opts.acpServerPlan) && opts.acpServerPlan.some(row => row.key === 'neural-link' && row.enabled),
+        bridgeToken       = needsBridge ? registry.mintBridgeToken(id)?.token ?? null : null,
+        serverPlan        = buildAcpServerPlan({
             agent,
             agentIdentity,
             bridgeToken,
@@ -463,9 +491,10 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             opts,
             pat
         }),
-        seatEnv          = applyAcpAgentQuirks({
-            acpAgent: agent.acpAgent,
-            env     : {
+        seatEnv           = applyAcpAgentQuirks({
+            acpAgent    : agent.acpAgent,
+            instanceHome,
+            env         : {
                 XDG_CONFIG_HOME: instanceHome,
                 XDG_DATA_HOME  : instanceHome,
                 XDG_CACHE_HOME : path.join(instanceHome, 'cache'),
@@ -700,6 +729,18 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     try {
         await seat.start()
     } catch (error) {
+        if (
+            envelopeSessionId &&
+            (error?.method === 'session/load' || error?.method === 'session/resume') &&
+            !startSignal?.aborted &&
+            !record.stopRequested
+        ) {
+            return startSelfOwningSeatOnce(lifecycle, {
+                id,
+                agent,
+                opts: {...opts, skipLegacyWakeEnvelope: true}
+            })
+        }
         if (startSignal?.aborted || record.stopRequested) {
             return settleCanceledStart()
         }

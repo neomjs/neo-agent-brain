@@ -108,7 +108,7 @@ export const memoryCoreConfigTemplateTestMatch =
 // `better-sqlite3`, so they are Brain-tier by function. Named here per this config's own
 // named-match idiom — a THIRD brain-importing hook spec must be added explicitly (that is the
 // fragility the path seam exists to avoid; keep the list at two).
-export const brainHookTestMatch = /[\\/]hooks[\\/](codexContextHook|kimiTurnPresenceHook)\.spec\.mjs$/;
+export const brainHookTestMatch = /[\\/]hooks[\\/]codexContextHook\.spec\.mjs$/;
 
 /**
  * @summary Current recovery path for an absent or partial Brain dependency set.

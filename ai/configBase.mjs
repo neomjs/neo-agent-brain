@@ -819,11 +819,6 @@ class ConfigBase extends ConfigProvider {
                      */
                     claudeDesktop: leaf('/Applications/Claude.app/Contents/MacOS/Claude', 'NEO_FLEET_CLAUDE_DESKTOP_BIN', 'string'),
                     /**
-                     * The Kimi Code CLI — PATH-resolved by default.
-                     * @type {string}
-                     */
-                    kimiCode: leaf('kimi', 'NEO_FLEET_KIMI_CODE_BIN', 'string'),
-                    /**
                      * The codex harness binary. The default is the ChatGPT app's packaged CLI
                      * entrypoint, which updates with its app; production fleets pin this
                      * leaf, and the lifecycle status's `binaryVersion` surfaces what actually ran.

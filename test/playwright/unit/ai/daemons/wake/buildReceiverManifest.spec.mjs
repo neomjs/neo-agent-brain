@@ -277,7 +277,7 @@ test.describe('runManifestBuilder — per-peer composition', () => {
                     trigger              : 'SENT_TO_ME',
                     harnessTargetMetadata: {
                         ...webhookSubscription.harnessTargetMetadata,
-                        adapter   : 'kimi-server',
+                        adapter   : 'opencode-server',
                         signingKey: PEER_KEY
                     }
                 },

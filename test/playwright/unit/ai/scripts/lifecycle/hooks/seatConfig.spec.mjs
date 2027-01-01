@@ -22,8 +22,7 @@ const
         'claude/turnPresenceHook.mjs',
         'claude/wakeArmingHook.mjs',
         'claude/wakeListenerHook.mjs',
-        'codex/codex-context.mjs',
-        'kimi-code/turnPresenceHook.mjs'
+        'codex/codex-context.mjs'
     ];
 
 /**

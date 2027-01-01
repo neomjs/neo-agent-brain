@@ -20,7 +20,6 @@ import {
     getDefaultInstanceTarget,
     resolveGuiInstancePid
 } from './instanceResolver.mjs';
-import {withOutboxLock}       from './outboxLock.mjs';
 import {readProcessStartTime} from '../../services/shared/processStartTime.mjs';
 import {readSeatLastRunModel} from '../../scripts/lifecycle/hooks/claude/seatModelGuardHook.mjs';
 import {
@@ -62,7 +61,6 @@ function isLoopbackHost(hostname) {
 }
 const ABORTABLE_ADAPTERS = new Set([
     'acp-session',
-    'kimi-server',
     'webhook',
     'test-hang-abortable'
 ]);
@@ -344,14 +342,6 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
     if (adapter === COURIER_ADAPTER) {
         return deliverClaudeCourier({digest, effects, meta, record});
     }
-    if (adapter === 'kimi-server') {
-        await deliverKimiServer({digest, effects, meta, signal});
-        return 'delivered';
-    }
-    if (adapter === 'kimi-pull-bridge') {
-        await deliverKimiPullBridge({digest, effects, meta, record});
-        return 'delivered';
-    }
     if (adapter === 'tmux') {
         const session = meta.addressType === 'tmuxSession'
             ? meta.instanceAddress
@@ -372,140 +362,6 @@ async function performDispatch({adapter, adapterConfig, digest, meta, record, si
     }
 
     return skipped(`unknown-adapter:${adapter}`);
-}
-
-/**
- * @summary Delivers into one live Kimi session through its loopback server.
- * @private
- */
-async function deliverKimiServer({digest, effects, meta, signal}) {
-    const envelopePath     = meta.envelopePath || path.join(effects.homedir(), '.kimi-code', 'wake-envelope.json');
-    const tokenPath        = meta.tokenPath    || path.join(effects.homedir(), '.kimi-code', 'server.token');
-    const envelope         = await readJson(effects.fs, envelopePath, 'kimi-server wake envelope');
-    const {sessionId, cwd} = envelope;
-
-    if (typeof sessionId !== 'string' || typeof cwd !== 'string' || (meta.cwd && meta.cwd !== cwd)) {
-        throw new Error('kimi-server envelope does not match the configured seat');
-    }
-
-    const {host, port} = await resolveKimiCoordinates(effects, meta);
-    const token        = String(await effects.fs.readFile(tokenPath, 'utf8')).trim();
-
-    if (!isLoopbackHost(host) || !validPort(port) || token.length === 0) {
-        throw new Error('kimi-server has invalid loopback coordinates or token');
-    }
-
-    const deliverySignal = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-    const response       = await effects.fetch(
-        `http://${host}:${port}/api/v1/sessions/${encodeURIComponent(sessionId)}/prompts`,
-        {
-            method  : 'POST',
-            headers : {'content-type': 'application/json', 'authorization': `Bearer ${token}`},
-            body    : JSON.stringify({content: [{type: 'text', text: digest}]}),
-            redirect: 'error',
-            signal  : deliverySignal
-        }
-    );
-    if (response.status !== 200) {
-        throw new Error(`kimi-server submitPrompt expected HTTP 200, received ${response.status}`);
-    }
-    const body = await response.json();
-    if (body?.code !== 0) {
-        throw new Error(`kimi-server submitPrompt expected code 0, received ${JSON.stringify(body?.code ?? null)}`);
-    }
-}
-
-/**
- * @summary Resolves one unambiguous live Kimi loopback coordinate source.
- * @private
- */
-async function resolveKimiCoordinates(effects, meta) {
-    if (meta.lockPath) {
-        return readJson(effects.fs, meta.lockPath, 'kimi-server lock override');
-    }
-
-    const legacyPath = path.join(effects.homedir(), '.kimi-code', 'server', 'lock');
-    try {
-        return await readJson(effects.fs, legacyPath, 'kimi-server legacy lock');
-    } catch {
-        // v0.28+ has no legacy lock.
-    }
-
-    const instancesDir = path.join(effects.homedir(), '.kimi-code', 'server', 'instances');
-    const live         = [];
-
-    for (const entry of await effects.fs.readdir(instancesDir)) {
-        if (!entry.endsWith('.json')) continue;
-        try {
-            const candidate = await readJson(effects.fs, path.join(instancesDir, entry), 'kimi-server instance');
-            if (Number.isInteger(candidate.pid) && isProcessAlive(candidate.pid)) live.push(candidate);
-        } catch {
-            // Malformed/stale candidates are not coordinate authority.
-        }
-    }
-
-    if (live.length !== 1) {
-        throw new Error(`kimi-server requires exactly one live instance, found ${live.length}`);
-    }
-    return live[0];
-}
-
-/**
- * @summary Queues a pull-bridge wake under the existing strict outbox lock.
- * @private
- */
-async function deliverKimiPullBridge({digest, effects, meta, record}) {
-    const envelopePath                                                     = meta.envelopePath || path.join(effects.homedir(), '.kimi-code', 'wake-envelope.json');
-    const outboxPath                                                       = path.resolve(meta.outboxPath || path.join(effects.homedir(), '.kimi-code', 'wake-outbox.jsonl'));
-    const envelope                                                         = await readJson(effects.fs, envelopePath, 'kimi-pull-bridge wake envelope');
-    const {agentIdentity, sessionId, cwd, pid: processEpoch, pidStartedAt} = envelope;
-
-    if (agentIdentity !== record.route.agentIdentity ||
-        typeof sessionId !== 'string' ||
-        typeof cwd !== 'string' ||
-        !Number.isInteger(processEpoch) ||
-        typeof pidStartedAt !== 'string' ||
-        (meta.cwd && meta.cwd !== cwd)
-    ) {
-        throw new Error('kimi-pull-bridge envelope does not match the configured seat owner');
-    }
-    if (!isProcessAlive(processEpoch) || readProcessStartTime(processEpoch) !== pidStartedAt) {
-        throw new Error('kimi-pull-bridge envelope names a stale owner process');
-    }
-
-    const seatDir      = path.dirname(path.resolve(envelopePath));
-    const realSeatDir  = await effects.fs.realpath(seatDir);
-    const outboxParent = path.dirname(outboxPath);
-
-    if (!outboxPath.startsWith(seatDir + path.sep) && !outboxPath.startsWith(realSeatDir + path.sep)) {
-        throw new Error('kimi-pull-bridge outbox escapes the seat authority');
-    }
-    await effects.fs.ensureDir(outboxParent, {mode: 0o700});
-    const realParent = await effects.fs.realpath(outboxParent);
-    if (realParent !== realSeatDir && !realParent.startsWith(realSeatDir + path.sep)) {
-        throw new Error('kimi-pull-bridge outbox resolves outside the seat authority');
-    }
-    if (await effects.fs.pathExists(outboxPath)) {
-        if ((await effects.fs.lstat(outboxPath)).isSymbolicLink()) {
-            throw new Error('kimi-pull-bridge refuses a symbolic-link outbox');
-        }
-        await effects.fs.chmod(outboxPath, 0o600);
-    }
-
-    const entry = {
-        wakeId        : record.recordKey.slice(0, 16),
-        subscriptionId: record.subscriptionId,
-        agentIdentity,
-        sessionId,
-        processEpoch,
-        pidStartedAt,
-        digest,
-        writtenAt     : new Date().toISOString()
-    };
-
-    await withOutboxLock(outboxPath, () =>
-        effects.fs.appendFile(outboxPath, JSON.stringify(entry) + '\n', {mode: 0o600})
-    );
 }
 
 /**
@@ -1055,85 +911,8 @@ async function spawnOsascriptOnce(effects, args, subscriptionId) {
  * @returns {Promise<{contextTokens: Number, lastActivityAt: Number|null, sessionId: String}|null>}
  */
 export async function probeSessionContext(record, dependencies = {}) {
-    const meta    = record?.route?.harnessTargetMetadata || {};
-    const adapter = meta.adapter || null;
-    const effects = {
-        fetch  : globalThis.fetch,
-        fs,
-        homedir: os.homedir,
-        ...dependencies
-    };
-
-    try {
-        if (adapter === 'kimi-server' || adapter === 'kimi-pull-bridge') {
-            return await probeKimiWireSession({effects, meta});
-        }
-    } catch {
-        return null;
-    }
-
-    return null;
-}
-
-/**
- * @summary Reads the Kimi session's context size from the tail of its `wire.jsonl` usage ledger —
- * the same harness-side telemetry the flatrate forensics were computed from. The session id comes
- * from the seat's wake envelope (rotation-safe); the working-dir bucket is discovered, never
- * assumed.
- * @private
- */
-async function probeKimiWireSession({effects, meta}) {
-    const envelopePath = meta.envelopePath || path.join(effects.homedir(), '.kimi-code', 'wake-envelope.json');
-    const envelope     = await readJson(effects.fs, envelopePath, 'kimi wake envelope');
-    const {sessionId}  = envelope;
-
-    if (typeof sessionId !== 'string' || sessionId.length === 0) return null;
-
-    const sessionsRoot = path.join(effects.homedir(), '.kimi-code', 'sessions');
-
-    for (const bucket of await effects.fs.readdir(sessionsRoot)) {
-        const wirePath = path.join(sessionsRoot, bucket, sessionId, 'agents', 'main', 'wire.jsonl');
-
-        if (!await effects.fs.pathExists(wirePath)) continue;
-
-        // Tail-read only: these ledgers reach tens of MB inside a single session.
-        const {size} = await effects.fs.stat(wirePath);
-        const start  = Math.max(0, size - 262_144);
-        const handle = await effects.fs.open(wirePath, 'r');
-        let   chunk;
-
-        try {
-            const buffer = Buffer.alloc(size - start);
-            await handle.read(buffer, 0, buffer.length, start);
-            chunk = buffer.toString('utf8');
-        } finally {
-            await handle.close();
-        }
-
-        const lines = chunk.split('\n');
-
-        for (let i = lines.length - 1; i >= 0; i--) {
-            if (!lines[i].includes('"usage"')) continue;
-
-            let parsed;
-            try { parsed = JSON.parse(lines[i]) } catch { continue; } // a tail-sliced first line is partial
-
-            const usage = parsed?.usage;
-            if (!usage || !Number.isFinite(usage.inputOther)) continue;
-
-            let lastActivityAt = parsed.timestamp ?? parsed.time ?? null;
-            if (Number.isFinite(lastActivityAt) && lastActivityAt < 1e11) lastActivityAt *= 1000;
-
-            return {
-                contextTokens : (usage.inputOther || 0) + (usage.inputCacheRead || 0),
-                lastActivityAt: Number.isFinite(lastActivityAt) ? lastActivityAt : null,
-                sessionId
-            };
-        }
-
-        return null; // the located wire ledger has no usable usage line yet
-    }
-
+    void record;
+    void dependencies;
     return null;
 }
 
@@ -1228,21 +1007,6 @@ async function readJson(fsImpl, filePath, label) {
  */
 function validPort(value) {
     return Number.isInteger(value) && value > 0 && value <= 65535;
-}
-
-/**
- * @summary Probes whether a host-local process id still exists.
- * @param {Number} pid
- * @returns {Boolean}
- * @private
- */
-function isProcessAlive(pid) {
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (error) {
-        return error.code === 'EPERM';
-    }
 }
 
 /**

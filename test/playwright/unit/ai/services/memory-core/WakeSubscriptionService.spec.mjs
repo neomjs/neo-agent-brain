@@ -996,44 +996,40 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
         });
     });
 
-    test('kimi-pull-bridge selection retires stale kimi-server web coordinates atomically (#15665)', async () => {
+    test('retired kimi-server and kimi-pull-bridge adapters are rejected on subscribe while persisted rows stay readable and unsubscribable', async () => {
         await RequestContextService.run({agentIdentityNodeId: '@alice'}, async () => {
-            // Subscribe: pull-bridge metadata carrying stale web coordinates arrives retired.
-            const res = await WakeSubscriptionService.subscribe({
-                trigger              : 'SENT_TO_ME',
-                harnessTarget        : 'bridge-daemon',
-                harnessTargetMetadata: {
-                    adapter  : 'kimi-pull-bridge',
-                    cwd      : '/seat/checkout',
-                    lockPath : '/stale/instances/dead.json',
-                    tokenPath: '/stale/server.token'
-                }
-            });
+            for (const retiredAdapter of ['kimi-server', 'kimi-pull-bridge']) {
+                await expect(WakeSubscriptionService.subscribe({
+                    trigger              : 'SENT_TO_ME',
+                    harnessTarget        : 'bridge-daemon',
+                    harnessTargetMetadata: {adapter: retiredAdapter}
+                })).rejects.toThrow(/Invalid adapter/i);
 
-            const stored = WakeSubscriptionService.subscriptionCache.get(res.subscriptionId);
-            expect(stored.harnessTargetMetadata.adapter).toBe('kimi-pull-bridge');
-            expect(stored.harnessTargetMetadata).not.toHaveProperty('lockPath');
-            expect(stored.harnessTargetMetadata).not.toHaveProperty('tokenPath');
+                const legacyId = `WAKE_SUB:legacy-${retiredAdapter}`;
+                GraphService.upsertNode({
+                    id        : legacyId,
+                    type      : 'WAKE_SUBSCRIPTION',
+                    properties: {
+                        agentIdentity        : '@alice',
+                        trigger              : 'SENT_TO_ME',
+                        filters              : {},
+                        harnessTarget        : 'bridge-daemon',
+                        harnessTargetMetadata: {adapter: retiredAdapter},
+                        status               : 'active',
+                        createdAt            : new Date().toISOString(),
+                        updatedAt            : new Date().toISOString()
+                    }
+                });
+                GraphService.linkNodes('@alice', legacyId, 'SUBSCRIBES_TO', 1.0);
+                WakeSubscriptionService.subscriptionCache.delete(legacyId);
 
-            // Update: a legacy kimi-server route switching to the pull-bridge retires coordinates.
-            const legacy = await WakeSubscriptionService.subscribe({
-                trigger              : 'TASK_STATE_CHANGED',
-                harnessTarget        : 'bridge-daemon',
-                harnessTargetMetadata: {
-                    adapter  : 'kimi-server',
-                    lockPath : '/stale/instances/dead.json',
-                    tokenPath: '/stale/server.token'
-                }
-            });
+                const listed = await WakeSubscriptionService.list({subscriptionId: legacyId});
+                expect(listed.subscriptions).toHaveLength(1);
+                expect(listed.subscriptions[0].harnessTargetMetadata.adapter).toBe(retiredAdapter);
 
-            const updated = await WakeSubscriptionService.update({
-                subscriptionId       : legacy.subscriptionId,
-                harnessTargetMetadata: {adapter: 'kimi-pull-bridge'}
-            });
-
-            expect(updated.currentState.harnessTargetMetadata.adapter).toBe('kimi-pull-bridge');
-            expect(updated.currentState.harnessTargetMetadata).not.toHaveProperty('lockPath');
-            expect(updated.currentState.harnessTargetMetadata).not.toHaveProperty('tokenPath');
+                const removed = await WakeSubscriptionService.unsubscribe({subscriptionId: legacyId});
+                expect(removed.status).toBe('removed');
+            }
         });
     });
 

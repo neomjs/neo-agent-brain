@@ -134,7 +134,7 @@ test.describe('Neo.ai.mcp.server.memory-core Tool limits', () => {
             'tokenPath',
             'url'
         ]));
-        expect(metadata.properties.adapter.enum).toEqual(['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']);
+        expect(metadata.properties.adapter.enum).toEqual(['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'primary-session', 'acp-session']);
         expect(metadata.properties.envelopePath.type).toBe('string');
         expect(metadata.properties.addressType.enum).toEqual(['userDataDir', 'pid', 'tmuxSession', 'webhookUrl', null]);
 
@@ -143,7 +143,7 @@ test.describe('Neo.ai.mcp.server.memory-core Tool limits', () => {
         const handbook = await toolService.callTool('get_mcp_tool_handbook', {toolId: 'manage_wake_subscription'});
 
         expect(handbook.inputSchema.properties.harnessTargetMetadata.description)
-            .toContain("exempt for envelope-routed adapters 'kimi-server', 'kimi-pull-bridge', and 'acp-session'");
+            .toContain("exempt for 'acp-session'");
     });
 
     test('get_neighbors output schema exposes semanticVectorId contract (#11680)', async () => {

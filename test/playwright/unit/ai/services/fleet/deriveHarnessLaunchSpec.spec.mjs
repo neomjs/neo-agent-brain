@@ -213,7 +213,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
     });
 
     test('LAUNCHABLE_HARNESS_TYPES is the frozen alphabetical template subset AND every entry is a registered harness type', () => {
-        expect(LAUNCHABLE_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code']);
+        expect(LAUNCHABLE_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop']);
         expect(Object.isFrozen(LAUNCHABLE_HARNESS_TYPES)).toBe(true);
 
         // The lockstep invariant the module also guards at import: launch vocabulary ⊆ the shared
@@ -235,7 +235,7 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(getHarnessAuthMode('claude-code')).toBe('marker');
         expect(getHarnessAuthMode('claude-desktop')).toBe('in-app');
         expect(getHarnessAuthMode('antigravity')).toBe('in-app');
-        expect(getHarnessAuthMode('kimi-code')).toBe('env-key');
+        expect(getHarnessAuthMode('kimi-code')).toBeNull();
         expect(getHarnessAuthMode('acp')).toBe('protocol');
         expect(getHarnessAuthMode('opencode')).toBeNull();
         expect(getHarnessAuthMode('opencode-desktop')).toBeNull();
@@ -254,21 +254,12 @@ test.describe('deriveHarnessLaunchSpec (per-family harness launch templates)', (
         expect(call).toThrow(/'antigravity'/);
     });
 
-    test('kimi-code: the resident web-server template with the single-var KIMI_CODE_HOME isolation (#15612)', () => {
-        const spec = deriveHarnessLaunchSpec({harnessType: 'kimi-code', instanceHome: '/srv/instances/p/kimi', binaryPath: '/usr/local/bin/kimi'});
+    test('retired kimi-code harness has no launch template and no version pin probe', async () => {
+        const {resolveRemoteMcpCapabilityProbe} = await import('../../../../../../ai/services/fleet/deriveHarnessLaunchSpec.mjs');
 
-        expect(spec).toEqual({
-            command         : '/usr/local/bin/kimi',
-            args            : ['web', '--no-open', '--port', '0'],
-            env             : {KIMI_CODE_HOME: '/srv/instances/p/kimi'},
-            versionProbeArgs: ['--version']
-        });
-
-        // fresh spec per call — a mutating caller never bleeds into the template
-        const other = deriveHarnessLaunchSpec({harnessType: 'kimi-code', instanceHome: '/srv/instances/p/kimi', binaryPath: '/usr/local/bin/kimi'});
-        spec.args.push('--extra');
-        expect(other.args).toEqual(['web', '--no-open', '--port', '0']);
-        expect(spec.env).not.toBe(other.env);
+        expect(() => deriveHarnessLaunchSpec({harnessType: 'kimi-code', instanceHome: '/srv/instances/p/kimi', binaryPath: '/usr/local/bin/kimi'}))
+            .toThrow(/unsupported harnessType 'kimi-code'/);
+        expect(resolveRemoteMcpCapabilityProbe('kimi-code')).toBeNull();
     });
 
     test('fails loud on contract violations (no silent default spec)', () => {

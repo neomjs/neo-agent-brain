@@ -16,9 +16,20 @@ import {assertSeatSegment} from '../deriveAgentRepoPath.mjs';
  * @type {Readonly<Record<String, Readonly<{harnessType: String, acpAgent: String, legacyHarnessType: String}>>>}
  */
 export const LEGACY_HARNESS_MIGRATIONS = Object.freeze({
-    'opencode'        : Object.freeze({harnessType: 'acp', acpAgent: 'opencode', legacyHarnessType: 'opencode'}),
-    'opencode-desktop': Object.freeze({harnessType: 'acp', acpAgent: 'opencode', legacyHarnessType: 'opencode-desktop'})
+    'kimi-code'       : Object.freeze({harnessType: 'acp', acpAgent: 'kimi-code', legacyHarnessType: 'kimi-code'}),
+    'opencode'        : Object.freeze({harnessType: 'acp', acpAgent: 'opencode',  legacyHarnessType: 'opencode'}),
+    'opencode-desktop': Object.freeze({harnessType: 'acp', acpAgent: 'opencode',  legacyHarnessType: 'opencode-desktop'})
 });
+
+/**
+ * @summary Reports whether `harnessType` is an allowlisted retired legacy harness key that
+ * normalizes onto `harnessType: 'acp'`.
+ * @param {*} harnessType
+ * @returns {Boolean}
+ */
+export function isLegacyHarnessType(harnessType) {
+    return typeof harnessType === 'string' && Object.hasOwn(LEGACY_HARNESS_MIGRATIONS, harnessType)
+}
 
 /**
  * @summary Normalizes an agents record table from `registry.json` against a retired-harness
@@ -95,7 +106,6 @@ export function persistMigratedRegistryTable({registry, agents, migrations = LEG
         if (raw && typeof raw === 'object' && !Array.isArray(raw) &&
             raw.agents && typeof raw.agents === 'object' && !Array.isArray(raw.agents)) {
             const fresh = normalizeLegacySeatEntries(raw.agents, migrations);
-
             if (fresh.migrated) {
                 registry.writeRegistry(fresh.agents, writeLease)
             }

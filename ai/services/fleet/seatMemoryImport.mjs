@@ -33,7 +33,7 @@ export const MEMORY_IMPORT_NONE = 'none';
  */
 export const MEMORY_IMPORT_RECEIPT = '.neo-fleet-seat-memory-import.json';
 
-const MEMORY_FAMILIES = new Set(['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code']);
+const MEMORY_FAMILIES = new Set(['claude-code', 'claude-desktop', 'codex', 'codex-desktop']);
 
 /**
  * @summary Derives a bound seat's native Codex notes from its current host placement, never a caller path.
@@ -384,7 +384,11 @@ async function findMemoryImportReceipt({agent, instanceRoot, destination, canoni
         }
     }
 
-    const harnessTypes = [agent.harnessType, ...[...MEMORY_FAMILIES].filter(type => type !== agent.harnessType)];
+    const harnessTypes = [...new Set([
+        agent.harnessType,
+        ...(agent.legacyHarnessType ? [agent.legacyHarnessType] : []),
+        ...MEMORY_FAMILIES
+    ])];
 
     for (const harnessType of harnessTypes) {
         const legacyPath = path.join(

@@ -252,8 +252,6 @@ const PRODUCTION_ADAPTERS      = new Set([
     'tmux',
     'claude-courier',
     'codex-app-server',
-    'kimi-server',
-    'kimi-pull-bridge',
     'primary-session',
     'acp-session'
 ]);

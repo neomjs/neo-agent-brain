@@ -227,28 +227,6 @@ for (const harnessType of PREPARED_HARNESS_TYPES) {
     }
 }
 
-for (const [harnessType, file, container] of [['kimi-code', 'neomjs/neo/.kimi-code/mcp.json', 'mcpServers']]) {
-    test(`an operator's own ${harnessType} MCP entry stays as written, even when it copies a Fleet entry line for line`, async () => {
-        const
-            rootB          = path.join(root, 'B'),
-            {agent, rootA} = await preparedAndCopied({harnessType, remote: false, copies: [rootB]}),
-            filePath       = path.join(rootB, agent.id, file),
-            source         = await fs.readFile(filePath, 'utf8'),
-            fleetEntry     = source.match(new RegExp(`\\n( +)"neo-mjs-neural-link": \\{[\\s\\S]*?\\n\\1\\}`))[0],
-            operatorEntry  = fleetEntry.replace('"neo-mjs-neural-link"', '"operator-custom"');
-
-        // the operator's entry sits first in the container, a byte copy of the Fleet's under another name
-        await fs.writeFile(filePath, source.replace(`"${container}": {`, `"${container}": {${operatorEntry},`));
-
-        await prepare({agent, agentsRoot: rootB, remote: false, previousInstanceRoot: rootA});
-
-        const relocated = await fs.readFile(filePath, 'utf8');
-
-        expect(relocated, 'the operator entry is byte-identical').toContain(operatorEntry);
-        expect(relocated.match(new RegExp(`\\n( +)"neo-mjs-neural-link": \\{[\\s\\S]*?\\n\\1\\}`))[0], 'the Fleet entry moved').not.toContain(rootA)
-    })
-}
-
 test('a destination checkout the operator distrusts in Codex refuses the moved trust block, and the file stays as it was', async () => {
     const
         rootB          = path.join(root, 'B'),

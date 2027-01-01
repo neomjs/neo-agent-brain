@@ -92,7 +92,7 @@ export const MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS = Object.freeze({
  * @type {ReadonlyArray<String>}
  * @private
  */
-const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code']);
+const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze([]);
 
 {
     const catalogKeys = new Set(MCP_SERVERS.map(entry => entry.key));
@@ -686,7 +686,7 @@ export function createRemoteServerMap(plan) {
 
 /**
  * @summary Filter a fixed seat-server catalog by the enabled entries in a workspace plan.
- * @param {Object[]} catalog Fixed harness server catalog (`KIMI_SEAT_SERVERS`).
+ * @param {Object[]} catalog Fixed harness server catalog.
  * @param {Object[]} plan    Resolved MCP server plan rows.
  * @param {String}   prefix  Managed server name prefix (`neo-mjs-`).
  * @returns {Object[]}

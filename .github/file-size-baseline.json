@@ -27,7 +27,7 @@
 
     "ai/services/memory-core/MemoryService.mjs": 1610,
 
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1269,
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1265,
 
     "ai/services/memory-core/helpers/standaloneSqliteIndex.mjs": 1184
 }
