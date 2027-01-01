@@ -8,7 +8,7 @@ const
     claimWorkflowPath    = path.join(repoRoot, '.github/workflows/claim-responder.yml'),
     mergeWorkflowPath    = path.join(repoRoot, '.github/workflows/merge-comment.yml'),
     contributingPath     = path.join(repoRoot, 'CONTRIBUTING.md'),
-    CANONICAL_ENGINE_SHA = '69856d6214bbd3b18a7498c2948164d815630814',
+    CANONICAL_ENGINE_SHA = '3a1c247551a378c11434bbee7fe3063043d0840f',
     LEGACY_ENGINE_SHA    = '049850eda36e203580f8f00bbce6943e86419311',
     PERMISSION_RANK      = Object.freeze({none: 0, read: 1, write: 2}),
     CALLED_CLAIM_PERMS   = Object.freeze({

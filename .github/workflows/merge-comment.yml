@@ -1,6 +1,8 @@
 # Thin caller for neomjs/neo's reusable merge-comment workflow: a merged pull request from outside the team gets the
 # Engine's merge comment here too (the author's standing, curated issues to take next, the badge). Owns only the
 # trigger and the token's permissions; the filter, the concurrency and the words live in neomjs/neo at the pinned SHA.
+# Dependabot hasn't moved this commit since 30 December 2026: whoever changes the called workflow in neomjs/neo moves it
+# here as well.
 name: Merge comment
 
 permissions:
@@ -14,4 +16,4 @@ on:
 
 jobs:
   comment:
-    uses: neomjs/neo/.github/workflows/merge-comment.yml@69856d6214bbd3b18a7498c2948164d815630814
+    uses: neomjs/neo/.github/workflows/merge-comment.yml@3a1c247551a378c11434bbee7fe3063043d0840f
