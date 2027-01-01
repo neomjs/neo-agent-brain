@@ -98,7 +98,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
         expect(admitted.issueNumber).toBe(25999);
         expect(admitted.selfClaimReason).toEqual({category: 'live-blocker', detail: 'dev CI broken for all seats'});
         expect(restPosts).toBe(1);
-        expect(lastPayload.body).toContain('Self-Claim Reason (`E.1`): `live-blocker` — dev CI broken for all seats (assignees: `@neo-gemini-julia`)');
+        expect(lastPayload.body).toContain('Self-claim reason: `live-blocker` — dev CI broken for all seats (assignees: `@neo-gemini-julia`)');
     });
 
     test('createIssue exempts epic carve-out, outside contributors, human operator, and unassigned default on public repos', async () => {
@@ -123,7 +123,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
             expect(r.selfClaimReason).toBeUndefined();
         }
         expect(bodies).toHaveLength(4);
-        for (const b of bodies) expect(b.body).not.toContain('Self-Claim Reason');
+        for (const b of bodies) expect(b.body).not.toContain('Self-claim reason:');
     });
 
     test('createIssue on ungoverned repos reads cached isPrivate from GET_VIEWER_PERMISSION with zero extra GraphQL calls', async () => {
@@ -293,7 +293,44 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
         expect(prospective.error).toBeUndefined();
         expect(prospective.selfClaimReason).toBeUndefined();
 
-        // 5. Unreadable visibility fails closed
+        // 5. Audit comment write failure (e.g. secondary rate limit): assignment still succeeds,
+        // selfClaimReason is omitted, and selfClaimAuditWarning surfaces exact manual comment text.
+        fetchCount = 0;
+        GraphqlService.query = async (query, vars) => {
+            if (query === GET_ISSUE_ASSIGNEES) {
+                fetchCount++;
+                return {
+                    repository: {
+                        isPrivate: false,
+                        issue    : {
+                            id       : 'I_pub_rl',
+                            labels   : {nodes: [{name: 'enhancement'}]},
+                            assignees: {nodes: fetchCount === 1 ? [] : [{login: 'neo-gemini-julia'}]}
+                        }
+                    }
+                };
+            }
+            if (vars?.subjectId) throw new Error('You have exceeded a secondary rate limit');
+            throw new Error('Unexpected query');
+        };
+        const degraded = await IssueService.manageIssueAssignees({
+            repo           : 'neomjs/neo',
+            issue_number   : 25619,
+            action         : 'add',
+            assignees      : ['@me'],
+            selfClaimReason: {category: 'blocks-wave', detail: 'why'}
+        });
+        expect(degraded.error).toBeUndefined();
+        expect(degraded.verifiedAssignees).toEqual(['neo-gemini-julia']);
+        expect(degraded.selfClaimReason).toBeUndefined();
+        expect(degraded.selfClaimAuditWarning).toBeDefined();
+        expect(degraded.selfClaimAuditWarning.error).toContain('secondary rate limit');
+        expect(degraded.selfClaimAuditWarning.message).toContain('Post it manually');
+        expect(degraded.selfClaimAuditWarning.commentBody).toContain('`[self-claim-reason]`');
+        expect(degraded.selfClaimAuditWarning.commentBody).toContain('`blocks-wave`');
+        expect(degraded.selfClaimAuditWarning.commentBody).toContain('why');
+
+        // 6. Unreadable visibility fails closed
         GraphqlService.query = async () => ({
             repository: {issue: {id: 'I_unk', labels: {nodes: []}, assignees: {nodes: []}}}
         });

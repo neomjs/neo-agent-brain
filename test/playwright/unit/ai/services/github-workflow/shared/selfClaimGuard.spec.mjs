@@ -9,6 +9,7 @@ import {
     getCanonicalMaintainerLogins,
     isEpicLabelSet,
     normalizeLogin,
+    persistSelfClaimAuditComment,
     validateSelfClaimReason
 } from '../../../../../../../ai/services/github-workflow/shared/selfClaimGuard.mjs';
 
@@ -131,21 +132,51 @@ test.describe('ai/services/github-workflow/shared/selfClaimGuard (#3089)', () =>
         })).toEqual(['neo-opus-grace']);
     });
 
-    test('formats visible GitHub body footer and audit comment', () => {
+    test('formats visible GitHub body footer and audit comment without internal shorthand', () => {
         const footer = appendSelfClaimReasonFooter('Issue body.', {
             category: 'maintainer-only-surface',
             detail  : 'MCP github-workflow server contract'
         }, ['neo-gemini-julia']);
 
-        expect(footer).toContain('Issue body.\n\nSelf-Claim Reason (`E.1`): `maintainer-only-surface` — MCP github-workflow server contract (assignees: `@neo-gemini-julia`)');
+        expect(footer).toContain('Issue body.\n\nSelf-claim reason: `maintainer-only-surface` — MCP github-workflow server contract (assignees: `@neo-gemini-julia`)');
+        expect(footer).not.toContain('E.1');
 
         const comment = formatSelfClaimAuditComment(['neo-opus-grace'], {
             category: 'live-blocker',
             detail  : 'dev workflow broken'
         });
         expect(comment).toContain('`[self-claim-reason]`');
+        expect(comment).not.toContain('E.1');
         expect(comment).toContain('`@neo-opus-grace`');
         expect(comment).toContain('`live-blocker`');
         expect(comment).toContain('dev workflow broken');
+    });
+
+    test('persistSelfClaimAuditComment reports persisted state and returns manual-post warning on failure', async () => {
+        const base = {
+            issueNumber       : 1,
+            matchedMaintainers: ['neo-gemini-julia'],
+            selfClaimReason   : {category: 'blocks-wave', detail: 'why'},
+            repoFullName      : 'neomjs/neo',
+            issueNodeId       : 'I_1'
+        };
+
+        const ok = await persistSelfClaimAuditComment({...base, postComment: async () => {}});
+        expect(ok).toEqual({persisted: true});
+
+        const missingId = await persistSelfClaimAuditComment({...base, issueNodeId: null, getIssueNodeId: async () => null, postComment: async () => {}});
+        expect(missingId.persisted).toBe(false);
+        expect(missingId.warning.message).toContain('not persisted');
+        expect(missingId.warning.commentBody).toContain('`blocks-wave`');
+
+        const rateLimited = await persistSelfClaimAuditComment({
+            ...base,
+            postComment: async () => { throw new Error('You have exceeded a secondary rate limit'); }
+        });
+        expect(rateLimited.persisted).toBe(false);
+        expect(rateLimited.warning.error).toContain('secondary rate limit');
+        expect(rateLimited.warning.message).toContain('Post it manually');
+        expect(rateLimited.warning.commentBody).toContain('`blocks-wave`');
+        expect(rateLimited.warning.commentBody).toContain('why');
     });
 });

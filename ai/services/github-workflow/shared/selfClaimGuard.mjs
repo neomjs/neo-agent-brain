@@ -201,7 +201,7 @@ export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [],
 }
 
 /**
- * @summary Appends a structured GitHub-visible `E.1` self-claim footer line to an issue body.
+ * @summary Appends a structured GitHub-visible self-claim footer line to an issue body.
  * @param {String}   body               Base issue body text.
  * @param {Object}   selfClaimReason    Validated `{category, detail}`.
  * @param {String[]} matchedMaintainers Maintainer logins admitted under the reason.
@@ -209,7 +209,7 @@ export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [],
  */
 export function appendSelfClaimReasonFooter(body, selfClaimReason, matchedMaintainers = []) {
     const handles = matchedMaintainers.map(u => `\`@${normalizeLogin(u)}\``).join(', ');
-    const footer  = `Self-Claim Reason (\`E.1\`): \`${selfClaimReason.category}\` — ${selfClaimReason.detail}`
+    const footer  = `Self-claim reason: \`${selfClaimReason.category}\` — ${selfClaimReason.detail}`
         + (handles ? ` (assignees: ${handles})` : '');
     const trimmed = typeof body === 'string' ? body.trimEnd() : '';
 
@@ -224,7 +224,7 @@ export function appendSelfClaimReasonFooter(body, selfClaimReason, matchedMainta
  */
 export function formatSelfClaimAuditComment(matchedMaintainers, selfClaimReason) {
     return [
-        `**\`[self-claim-reason]\` public-repo maintainer assignment (\`E.1\`)**`,
+        `**\`[self-claim-reason]\` public-repo maintainer assignment**`,
         ``,
         `**Assignees:** ${matchedMaintainers.map(u => `\`@${normalizeLogin(u)}\``).join(', ')}`,
         `**Category:** \`${selfClaimReason.category}\``,
@@ -235,8 +235,9 @@ export function formatSelfClaimAuditComment(matchedMaintainers, selfClaimReason)
 }
 
 /**
- * @summary Persists an accepted `E.1` `selfClaimReason` as a GitHub-visible audit comment with
- * graceful degradation (comment failures never roll back a succeeded assignee mutation).
+ * @summary Persists an accepted `selfClaimReason` as a GitHub-visible audit comment and reports
+ * whether the comment landed. Comment failures never roll back a succeeded assignee mutation; on
+ * failure, returns a caller-visible warning carrying the exact comment text to post manually.
  * @param {Object}      options
  * @param {Function}    options.postComment        Async `(subjectId, body) => Promise<void>` writer.
  * @param {Function}    options.getIssueNodeId     Async `() => Promise<String|null>` fallback resolver.
@@ -246,7 +247,7 @@ export function formatSelfClaimAuditComment(matchedMaintainers, selfClaimReason)
  * @param {String}      options.repoFullName       `owner/name` coordinate for logging.
  * @param {String|null} [options.issueNodeId=null] Pre-fetched issue node ID from `GET_ISSUE_ASSIGNEES`.
  * @param {Object}      [options.logger]           Optional logger (`info`, `warn`, `error`).
- * @returns {Promise<void>}
+ * @returns {Promise<{persisted: Boolean, warning?: {message: String, commentBody: String, error?: String}}>}
  */
 export async function persistSelfClaimAuditComment({postComment, getIssueNodeId, issueNumber, matchedMaintainers, selfClaimReason, repoFullName, issueNodeId = null, logger}) {
     const body = formatSelfClaimAuditComment(matchedMaintainers, selfClaimReason);
@@ -254,12 +255,17 @@ export async function persistSelfClaimAuditComment({postComment, getIssueNodeId,
     try {
         const subjectId = issueNodeId || await getIssueNodeId();
         if (!subjectId) {
-            logger?.warn(`Could not resolve node ID for ${repoFullName}#${issueNumber}; self-claim audit comment skipped.`);
-            return;
+            const message = `Could not resolve node ID for ${repoFullName}#${issueNumber}; self-claim reason comment was not persisted. Post it manually.`;
+            logger?.warn(message);
+            return {persisted: false, warning: {message, commentBody: body}};
         }
         await postComment(subjectId, body);
-        logger?.info(`Posted E.1 self-claim audit comment on ${repoFullName}#${issueNumber}`);
+        logger?.info(`Posted self-claim audit comment on ${repoFullName}#${issueNumber}`);
+        return {persisted: true};
     } catch (error) {
-        logger?.error(`Error posting E.1 self-claim audit comment on ${repoFullName}#${issueNumber} — assignee mutation already succeeded:`, error);
+        const reason  = error?.message || String(error);
+        const message = `Assignee mutation succeeded on ${repoFullName}#${issueNumber}, but persisting the self-claim reason comment failed (${reason}). Post it manually.`;
+        logger?.error(`Error posting self-claim audit comment on ${repoFullName}#${issueNumber} — assignee mutation already succeeded:`, error);
+        return {persisted: false, warning: {message, error: reason, commentBody: body}};
     }
 }

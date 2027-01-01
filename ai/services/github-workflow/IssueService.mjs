@@ -377,8 +377,9 @@ class IssueService extends Base {
      * @param {string[]} options.assignees             Array of GitHub logins to assign, or empty array to clear all.
      * @param {boolean}  [options.requireUnassigned=true] Precondition gate — reject add if non-empty without `acknowledgedReassign`.
      * @param {string}   [options.acknowledgedReassign] Reason-bearing override for strict replacement; required when assignees are non-empty and `requireUnassigned: true`.
+     * @param {Object}   [options.selfClaimReason] Structured maintainer self-claim reason `{category, detail}` for public-repo non-epic seat assignments.
      * @param {Object}   [options.repositoryTarget] Resolved repository target supplied by `manageIssueAssignees`.
-     * @returns {Promise<object>} Success message + `verifiedAssignees` (post-verify state), or structured error (e.g., `ASSIGNEE_CONFLICT` with `currentAssignees` + `attemptedAssignees` for caller introspection).
+     * @returns {Promise<object>} Success message + `verifiedAssignees` + `selfClaimReason` (when persisted) or `selfClaimAuditWarning` (when comment persistence failed), or structured error.
      */
     async assignIssue({issue_number, assignees, requireUnassigned = true, acknowledgedReassign, selfClaimReason, repositoryTarget}) {
         const target = this.resolveTarget(undefined, repositoryTarget),
@@ -432,20 +433,18 @@ class IssueService extends Base {
             // Step 5 — post-verify: re-fetch and confirm the resulting assignee state.
             const verifiedAssignees = await this.#fetchCurrentAssignees(issue_number, target);
 
-            // Step 6 — audit-trail comments (override and/or persisted E.1 selfClaimReason).
+            // Step 6 — audit-trail comments (override and/or persisted selfClaimReason).
             if (isOverride) await this.#createReassignAuditComment(issue_number, currentAssignees, assignees, acknowledgedReassign, target);
-            if (selfClaimVerdict.persist) {
-                await persistSelfClaimAuditComment({
-                    postComment       : (subjectId, body) => GraphqlService.query(ADD_COMMENT, {subjectId, body}),
-                    getIssueNodeId    : () => this.getIssueNodeId(issue_number, target),
-                    issueNumber       : issue_number,
-                    matchedMaintainers: selfClaimVerdict.matchedMaintainers,
-                    selfClaimReason   : selfClaimVerdict.selfClaimReason,
-                    repoFullName      : target.fullName,
-                    issueNodeId       : issueState.issueNodeId,
-                    logger
-                });
-            }
+            const selfClaimAudit = selfClaimVerdict.persist ? await persistSelfClaimAuditComment({
+                postComment       : (subjectId, body) => GraphqlService.query(ADD_COMMENT, {subjectId, body}),
+                getIssueNodeId    : () => this.getIssueNodeId(issue_number, target),
+                issueNumber       : issue_number,
+                matchedMaintainers: selfClaimVerdict.matchedMaintainers,
+                selfClaimReason   : selfClaimVerdict.selfClaimReason,
+                repoFullName      : target.fullName,
+                issueNodeId       : issueState.issueNodeId,
+                logger
+            }) : null;
 
             const successMessage = isOverride
                 ? `Successfully reassigned issue #${issue_number} to ${assignees.join(', ')} (strict-replacement override; previous: [${currentAssignees.join(', ')}])`
@@ -456,7 +455,8 @@ class IssueService extends Base {
                 message: successMessage,
                 verifiedAssignees,
                 ...(isOverride ? {acknowledgedReassign, previousAssignees: currentAssignees} : {}),
-                ...(selfClaimVerdict.persist ? {selfClaimReason: selfClaimVerdict.selfClaimReason} : {})
+                ...(selfClaimAudit?.persisted ? {selfClaimReason: selfClaimVerdict.selfClaimReason} : {}),
+                ...(selfClaimAudit?.warning ? {selfClaimAuditWarning: selfClaimAudit.warning} : {})
             };
         } catch (error) {
             return this.handleGithubApiError(`Error updating assignees for ${target.fullName} issue #${issue_number}:`, error);
