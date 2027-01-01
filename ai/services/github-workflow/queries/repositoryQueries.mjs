@@ -24,6 +24,7 @@ export const GET_VIEWER_PERMISSION = `
     }
     repository(owner: $owner, name: $repo) {
       viewerPermission
+      isPrivate
     }
   }
 `;

@@ -1,0 +1,265 @@
+import {IDENTITIES} from '../../../graph/identityRoots.mjs';
+
+/**
+ * Pure public-repository maintainer self-claim policy.
+ *
+ * Enforces the four-reason self-claim guard at `IssueService#createIssue` and
+ * `IssueService#assignIssue`, matching canonical agent-seat logins from
+ * `ai/graph/identityRoots.mjs` (`IDENTITIES`), exempting `epic`-labeled issues, private
+ * repositories, outside contributors, and pre-existing assignees, failing closed when
+ * repository visibility cannot be verified, and formatting GitHub-visible persistence records.
+ *
+ * @module ai/services/github-workflow/shared/selfClaimGuard
+ * @summary Pure E.1 maintainer self-claim validator, evaluator, and GitHub persistence formatter.
+ */
+
+export const SELF_CLAIM_REASON_CATEGORIES = Object.freeze([
+    'live-blocker',
+    'blocks-wave',
+    'maintainer-only-surface',
+    'operator-directed'
+]);
+
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+    && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
+/**
+ * @summary Normalizes a GitHub login or handle by trimming, stripping leading `@`, and lowercasing.
+ * @param {*} login Raw login or handle.
+ * @returns {String}
+ */
+export function normalizeLogin(login) {
+    if (typeof login !== 'string') return '';
+    return login.trim().replace(/^@+/, '').toLowerCase();
+}
+
+/**
+ * @summary Builds the canonical set of normalized agent-seat GitHub logins from `IDENTITIES`.
+ * Includes current `githubLogin` and historical `formerLogins` for `accountType === 'agent'`
+ * entries only; excludes human operators, system sentinels, and outside contributors.
+ * @param {Array<Object>} [identities=IDENTITIES] Identity seed roster.
+ * @returns {Set<String>}
+ */
+export function getCanonicalMaintainerLogins(identities = IDENTITIES) {
+    const logins = new Set();
+
+    if (!Array.isArray(identities)) return logins;
+
+    for (const entry of identities) {
+        const props = entry?.properties;
+        if (props?.accountType !== 'agent') continue;
+
+        const candidates = [props.githubLogin, ...(Array.isArray(props.formerLogins) ? props.formerLogins : [])];
+        for (const candidate of candidates) {
+            const normalized = normalizeLogin(candidate);
+            if (normalized) logins.add(normalized);
+        }
+    }
+
+    return logins;
+}
+
+export const CANONICAL_MAINTAINER_LOGINS = getCanonicalMaintainerLogins(IDENTITIES);
+
+/**
+ * @summary Returns true when the label list contains an `epic` label (case-insensitive).
+ * @param {Array<String|Object>} [labels=[]] Label names or `{name}` nodes.
+ * @returns {Boolean}
+ */
+export function isEpicLabelSet(labels = []) {
+    if (!Array.isArray(labels)) return false;
+
+    return labels.some(label => {
+        const name = typeof label === 'string' ? label : label?.name;
+        return typeof name === 'string' && name.trim().toLowerCase() === 'epic';
+    });
+}
+
+/**
+ * @summary Returns newly assigned canonical maintainer logins from `assignees`.
+ * Logins already present in `existingAssignees` are excluded so the guard applies prospectively
+ * without retroactively blocking pre-cutover seat assignments.
+ * @param {String[]}    [assignees=[]]                             Requested assignee logins (post-`@me` resolution).
+ * @param {Object}      [options]
+ * @param {String[]}    [options.existingAssignees=[]]             Already-assigned logins on the issue.
+ * @param {Set<String>} [options.maintainerLogins=CANONICAL_MAINTAINER_LOGINS] Normalized maintainer login set.
+ * @returns {String[]}
+ */
+export function findMaintainerAssignees(assignees = [], {existingAssignees = [], maintainerLogins = CANONICAL_MAINTAINER_LOGINS} = {}) {
+    if (!Array.isArray(assignees) || assignees.length === 0) return [];
+
+    const existing = new Set((Array.isArray(existingAssignees) ? existingAssignees : []).map(normalizeLogin).filter(Boolean));
+    const matched  = [];
+    const seen     = new Set();
+
+    for (const login of assignees) {
+        const normalized = normalizeLogin(login);
+        if (!normalized || seen.has(normalized) || existing.has(normalized)) continue;
+        if (maintainerLogins.has(normalized)) {
+            seen.add(normalized);
+            matched.push(login);
+        }
+    }
+
+    return matched;
+}
+
+/**
+ * @summary Validates an optional structured `selfClaimReason` (`{category, detail}`).
+ * @param {*} selfClaimReason Caller-supplied payload.
+ * @returns {{present: Boolean, valid: Boolean, normalized?: Object|null, code?: String, message?: String}}
+ */
+export function validateSelfClaimReason(selfClaimReason) {
+    if (selfClaimReason == null) return {present: false, valid: true, normalized: null};
+
+    const allowed = SELF_CLAIM_REASON_CATEGORIES.join(', ');
+    const invalid = message => ({present: true, valid: false, code: 'INVALID_SELF_CLAIM_REASON', message});
+
+    if (!isPlainObject(selfClaimReason)) {
+        return invalid(`Invalid selfClaimReason: expected a plain object {category, detail} with category in [${allowed}].`);
+    }
+
+    const {category, detail} = selfClaimReason;
+    const trimmedDetail      = typeof detail === 'string' ? detail.trim() : '';
+
+    if (typeof category !== 'string' || !SELF_CLAIM_REASON_CATEGORIES.includes(category)) {
+        return invalid(`Invalid selfClaimReason.category ${JSON.stringify(category)}: expected one of [${allowed}].`);
+    }
+    if (!trimmedDetail) {
+        return invalid('Invalid selfClaimReason.detail: expected a non-empty factual justification string.');
+    }
+
+    return {present: true, valid: true, normalized: {category, detail: trimmedDetail}};
+}
+
+/**
+ * @summary Evaluates the `E.1` public-repository maintainer self-claim guard.
+ * @param {Object}      [options]
+ * @param {String[]}    [options.assignees=[]]         Resolved target assignee logins.
+ * @param {String[]}    [options.existingAssignees=[]] Existing assignee logins (prospective cutover).
+ * @param {Array}       [options.labels=[]]            Issue labels (strings or `{name}` objects).
+ * @param {Boolean|null} [options.isPrivate]           GraphQL `repository.isPrivate`; non-boolean fails closed.
+ * @param {*}           [options.selfClaimReason]      Caller-supplied `{category, detail}`.
+ * @param {String}      [options.repo]                 Target `owner/name` coordinate for diagnostics.
+ * @param {Set<String>} [options.maintainerLogins]     Optional override for testing.
+ * @returns {Object} Verdict `{allowed, persist?, selfClaimReason?, matchedMaintainers?, exemptReason?, error?, code?, message?, details?}`.
+ */
+export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo, maintainerLogins = CANONICAL_MAINTAINER_LOGINS} = {}) {
+    const validation = validateSelfClaimReason(selfClaimReason);
+    if (!validation.valid) {
+        return {
+            allowed: false,
+            error  : 'Invalid Self-Claim Reason',
+            code   : validation.code,
+            message: validation.message,
+            details: {allowedCategories: SELF_CLAIM_REASON_CATEGORIES}
+        };
+    }
+
+    const matchedMaintainers = findMaintainerAssignees(assignees, {existingAssignees, maintainerLogins});
+    if (matchedMaintainers.length === 0) {
+        return {allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee', matchedMaintainers};
+    }
+
+    if (isEpicLabelSet(labels)) {
+        return {allowed: true, persist: false, exemptReason: 'epic', matchedMaintainers};
+    }
+
+    if (isPrivate === true) {
+        return {allowed: true, persist: false, exemptReason: 'private-repo', matchedMaintainers};
+    }
+
+    const repoLabel = typeof repo === 'string' && repo.trim() ? repo.trim() : 'the target repository';
+    const allowed   = SELF_CLAIM_REASON_CATEGORIES.join(', ');
+
+    if (!validation.present) {
+        if (typeof isPrivate !== 'boolean') {
+            return {
+                allowed: false,
+                error  : 'Repository Visibility Unavailable',
+                code   : 'REPO_VISIBILITY_UNKNOWN',
+                message: `Cannot verify whether ${repoLabel} is private before assigning maintainer seat(s) [${matchedMaintainers.join(', ')}]. Unknown visibility fails closed: leave the issue unassigned or supply selfClaimReason ({category, detail}) with category in [${allowed}].`,
+                details: {repo: repoLabel, matchedMaintainers, allowedCategories: SELF_CLAIM_REASON_CATEGORIES}
+            };
+        }
+
+        return {
+            allowed: false,
+            error  : 'Self-Claim Reason Required',
+            code   : 'SELF_CLAIM_REASON_REQUIRED',
+            message: `Public-repository non-epic issue assignment to maintainer seat(s) [${matchedMaintainers.join(', ')}] in ${repoLabel} requires selfClaimReason ({category, detail}) with category in [${allowed}]. File unassigned by default unless one of the four E.1 reasons applies.`,
+            details: {repo: repoLabel, matchedMaintainers, allowedCategories: SELF_CLAIM_REASON_CATEGORIES}
+        };
+    }
+
+    return {
+        allowed        : true,
+        persist        : true,
+        selfClaimReason: validation.normalized,
+        matchedMaintainers
+    };
+}
+
+/**
+ * @summary Appends a structured GitHub-visible `E.1` self-claim footer line to an issue body.
+ * @param {String}   body               Base issue body text.
+ * @param {Object}   selfClaimReason    Validated `{category, detail}`.
+ * @param {String[]} matchedMaintainers Maintainer logins admitted under the reason.
+ * @returns {String}
+ */
+export function appendSelfClaimReasonFooter(body, selfClaimReason, matchedMaintainers = []) {
+    const handles = matchedMaintainers.map(u => `\`@${normalizeLogin(u)}\``).join(', ');
+    const footer  = `Self-Claim Reason (\`E.1\`): \`${selfClaimReason.category}\` — ${selfClaimReason.detail}`
+        + (handles ? ` (assignees: ${handles})` : '');
+    const trimmed = typeof body === 'string' ? body.trimEnd() : '';
+
+    return trimmed ? `${trimmed}\n\n${footer}` : footer;
+}
+
+/**
+ * @summary Formats a GitHub-visible audit comment recording a public-repo maintainer self-claim.
+ * @param {String[]} matchedMaintainers Maintainer logins admitted under the reason.
+ * @param {Object}   selfClaimReason    Validated `{category, detail}`.
+ * @returns {String}
+ */
+export function formatSelfClaimAuditComment(matchedMaintainers, selfClaimReason) {
+    return [
+        `**\`[self-claim-reason]\` public-repo maintainer assignment (\`E.1\`)**`,
+        ``,
+        `**Assignees:** ${matchedMaintainers.map(u => `\`@${normalizeLogin(u)}\``).join(', ')}`,
+        `**Category:** \`${selfClaimReason.category}\``,
+        `**Detail:** ${selfClaimReason.detail}`,
+        ``,
+        `*Persisted \`selfClaimReason\` audit trail for public-repo maintainer seat assignments.*`
+    ].join('\n');
+}
+
+/**
+ * @summary Persists an accepted `E.1` `selfClaimReason` as a GitHub-visible audit comment with
+ * graceful degradation (comment failures never roll back a succeeded assignee mutation).
+ * @param {Object}      options
+ * @param {Function}    options.postComment        Async `(subjectId, body) => Promise<void>` writer.
+ * @param {Function}    options.getIssueNodeId     Async `() => Promise<String|null>` fallback resolver.
+ * @param {Number}      options.issueNumber        Issue number for logging.
+ * @param {String[]}    options.matchedMaintainers Maintainer logins admitted under the reason.
+ * @param {Object}      options.selfClaimReason    Validated `{category, detail}`.
+ * @param {String}      options.repoFullName       `owner/name` coordinate for logging.
+ * @param {String|null} [options.issueNodeId=null] Pre-fetched issue node ID from `GET_ISSUE_ASSIGNEES`.
+ * @param {Object}      [options.logger]           Optional logger (`info`, `warn`, `error`).
+ * @returns {Promise<void>}
+ */
+export async function persistSelfClaimAuditComment({postComment, getIssueNodeId, issueNumber, matchedMaintainers, selfClaimReason, repoFullName, issueNodeId = null, logger}) {
+    const body = formatSelfClaimAuditComment(matchedMaintainers, selfClaimReason);
+
+    try {
+        const subjectId = issueNodeId || await getIssueNodeId();
+        if (!subjectId) {
+            logger?.warn(`Could not resolve node ID for ${repoFullName}#${issueNumber}; self-claim audit comment skipped.`);
+            return;
+        }
+        await postComment(subjectId, body);
+        logger?.info(`Posted E.1 self-claim audit comment on ${repoFullName}#${issueNumber}`);
+    } catch (error) {
+        logger?.error(`Error posting E.1 self-claim audit comment on ${repoFullName}#${issueNumber} — assignee mutation already succeeded:`, error);
+    }
+}

@@ -1420,7 +1420,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — assignIssue prec
             GraphqlService.query = async () => {
                 queryCount++;
                 const nodes = queryCount === 1 ? [] : [{login: 'neo-opus-vega'}];
-                return {repository: {issue: {assignees: {nodes}}}};
+                return {repository: {isPrivate: true, issue: {assignees: {nodes}}}};
             };
 
             let captured;
@@ -1443,7 +1443,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — assignIssue prec
             GraphqlService.query = async () => {
                 queryCount++;
                 const nodes = queryCount === 1 ? [] : [{login: 'neo-opus-vega'}];
-                return {repository: {issue: {assignees: {nodes}}}};
+                return {repository: {isPrivate: true, issue: {assignees: {nodes}}}};
             };
 
             let captured;
@@ -1468,7 +1468,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — assignIssue prec
                 if (variables?.maxAssignees !== undefined) {
                     assigneeFetchCount++;
                     const nodes = assigneeFetchCount === 1 ? [{login: 'tobiu'}] : [{login: 'neo-opus-vega'}];
-                    return {repository: {issue: {assignees: {nodes}}}};
+                    return {repository: {isPrivate: true, issue: {assignees: {nodes}}}};
                 }
                 if (variables?.subjectId) {
                     return {addComment: {commentEdge: {node: {id: 'C_audit'}}}};
@@ -1496,7 +1496,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — assignIssue prec
         });
 
         test('returns GITHUB_API_ERROR (not a throw) when the PATCH fails', async () => {
-            GraphqlService.query = async () => ({repository: {issue: {assignees: {nodes: []}}}});
+            GraphqlService.query = async () => ({repository: {isPrivate: true, issue: {assignees: {nodes: []}}}});
             GraphqlService.rest  = async () => { throw new Error('GitHub REST request failed: PATCH /repos/o/r/issues/11235 -> 422 Unprocessable Entity'); };
 
             const result = await IssueService.assignIssue({issue_number: 11235, assignees: ['neo-opus-vega']});
@@ -1973,6 +1973,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — createIssue REST
         // Default green queue-stock and write-eligible permission stubs for this describe block.
         GraphqlService.query = async () => ({
             repository: {
+                isPrivate   : true,
                 issues      : {totalCount: 10},
                 pullRequests: {totalCount: 5}
             }

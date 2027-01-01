@@ -147,7 +147,8 @@ test.describe('github-workflow 18-operation repository-target boundary (#17420)'
                 expect(variables).toMatchObject({owner: 'neomjs', repo: 'devindex', number: 2});
                 return {
                     repository: {
-                        issue: {
+                        isPrivate: true,
+                        issue    : {
                             assignees: {
                                 nodes: assigneeReads === 1
                                     ? [{login: 'neo-opus-grace'}]
