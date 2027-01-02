@@ -1716,16 +1716,14 @@ class GraphService extends Base {
 
         const nodes = [...visible.values()].sort((a, b) => compareCodeUnits(a.id, b.id));
 
-        await yieldThread();
-
-        const places = new Map(nodes.map((node, place) => [node.id, place]));
+        nodes.forEach((node, place) => {node.place = place});
 
         await pages('Edges', edge => {
-            const source = places.get(edge.source), target = places.get(edge.target);
+            const source = visible.get(edge.source), target = visible.get(edge.target);
 
-            if (source !== undefined && target !== undefined && isRlsVisible(edge, rlsUserId, rlsTenantId)) {
+            if (source && target && isRlsVisible(edge, rlsUserId, rlsTenantId)) {
                 types.has(edge.type) || types.set(edge.type, types.size);
-                relations.push(source, target, types.get(edge.type))
+                relations.push(source.place, target.place, types.get(edge.type))
             }
         });
 
