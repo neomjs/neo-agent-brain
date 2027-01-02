@@ -23,25 +23,10 @@ import {
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
 import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
-import {readModelLaneRecordSync}                  from '../../ai/services/graph/lmsModelLaneStore.mjs';
+import {isChatLaneOperatorPaused}                 from '../../ai/services/graph/lmsModelLaneGate.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
-
-/**
- * @summary Returns true when the configured OpenAI-compatible graph provider's LM Studio chat lane
- * is intentionally switched off in the single operator lane record.
- * @param {String} [laneRecordPath=AiConfig.orchestrator.lms.laneRecordPath]
- * @returns {Boolean}
- * @private
- */
-function isChatLaneOperatorPaused(laneRecordPath = AiConfig.orchestrator.lms.laneRecordPath) {
-    if (AiConfig.graphProvider !== 'openAiCompatible') {
-        return false;
-    }
-
-    return readModelLaneRecordSync(laneRecordPath).lanes.chat.enabled === false;
-}
 
 function estimatePayloadTokens(payload) {
     const text = payload === undefined || payload === null ? '' : String(payload);
@@ -491,14 +476,7 @@ class RemDigestion extends Base {
 
         if (isChatLaneOperatorPaused(laneRecordPath)) {
             this.logger.info('[RemDigestion] LM Studio chat lane is operator-paused; skipping REM extraction without consuming session retry attempts.');
-            return {
-                perPhaseStates   : [this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'})],
-                perSessionStates : [],
-                sessionsProcessed: 0,
-                sessionsDeferred : 0,
-                skipped          : true,
-                reasonCode       : 'chat-lane-paused'
-            };
+            return {perPhaseStates: [this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'})], perSessionStates: [], sessionsProcessed: 0, sessionsDeferred: 0, skipped: true, reasonCode: 'chat-lane-paused'};
         }
 
         this.isProcessing = true;
@@ -909,9 +887,7 @@ class RemDigestion extends Base {
                             : Number(session.meta.digestAttempts) || 0;
 
                         if (ingestErrors === 0 && isChatLaneOperatorPaused(laneRecordPath)) {
-                            sessionState.digestState    = 'undigested';
-                            sessionState.deferReason    = 'chat-lane-paused';
-                            sessionState.digestAttempts = priorDigestAttempts;
+                            Object.assign(sessionState, {digestState: 'undigested', deferReason: 'chat-lane-paused', digestAttempts: priorDigestAttempts});
                             this.logger.info(`[RemDigestion] Session ${session.meta.sessionId} extraction paused by operator chat-lane switch; preserving digestAttempts=${priorDigestAttempts}.`);
                             continue;
                         }
@@ -1066,19 +1042,9 @@ class RemDigestion extends Base {
         let   perSessionStates = [];
 
         const baseOutcome = {
-            runId,
-            reason,
-            mode,
-            startedAt        : startedAt.toISOString(),
-            completedAt      : null,
-            durationMs       : null,
-            sessionsProcessed: null,
-            sessionsDeferred : null,
-            remBatchLimit    : null,
-            remBatchSaturated: false,
-            diagnostic       : null,
-            skipReason       : null,
-            error            : null
+            runId, reason, mode, startedAt: startedAt.toISOString(),
+            completedAt: null, durationMs: null, sessionsProcessed: null, sessionsDeferred: null,
+            remBatchLimit: null, remBatchSaturated: false, diagnostic: null, skipReason: null, error: null
         };
 
         const finalize = async (status, extras = {}) => {
@@ -1126,15 +1092,9 @@ class RemDigestion extends Base {
             return outcome;
         };
 
-        // Operator chat-lane pause gate: skip quietly before readiness probes or session
-        // extraction so pausing the local chat model neither logs false provider failures nor
-        // burns session retry attempts.
         if (isChatLaneOperatorPaused(laneRecordPath)) {
             perPhaseStates.push(this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'}));
-            return await finalize('skipped', {
-                reasonCode: 'chat-lane-paused',
-                skipReason: 'LM Studio chat lane is operator-paused'
-            });
+            return await finalize('skipped', {reasonCode: 'chat-lane-paused', skipReason: 'LM Studio chat lane is operator-paused'});
         }
 
         // Provider gate: abort with rich diagnostic when the configured graph provider
