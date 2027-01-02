@@ -1,3 +1,4 @@
+import crypto                                    from 'node:crypto';
 import fs                                        from 'node:fs';
 import path                                      from 'node:path';
 import {expect, test}                            from '@playwright/test';
@@ -193,5 +194,278 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
         expect(facts({statusCheckRollup: null, checkSuites: {totalCount: 0}})).toBe(false);
         expect(readApproverFacts({body: '', commits: {nodes: [{commit: {statusCheckRollup: null, checkSuites: {totalCount: 0}}}]}}).withoutChecks).toBe(false);
         expect(facts(undefined)).toBe(false)
+    });
+
+    test.describe('Stage avatar cold-look gate at merge door', () => {
+        const
+            STAGE_REPO  = 'neomjs/neo-stage',
+            HEX_STRIP   = '1'.repeat(64),
+            HEX_PROOF   = '2'.repeat(64),
+            b64Json     = value => ({content: Buffer.from(JSON.stringify(value), 'utf8').toString('base64')}),
+            shaForLines = pairs => pairs
+                .sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
+                .reduce((digest, [file, sha]) => digest.update(`${sha} ${file}\n`), crypto.createHash('sha256'))
+                .digest('hex');
+
+        /** Builds a mocked Stage REST backend with git tree, blob reads, and PR commit authors. */
+        const stageVerdict = async ({
+            files       = ['resources/avatars/sophie.bust.json'],
+            running     = {stopped: false, heads: ['sophie'], leads: ['clio']},
+            looks       = null,
+            commits     = [{author: {login: 'neo-gpt-sophie'}, commit: {author: {name: 'Sophie'}}}],
+            treeError   = false,
+            truncated   = false,
+            blobError   = null,
+            authorLogin = 'neo-gpt-sophie'
+        } = {}) => {
+            const
+                baseBlobs = [
+                    ['resources/avatars/sophie.sheet.json', 'aa'.repeat(20)],
+                    ['resources/avatars/sophie.bust.json', 'bb'.repeat(20)],
+                    ['buildScripts/avatar/bust/build.py', 'cc'.repeat(20)]
+                ],
+                hash      = shaForLines(baseBlobs),
+                lookFiles = looks ?? {
+                    'learn/agentos/looks/sophie/20270102120000-sophie.json': {
+                        bearer     : 'sophie',
+                        reader     : 'Sophie',
+                        maker      : 'Sophie',
+                        date       : '2027-01-02T12:00:00Z',
+                        inputsHash : hash,
+                        samePerson : true,
+                        againstBest: 'closer',
+                        cold       : false,
+                        strip      : {sha256: HEX_STRIP},
+                        codeProof  : HEX_PROOF
+                    },
+                    'learn/agentos/looks/sophie/20270102120500-maryam.json': {
+                        bearer     : 'sophie',
+                        reader     : 'Maryam',
+                        maker      : 'Sophie',
+                        date       : '2027-01-02T12:05:00Z',
+                        inputsHash : hash,
+                        samePerson : true,
+                        againstBest: 'closer',
+                        cold       : true,
+                        strip      : {sha256: HEX_STRIP},
+                        codeProof  : HEX_PROOF
+                    }
+                },
+                blobsBySha = new Map(),
+                treeRows   = baseBlobs.map(([file, sha]) => ({path: file, sha, type: 'blob'}));
+
+            if (running !== undefined) {
+                const runSha = 'dd'.repeat(20);
+                blobsBySha.set(runSha, running);
+                treeRows.push({path: 'learn/agentos/looks/running.json', sha: runSha, type: 'blob'})
+            }
+
+            let idx = 1;
+            for (const [file, payload] of Object.entries(lookFiles)) {
+                const sha = String(idx++).padStart(40, '0');
+                blobsBySha.set(sha, payload);
+                treeRows.push({path: file, sha, type: 'blob'})
+            }
+
+            const seenCalls = [],
+                  rows      = files.map(file => ({filename: file, status: 'modified'}));
+
+            const result = await verdict({
+                repo: STAGE_REPO,
+                files,
+                node: {author: {login: authorLogin}},
+                rest: async (method, reqPath) => {
+                    seenCalls.push(`${method} ${reqPath}`);
+
+                    if (reqPath.includes('/files?')) return rows;
+                    if (reqPath.includes('/git/trees/')) {
+                        if (treeError) throw new Error('HTTP 502');
+                        return {truncated, tree: treeRows}
+                    }
+                    if (reqPath.includes('/pulls/7/commits')) {
+                        return commits
+                    }
+                    if (reqPath.includes('/git/blobs/')) {
+                        const sha = reqPath.split('/').at(-1);
+                        if (blobError && blobsBySha.get(sha) === blobError) throw new Error('blob read failed');
+                        const val = blobsBySha.get(sha);
+                        return typeof val === 'string'
+                            ? {content: Buffer.from(val, 'utf8').toString('base64')}
+                            : b64Json(val)
+                    }
+
+                    throw new Error(`unexpected rest call: ${reqPath}`)
+                }
+            });
+
+            return {...result, hash, seenCalls}
+        };
+
+        test('skips git tree reads for non-avatar Stage PRs and governs running.json', async () => {
+            const nonAvatar = await stageVerdict({files: ['src/gl/PostPass.mjs']});
+            expect(nonAvatar.allowed).toBe(true);
+            expect(nonAvatar.seenCalls.some(c => c.includes('/git/trees/'))).toBe(false);
+
+            const stopEdit = await stageVerdict({files: ['learn/agentos/looks/running.json']});
+            expect(codes(stopEdit)).toEqual(['GOVERNED_PATH']);
+            expect(stopEdit.reasons[0].message).toContain('learn/agentos/looks/running.json')
+        });
+
+        test('allows avatar PR with valid author + non-author cold look on exact head', async () => {
+            const ok = await stageVerdict();
+            expect(ok.allowed).toBe(true);
+            expect(ok.reasons).toEqual([])
+        });
+
+        test('refuses missing look, author-only look, stale inputsHash, samePerson:false advancement, and cast stops', async () => {
+            const missing = await stageVerdict({looks: {}});
+            expect(codes(missing)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            const authorOnly = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/20270102120000-sophie.json': {
+                        bearer    : 'sophie', reader: 'Sophie', maker: 'Sophie', date: '2027-01-02T12:00:00Z',
+                        inputsHash: shaForLines([
+                            ['resources/avatars/sophie.sheet.json', 'aa'.repeat(20)],
+                            ['resources/avatars/sophie.bust.json', 'bb'.repeat(20)],
+                            ['buildScripts/avatar/bust/build.py', 'cc'.repeat(20)]
+                        ]),
+                        samePerson: true, againstBest: 'closer', cold: true,
+                        strip     : {sha256: HEX_STRIP}, codeProof: HEX_PROOF
+                    }
+                }
+            });
+            expect(codes(authorOnly)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            const stale = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/20270102120500-maryam.json': {
+                        bearer    : 'sophie', reader: 'Maryam', maker: 'Sophie', date: '2027-01-02T12:05:00Z',
+                        inputsHash: 'f'.repeat(64),
+                        samePerson: true, againstBest: 'closer', cold: true,
+                        strip     : {sha256: HEX_STRIP}, codeProof: HEX_PROOF
+                    }
+                }
+            });
+            expect(codes(stale)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            const exactHash = shaForLines([
+                ['resources/avatars/sophie.sheet.json', 'aa'.repeat(20)],
+                ['resources/avatars/sophie.bust.json', 'bb'.repeat(20)],
+                ['buildScripts/avatar/bust/build.py', 'cc'.repeat(20)]
+            ]);
+            const falsePersonCloser = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/20270102120000-sophie.json': {
+                        bearer    : 'sophie', reader: 'Sophie', maker: 'Sophie', date: '2027-01-02T12:00:00Z',
+                        inputsHash: exactHash, samePerson: false, againstBest: 'closer', cold: false,
+                        strip     : {sha256: HEX_STRIP}, codeProof: HEX_PROOF
+                    },
+                    'learn/agentos/looks/sophie/20270102120500-maryam.json': {
+                        bearer    : 'sophie', reader: 'Maryam', maker: 'Sophie', date: '2027-01-02T12:05:00Z',
+                        inputsHash: exactHash, samePerson: false, againstBest: 'closer', cold: true,
+                        strip     : {sha256: HEX_STRIP}, codeProof: HEX_PROOF
+                    }
+                }
+            });
+            expect(codes(falsePersonCloser)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            const stoppedBearer = await stageVerdict({running: {stopped: true, heads: [], word: 'cast stop active'}});
+            expect(codes(stoppedBearer)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            const stoppedShared = await stageVerdict({
+                files  : ['buildScripts/avatar/bust/build.py'],
+                running: {stopped: true, heads: [], word: 'cast stop active'}
+            });
+            expect(codes(stoppedShared)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            const restingShared = await stageVerdict({
+                files  : ['buildScripts/avatar/bust/build.py'],
+                running: {stopped: false, heads: ['julia'], leads: ['clio']}
+            });
+            expect(codes(restingShared)).toEqual(['STAGE_LOOK_GATE_FAILED'])
+        });
+
+        test('fails closed with STAGE_LOOK_UNREADABLE on truncated trees, REST errors, or malformed look JSON', async () => {
+            expect(codes(await stageVerdict({truncated: true}))).toEqual(['STAGE_LOOK_UNREADABLE']);
+            expect(codes(await stageVerdict({treeError: true}))).toEqual(['STAGE_LOOK_UNREADABLE']);
+            expect(codes(await stageVerdict({
+                looks: {'learn/agentos/looks/sophie/bad.json': '{not-json'}
+            }))).toEqual(['STAGE_LOOK_UNREADABLE']);
+            expect(codes(await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/missing-proof.json': {
+                        bearer    : 'sophie', reader: 'Maryam', date: '2027-01-02T12:05:00Z',
+                        inputsHash: 'a'.repeat(64), samePerson: true, againstBest: 'closer', cold: true
+                    }
+                }
+            }))).toEqual(['STAGE_LOOK_UNREADABLE'])
+        });
+
+        test('enforces Fold-2 scoped intended-difference defences and Hazel+Willow two-miss stuck stop', async () => {
+            const exactHash = shaForLines([
+                ['resources/avatars/sophie.sheet.json', 'aa'.repeat(20)],
+                ['resources/avatars/sophie.bust.json', 'bb'.repeat(20)],
+                ['buildScripts/avatar/bust/build.py', 'cc'.repeat(20)]
+            ]);
+            const makeLook = (over) => ({
+                bearer    : 'sophie', reader: 'Maryam', maker: 'Sophie', date: '2027-01-02T12:05:00Z',
+                inputsHash: exactHash, samePerson: false, againstBest: 'closer', cold: true,
+                strip     : {sha256: HEX_STRIP}, codeProof: HEX_PROOF, ...over
+            });
+            const defense = (over = {}) => ({
+                kind      : 'way', bearer: 'sophie', by: 'Clio', date: '2027-01-02T12:10:00Z',
+                way       : 'Right ear stays free per recorded bearer sheet choice.',
+                inputsHash: exactHash,
+                forLook   : {reader: 'Maryam', date: '2027-01-02T12:05:00Z', finding: 'right ear exposed on side'},
+                sheetEntry: 'resources/avatars/sophie.sheet.json#elements.hair',
+                ...over
+            });
+
+            // 1. Single defended non-operator samePerson:false objection passes with valid cold look
+            const defended = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-author.json' : makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/02-cold.json'   : makeLook({}),
+                    'learn/agentos/looks/sophie/03-defense.json': defense()
+                }
+            });
+            expect(defended.allowed).toBe(true);
+
+            // 2. Second distinct objection on same state stays refused (defending ear never rescues solid bank)
+            const secondObjection = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-author.json' : makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/02-cold.json'   : makeLook({}),
+                    'learn/agentos/looks/sophie/03-defense.json': defense(),
+                    'learn/agentos/looks/sophie/04-bank.json'   : makeLook({reader: 'Vega', date: '2027-01-02T12:06:00Z'})
+                }
+            });
+            expect(codes(secondObjection)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            // 3. Scoped defence NEVER lifts an operator veto
+            const operatorVeto = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-op.json'     : {bearer: 'sophie', reader: 'operator', date: '2027-01-02T11:00:00Z', inputsHash: '1'.repeat(64), samePerson: false, againstBest: 'worse'},
+                    'learn/agentos/looks/sophie/02-author.json' : makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/03-cold.json'   : makeLook({samePerson: true, date: '2027-01-02T12:05:00Z'}),
+                    'learn/agentos/looks/sophie/04-defense.json': defense({date: '2027-01-02T12:15:00Z'})
+                }
+            });
+            expect(codes(operatorVeto)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+            expect(operatorVeto.reasons[0].message).toContain('operator stopped');
+
+            // 4. Hazel (samePerson:false, first) + Willow (samePerson:false, closer) trips two-miss stuck stop on Elm
+            const elmStuck = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-hazel.json' : makeLook({inputsHash: '1'.repeat(64), againstBest: 'first', date: '2027-01-02T10:00:00Z'}),
+                    'learn/agentos/looks/sophie/02-willow.json': makeLook({inputsHash: '2'.repeat(64), againstBest: 'closer', date: '2027-01-02T11:00:00Z'}),
+                    'learn/agentos/looks/sophie/03-author.json': makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/04-cold.json'  : makeLook({samePerson: true, date: '2027-01-02T12:05:00Z'})
+                }
+            });
+            expect(codes(elmStuck)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+            expect(elmStuck.reasons[0].message).toContain('stuck after 2 misses')
+        })
     })
 });
