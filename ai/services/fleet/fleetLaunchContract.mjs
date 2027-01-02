@@ -1,13 +1,16 @@
-import {createReadStream}                             from 'node:fs';
 import {generateLocalBearerToken, isLocalBearerToken} from '../../mcp/server/shared/helpers/localBearer.mjs';
 import {normalizeAgentIdentityNodeId}                 from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {FLEET_WIRE_METHODS}                           from '../../../src/fleet/contract/wire.mjs';
+import {readPipeFd}                                   from './runtimeGeneration.mjs';
 
 /**
  * @summary Upper bound on one-shot process-bearer pipe frames (`fleet.bearerFd`).
  * @type {Number}
  */
 export const MAX_FLEET_BEARER_FRAME_BYTES = 16 * 1024;
+
+const BEARER_PIPE_REFUSAL =
+    '[fleet] startup refused: the launcher\'s pipe (fleet.bearerFd) did not deliver one canonical bearer — refusing startup without fallback.';
 
 /**
  * @summary Credential-bearing verbs handled by the trusted launcher, never exposed to client code.
@@ -145,113 +148,22 @@ export function resolveFleetBearer({suppliedToken = null} = {}) {
 }
 
 /**
- * @summary Reads and closes an inherited one-shot bearer pipe fd up to `maxBytes`.
- * Rejects with a static coded refusal on read error or oversized payload, never quoting frame bytes.
- * @param {Number} fd Inherited readable pipe fd (`>= 3`).
- * @param {Object} [options]
- * @param {Number} [options.maxBytes=MAX_FLEET_BEARER_FRAME_BYTES]
- * @returns {Promise<String>}
- */
-function readFleetBearerPipeFd(fd, {maxBytes = MAX_FLEET_BEARER_FRAME_BYTES} = {}) {
-    return new Promise((resolve, reject) => {
-        const chunks = [];
-        let   total  = 0, settled = false;
-        const fail   = (code, message) => {
-            if (!settled) {
-                settled = true;
-                reject(Object.assign(new Error(message), {code}))
-            }
-        };
-        let stream;
-
-        try {
-            stream = createReadStream(null, {fd, autoClose: true})
-        } catch {
-            return fail('FLEET_BEARER_PIPE_UNREADABLE', '[fleet] startup refused: fleet.bearerFd could not be read — refusing startup without fallback.')
-        }
-
-        stream.on('data', chunk => {
-            total += chunk.length;
-            if (total > maxBytes) {
-                stream.destroy();
-                return fail('FLEET_BEARER_PIPE_OVERSIZED', '[fleet] startup refused: fleet.bearerFd payload exceeded maximum frame size — refusing startup without fallback.')
-            }
-            chunks.push(chunk)
-        });
-        stream.on('end', () => {
-            if (!settled) {
-                settled = true;
-                resolve(Buffer.concat(chunks).toString('utf8'))
-            }
-        });
-        stream.on('error', () => fail('FLEET_BEARER_PIPE_UNREADABLE', '[fleet] startup refused: fleet.bearerFd could not be read — refusing startup without fallback.'))
-    })
-}
-
-/**
- * @summary Parses and validates one closed JSON bearer frame (`{"bearer":"<token>"}`).
- * Enforces the same canonical token check as {@link resolveFleetBearer} with purely static errors
- * that never echo frame bytes or bearer characters.
- * @param {String} raw Raw UTF-8 pipe payload.
- * @param {Object} [options]
- * @param {Number} [options.maxBytes=MAX_FLEET_BEARER_FRAME_BYTES]
- * @returns {String} Canonical 32-byte unpadded-base64url bearer token.
- */
-export function parseFleetBearerFrame(raw, {maxBytes = MAX_FLEET_BEARER_FRAME_BYTES} = {}) {
-    if (typeof raw !== 'string') {
-        throw new Error('[fleet] startup refused: fleet.bearerFd could not be read — refusing startup without fallback.')
-    }
-
-    if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
-        throw new Error('[fleet] startup refused: fleet.bearerFd payload exceeded maximum frame size — refusing startup without fallback.')
-    }
-
-    if (raw.trim().length === 0) {
-        throw new Error('[fleet] startup refused: fleet.bearerFd closed empty before delivering a bearer — refusing startup without fallback.')
-    }
-
-    let parsed;
-
-    try {
-        parsed = JSON.parse(raw)
-    } catch {
-        throw new Error('[fleet] startup refused: fleet.bearerFd payload is not valid JSON — refusing startup without fallback.')
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('[fleet] startup refused: fleet.bearerFd payload must be a JSON object — refusing startup without fallback.')
-    }
-
-    if (typeof parsed.bearer !== 'string' || parsed.bearer.trim().length === 0) {
-        throw new Error('[fleet] startup refused: fleet.bearerFd payload is missing a non-empty string bearer — refusing startup without fallback.')
-    }
-
-    if (!isLocalBearerToken(parsed.bearer)) {
-        throw new TypeError(
-            '[fleet] startup refused: fleet.bearerFd delivered a bearer that is not a canonical ' +
-            '32-byte unpadded-base64url token — refusing startup without fallback.'
-        )
-    }
-
-    return parsed.bearer
-}
-
-/**
  * @summary Resolves the process-lifetime bearer from either the launcher's private pipe (`bearerFd`)
  * or the configured env/ephemeral path ({@link resolveFleetBearer}).
  * When `bearerFd` is set, the pipe is the bearer's sole home: combining it with a non-empty
- * `suppliedToken` or hitting any pipe/frame defect refuses boot with a static error and no fallback.
+ * `suppliedToken`, passing an invalid descriptor (`< 3`), or failing to read one canonical bearer
+ * refuses boot with a static error and no fallback, never echoing frame bytes.
  * @param {Object} [options]
  * @param {String|null} [options.suppliedToken=null] Candidate from `AiConfig.fleet.bearer`.
  * @param {Number|null} [options.bearerFd=null] Inherited pipe fd from `AiConfig.fleet.bearerFd`.
- * @param {Function} [options.readFd=readFleetBearerPipeFd] Injectable fd reader seam for tests.
+ * @param {Function} [options.readFd=readPipeFd] Injectable fd reader seam for tests.
  * @param {Number} [options.maxBytes=MAX_FLEET_BEARER_FRAME_BYTES] Maximum accepted frame bytes.
  * @returns {Promise<String>} Canonical 32-byte unpadded-base64url bearer token.
  */
 export async function resolveFleetBearerFromLaunch({
     suppliedToken = null,
     bearerFd      = null,
-    readFd        = readFleetBearerPipeFd,
+    readFd        = readPipeFd,
     maxBytes      = MAX_FLEET_BEARER_FRAME_BYTES
 } = {}) {
     if (bearerFd === null || bearerFd === undefined) {
@@ -273,19 +185,25 @@ export async function resolveFleetBearerFromLaunch({
         )
     }
 
-    let raw;
+    const raw = await Promise.resolve().then(() => readFd(bearerFd, maxBytes)).catch(() => null);
 
-    try {
-        raw = await readFd(bearerFd, {maxBytes})
-    } catch (error) {
-        if (error?.code === 'FLEET_BEARER_PIPE_OVERSIZED') {
-            throw new Error('[fleet] startup refused: fleet.bearerFd payload exceeded maximum frame size — refusing startup without fallback.')
-        }
-
-        throw new Error('[fleet] startup refused: fleet.bearerFd could not be read — refusing startup without fallback.')
+    if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        throw new Error(BEARER_PIPE_REFUSAL)
     }
 
-    return parseFleetBearerFrame(raw, {maxBytes})
+    let parsed;
+
+    try {
+        parsed = JSON.parse(raw)
+    } catch {
+        throw new Error(BEARER_PIPE_REFUSAL)
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !isLocalBearerToken(parsed.bearer)) {
+        throw new Error(BEARER_PIPE_REFUSAL)
+    }
+
+    return parsed.bearer
 }
 
 /**

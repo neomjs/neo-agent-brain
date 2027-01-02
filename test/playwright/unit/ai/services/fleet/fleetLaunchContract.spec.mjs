@@ -19,7 +19,6 @@ import * as core                                      from 'neo.mjs/src/core/_ex
 import {isLocalBearerToken, generateLocalBearerToken} from '../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
 import {
     MAX_FLEET_BEARER_FRAME_BYTES,
-    parseFleetBearerFrame,
     probeExistingFleetServer,
     resolveFleetBearer,
     resolveFleetBearerFromLaunch,
@@ -97,97 +96,44 @@ test.describe('fleetLaunchContract — viewer binding, bearer intake, reuse-or-r
         }
     });
 
-    test('parseFleetBearerFrame accepts compact JSON and JSONL frames with canonical bearers', () => {
-        const token = generateLocalBearerToken();
-
-        expect(parseFleetBearerFrame(JSON.stringify({bearer: token}))).toBe(token);
-        expect(parseFleetBearerFrame(`${JSON.stringify({bearer: token})}\n`)).toBe(token);
-        expect(parseFleetBearerFrame(`${JSON.stringify({bearer: token})}\r\n`)).toBe(token)
-    });
-
-    test('parseFleetBearerFrame refuses malformed, empty, non-object, missing/blank/non-string, non-canonical, and oversized frames without leaking secret bytes', () => {
-        const secret    = generateLocalBearerToken(),
-              sentinel  = `secret_sentinel_${secret}`,
-              padded    = ` ${secret} `,
-              oversized = JSON.stringify({bearer: secret, pad: 'a'.repeat(MAX_FLEET_BEARER_FRAME_BYTES)});
-
-        const cases = [
-            ['empty', '', /closed empty/],
-            ['whitespace only', '   \n\t  ', /closed empty/],
-            ['malformed JSON', `{"bearer":"${sentinel}"`, /not valid JSON/],
-            ['trailing garbage', `{"bearer":"${secret}"}\n{"extra":"${sentinel}"}\n`, /not valid JSON/],
-            ['null JSON', 'null', /must be a JSON object/],
-            ['array JSON', JSON.stringify([sentinel]), /must be a JSON object/],
-            ['string JSON', JSON.stringify(sentinel), /must be a JSON object/],
-            ['number JSON', '42', /must be a JSON object/],
-            ['missing bearer', '{}', /missing a non-empty string bearer/],
-            ['null bearer', '{"bearer":null}', /missing a non-empty string bearer/],
-            ['numeric bearer', '{"bearer":12345}', /missing a non-empty string bearer/],
-            ['empty bearer', '{"bearer":""}', /missing a non-empty string bearer/],
-            ['blank bearer', '{"bearer":"   "}', /missing a non-empty string bearer/],
-            ['whitespace-padded canonical bearer', JSON.stringify({bearer: padded}), /not a canonical 32-byte/],
-            ['non-canonical bearer', JSON.stringify({bearer: sentinel}), /not a canonical 32-byte/],
-            ['oversized frame', oversized, /exceeded maximum frame size/]
-        ];
-
-        for (const [label, frame, pattern] of cases) {
-            let caught = null;
-
-            try {
-                parseFleetBearerFrame(frame)
-            } catch (error) {
-                caught = error
-            }
-
-            expect(caught, `${label} must refuse`).not.toBeNull();
-            expect(caught.message, `${label} static reason`).toMatch(pattern);
-            expect(caught.message, `${label} must never echo secret`).not.toContain(secret);
-            expect(caught.message, `${label} must never echo sentinel`).not.toContain(sentinel)
-        }
-    });
-
-    test('resolveFleetBearerFromLaunch reads bearerFd when set, preserves env/ephemeral mode when null, and never mixes or falls back', async () => {
-        const token = generateLocalBearerToken();
+    test('resolveFleetBearerFromLaunch reads bearerFd via shared readPipeFd, refuses every bad frame with one static sentence without echo, and preserves env/ephemeral mode when null', async () => {
+        const token    = generateLocalBearerToken(),
+              sentinel = `secret_sentinel_${token}`;
 
         // bearerFd === null preserves existing resolveFleetBearer behavior unchanged
         expect(await resolveFleetBearerFromLaunch({suppliedToken: token, bearerFd: null})).toBe(token);
-        const generated = await resolveFleetBearerFromLaunch({suppliedToken: '', bearerFd: null});
-        expect(isLocalBearerToken(generated)).toBe(true);
+        expect(isLocalBearerToken(await resolveFleetBearerFromLaunch({suppliedToken: '', bearerFd: null}))).toBe(true);
 
-        // bearerFd >= 3 reads from injected readFd seam and accepts valid frame
-        let   seenFd = null;
-        const piped  = await resolveFleetBearerFromLaunch({
-            suppliedToken: '',
-            bearerFd     : 3,
-            readFd       : async fd => {
-                seenFd = fd;
-                return `${JSON.stringify({bearer: token})}\n`
-            }
-        });
-        expect(seenFd).toBe(3);
-        expect(piped).toBe(token);
+        // bearerFd >= 3 reads from injected readFd(fd, maxBytes) seam and accepts compact/JSONL canonical frames
+        let seen = null;
+        for (const frame of [JSON.stringify({bearer: token}), `${JSON.stringify({bearer: token})}\n`, `${JSON.stringify({bearer: token})}\r\n`]) {
+            const piped = await resolveFleetBearerFromLaunch({
+                suppliedToken: '',
+                bearerFd     : 3,
+                readFd       : async (fd, limit) => {
+                    seen = {fd, limit};
+                    return frame
+                }
+            });
+            expect(seen).toEqual({fd: 3, limit: MAX_FLEET_BEARER_FRAME_BYTES});
+            expect(piped).toBe(token)
+        }
 
         // Simultaneous suppliedToken + bearerFd refuses before reading the fd and never leaks the token
         let readCalled = false;
         for (const envToken of [token, 'malformed_secret_candidate']) {
             let caught = null;
-
             try {
                 await resolveFleetBearerFromLaunch({
                     suppliedToken: envToken,
                     bearerFd     : 3,
-                    readFd       : async () => {
-                        readCalled = true;
-                        return `${JSON.stringify({bearer: token})}\n`
-                    }
+                    readFd       : async () => { readCalled = true; return JSON.stringify({bearer: token}) }
                 })
             } catch (error) {
                 caught = error
             }
-
-            expect(caught).not.toBeNull();
-            expect(caught.message).toMatch(/both fleet\.bearerFd.*and fleet\.bearer.*sole home/);
-            expect(caught.message).not.toContain(envToken)
+            expect(caught?.message).toMatch(/both fleet\.bearerFd.*and fleet\.bearer.*sole home/);
+            expect(caught?.message).not.toContain(envToken)
         }
         expect(readCalled).toBe(false);
 
@@ -196,43 +142,40 @@ test.describe('fleetLaunchContract — viewer binding, bearer intake, reuse-or-r
             await expect(resolveFleetBearerFromLaunch({
                 suppliedToken: '',
                 bearerFd     : badFd,
-                readFd       : async () => `${JSON.stringify({bearer: token})}\n`
+                readFd       : async () => JSON.stringify({bearer: token})
             })).rejects.toThrow(/file descriptor >= 3/)
         }
 
-        // Unreadable fd error never leaks underlying error details or secret bytes
-        const leakedSentinel = `ebadf_secret_${token}`;
-        let   readErr        = null;
-        try {
-            await resolveFleetBearerFromLaunch({
-                suppliedToken: '',
-                bearerFd     : 4,
-                readFd       : async () => { throw new Error(`low-level failure: ${leakedSentinel}`) }
-            })
-        } catch (error) {
-            readErr = error
-        }
-        expect(readErr).not.toBeNull();
-        expect(readErr.message).toMatch(/could not be read/);
-        expect(readErr.message).not.toContain(leakedSentinel);
-        expect(readErr.message).not.toContain(token);
+        // Every unreadable, empty, malformed, non-object, non-canonical, oversized, or throwing read refuses
+        // with one fixed static sentence and never leaks frame or secret bytes
+        const badReads = [
+            ['null (read failure)', async () => null],
+            ['throwing reader', async () => { throw new Error(`low-level failure: ${sentinel}`) }],
+            ['empty', async () => ''],
+            ['whitespace only', async () => '   \n\t  '],
+            ['malformed JSON', async () => `{"bearer":"${sentinel}"`],
+            ['trailing garbage', async () => `{"bearer":"${token}"}\n{"extra":"${sentinel}"}\n`],
+            ['null JSON', async () => 'null'],
+            ['array JSON', async () => JSON.stringify([sentinel])],
+            ['missing bearer', async () => '{}'],
+            ['blank bearer', async () => '{"bearer":"   "}'],
+            ['padded bearer', async () => JSON.stringify({bearer: ` ${token} `})],
+            ['non-canonical bearer', async () => JSON.stringify({bearer: sentinel})],
+            ['oversized frame', async () => JSON.stringify({bearer: token, pad: 'a'.repeat(MAX_FLEET_BEARER_FRAME_BYTES)})]
+        ];
 
-        // Oversized readFd error surfaces static size refusal without leaking secret bytes
-        let oversizedErr = null;
-        try {
-            await resolveFleetBearerFromLaunch({
-                suppliedToken: '',
-                bearerFd     : 4,
-                readFd       : async () => {
-                    throw Object.assign(new Error(`too big: ${token}`), {code: 'FLEET_BEARER_PIPE_OVERSIZED'})
-                }
-            })
-        } catch (error) {
-            oversizedErr = error
+        for (const [label, readFd] of badReads) {
+            let caught = null;
+            try {
+                await resolveFleetBearerFromLaunch({suppliedToken: '', bearerFd: 4, readFd})
+            } catch (error) {
+                caught = error
+            }
+            expect(caught, `${label} must refuse`).not.toBeNull();
+            expect(caught.message, `${label} static reason`).toContain("the launcher's pipe (fleet.bearerFd) did not deliver one canonical bearer");
+            expect(caught.message, `${label} must never echo secret`).not.toContain(token);
+            expect(caught.message, `${label} must never echo sentinel`).not.toContain(sentinel)
         }
-        expect(oversizedErr).not.toBeNull();
-        expect(oversizedErr.message).toMatch(/exceeded maximum frame size/);
-        expect(oversizedErr.message).not.toContain(token)
     });
 
     test('probe: a stubbed incumbent — wrong-token 401, wrong-viewer, non-JSON, unreachable all refuse with names', async () => {

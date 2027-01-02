@@ -292,7 +292,7 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
             envOverrides  : {NEO_FLEET_BEARER_FD: '3'},
             extraPipes    : 1,
             writeFrame    : pipe => pipe.end(),
-            expectedReason: /closed empty before delivering a bearer/
+            expectedReason: /did not deliver one canonical bearer/
         },
         {
             name          : 'malformed JSON containing secret bytes',
@@ -300,7 +300,7 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
             extraPipes    : 1,
             secretToForbid: 'malformed_secret_do_not_leak_9911',
             writeFrame    : pipe => pipe.end('{"bearer":"malformed_secret_do_not_leak_9911"'),
-            expectedReason: /not valid JSON/
+            expectedReason: /did not deliver one canonical bearer/
         },
         {
             name          : 'non-object JSON containing secret bytes',
@@ -308,7 +308,7 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
             extraPipes    : 1,
             secretToForbid: 'array_secret_do_not_leak_9922',
             writeFrame    : pipe => pipe.end(JSON.stringify(['array_secret_do_not_leak_9922'])),
-            expectedReason: /must be a JSON object/
+            expectedReason: /did not deliver one canonical bearer/
         },
         {
             name          : 'non-canonical bearer',
@@ -316,7 +316,7 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
             extraPipes    : 1,
             secretToForbid: 'not_canonical_secret_do_not_leak_9933',
             writeFrame    : pipe => pipe.end(JSON.stringify({bearer: 'not_canonical_secret_do_not_leak_9933'})),
-            expectedReason: /not a canonical 32-byte/
+            expectedReason: /did not deliver one canonical bearer/
         },
         {
             name          : 'oversized frame (> 16 KiB)',
@@ -327,7 +327,7 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
                 bearer: 'oversized_secret_do_not_leak_9944',
                 pad   : 'x'.repeat(MAX_FLEET_BEARER_FRAME_BYTES)
             })),
-            expectedReason: /exceeded maximum frame size/
+            expectedReason: /did not deliver one canonical bearer/
         },
         {
             name          : 'simultaneous NEO_FLEET_BEARER and NEO_FLEET_BEARER_FD',
@@ -341,7 +341,7 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
             envOverrides  : {NEO_FLEET_BEARER_FD: '99'},
             extraPipes    : 0,
             writeFrame    : null,
-            expectedReason: /could not be read/
+            expectedReason: /did not deliver one canonical bearer/
         },
         {
             name          : 'invalid fd < 3',
