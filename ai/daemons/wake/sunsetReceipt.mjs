@@ -130,7 +130,11 @@ export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId,
     if (!resolvedSessionId && isSunset && typeof originSessionId === 'string' && originSessionId.trim()) {
         const candidate  = originSessionId.trim(),
               ownerScope = typeof from === 'string' ? from.replace(/^@/, '') : null,
-              ownership  = validateExplicitSessionOwnership(db, {ownerScope, sessionId: candidate});
+              ownership  = validateExplicitSessionOwnership(db, {
+                  ownerScope,
+                  sessionId             : candidate,
+                  includeUnboundMemories: true
+              });
 
         if (!ownership.ok) {
             throw new Error(ownership.message || `Cannot attribute sunset message to foreign originSessionId '${candidate}'.`);

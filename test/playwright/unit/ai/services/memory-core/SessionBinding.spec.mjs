@@ -263,11 +263,13 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         expect(u1Followup.sessionId).toBe(u1.sessionId);
     });
 
-    test('AC-3 (C): explicit sessionId validates owner scope (never grants ownership) and surfaces visible conflict against verified binding', async () => {
+    test('AC-3 (C): explicit sessionId validates bound owner exclusivity, allows unbound multi-tenant explicit writes under each tenant scope, and rejects foreign unbound sunset/retirement', async () => {
+        const db     = GraphService.db.storage.db;
         const ownerA = `owner-a-${crypto.randomUUID().slice(0, 8)}`;
         const ownerB = `owner-b-${crypto.randomUUID().slice(0, 8)}`;
         const wkA    = `v1:${crypto.createHash('sha256').update(`ac3-a-${ownerA}`).digest('hex').slice(0, 32)}`;
         const wkA2   = `v1:${crypto.createHash('sha256').update(`ac3-a2-${ownerA}`).digest('hex').slice(0, 32)}`;
+        const wkB    = `v1:${crypto.createHash('sha256').update(`ac3-b-${ownerB}`).digest('hex').slice(0, 32)}`;
 
         // Owner A binds conversation A1.
         const a1 = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
@@ -276,12 +278,19 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         expect(a1.error).toBeUndefined();
         cleanupSessionIds.add(a1.sessionId);
 
-        // Cross-owner explicit join is rejected with SESSION_OWNERSHIP_VIOLATION.
+        // Cross-owner explicit join against a bound SessionBindings row is rejected with SESSION_OWNERSHIP_VIOLATION.
         const crossOwner = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
             MemoryService.addMemory({prompt: 'hijack attempt', decisionContext: 'hijack decision', response: 'hijack response', sessionId: a1.sessionId})
         );
         expect(crossOwner.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
         expect(crossOwner.error).toBeTruthy();
+
+        // Cross-owner explicit join WITH Bob's own verified writerKey still returns SESSION_OWNERSHIP_VIOLATION.
+        const crossOwnerWithKey = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
+            MemoryService.addMemory({prompt: 'hijack keyed attempt', decisionContext: 'hijack keyed decision', response: 'hijack keyed response', writerKey: wkB, sessionId: a1.sessionId})
+        );
+        expect(crossOwnerWithKey.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
+        expect(crossOwnerWithKey.error).toBeTruthy();
 
         // Explicit sessionId conflicting with verified binding returns visible SESSION_BINDING_CONFLICT.
         const conflictingId = `wrong-session-${crypto.randomUUID()}`;
@@ -305,6 +314,111 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         expect(matching.error).toBeUndefined();
         expect(matching.sessionId).toBe(a1.sessionId);
         expect(matching.groupingStatus).toBe('bound');
+
+        // Unbound explicit sessionId reuse across two distinct tenants (CrossTenantIsolation / TeamPrivateRetrieval):
+        // both writes succeed as groupingStatus: 'explicit' with each memory tagged strictly under its own authenticated owner.
+        const sharedUnboundId = `unbound-shared-${crypto.randomUUID()}`;
+        const aliceOnlyId     = `unbound-alice-only-${crypto.randomUUID()}`;
+        cleanupSessionIds.add(sharedUnboundId);
+        cleanupSessionIds.add(aliceOnlyId);
+
+        const aliceShared = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
+            MemoryService.addMemory({prompt: 'alice shared prompt', decisionContext: 'alice shared decision', response: 'alice shared response', sessionId: sharedUnboundId})
+        );
+        const bobShared = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
+            MemoryService.addMemory({prompt: 'bob shared prompt', decisionContext: 'bob shared decision', response: 'bob shared response', sessionId: sharedUnboundId})
+        );
+        const aliceOnly = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
+            MemoryService.addMemory({prompt: 'alice only prompt', decisionContext: 'alice only decision', response: 'alice only response', sessionId: aliceOnlyId})
+        );
+
+        expect(aliceShared.error).toBeUndefined();
+        expect(aliceShared.groupingStatus).toBe('explicit');
+        expect(aliceShared.sessionId).toBe(sharedUnboundId);
+
+        expect(bobShared.error).toBeUndefined();
+        expect(bobShared.groupingStatus).toBe('explicit');
+        expect(bobShared.sessionId).toBe(sharedUnboundId);
+
+        expect(aliceOnly.error).toBeUndefined();
+        expect(aliceOnly.groupingStatus).toBe('explicit');
+        expect(aliceOnly.sessionId).toBe(aliceOnlyId);
+
+        cleanupNodeIds.add(aliceShared.id);
+        cleanupNodeIds.add(bobShared.id);
+        cleanupNodeIds.add(aliceOnly.id);
+
+        // Wait for async best-effort graph projection so AGENT_MEMORY owner assertions and unbound-owner checks read live SQLite rows.
+        await expect.poll(() => {
+            const rows = db.prepare(`
+                SELECT id, json_extract(data, '$.properties.userId') AS userId
+                FROM Nodes
+                WHERE id IN (?, ?, ?)
+            `).all(aliceShared.id, bobShared.id, aliceOnly.id);
+            return rows.length;
+        }, {timeout: 5000}).toBe(3);
+
+        const projectedById = new Map(
+            db.prepare(`
+                SELECT id, json_extract(data, '$.properties.userId') AS userId
+                FROM Nodes
+                WHERE id IN (?, ?, ?)
+            `).all(aliceShared.id, bobShared.id, aliceOnly.id).map(r => [r.id, r.userId])
+        );
+        expect(projectedById.get(aliceShared.id)).toBe(ownerA);
+        expect(projectedById.get(bobShared.id)).toBe(ownerB);
+        expect(projectedById.get(aliceOnly.id)).toBe(ownerA);
+
+        // Neither unbound explicit sessionId created a SessionBindings row.
+        expect(db.prepare('SELECT COUNT(*) AS count FROM SessionBindings WHERE session_id IN (?, ?)').get(sharedUnboundId, aliceOnlyId).count).toBe(0);
+
+        // Sunset handover originSessionId and retireVerifiedSession STILL reject foreign unbound AGENT_MEMORY owners.
+        expect(() => sunsetProperties(db, {
+            from           : `@${ownerB}`,
+            to             : `@${ownerB}`,
+            taggedConcepts : ['sunset-protocol-handover'],
+            serverSessionId: null,
+            originSessionId: aliceOnlyId,
+            now            : Date.now()
+        })).toThrow(/belongs to another owner/i);
+
+        const retireForeignUnbound = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
+            SessionService.retireSession({reason: 'explicit-close', sessionId: aliceOnlyId})
+        );
+        expect(retireForeignUnbound.finalized).toBe(false);
+        expect(retireForeignUnbound.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
+
+        // Even when both tenants wrote unbound rows under sharedUnboundId, Bob cannot claim or retire Alice's shared session.
+        expect(() => sunsetProperties(db, {
+            from           : `@${ownerB}`,
+            to             : `@${ownerB}`,
+            taggedConcepts : ['sunset-protocol-handover'],
+            serverSessionId: null,
+            originSessionId: sharedUnboundId,
+            now            : Date.now()
+        })).toThrow(/belongs to another owner/i);
+
+        const retireSharedUnbound = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
+            SessionService.retireSession({reason: 'explicit-close', sessionId: sharedUnboundId})
+        );
+        expect(retireSharedUnbound.finalized).toBe(false);
+        expect(retireSharedUnbound.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
+
+        // Owner A alone owns aliceOnlyId unbound rows, so Owner A can attribute sunset handover and explicitly retire it.
+        expect(sunsetProperties(db, {
+            from           : `@${ownerA}`,
+            to             : `@${ownerA}`,
+            taggedConcepts : ['sunset-protocol-handover'],
+            serverSessionId: null,
+            originSessionId: aliceOnlyId,
+            now            : Date.now()
+        })).toEqual({originSessionId: aliceOnlyId});
+
+        const retireOwnUnbound = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
+            SessionService.retireSession({reason: 'explicit-close', sessionId: aliceOnlyId})
+        );
+        expect(retireOwnUnbound.finalized).toBe(true);
+        expect(retireOwnUnbound.sessionId).toBe(aliceOnlyId);
     });
 
     test('AC-6 (S1): sunset handover keeps logical id after 502, Option C preserves owner-validated originSessionId, and HealthService exposes logicalId beside transportId', async () => {

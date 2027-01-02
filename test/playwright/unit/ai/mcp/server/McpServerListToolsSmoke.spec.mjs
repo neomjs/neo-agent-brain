@@ -443,7 +443,7 @@ test.describe('Neo MCP servers — cross-server listTools smoke (#11687)', () =>
         expect(addMemory.description).toMatch(/semantic|embed/i);            // still discloses the deferral
         expect(addMemory.description).not.toMatch(/not queryable/i);         // and does not over-claim it
         expect(addMemory.description.length).toBeLessThanOrEqual(120);
-        expect(resumeSession.description).toBe('Check read-only whether a candidate sessionId is safe to reconnect; use when validating session state before resume.');
+        expect(resumeSession.description).toBe('Check read-only whether a logical sessionId is safe to continue; use when validating session state before resume.');
         expect(resumeSession.description).not.toContain('SESSION_BUSY');
         expect(addMemory.inputSchema.required).toEqual(['prompt', 'decisionContext', 'response']);
         expect(addMemory.inputSchema.properties.prompt.type).toBe('string');

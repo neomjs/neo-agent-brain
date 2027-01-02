@@ -425,15 +425,20 @@ export function ensureSessionBinding(db, {
 }
 
 /**
- * @summary Validates that an explicit `sessionId` does not belong to a different authenticated owner.
- * Explicit ids never grant cross-owner ownership.
+ * @summary Validates that an explicit `sessionId` does not violate cross-owner exclusivity.
+ * Always rejects when `sessionId` is bound in `SessionBindings` to a different `owner_scope`.
+ * When `includeUnboundMemories` is true (sunset handover `originSessionId` attribution and
+ * verified retirement paths), also rejects when unbound `AGENT_MEMORY` rows belong to another
+ * owner; `add_memory` leaves this false so distinct tenants may write unbound explicit sessions
+ * under their own authenticated `req.auth` `userId` without granting cross-tenant ownership.
  * @param {Object|null|undefined} db
  * @param {Object} options
  * @param {String} options.ownerScope
  * @param {String} options.sessionId
+ * @param {Boolean} [options.includeUnboundMemories=false]
  * @returns {{ok: Boolean, code?: String, error?: String, message?: String, owner?: String}}
  */
-export function validateExplicitSessionOwnership(db, {ownerScope, sessionId} = {}) {
+export function validateExplicitSessionOwnership(db, {ownerScope, sessionId, includeUnboundMemories = false} = {}) {
     const normalizedId = normalizeBoundedString(sessionId, MAX_WRITER_STAMP_CHARS);
     if (!normalizedId) {
         return {
@@ -470,7 +475,7 @@ export function validateExplicitSessionOwnership(db, {ownerScope, sessionId} = {
         }
     }
 
-    if (hasTable(db, 'Nodes')) {
+    if (includeUnboundMemories && hasTable(db, 'Nodes')) {
         const principal    = ownerScope.includes('::') ? ownerScope.split('::').at(-1) : ownerScope;
         const memoryOwners = db.prepare(`
             SELECT DISTINCT COALESCE(
@@ -484,13 +489,17 @@ export function validateExplicitSessionOwnership(db, {ownerScope, sessionId} = {
             .map(row => normalizeIdentityToken(row.owner))
             .filter(owner => Boolean(owner) && owner !== 'shared');
 
-        if (memoryOwners.length > 0 && !memoryOwners.includes(principal) && !memoryOwners.includes(ownerScope)) {
+        const foreignMemoryOwner = memoryOwners.find(owner =>
+            owner !== principal && owner !== ownerScope
+        );
+
+        if (foreignMemoryOwner) {
             return {
                 ok     : false,
                 code   : SESSION_OWNERSHIP_ERROR_CODE,
                 error  : 'Session ownership violation',
                 message: `Explicit sessionId '${normalizedId}' belongs to another owner and cannot be joined.`,
-                owner  : memoryOwners[0]
+                owner  : foreignMemoryOwner
             };
         }
     }
@@ -985,7 +994,11 @@ export function retireSessionFromSettledSunsetReceipt(db, {
             MAX_WRITER_STAMP_CHARS
         );
         if (candidate && candidate !== excludedSessionId) {
-            if (validateExplicitSessionOwnership(db, {ownerScope: effectiveOwner, sessionId: candidate}).ok) {
+            if (validateExplicitSessionOwnership(db, {
+                ownerScope            : effectiveOwner,
+                sessionId             : candidate,
+                includeUnboundMemories: true
+            }).ok) {
                 targetSessionId = candidate;
             }
         }
@@ -1068,7 +1081,11 @@ export function retireVerifiedSession(db, {
     const bound    = evidence ? lookupSessionBinding(db, evidence) : null;
 
     if (sessionId) {
-        const ownership = validateExplicitSessionOwnership(db, {ownerScope, sessionId});
+        const ownership = validateExplicitSessionOwnership(db, {
+            ownerScope,
+            sessionId,
+            includeUnboundMemories: true
+        });
         if (!ownership.ok) {
             return {
                 finalized: false,

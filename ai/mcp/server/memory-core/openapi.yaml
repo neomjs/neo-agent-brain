@@ -2241,7 +2241,7 @@ paths:
 
   /sessions/resume:
     post:
-      summary: "Check read-only whether a candidate logical sessionId is safe to continue; use when validating session state before resume."
+      summary: "Check read-only whether a logical sessionId is safe to continue; use when validating session state before resume."
       operationId: resume_session
       x-neo-tool-tier: extended
       x-pass-as-object: true
