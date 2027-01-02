@@ -2046,7 +2046,7 @@ class FleetControlBridge extends Base {
      * @param {String}  [params.taskId]
      * @param {String}  [params.messageId]
      * @param {String}  params.revisionDigest
-     * @param {Number}  [params.revisionNumber] Optional before confirmation (validated if supplied); required positive integer when `confirmed: true`.
+     * @param {Number}  params.revisionNumber Required positive integer (validated both before confirmation and when `confirmed: true`).
      * @param {Boolean} [params.confirmed=false] Explicit person confirmation required before persisting approval.
      * @returns {Promise<Object>|Object}
      */

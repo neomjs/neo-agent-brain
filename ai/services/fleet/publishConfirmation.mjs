@@ -53,7 +53,7 @@ export async function askPublishApprovalConfirmation({writer, params = {}, resol
     const targetId = params.taskId ?? params.messageId;
     if (!isNonEmptyString(targetId))              return {status: 'rejected',  reason: 'approvePublishRevision: taskId / messageId must be a non-empty string'};
     if (!isNonEmptyString(params.revisionDigest)) return {status: 'rejected',  reason: 'approvePublishRevision: revisionDigest must be a non-empty string'};
-    if (params.revisionNumber !== undefined && !(Number.isInteger(params.revisionNumber) && params.revisionNumber >= 1)) return {status: 'rejected', reason: 'approvePublishRevision: revisionNumber must be a positive integer'};
+    if (!(Number.isInteger(params.revisionNumber) && params.revisionNumber >= 1)) return {status: 'rejected', reason: 'approvePublishRevision: revisionNumber must be a positive integer'};
     if (typeof writer.getMessage !== 'function')  return {status: 'not-wired', reason: 'fleet: operator publish approval reader not wired'};
 
     const id = targetId.trim();
@@ -78,7 +78,7 @@ export async function askPublishApprovalConfirmation({writer, params = {}, resol
                   isNonEmptyString(payload.scheduledFor) ? `Scheduled for: ${payload.scheduledFor.trim()}` : null
               ].filter(Boolean);
         return buildConfirmationRequiredResponse({
-            asked: buildPublishAsked({kind: 'publish_approval', summary: `Approve publish to ${payload.account.trim()} on ${channelLabel}`, headerLines, text: payload.text}),
+            asked: buildPublishAsked({kind: 'publish_approval', summary: `Approve publish to ${payload.account.trim()} on ${channelLabel}`, headerLines, text: payload.text, textLabel: 'The post:'}),
             extra: {messageId: id, revisionDigest: revision.revisionDigest, revisionNumber: revision.revisionNumber, taskId: id}
         });
     } catch (error) {

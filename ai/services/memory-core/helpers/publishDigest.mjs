@@ -372,10 +372,14 @@ export function assertPublishDigestMatches(actual, expected, revisionNumber, {
     label             = 'Revision digest',
     revisionQualifier = 'current revision'
 } = {}) {
+    const sameDigest = digestMatches(actual, expected);
+
     assertPublish(
-        digestMatches(actual, expected) && (actualRevisionNumber === undefined || actualRevisionNumber === revisionNumber),
+        sameDigest && (actualRevisionNumber === undefined || actualRevisionNumber === revisionNumber),
         code,
-        `${label} '${actual}' does not match ${revisionQualifier} ${revisionNumber} digest '${expected}'.`
+        sameDigest
+            ? 'This post was changed while you were reading. Open it again.'
+            : `${label} '${actual}' does not match ${revisionQualifier} ${revisionNumber} digest '${expected}'.`
     );
 }
 

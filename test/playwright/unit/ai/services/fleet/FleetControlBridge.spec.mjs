@@ -2180,6 +2180,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             const reply = await FleetControlBridge.approvePublishRevision({
                 taskId        : requestId,
                 revisionDigest: digest,
+                revisionNumber: 1,
                 text          : 'FORGED HARMLESS PUPPIES TEXT',
                 account       : '@forged-account',
                 channel       : 'linkedin',
@@ -2208,6 +2209,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
                 'Account: @neomjs on X',
                 'Media: 2 pictures, 1 film',
                 '',
+                'The post:',
                 longText
             ].join('\n'));
             expect(reply.asked.details).not.toContain('FORGED HARMLESS PUPPIES TEXT');
@@ -2227,7 +2229,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
         const hiddenReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: hiddenStored.revision.revisionDigest
+            revisionDigest: hiddenStored.revision.revisionDigest,
+            revisionNumber: 1
         });
         expect(hiddenReply.status).toBe('confirmation-required');
         expect(hiddenReply.asked.summary).toContain('@neomjs-org');
@@ -2236,23 +2239,26 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             'Account: @neomjs-org on LinkedIn',
             'Media: 1 picture',
             '',
+            'The post:',
             'Check out[U+202E] hidden bidi text'
         ].join('\n'));
         expect(hiddenReply.asked.hasHiddenCharacters).toBe(true);
         expect(hiddenReply.asked.hiddenCodePoints).toContain('U+202E');
 
-        // 4. With confirmed: true — requires positive-integer revisionNumber before touching writer
+        // 4. Both unconfirmed and confirmed: true require positive-integer revisionNumber before asking or touching writer
         FleetControlBridge.composeWriter.getMessage = async () => stored;
-        for (const badRev of [undefined, null, 0, -1, 1.5, '1']) {
-            expect(await FleetControlBridge.approvePublishRevision({
-                taskId        : requestId,
-                revisionDigest: digest,
-                ...(badRev !== undefined ? {revisionNumber: badRev} : {}),
-                confirmed     : true
-            })).toEqual({
-                status: 'rejected',
-                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
-            });
+        for (const confirmedFlag of [false, true]) {
+            for (const badRev of [undefined, null, 0, -1, 1.5, '1']) {
+                expect(await FleetControlBridge.approvePublishRevision({
+                    taskId        : requestId,
+                    revisionDigest: digest,
+                    ...(badRev !== undefined ? {revisionNumber: badRev} : {}),
+                    ...(confirmedFlag ? {confirmed: true} : {})
+                })).toEqual({
+                    status: 'rejected',
+                    reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+                });
+            }
         }
         expect(approveCalls).toBe(0);
 
@@ -2293,10 +2299,21 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             }
         };
 
+        // 0. Missing revisionNumber refused before confirmation
+        const missingNumber = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest
+        });
+        expect(missingNumber).toEqual({
+            status: 'rejected',
+            reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+        });
+
         // 1. Missing message refused before confirmation
         const missing = await FleetControlBridge.approvePublishRevision({
             taskId        : 'MESSAGE:missing-0000-0000-0000-000000000000',
-            revisionDigest: digest
+            revisionDigest: digest,
+            revisionNumber: 2
         });
         expect(missing.status).not.toBe('confirmation-required');
         expect(missing.ok).toBe(false);
@@ -2305,7 +2322,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
         // 2. Non-requestPublish message refused before confirmation
         const plain = await FleetControlBridge.approvePublishRevision({
             taskId        : otherMsgId,
-            revisionDigest: digest
+            revisionDigest: digest,
+            revisionNumber: 2
         });
         expect(plain.status).not.toBe('confirmation-required');
         expect(plain).toMatchObject({ok: false, refused: 'refused: not-requestPublish', code: 'refused: not-requestPublish'});
@@ -2313,25 +2331,32 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
         // 3. Stale / non-matching digest refused before confirmation
         const wrongDigest = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: 'f'.repeat(64)
+            revisionDigest: 'f'.repeat(64),
+            revisionNumber: 2
         });
         expect(wrongDigest.status).not.toBe('confirmation-required');
         expect(wrongDigest).toMatchObject({ok: false, refused: 'refused: digest-mismatch', code: 'refused: digest-mismatch'});
 
-        // 4. Matching digest with stale revisionNumber refused before confirmation
+        // 4. Matching digest with stale revisionNumber refused before confirmation with plain human reason
         const wrongNumber = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
             revisionDigest: digest,
             revisionNumber: 1
         });
         expect(wrongNumber.status).not.toBe('confirmation-required');
-        expect(wrongNumber).toMatchObject({ok: false, refused: 'refused: digest-mismatch', code: 'refused: digest-mismatch'});
+        expect(wrongNumber).toMatchObject({
+            ok     : false,
+            refused: 'refused: digest-mismatch',
+            code   : 'refused: digest-mismatch',
+            reason : 'requestPublish refused: digest-mismatch — This post was changed while you were reading. Open it again.'
+        });
 
         // 5. Non-assignee viewer refused before confirmation
         FleetControlBridge.viewerIdentitySource = {resolveViewerIdentity: () => peerId};
         const wrongViewer = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: digest
+            revisionDigest: digest,
+            revisionNumber: 2
         });
         expect(wrongViewer.status).not.toBe('confirmation-required');
         expect(wrongViewer).toMatchObject({ok: false, refused: 'refused: unauthorized', code: 'refused: unauthorized'});
@@ -2576,10 +2601,11 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
         const approvalReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: digest
+            revisionDigest: digest,
+            revisionNumber: 1
         });
         expect(approvalReply.status).toBe('confirmation-required');
-        expect(approvalReply.asked.details).toBe(`Account: @neomjs on X\n\n${postText}`);
+        expect(approvalReply.asked.details).toBe(`Account: @neomjs on X\n\nThe post:\n${postText}`);
         expect(approvalReply.asked.details).not.toContain('[redacted]');
 
         const switchReply = await FleetControlBridge.setPublishSwitch({
@@ -2624,7 +2650,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
         const fullReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: fullStored.revision.revisionDigest
+            revisionDigest: fullStored.revision.revisionDigest,
+            revisionNumber: 1
         });
         expect(fullReply.status).toBe('confirmation-required');
         expect(fullReply.asked.hasHiddenCharacters).toBe(false);
@@ -2635,6 +2662,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             'In reply to: 18901234567890',
             'Scheduled for: 2027-02-01',
             '',
+            'The post:',
             multilineText
         ].join('\n'));
         expect(fullReply.asked.details).not.toContain('[U+000A]');
@@ -2644,28 +2672,30 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
         expect(fullReply.asked.details).not.toContain('\\"');
         expect(fullReply.asked.details).not.toContain('[U+FE0F]');
 
-        // Plain post with no media, no reply, no schedule shows only Account above the empty line and nothing below the text
+        // Plain post with no media, no reply, no schedule shows only Account above the empty line and The post: before the text
         const plainStored = buildStoredRevision({text: 'Just a clean "post" ❤️'});
         FleetControlBridge.composeWriter.getMessage = async () => plainStored;
         const plainReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: plainStored.revision.revisionDigest
+            revisionDigest: plainStored.revision.revisionDigest,
+            revisionNumber: 1
         });
         expect(plainReply.status).toBe('confirmation-required');
         expect(plainReply.asked.hasHiddenCharacters).toBe(false);
-        expect(plainReply.asked.details).toBe('Account: @neomjs on X\n\nJust a clean "post" ❤️');
+        expect(plainReply.asked.details).toBe('Account: @neomjs on X\n\nThe post:\nJust a clean "post" ❤️');
 
         // Genuinely invisible characters are still revealed alongside clean emoji and line breaks
         const sneakyStored = buildStoredRevision({text: 'Hi ❤️\nHidden \u202Ebidi\u200B a\uFE0Fb \u{E0061}\r'});
         FleetControlBridge.composeWriter.getMessage = async () => sneakyStored;
         const sneakyReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: sneakyStored.revision.revisionDigest
+            revisionDigest: sneakyStored.revision.revisionDigest,
+            revisionNumber: 1
         });
         expect(sneakyReply.status).toBe('confirmation-required');
         expect(sneakyReply.asked.hasHiddenCharacters).toBe(true);
         expect(sneakyReply.asked.hiddenCodePoints).toEqual(['U+000D', 'U+200B', 'U+202E', 'U+E0061', 'U+FE0F']);
-        expect(sneakyReply.asked.details).toBe('Account: @neomjs on X\n\nHi ❤️\nHidden [U+202E]bidi[U+200B] a[U+FE0F]b [U+E0061][U+000D]');
+        expect(sneakyReply.asked.details).toBe('Account: @neomjs on X\n\nThe post:\nHi ❤️\nHidden [U+202E]bidi[U+200B] a[U+FE0F]b [U+E0061][U+000D]');
     });
 
     test('RA-3 (two accounts): identical post text for @neomjs on X and another account on LinkedIn produces two distinct details naming each account and channel at the top', async () => {
@@ -2682,20 +2712,22 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
         const xReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: xStored.revision.revisionDigest
+            revisionDigest: xStored.revision.revisionDigest,
+            revisionNumber: 1
         });
 
         active = liStored;
         const liReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: liStored.revision.revisionDigest
+            revisionDigest: liStored.revision.revisionDigest,
+            revisionNumber: 1
         });
 
         expect(xReply.status).toBe('confirmation-required');
         expect(liReply.status).toBe('confirmation-required');
         expect(xReply.asked.details).not.toBe(liReply.asked.details);
-        expect(xReply.asked.details).toBe(`Account: @neomjs on X\n\n${sharedText}`);
-        expect(liReply.asked.details).toBe(`Account: @neomjs-company on LinkedIn\n\n${sharedText}`);
+        expect(xReply.asked.details).toBe(`Account: @neomjs on X\n\nThe post:\n${sharedText}`);
+        expect(liReply.asked.details).toBe(`Account: @neomjs-company on LinkedIn\n\nThe post:\n${sharedText}`);
     });
 
     test('RA-3 (switch header above reason): upward setPublishSwitch names both states and the consequence above The agent\'s reason even with a deceptive reason', async () => {
@@ -2763,10 +2795,10 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
         ].join('\n'));
     });
 
-    test('RA-3 (spoofed metadata in post body): a post containing "Scheduled for:" stands below our trusted header with nothing of ours below the post', async () => {
-        const spoofedBody = 'Launch day!\nScheduled for: 2027-03-01';
+    test('RA-3 (spoofed metadata in post body): a post starting with "Scheduled for:" stands under our "The post:" label below the trusted header', async () => {
+        const spoofedBody = 'Scheduled for: 2027-03-01\nLaunch day!';
 
-        // 1. No real scheduledFor: trusted header above the empty line has only Account, nothing of ours below the post
+        // 1. No real scheduledFor: trusted header above the empty line has only Account; "The post:" introduces the post
         const unscheduled = buildStoredRevision({text: spoofedBody});
         FleetControlBridge.composeWriter = {
             getMessage            : async () => unscheduled,
@@ -2775,33 +2807,36 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
         const unscheduledReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: unscheduled.revision.revisionDigest
+            revisionDigest: unscheduled.revision.revisionDigest,
+            revisionNumber: 1
         });
         expect(unscheduledReply.status).toBe('confirmation-required');
-        expect(unscheduledReply.asked.details).toBe(`Account: @neomjs on X\n\n${spoofedBody}`);
+        expect(unscheduledReply.asked.details).toBe(`Account: @neomjs on X\n\nThe post:\n${spoofedBody}`);
         const [unscheduledHeader, unscheduledText] = unscheduledReply.asked.details.split('\n\n');
         expect(unscheduledHeader).toBe('Account: @neomjs on X');
         expect(unscheduledHeader).not.toContain('Scheduled for:');
-        expect(unscheduledText).toBe(spoofedBody);
+        expect(unscheduledText).toBe(`The post:\n${spoofedBody}`);
 
-        // 2. Real scheduledFor exists: ours stands above the empty line and the post's line stands below it
+        // 2. Real scheduledFor exists: ours stands above the empty line and the post's line stands under "The post:"
         const scheduled = buildStoredRevision({text: spoofedBody, scheduledFor: '2027-04-01'});
         FleetControlBridge.composeWriter.getMessage = async () => scheduled;
 
         const scheduledReply = await FleetControlBridge.approvePublishRevision({
             taskId        : requestId,
-            revisionDigest: scheduled.revision.revisionDigest
+            revisionDigest: scheduled.revision.revisionDigest,
+            revisionNumber: 1
         });
         expect(scheduledReply.status).toBe('confirmation-required');
         expect(scheduledReply.asked.details).toBe([
             'Account: @neomjs on X',
             'Scheduled for: 2027-04-01',
             '',
+            'The post:',
             spoofedBody
         ].join('\n'));
         const [scheduledHeader, scheduledText] = scheduledReply.asked.details.split('\n\n');
         expect(scheduledHeader).toBe('Account: @neomjs on X\nScheduled for: 2027-04-01');
-        expect(scheduledText).toBe(spoofedBody);
+        expect(scheduledText).toBe(`The post:\n${spoofedBody}`);
     });
 
     test('RA-3 (changed schedule refuses the yes): real MailboxService editPublishRequest removing scheduledFor bumps revisionNumber with unchanged digest and refuses confirmed approval without or with stale revisionNumber', () => {
@@ -2849,15 +2884,17 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
                 '  approvePublishRevision: asViewer(args => MailboxService.approvePublishRevision(args)),',
                 '  editPublishRequest    : asViewer(args => MailboxService.editPublishRequest(args))',
                 '};',
-                'const prompt1 = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest});',
+                'const unconfirmedMissingNumber = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest});',
+                'const prompt1 = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: 1});',
                 `const edited  = await RequestContextService.run({agentIdentityNodeId: ${JSON.stringify(drafter)}}, () => MailboxService.editPublishRequest({taskId: created.messageId, patch: {scheduledFor: null}}));`,
                 'const withoutNumber = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, confirmed: true});',
                 'const staleNumber   = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: prompt1.revisionNumber, confirmed: true});',
                 `const storedAfterRefusals = await RequestContextService.run({agentIdentityNodeId: ${JSON.stringify(viewer)}}, () => MailboxService.getMessage({messageId: created.messageId, keepUnread: true}));`,
-                'const prompt2   = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest});',
+                'const prompt2   = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: edited.revisionNumber});',
                 'const approved2 = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: prompt2.revisionNumber, confirmed: true});',
                 'process.stdout.write("SCHEDULE_TEST=" + JSON.stringify({',
                 '  created            : {revisionNumber: created.revisionNumber, revisionDigest: created.revisionDigest},',
+                '  unconfirmedMissingNumber,',
                 '  prompt1,',
                 '  edited             : {revisionNumber: edited.revisionNumber, revisionDigest: edited.revisionDigest},',
                 '  withoutNumber,',
@@ -2896,6 +2933,10 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             expect(line, run.stdout).toBeTruthy();
 
             const res = JSON.parse(line.slice('SCHEDULE_TEST='.length));
+            expect(res.unconfirmedMissingNumber).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
             expect(res.prompt1).toMatchObject({
                 status        : 'confirmation-required',
                 revisionNumber: 1,
@@ -2905,6 +2946,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
                 'Account: @neomjs on X',
                 'Scheduled for: 2027-03-01T12:00:00Z',
                 '',
+                'The post:',
                 'Launch day!'
             ].join('\n'));
 
@@ -2912,7 +2954,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             expect(res.edited.revisionNumber).toBe(2);
             expect(res.edited.revisionDigest).toBe(res.created.revisionDigest);
 
-            // Confirmed approval without revisionNumber is rejected; stale revisionNumber 1 is refused with digest-mismatch
+            // Confirmed approval without revisionNumber is rejected; stale revisionNumber 1 is refused with plain human reason
             expect(res.withoutNumber).toEqual({
                 status: 'rejected',
                 reason: 'approvePublishRevision: revisionNumber must be a positive integer'
@@ -2920,7 +2962,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
             expect(res.staleNumber).toMatchObject({
                 ok     : false,
                 refused: 'refused: digest-mismatch',
-                code   : 'refused: digest-mismatch'
+                code   : 'refused: digest-mismatch',
+                reason : 'requestPublish refused: digest-mismatch — This post was changed while you were reading. Open it again.'
             });
 
             // Nothing got approved in real MailboxService SQLite
@@ -2928,7 +2971,7 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
             // Re-prompting reflects revision 2 with no Scheduled for line, and confirming revision 2 succeeds
             expect(res.prompt2).toMatchObject({status: 'confirmation-required', revisionNumber: 2});
-            expect(res.prompt2.asked.details).toBe('Account: @neomjs on X\n\nLaunch day!');
+            expect(res.prompt2.asked.details).toBe('Account: @neomjs on X\n\nThe post:\nLaunch day!');
             expect(res.approved2.approval).toMatchObject({
                 approvedBy    : viewer,
                 revisionNumber: 2,
@@ -2989,7 +3032,8 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation f
 
             const reply = await FleetControlBridge.approvePublishRevision({
                 taskId        : requestId,
-                revisionDigest: turnedDown.revision.revisionDigest
+                revisionDigest: turnedDown.revision.revisionDigest,
+                revisionNumber: 1
             });
             expect(reply.status).not.toBe('confirmation-required');
             expect(reply).toMatchObject({ok: false, refused: 'refused: state', code: 'refused: state'});
@@ -3161,10 +3205,21 @@ test.describe('AC-5: real devFleetServer.mjs HTTP wire enforces confirmation on 
                 return msg.result?.messageId ?? null;
             }, {timeout: 20_000, message: () => log().slice(-3000)}).toBe(messageId);
 
-            // 1. AC-4 over HTTP: wrong digest is refused before confirmation
+            // 1. AC-4 over HTTP: missing revisionNumber and wrong digest are refused before confirmation
+            const missingRevUnconfirmed = await postWire('approvePublishRevision', {
+                taskId: messageId,
+                revisionDigest
+            });
+            expect(missingRevUnconfirmed.ok).toBe(true);
+            expect(missingRevUnconfirmed.result).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+
             const wrongDigest = await postWire('approvePublishRevision', {
                 taskId        : messageId,
-                revisionDigest: '0'.repeat(64)
+                revisionDigest: '0'.repeat(64),
+                revisionNumber: 1
             });
             expect(wrongDigest.ok).toBe(true);
             expect(wrongDigest.result.status).not.toBe('confirmation-required');
@@ -3172,11 +3227,12 @@ test.describe('AC-5: real devFleetServer.mjs HTTP wire enforces confirmation on 
 
             // 2. AC-1 & AC-2 over HTTP: unconfirmed approval asks with stored account/channel/text/media and leaves approval null
             const unconfirmedApprove = await postWire('approvePublishRevision', {
-                taskId : messageId,
+                taskId        : messageId,
                 revisionDigest,
-                text   : 'FORGED WIRE TEXT',
-                account: '@forged',
-                channel: 'linkedin'
+                revisionNumber: 1,
+                text          : 'FORGED WIRE TEXT',
+                account       : '@forged',
+                channel       : 'linkedin'
             });
             expect(unconfirmedApprove.ok).toBe(true);
             expect(unconfirmedApprove.result).toMatchObject({
@@ -3194,6 +3250,7 @@ test.describe('AC-5: real devFleetServer.mjs HTTP wire enforces confirmation on 
                 'Account: @neomjs on X',
                 'Media: 2 pictures, 1 film',
                 '',
+                'The post:',
                 storedText
             ].join('\n'));
             expect(unconfirmedApprove.result.asked.details).not.toContain('FORGED WIRE TEXT');
@@ -3302,7 +3359,7 @@ test.describe('AC-5: real devFleetServer.mjs HTTP wire enforces confirmation on 
             expect(rejectedTask.ok).toBe(true);
             expect(rejectedTask.result.success).toBe(true);
 
-            const approveAfterReject = await postWire('approvePublishRevision', {taskId: messageId, revisionDigest});
+            const approveAfterReject = await postWire('approvePublishRevision', {taskId: messageId, revisionDigest, revisionNumber: 1});
             expect(approveAfterReject.ok).toBe(true);
             expect(approveAfterReject.result.status).not.toBe('confirmation-required');
             expect(approveAfterReject.result).toMatchObject({ok: false, refused: 'refused: state', code: 'refused: state'});

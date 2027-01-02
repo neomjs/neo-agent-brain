@@ -33,8 +33,14 @@ const
         0xFFA0, // HALFWIDTH HANGUL FILLER
         0x1D159 // MUSICAL SYMBOL NULL NOTEHEAD
     ]),
-    UNICODE_HIDDEN_RE    = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
-    EMOJI_KEYCAP_BASE_RE = /[0-9#*]/,
+    UNICODE_HIDDEN_RE          = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
+    UNICODE_SPACE_SEPARATOR_RE = /\p{Zs}/u,
+    PROSE_SUBDIVISION_FLAGS    = new Set([
+        '\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}', // gbeng (England)
+        '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}', // gbsct (Scotland)
+        '\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}'  // gbwls (Wales)
+    ]),
+    EMOJI_KEYCAP_BASE_RE       = /[0-9#*]/,
     EXTENDED_PICT_RE     = /\p{Extended_Pictographic}/u,
     EMOJI_MODIFIER_RE    = /\p{Emoji_Modifier}/u,
     PLAIN_SUMMARY_KEY_RE = /^[A-Za-z0-9_.-]{1,40}$/,
@@ -83,56 +89,9 @@ function formatCodePoint(cp) {
 }
 
 /**
- * @summary Reports whether `cp` is an ASCII lowercase alphanumeric Unicode tag character
- * (`0xE0030..0xE0039` or `0xE0061..0xE007A`) used inside Unicode emoji subdivision flag sequences.
- * @param {Number} cp
- * @returns {Boolean}
- * @private
- */
-function isEmojiTagSpecCodePoint(cp) {
-    return (cp >= 0xE0030 && cp <= 0xE0039) || (cp >= 0xE0061 && cp <= 0xE007A)
-}
-
-/**
- * @summary Reports whether `chars[index]` belongs to a valid Unicode emoji subdivision flag tag
- * sequence (`U+1F3F4` + 2–6 lowercase alphanumeric tag chars + `U+E007F`), keeping bare,
- * unanchored, non-alphanumeric, or oversized tag payloads revealed as `[U+E00XX]`.
- * @param {String[]} chars Unicode scalar sequence of the full text.
- * @param {Number}   index Current index in `chars`.
- * @param {Number}   cp    Numeric Unicode code point at `index`.
- * @returns {Boolean}
- * @private
- */
-function isProseEmojiTagCodePoint(chars, index, cp) {
-    if (cp !== 0xE007F && !isEmojiTagSpecCodePoint(cp)) return false;
-
-    let start = index,
-        end   = cp === 0xE007F ? index : index + 1;
-
-    while (start > 0 && index - start < 7 && isEmojiTagSpecCodePoint(chars[start - 1].codePointAt(0))) {
-        start--
-    }
-
-    if (cp !== 0xE007F) {
-        while (end < chars.length && end - start < 7 && isEmojiTagSpecCodePoint(chars[end].codePointAt(0))) {
-            end++
-        }
-    }
-
-    const specLength = end - start;
-
-    return specLength >= 2
-        && specLength <= 6
-        && start > 0
-        && chars[start - 1].codePointAt(0) === 0x1F3F4
-        && end < chars.length
-        && chars[end].codePointAt(0) === 0xE007F
-}
-
-/**
  * @summary Reports whether one hidden code point is a normal prose character (`\n`, `\r\n`,
- * `\t`, `U+00A0` no-break space) or part of a valid emoji presentation, ZWJ, or subdivision
- * flag tag sequence (`❤️`, `👨‍👩‍👧`, `1️⃣`, `🏴󠁧󠁢󠁥󠁮󠁧󠁿`) rather than invisible obfuscation.
+ * `\t`, or any Unicode `\p{Zs}` space separator) or part of a valid emoji presentation/ZWJ
+ * sequence (`❤️`, `👨‍👩‍👧`, `1️⃣`) rather than invisible obfuscation.
  * @param {String[]} chars Unicode scalar sequence of the full text.
  * @param {Number}   index Current index in `chars`.
  * @param {Number}   cp    Numeric Unicode code point at `index`.
@@ -140,7 +99,7 @@ function isProseEmojiTagCodePoint(chars, index, cp) {
  * @private
  */
 function isProseAllowedCodePoint(chars, index, cp) {
-    if (cp === 0x0A || cp === 0x09 || cp === 0x00A0) return true;
+    if (cp === 0x0A || cp === 0x09 || UNICODE_SPACE_SEPARATOR_RE.test(chars[index])) return true;
 
     const prev = index > 0 ? chars[index - 1] : '',
           next = index + 1 < chars.length ? chars[index + 1] : '';
@@ -159,16 +118,17 @@ function isProseAllowedCodePoint(chars, index, cp) {
         return joinedPrev && EXTENDED_PICT_RE.test(next)
     }
 
-    return isProseEmojiTagCodePoint(chars, index, cp)
+    return false
 }
 
 /**
  * @summary Replaces every invisible, control, format, bidi-override/isolate, and non-ASCII space
  * character in `input` with an explicit `[U+XXXX]` marker so hidden command/path obfuscation is
  * immediately visible to a reviewer. Ordinary printable ASCII and standard space (`U+0020`) pass
- * through unchanged. When `prose` is `true`, real `\n`/`\r\n` line breaks, `\t` tabs, `U+00A0`
- * no-break spaces, and valid emoji variation, ZWJ, and subdivision-flag tag sequences pass
- * through unchanged while genuinely hidden characters are still revealed.
+ * through unchanged. When `prose` is `true`, real `\n`/`\r\n` line breaks, `\t` tabs, Unicode
+ * `\p{Zs}` space separators, valid emoji variation/ZWJ sequences, and the three RGI subdivision
+ * flags (`gbeng`, `gbsct`, `gbwls`) pass through unchanged while genuinely hidden characters and
+ * arbitrary tag payloads are still revealed.
  * @param {*}       input
  * @param {Object}  [options={}]
  * @param {Boolean} [options.prose=false]
@@ -188,6 +148,16 @@ export function revealInvisibleCharacters(input, {prose = false} = {}) {
         const
             char = chars[i],
             cp   = char.codePointAt(0);
+
+        if (prose && cp === 0x1F3F4 && i + 6 < chars.length) {
+            const seq = chars.slice(i, i + 7).join('');
+
+            if (PROSE_SUBDIVISION_FLAGS.has(seq)) {
+                parts.push(seq);
+                i += 6;
+                continue
+            }
+        }
 
         if (isHiddenCodePoint(char, cp) && !(prose && isProseAllowedCodePoint(chars, i, cp))) {
             const label = formatCodePoint(cp);

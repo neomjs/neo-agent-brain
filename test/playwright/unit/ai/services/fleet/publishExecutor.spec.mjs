@@ -2416,7 +2416,8 @@ test.describe('publishExecutor (#979)', () => {
             // Approve against stale revision 1 digest maps domain throw into {ok: false, refused: 'refused: digest-mismatch'}
             const staleApprove = await FleetControlBridge.approvePublishRevision({
                 taskId        : REQ_ID,
-                revisionDigest: originalDigest
+                revisionDigest: originalDigest,
+                revisionNumber: 1
             });
             expect(staleApprove).toMatchObject({
                 ok     : false,
