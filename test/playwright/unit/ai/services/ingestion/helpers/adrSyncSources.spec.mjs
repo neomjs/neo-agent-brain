@@ -89,29 +89,12 @@ test.describe('Multi-repo canonical ADR sync sources & AdrSource admission (#316
         await TestLifecycleHelper.cleanupGraphService(GraphService, SystemLifecycleService, null, null, 'clear');
     });
 
-    test('buildCoreAdrSyncSources binds both Brain and installed Engine repositories and skips absent Engine gracefully', () => {
+    test('buildCoreAdrSyncSources binds both Brain and installed Engine repositories whenever at least one ADR folder exists', () => {
         const brainDecisions  = path.join(tmpRoot, 'learn/agentos/decisions');
         const engineDecisions = path.join(tmpRoot, 'node_modules/neo.mjs/learn/agentos/decisions');
         const expectedBrain   = KNOWN_CUT_REPOSITORIES.find(repo => repo.namespace === 'neomjs/neo-agent-brain');
         const expectedEngine  = KNOWN_CUT_REPOSITORIES.find(repo => repo.namespace === 'neomjs/neo');
-
-        // Absent directories yield an empty source list (no ambient cwd fallback).
-        expect(buildCoreAdrSyncSources({brainRoot: tmpRoot})).toEqual([]);
-        expect(buildCoreAdrSyncSources({brainRoot: ''})).toEqual([]);
-
-        // Brain only (isolated fixture without node_modules/neo.mjs) -> graceful skip of Engine.
-        fs.mkdirSync(brainDecisions, {recursive: true});
-        const brainOnly = buildCoreAdrSyncSources({brainRoot: tmpRoot});
-        expect(brainOnly).toEqual([{
-            decisionsDir: 'learn/agentos/decisions',
-            sourceRoot  : path.resolve(tmpRoot),
-            repository  : expectedBrain
-        }]);
-
-        // Both Brain and installed Engine present -> explicit multi-repo sources.
-        fs.mkdirSync(engineDecisions, {recursive: true});
-        const both = buildCoreAdrSyncSources({brainRoot: tmpRoot});
-        expect(both).toEqual([
+        const expectedBoth    = [
             {
                 decisionsDir: 'learn/agentos/decisions',
                 sourceRoot  : path.resolve(tmpRoot),
@@ -122,7 +105,20 @@ test.describe('Multi-repo canonical ADR sync sources & AdrSource admission (#316
                 sourceRoot  : path.resolve(tmpRoot, 'node_modules/neo.mjs'),
                 repository  : expectedEngine
             }
-        ]);
+        ];
+
+        // Absent directories yield an empty source list (no ambient cwd fallback).
+        expect(buildCoreAdrSyncSources({brainRoot: tmpRoot})).toEqual([]);
+        expect(buildCoreAdrSyncSources({brainRoot: ''})).toEqual([]);
+
+        // Brain only (missing node_modules/neo.mjs/learn/agentos/decisions) -> still keeps BOTH sources
+        // so AdrIngestor surfaces the missing Engine directory as a loud per-repository failure.
+        fs.mkdirSync(brainDecisions, {recursive: true});
+        expect(buildCoreAdrSyncSources({brainRoot: tmpRoot})).toEqual(expectedBoth);
+
+        // Both Brain and installed Engine present -> same explicit multi-repo sources.
+        fs.mkdirSync(engineDecisions, {recursive: true});
+        expect(buildCoreAdrSyncSources({brainRoot: tmpRoot})).toEqual(expectedBoth);
     });
 
     test('AdrIngestor multi-repo sync -> SQLite -> AdrSource.extractFromRepository admits Brain & Engine ADRs with zero 0044 collision and legacy coexistence', async () => {
@@ -639,5 +635,48 @@ test.describe('Multi-repo canonical ADR sync sources & AdrSource admission (#316
         });
         expect(degradedOutcome.details.perRepository['neomjs/neo-agent-brain']).toMatchObject({admitted: 2, refused: 0, failed: 1});
         expect(degradedOutcome.details.perRepository['neomjs/neo']).toMatchObject({admitted: 1, refused: 1, failed: 0});
+
+        // 4. Sources present but zero decisions admitted -> skipped (never bare completed).
+        const emptyRunOutcome = summarizeAdrIngestPhaseOutcome({
+            adrsProcessed: 0,
+            adrsUpserted : 0,
+            adrsSkipped  : 0,
+            refused      : [],
+            errors       : [],
+            perRepository: {
+                'neomjs/neo-agent-brain': {namespace: 'neomjs/neo-agent-brain', repositoryId: '1344062228', processed: 0, admitted: 0, upserted: 0, skipped: 0, refused: 0, failed: 0},
+                'neomjs/neo'            : {namespace: 'neomjs/neo',             repositoryId: '220867748',  processed: 0, admitted: 0, upserted: 0, skipped: 0, refused: 0, failed: 0}
+            }
+        }, sources);
+        expect(emptyRunOutcome.phaseStatus).toBe('skipped');
+        expect(emptyRunOutcome.warningMessage).toContain('no-adr-sources');
+        expect(emptyRunOutcome.details.reason).toBe('no-adr-sources');
+    });
+
+    test('RA-2: missing Engine ADR directory fails the REM adrIngest phase loudly instead of reporting completed', async () => {
+        const brainDecisions = path.join(tmpRoot, 'learn/agentos/decisions');
+        fs.mkdirSync(brainDecisions, {recursive: true});
+        fs.writeFileSync(path.join(brainDecisions, '0040-brain-only.md'), [
+            '# ADR 0040: Brain Only Fixture',
+            '',
+            '| Attribute | Value |',
+            '|---|---|',
+            '| **Status** | Accepted |',
+            '',
+            'Brain decision present while node_modules/neo.mjs/learn/agentos/decisions is absent.'
+        ].join('\n'));
+
+        const sources = buildCoreAdrSyncSources({brainRoot: tmpRoot});
+        expect(sources).toHaveLength(2);
+
+        const syncStats = await AdrIngestor.syncAdrsToGraph({sources});
+        const outcome   = summarizeAdrIngestPhaseOutcome(syncStats, sources);
+
+        expect(outcome.phaseStatus).toBe('failed');
+        expect(outcome.details.admitted).toBe(1);
+        expect(outcome.details.failed).toBe(1);
+        expect(outcome.details.perRepository['neomjs/neo-agent-brain']).toMatchObject({admitted: 1, failed: 0, refused: 0});
+        expect(outcome.details.perRepository['neomjs/neo']).toMatchObject({admitted: 0, failed: 1, refused: 0});
+        expect(outcome.warningMessage).toContain('neomjs/neo: admitted=0, refused=0, failed=1');
     });
 });
