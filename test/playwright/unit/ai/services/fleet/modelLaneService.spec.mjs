@@ -87,7 +87,14 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
         );
 
         expect(unwiredRead.ok).toBe(true);
-        expect(unwiredRead.result).toMatchObject({applicable: false, reason: 'not-applicable'});
+        expect(unwiredRead.result).toMatchObject({
+            applicable: false,
+            reason    : 'not-applicable',
+            lanes     : {
+                embedding: {status: null, queued: null, lastUsedTime: null},
+                chat     : {status: null, queued: null, lastUsedTime: null}
+            }
+        });
 
         const unwiredWrite = await dispatchFleetS1Request(
             createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false}),
@@ -105,7 +112,14 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             fetchLoadedModels: async () => { lmsProbes++; return []; }
         });
 
-        expect(await service.getModelLaneState()).toMatchObject({applicable: false, reason: 'not-applicable'});
+        expect(await service.getModelLaneState()).toMatchObject({
+            applicable: false,
+            reason    : 'not-applicable',
+            lanes     : {
+                embedding: {status: null, queued: null, lastUsedTime: null},
+                chat     : {status: null, queued: null, lastUsedTime: null}
+            }
+        });
         expect(await service.setModelLaneState(
             {lane: 'chat', enabled: false},
             {ownerPrincipal: 'owner:github:1'}
@@ -340,8 +354,22 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
         expect(Object.keys(unconfirmed.result.asked).sort()).toEqual([
             'agentTitle', 'command', 'details', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
         ]);
-        expect(unconfirmed.result.asked.kind).toBe('model_lane');
-        expect(unconfirmed.result.asked.summary).toContain('LM Studio chat lane: On -> Off');
+        expect(unconfirmed.result.asked).toMatchObject({
+            agentTitle         : null,
+            command            : null,
+            hasHiddenCharacters: false,
+            hiddenCodePoints   : [],
+            kind               : 'model_lane',
+            paths              : []
+        });
+        expect(unconfirmed.result.asked.summary).toMatch(/^Chat model(?: \([^)]+\))?: On -> Off$/);
+        expect(unconfirmed.result.asked.details).toBe([
+            unconfirmed.result.asked.summary,
+            'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+            '',
+            'Reason:',
+            'Local cockpit click'
+        ].join('\n'));
         expect(fs.existsSync(recordPath)).toBe(false);
 
         const localOperator = await dispatchFleetRequest(
@@ -360,6 +388,249 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             {local: true, viewer: '@tobiu', runsHere: () => true}
         );
         expect(repeatUnconfirmed.result).toMatchObject({ok: true, status: 'ok', changed: false, lane: 'chat', enabled: false});
+    });
+
+    test('AC-1 & AC-2 (#3138): preserves live lms ps status/queued/lastUsedTime for hung vs idle models, clears on unloaded/unreachable, and aggregates multi-row matches defensively', async () => {
+        let
+            lmsDown  = false,
+            liveRows = [
+                {
+                    identifier   : EMBED_MODEL,
+                    sizeBytes    : EMBED_BYTES,
+                    contextLength: 32768,
+                    status       : 'idle',
+                    queued       : 0,
+                    parallel     : 1,
+                    lastUsedTime : 1798881108294
+                },
+                {
+                    identifier   : CHAT_MODEL,
+                    sizeBytes    : CHAT_BYTES,
+                    contextLength: 131072,
+                    status       : 'processingPrompt',
+                    queued       : 1,
+                    parallel     : 1,
+                    lastUsedTime : null
+                }
+            ];
+
+        const service = createModelLaneService({
+            laneRecordPath  : recordPath,
+            configuredModels: {embedding: EMBED_MODEL, chat: CHAT_MODEL},
+            execFileFn      : (cmd, args, opts, cb) => {
+                if (lmsDown) return cb(new Error('lms daemon unavailable'));
+                cb(null, JSON.stringify(liveRows), '');
+            }
+        });
+
+        // 1. Real lms ps --json path: hung chat model + healthy idle embedding model.
+        const liveState = await service.getModelLaneState();
+        expect(liveState.lanes.chat).toMatchObject({
+            loaded      : true,
+            status      : 'processingPrompt',
+            queued      : 1,
+            lastUsedTime: null
+        });
+        expect(liveState.lanes.embedding).toMatchObject({
+            loaded      : true,
+            status      : 'idle',
+            queued      : 0,
+            lastUsedTime: 1798881108294
+        });
+
+        // 2. Unloaded lane returns null for status, queued, and lastUsedTime.
+        liveRows = [liveRows[0]];
+        const chatUnloaded = await service.getModelLaneState();
+        expect(chatUnloaded.lanes.chat).toMatchObject({
+            loaded      : false,
+            memoryBytes : 0,
+            status      : null,
+            queued      : null,
+            lastUsedTime: null
+        });
+
+        // 3. Unreachable lms returns null for all three fields on every lane.
+        lmsDown = true;
+        const downState = await service.getModelLaneState();
+        expect(downState.lanes.chat).toMatchObject({loaded: null, status: null, queued: null, lastUsedTime: null});
+        expect(downState.lanes.embedding).toMatchObject({loaded: null, status: null, queued: null, lastUsedTime: null});
+
+        // 4. Multi-row aggregation prefers non-'idle' status, sums finite non-negative integer queued,
+        // takes latest finite non-negative lastUsedTime, and ignores invalid values.
+        const multiRowService = createModelLaneService({
+            laneRecordPath   : recordPath,
+            configuredModels : {embedding: EMBED_MODEL, chat: CHAT_MODEL},
+            fetchLoadedModels: async () => [
+                {id: `${CHAT_MODEL}:1`,  sizeBytes: 1000, status: '  idle  ',           queued: 0,    lastUsedTime: 1000},
+                {id: `${CHAT_MODEL}:2`,  sizeBytes: 2000, status: ' processingPrompt ', queued: 2,    lastUsedTime: 2500},
+                {id: `${CHAT_MODEL}:3`,  sizeBytes: 3000, status: '   ',                queued: -1,   lastUsedTime: null},
+                {id: `${CHAT_MODEL}:4`,  sizeBytes: 4000, status: 42,                   queued: 1.5,  lastUsedTime: -5},
+                {id: `${CHAT_MODEL}:5`,  sizeBytes: 5000, status: null,                 queued: NaN,  lastUsedTime: Infinity},
+                {id: `${EMBED_MODEL}:1`, sizeBytes: 1000, status: '  idle  ',           queued: -2,   lastUsedTime: null},
+                {id: `${EMBED_MODEL}:2`, sizeBytes: 2000, status: 'idle',               queued: '3',  lastUsedTime: NaN}
+            ]
+        });
+
+        const aggregated = await multiRowService.getModelLaneState();
+        expect(aggregated.lanes.chat).toMatchObject({
+            loaded      : true,
+            status      : 'processingPrompt',
+            queued      : 2,
+            lastUsedTime: 2500
+        });
+        expect(aggregated.lanes.embedding).toMatchObject({
+            loaded      : true,
+            status      : 'idle',
+            queued      : null,
+            lastUsedTime: null
+        });
+
+        // 5. Rows with zero valid status/queued/lastUsedTime fields yield null (while epoch 0 is valid).
+        const boundaryService = createModelLaneService({
+            laneRecordPath   : recordPath,
+            configuredModels : {embedding: EMBED_MODEL, chat: CHAT_MODEL},
+            fetchLoadedModels: async () => [
+                {id: CHAT_MODEL,  status: '   ', queued: 'invalid', lastUsedTime: 0},
+                {id: EMBED_MODEL, status: null,  queued: 0,         lastUsedTime: '1798881108294'}
+            ]
+        });
+        const boundary = await boundaryService.getModelLaneState();
+        expect(boundary.lanes.chat).toMatchObject({loaded: true, status: null, queued: null, lastUsedTime: 0});
+        expect(boundary.lanes.embedding).toMatchObject({loaded: true, status: null, queued: 0, lastUsedTime: null});
+    });
+
+    test('AC-3 (#3138): confirmation prompts name configured model, On/Off transition, plain-English agent impact, and place caller reason below our header without redaction', async () => {
+        const
+            admission = {ownerPrincipal: 'owner:github:1'},
+            service   = createModelLaneService({
+                laneRecordPath   : recordPath,
+                configuredModels : {embedding: EMBED_MODEL, chat: CHAT_MODEL},
+                fetchLoadedModels: async () => []
+            });
+
+        // 1. Chat On -> Off without reason.
+        const chatOffNoReason = await service.setModelLaneState({lane: 'chat', enabled: false}, admission);
+        expect(chatOffNoReason).toMatchObject({
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required',
+            lane                : 'chat',
+            enabled             : false
+        });
+        expect(chatOffNoReason.asked).toEqual({
+            agentTitle: null,
+            command   : null,
+            details   : [
+                `Chat model (${CHAT_MODEL}): On -> Off`,
+                'When off: Knowledge Base questions fail and session summaries wait until it is on again.'
+            ].join('\n'),
+            hasHiddenCharacters: false,
+            hiddenCodePoints   : [],
+            kind               : 'model_lane',
+            paths              : [],
+            summary            : `Chat model (${CHAT_MODEL}): On -> Off`
+        });
+        expect(Object.isFrozen(chatOffNoReason.asked)).toBe(true);
+        expect(Object.isFrozen(chatOffNoReason.asked.paths)).toBe(true);
+        expect(Object.isFrozen(chatOffNoReason.asked.hiddenCodePoints)).toBe(true);
+
+        // 2. Chat On -> Off with reason carrying unredacted prose words + hidden bidi character.
+        const chatOffWithReason = await service.setModelLaneState(
+            {lane: 'chat', enabled: false, reason: 'Pause digest\u202Efor render'},
+            admission
+        );
+        expect(chatOffWithReason.asked).toEqual({
+            agentTitle: null,
+            command   : null,
+            details   : [
+                `Chat model (${CHAT_MODEL}): On -> Off`,
+                'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+                '',
+                'Reason:',
+                'Pause digest[U+202E]for render'
+            ].join('\n'),
+            hasHiddenCharacters: true,
+            hiddenCodePoints   : ['U+202E'],
+            kind               : 'model_lane',
+            paths              : [],
+            summary            : `Chat model (${CHAT_MODEL}): On -> Off`
+        });
+
+        // 3. Flip chat off, then check Chat Off -> On prompt.
+        expect((await service.setModelLaneState({lane: 'chat', enabled: false, confirmed: true}, admission)).ok).toBe(true);
+        const chatOn = await service.setModelLaneState({lane: 'chat', enabled: true, reason: 'Render complete'}, admission);
+        expect(chatOn.asked).toEqual({
+            agentTitle: null,
+            command   : null,
+            details   : [
+                `Chat model (${CHAT_MODEL}): Off -> On`,
+                'When on: LM Studio can load the chat model again for Knowledge Base questions and session summaries.',
+                '',
+                'Reason:',
+                'Render complete'
+            ].join('\n'),
+            hasHiddenCharacters: false,
+            hiddenCodePoints   : [],
+            kind               : 'model_lane',
+            paths              : [],
+            summary            : `Chat model (${CHAT_MODEL}): Off -> On`
+        });
+
+        // 4. Embedding On -> Off and Off -> On prompts.
+        const embedOff = await service.setModelLaneState({lane: 'embedding', enabled: false}, admission);
+        expect(embedOff.asked).toEqual({
+            agentTitle: null,
+            command   : null,
+            details   : [
+                `Embedding model (${EMBED_MODEL}): On -> Off`,
+                'When off: semantic memory search waits until it is on again.'
+            ].join('\n'),
+            hasHiddenCharacters: false,
+            hiddenCodePoints   : [],
+            kind               : 'model_lane',
+            paths              : [],
+            summary            : `Embedding model (${EMBED_MODEL}): On -> Off`
+        });
+
+        expect((await service.setModelLaneState({lane: 'embedding', enabled: false, confirmed: true}, admission)).ok).toBe(true);
+        const embedOn = await service.setModelLaneState({lane: 'embedding', enabled: true, reason: 'Back to normal'}, admission);
+        expect(embedOn.asked).toEqual({
+            agentTitle: null,
+            command   : null,
+            details   : [
+                `Embedding model (${EMBED_MODEL}): Off -> On`,
+                'When on: LM Studio can load the embedding model again for semantic memory search.',
+                '',
+                'Reason:',
+                'Back to normal'
+            ].join('\n'),
+            hasHiddenCharacters: false,
+            hiddenCodePoints   : [],
+            kind               : 'model_lane',
+            paths              : [],
+            summary            : `Embedding model (${EMBED_MODEL}): Off -> On`
+        });
+
+        // 5. Unset configured models omit parenthesized model id cleanly.
+        const unsetModelService = createModelLaneService({
+            laneRecordPath   : path.join(tmpDir, 'unset-lanes.json'),
+            configuredModels : {embedding: null, chat: ''},
+            fetchLoadedModels: async () => []
+        });
+
+        const unsetChatOff = await unsetModelService.setModelLaneState({lane: 'chat', enabled: false}, admission);
+        expect(unsetChatOff.asked.summary).toBe('Chat model: On -> Off');
+        expect(unsetChatOff.asked.details).toBe([
+            'Chat model: On -> Off',
+            'When off: Knowledge Base questions fail and session summaries wait until it is on again.'
+        ].join('\n'));
+
+        const unsetEmbedOff = await unsetModelService.setModelLaneState({lane: 'embedding', enabled: false}, admission);
+        expect(unsetEmbedOff.asked.summary).toBe('Embedding model: On -> Off');
+        expect(unsetEmbedOff.asked.details).toBe([
+            'Embedding model: On -> Off',
+            'When off: semantic memory search waits until it is on again.'
+        ].join('\n'));
     });
 });
 
@@ -444,8 +715,24 @@ test.describe('devFleetServer real wiring — model-lane verbs over live HTTP /f
             fs.mkdirSync(binDir, {recursive: true});
             const fakeLmsPath = path.join(binDir, 'lms');
             const fakeRows    = JSON.stringify([
-                {identifier: EMBED_MODEL, contextLength: 32768,  parallel: 1, sizeBytes: EMBED_BYTES},
-                {identifier: CHAT_MODEL,  contextLength: 131072, parallel: 1, sizeBytes: CHAT_BYTES}
+                {
+                    identifier   : EMBED_MODEL,
+                    contextLength: 32768,
+                    parallel     : 1,
+                    sizeBytes    : EMBED_BYTES,
+                    status       : 'idle',
+                    queued       : 0,
+                    lastUsedTime : 1798881108294
+                },
+                {
+                    identifier   : CHAT_MODEL,
+                    contextLength: 131072,
+                    parallel     : 1,
+                    sizeBytes    : CHAT_BYTES,
+                    status       : 'processingPrompt',
+                    queued       : 1,
+                    lastUsedTime : null
+                }
             ]);
 
             fs.writeFileSync(fakeLmsPath, `#!/bin/sh\nif [ "$1" = "ps" ] && [ "$2" = "--json" ]; then\n  printf '%s\\n' '${fakeRows}'\n  exit 0\nfi\nexit 1\n`, {mode: 0o755});
@@ -520,13 +807,25 @@ test.describe('devFleetServer real wiring — model-lane verbs over live HTTP /f
             expect(readRes.result.applicable).toBe(true);
             expect(readRes.result.lmsReachable).toBe(true);
             expect(readRes.result.lanes.chat).toMatchObject({
-                enabled    : true,
-                model      : CHAT_MODEL,
-                loaded     : true,
-                memoryBytes: CHAT_BYTES
+                enabled     : true,
+                model       : CHAT_MODEL,
+                loaded      : true,
+                memoryBytes : CHAT_BYTES,
+                status      : 'processingPrompt',
+                queued      : 1,
+                lastUsedTime: null
+            });
+            expect(readRes.result.lanes.embedding).toMatchObject({
+                enabled     : true,
+                model       : EMBED_MODEL,
+                loaded      : true,
+                memoryBytes : EMBED_BYTES,
+                status      : 'idle',
+                queued      : 0,
+                lastUsedTime: 1798881108294
             });
 
-            // Real HTTP write without confirmed returns confirmation-required with 6-key asked and writes nothing.
+            // Real HTTP write without confirmed returns confirmation-required with 8-key asked and writes nothing.
             const confirmRes = await postWire('setModelLaneState', {
                 lane   : 'chat',
                 enabled: false,
@@ -544,6 +843,14 @@ test.describe('devFleetServer real wiring — model-lane verbs over live HTTP /f
             expect(Object.keys(confirmRes.result.asked).sort()).toEqual([
                 'agentTitle', 'command', 'details', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
             ]);
+            expect(confirmRes.result.asked.summary).toBe(`Chat model (${CHAT_MODEL}): On -> Off`);
+            expect(confirmRes.result.asked.details).toBe([
+                `Chat model (${CHAT_MODEL}): On -> Off`,
+                'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+                '',
+                'Reason:',
+                'Real devFleetServer HTTP switch'
+            ].join('\n'));
             expect(fs.existsSync(laneRecordPath)).toBe(false);
 
             // Real HTTP write with confirmed: true persists the single JSON record to NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH.

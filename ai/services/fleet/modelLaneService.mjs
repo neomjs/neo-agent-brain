@@ -7,14 +7,14 @@
  * LM Studio live via `lms ps --json` on every read. Admission enforces server-stamped Fleet
  * provenance, refuses seat tokens, registered seat identities, unstamped callers, and
  * caller-supplied provenance fields, and gates lane-changing writes behind `confirmed: true`
- * (`confirmation-required` carrying the canonical 6-key `asked` prompt).
+ * (`confirmation-required` carrying the canonical 8-key `asked` prompt).
  */
 import fs         from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import AiConfig   from '../../config.mjs';
 import {
     buildConfirmationRequiredResponse,
-    formatPermissionPrompt
+    revealInvisibleCharacters
 }                                         from './acp/permissionFormatting.mjs';
 import {redactValue}                    from './acp/transcriptParts.mjs';
 import {isOwnerPrincipal}               from './SeatOperatorRegistryService.mjs';
@@ -43,19 +43,55 @@ export const FORGED_MODEL_LANE_PROVENANCE_KEYS = Object.freeze(new Set([
 const
     ALLOWED_SET_KEYS                = new Set(['confirmed', 'enabled', 'lane', 'reason']),
     DEFAULT_UNLOAD_SETTLE_WINDOW_MS = 30_000,
+    laneLabels                      = Object.freeze({
+        chat     : 'Chat model',
+        embedding: 'Embedding model'
+    }),
+    laneImpactLines                 = Object.freeze({
+        chat: Object.freeze({
+            off: 'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+            on : 'When on: LM Studio can load the chat model again for Knowledge Base questions and session summaries.'
+        }),
+        embedding: Object.freeze({
+            off: 'When off: semantic memory search waits until it is on again.',
+            on : 'When on: LM Studio can load the embedding model again for semantic memory search.'
+        })
+    }),
     isPlainObject                   = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v) &&
         [Object.prototype, null].includes(Object.getPrototypeOf(v));
 
-const buildModelLaneConfirmationPrompt = ({lane, enabled, currentEnabled, reason}) => {
+const buildModelLaneConfirmationPrompt = ({lane, model = null, enabled, currentEnabled, reason = null}) => {
     const
-        fromLabel = currentEnabled ? 'On' : 'Off',
-        toLabel   = enabled ? 'On' : 'Off',
-        suffix    = reason ? ` — ${reason}` : '';
+        laneLabel  = laneLabels[lane] ?? 'Model',
+        cleanModel = typeof model === 'string' && model.trim() ? model.trim() : null,
+        fromLabel  = currentEnabled ? 'On' : 'Off',
+        toLabel    = enabled ? 'On' : 'Off',
+        headline   = cleanModel
+            ? `${laneLabel} (${cleanModel}): ${fromLabel} -> ${toLabel}`
+            : `${laneLabel}: ${fromLabel} -> ${toLabel}`,
+        impact        = laneImpactLines[lane][enabled ? 'on' : 'off'],
+        cleanHeadline = revealInvisibleCharacters(headline),
+        cleanImpact   = revealInvisibleCharacters(impact),
+        trimmedReason = typeof reason === 'string' && reason.trim().length > 0 ? redactValue(reason.trim()) : null,
+        cleanReason   = trimmedReason ? revealInvisibleCharacters(trimmedReason) : null,
+        hidden        = [...new Set([
+            ...cleanHeadline.hiddenCodePoints,
+            ...cleanImpact.hiddenCodePoints,
+            ...(cleanReason?.hiddenCodePoints ?? [])
+        ])].sort(),
+        header        = `${cleanHeadline.text}\n${cleanImpact.text}`,
+        details       = cleanReason ? `${header}\n\nReason:\n${cleanReason.text}` : header;
 
-    return formatPermissionPrompt(redactValue({
-        kind    : 'model_lane',
-        rawInput: {command: `LM Studio ${lane} lane: ${fromLabel} -> ${toLabel}${suffix}`}
-    }));
+    return Object.freeze({
+        agentTitle         : null,
+        command            : null,
+        details,
+        hasHiddenCharacters: hidden.length > 0,
+        hiddenCodePoints   : Object.freeze(hidden),
+        kind               : 'model_lane',
+        paths              : Object.freeze([]),
+        summary            : cleanHeadline.text
+    });
 };
 
 const extractRowMemoryBytes = row => {
@@ -63,6 +99,30 @@ const extractRowMemoryBytes = row => {
         if (typeof row?.[key] === 'number' && Number.isFinite(row[key]) && row[key] >= 0) return row[key];
     }
     return null;
+};
+
+const extractRowsStatus = rows => {
+    const statuses = rows
+        .map(row => typeof row?.status === 'string' ? row.status.trim() : '')
+        .filter(Boolean);
+
+    return statuses.find(status => status !== 'idle') ?? statuses[0] ?? null;
+};
+
+const extractRowsQueued = rows => {
+    const counts = rows
+        .map(row => row?.queued)
+        .filter(value => typeof value === 'number' && Number.isInteger(value) && value >= 0);
+
+    return counts.length > 0 ? counts.reduce((sum, count) => sum + count, 0) : null;
+};
+
+const extractRowsLastUsedTime = rows => {
+    const times = rows
+        .map(row => row?.lastUsedTime)
+        .filter(value => typeof value === 'number' && Number.isFinite(value) && value >= 0);
+
+    return times.length > 0 ? Math.max(...times) : null;
 };
 
 const sanitizeProbeError = err => (typeof err === 'string' ? err : (err?.message || String(err || 'lms ps probe failed')))
@@ -78,8 +138,9 @@ export const hasForgedModelLaneProvenanceKey = params =>
 
 const buildEmptyLaneView = lane => ({
     lane, enabled: true, since: null, by: null, reason: null, model: null,
-    loaded       : null, memoryBytes: null, contextLength: null, observedAt: null,
-    pendingUnload: false, loadedAgainstDecision: false
+    loaded    : null, memoryBytes: null, contextLength: null,
+    status    : null, queued: null, lastUsedTime: null,
+    observedAt: null, pendingUnload: false, loadedAgainstDecision: false
 });
 
 /**
@@ -208,7 +269,13 @@ export function createModelLaneService({
         const raw = laneRecordPath === undefined ? AiConfig.orchestrator.lms.laneRecordPath : laneRecordPath;
         return typeof raw === 'string' ? raw.trim() : '';
     };
-    const checkApplicable = recordPath => typeof applicable === 'boolean' ? applicable : recordPath.length > 0;
+    const checkApplicable  = recordPath => typeof applicable === 'boolean' ? applicable : recordPath.length > 0;
+    const resolveLaneModel = lane => {
+        const raw = configuredModels && Object.hasOwn(configuredModels, lane) && configuredModels[lane] !== undefined
+            ? configuredModels[lane]
+            : (lane === 'embedding' ? AiConfig.openAiCompatible.embeddingModel : AiConfig.openAiCompatible.model);
+        return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+    };
 
     async function queryLiveLmsResidency() {
         try {
@@ -226,7 +293,8 @@ export function createModelLaneService({
     }
 
     /**
-     * @summary Reads the decision record and asks LM Studio live for current residency and held memory.
+     * @summary Reads the decision record and asks LM Studio live for current residency, held memory,
+     * and live `lms ps` work state (`status`, `queued`, `lastUsedTime`).
      * @returns {Promise<Object>}
      */
     async function getModelLaneState() {
@@ -239,30 +307,30 @@ export function createModelLaneService({
         const
             live         = await queryLiveLmsResidency(),
             nowMs        = now(),
-            modelsByLane = {
-                embedding: configuredModels?.embedding ?? AiConfig.openAiCompatible.embeddingModel,
-                chat     : configuredModels?.chat      ?? AiConfig.openAiCompatible.model
-            },
             resolvedHost = host ?? AiConfig.openAiCompatible.host,
             lanes        = {};
 
         for (const lane of LMS_MODEL_LANES) {
             const
                 decisionLane  = decisionRead.lanes[lane],
-                laneModel     = typeof modelsByLane[lane] === 'string' && modelsByLane[lane].trim() ? modelsByLane[lane].trim() : null,
+                laneModel     = resolveLaneModel(lane),
                 matchedRows   = live.reachable && laneModel ? live.rows.filter(row => matchesConfiguredModelId(row?.id, laneModel)) : [],
                 loaded        = live.reachable ? matchedRows.length > 0 : null,
                 sizes         = matchedRows.map(extractRowMemoryBytes).filter(v => v !== null),
                 memoryBytes   = !live.reachable ? null : (!loaded ? 0 : (sizes.length > 0 ? sizes.reduce((sum, b) => sum + b, 0) : null)),
                 contextRow    = matchedRows.find(row => Number.isFinite(row?.contextLength) && row.contextLength > 0),
+                status        = loaded ? extractRowsStatus(matchedRows)       : null,
+                queued        = loaded ? extractRowsQueued(matchedRows)       : null,
+                lastUsedTime  = loaded ? extractRowsLastUsedTime(matchedRows) : null,
                 sinceMs       = decisionLane.since ? Date.parse(decisionLane.since) : NaN,
                 decisionAgeMs = Number.isFinite(sinceMs) ? Math.max(0, nowMs - sinceMs) : Infinity,
                 pendingUnload = Boolean(loaded === true && decisionLane.enabled === false && decisionAgeMs < unloadSettleWindowMs);
 
             lanes[lane] = {
                 lane, enabled: decisionLane.enabled, since: decisionLane.since, by: decisionLane.by,
-                reason               : decisionLane.reason, model: laneModel, loaded, memoryBytes,
-                contextLength        : contextRow ? contextRow.contextLength : null,
+                reason       : decisionLane.reason, model: laneModel, loaded, memoryBytes,
+                contextLength: contextRow ? contextRow.contextLength : null,
+                status, queued, lastUsedTime,
                 observedAt           : live.observedAt, pendingUnload,
                 loadedAgainstDecision: Boolean(loaded === true && decisionLane.enabled === false && !pendingUnload)
             };
@@ -298,6 +366,7 @@ export function createModelLaneService({
             return buildConfirmationRequiredResponse({
                 asked: buildModelLaneConfirmationPrompt({
                     lane          : admitted.lane,
+                    model         : resolveLaneModel(admitted.lane),
                     enabled       : admitted.enabled,
                     currentEnabled: currentRead.lanes[admitted.lane].enabled,
                     reason        : admitted.reason

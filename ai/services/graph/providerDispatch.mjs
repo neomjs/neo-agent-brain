@@ -708,7 +708,7 @@ const
     LMS_LOAD_FAILURE_MESSAGE_MAX_CHARS = 1000,
     LMS_CONTEXT_LENGTH_KEYS            = ['contextLength', 'context_length', 'context', 'contextWindow', 'context_window', 'n_ctx', 'num_ctx'],
     LMS_PARALLEL_KEYS                  = ['parallel', 'parallelism', 'slots', 'numParallel', 'num_parallel'],
-    LMS_PASSTHROUGH_KEYS               = ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs', 'status', 'lastUsedTime', 'sizeBytes'],
+    LMS_PASSTHROUGH_KEYS               = ['type', 'modelKey', 'format', 'displayName', 'publisher', 'path', 'indexedModelIdentifier', 'architecture', 'ttlMs', 'status', 'queued', 'lastUsedTime', 'sizeBytes'],
     /**
      * Default LM Studio CLI bin directory. `lms bootstrap` installs the CLI here; an interactive shell
      * has it on PATH, but a daemon / MCP-server launch env often does not — so a bare `execFile('lms', …)`
