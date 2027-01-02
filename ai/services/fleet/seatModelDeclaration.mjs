@@ -2,7 +2,7 @@ import {isSelfOwningHarness, resolveHarnessSeatSetting} from '../../../src/fleet
 
 /**
  * A model id as harnesses name one: an alias (`opus`), a full id (`claude-opus-5-5`) or a provider path
- * (`kimi-code/k3`). The value reaches a command line and a TOML string, so nothing else gets through.
+ * (`openai/gpt-5`). The value reaches a command line and a TOML string, so nothing else gets through.
  * @type {RegExp}
  */
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;

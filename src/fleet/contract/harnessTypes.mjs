@@ -27,7 +27,6 @@ export const HARNESS_TYPES = Object.freeze([
     Object.freeze({type: 'codex-desktop',    label: 'Codex Desktop',    tenantMcpTarget: true,  modelFamily: 'gpt',    product: 'codex',       runsAs: 'app', seatSettings: 'codex-config'}),
     Object.freeze({type: 'claude-code',      label: 'Claude Code',      tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'cli', seatSettings: 'args', seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings'})}),
     Object.freeze({type: 'claude-desktop',   label: 'Claude',           tenantMcpTarget: true,  modelFamily: 'claude', product: 'claude',      runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({compactWindow: 'claude-settings', reasoningEffort: 'claude-env'})}),
-    Object.freeze({type: 'kimi-code',        label: 'Kimi Code',        tenantMcpTarget: true,  modelFamily: 'kimi',   product: 'kimi-code',   runsAs: 'cli', seatSettings: null}),
     Object.freeze({type: 'antigravity',      label: 'Antigravity',      tenantMcpTarget: true,  modelFamily: 'gemini', product: 'antigravity', runsAs: 'app', seatSettings: null, seatSettingOverrides: Object.freeze({model: 'antigravity-rotation'})}),
     Object.freeze({type: 'acp',              label: 'ACP Agent',        tenantMcpTarget: true,  modelFamily: null,     product: 'acp',         runsAs: 'cli', seatSettings: null, ownsProcess: true}),
     Object.freeze({type: 'native-neo',       label: 'Native',           tenantMcpTarget: false, modelFamily: null,     product: 'native-neo',  runsAs: null,  seatSettings: null})
@@ -41,7 +40,6 @@ export const HARNESS_TYPES = Object.freeze([
 const PRODUCT_LABELS = Object.freeze({
     codex       : 'Codex',
     claude      : 'Claude',
-    'kimi-code' : 'Kimi Code',
     antigravity : 'Antigravity',
     acp         : 'ACP Agent',
     'native-neo': 'Native'

@@ -2187,8 +2187,7 @@ class FleetLifecycleService extends Base {
      * field entry when explicitly injected (the test/tenant override seam), else the family's
      * AiConfig `fleet.harnessBinaries.*` leaf — the SSOT owning the default and its env binding
      * (`NEO_FLEET_CODEX_BIN` / `NEO_FLEET_CODEX_DESKTOP_BIN` / `NEO_FLEET_CLAUDE_CODE_BIN` /
-     * `NEO_FLEET_CLAUDE_DESKTOP_BIN` / `NEO_FLEET_ANTIGRAVITY_BIN` / `NEO_FLEET_KIMI_CODE_BIN`).
-     * The codex leaf default is the
+     * `NEO_FLEET_CLAUDE_DESKTOP_BIN` / `NEO_FLEET_ANTIGRAVITY_BIN`). The codex leaf default is the
      * ChatGPT-app-bundled CLI, which updates with its app, so production fleets pin the leaf;
      * `status().binaryVersion` surfaces what actually ran. The app-bundle families default to
      * their macOS bundle MAIN binaries (directly spawnable — never an `open -n` launcher). An

@@ -392,7 +392,14 @@ class Usage extends Base {
                 ...(me.context ? {context: {percentUsed: me.context.percentUsed, size: me.context.size, used: me.context.used}} : {})
             };
 
-            me.emitPresence({action: 'capacity', capacity, now: endIso})
+            me.emitPresence({action: 'capacity', capacity, now: endIso});
+            me.emitPresence({
+                action       : 'terminal',
+                now          : endIso,
+                source       : 'acp',
+                terminalState: 'aborted',
+                turnId       : resolvedId
+            })
         } else {
             const
                 cleanCompletion = !error && stopReason !== 'cancelled' && stopReason !== 'max_tokens',
@@ -412,13 +419,17 @@ class Usage extends Base {
                     ...(contextCapacity ? {capacity: contextCapacity} : {}),
                     now          : endIso,
                     source       : 'acp',
-                    terminalState: 'completed'
+                    terminalState: 'completed',
+                    turnId       : resolvedId
                 })
-            } else if (contextCapacity) {
+            } else {
                 me.emitPresence({
-                    action  : 'capacity',
-                    capacity: contextCapacity,
-                    now     : endIso
+                    action       : 'terminal',
+                    ...(contextCapacity ? {capacity: contextCapacity} : {}),
+                    now          : endIso,
+                    source       : 'acp',
+                    terminalState: 'aborted',
+                    turnId       : resolvedId
                 })
             }
         }
@@ -471,14 +482,23 @@ class Usage extends Base {
     onTurnStart({sessionId = null, startedAt = null, turnId = null} = {}) {
         let me = this;
 
-        const iso = me.currentIso(startedAt);
+        const
+            iso        = me.currentIso(startedAt),
+            resolvedId = turnId ?? `${sessionId ?? 'session'}:${iso}`;
 
         me.pendingTurnCostDeltas = [];
         me.activeTurn            = {
             sessionId,
             startedAt: iso,
-            turnId   : turnId ?? `${sessionId ?? 'session'}:${iso}`
-        }
+            turnId   : resolvedId
+        };
+
+        me.emitPresence({
+            action: 'start',
+            now   : iso,
+            source: 'acp',
+            turnId: resolvedId
+        })
     }
 
     /**

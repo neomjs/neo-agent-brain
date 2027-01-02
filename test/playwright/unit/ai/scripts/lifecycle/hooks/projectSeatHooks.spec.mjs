@@ -147,17 +147,16 @@ test.afterAll(() => {
 });
 
 test.describe('projectSeatHooks — the census of the real population', () => {
-    test('enumerates exactly the twelve Agent-OS-owned hooks, split 8/2/2', () => {
+    test('enumerates exactly the ten Agent-OS-owned hooks, split 8/2', () => {
         const hooks = enumerateHooks(REPO_ROOT);
 
         // The count is asserted so a future re-read cannot silently re-conflate the executables with
         // the config artifacts that leaf 6 also removed. The fifth Claude hook is the harness-id guard,
         // the sixth the seat model guard, the seventh the writer stamp, the eighth the context gauge.
-        expect(hooks.length).toBe(12);
+        expect(hooks.length).toBe(10);
 
         expect(hooks.filter(hook => hook.harness === 'claude').length).toBe(8);
         expect(hooks.filter(hook => hook.harness === 'codex').length).toBe(2);
-        expect(hooks.filter(hook => hook.harness === 'kimi-code').length).toBe(2);
 
         hooks.forEach(hook => expect(fs.existsSync(hook.source)).toBe(true))
     });
@@ -280,15 +279,6 @@ test.describe('projectSeatHooks — the real corpus, rendered', () => {
         return renderProjection(hook.source, REPO_ROOT).contents
     };
 
-    test('MUTANT — the Kimi seat keeps the target checkout root it reads .env from', () => {
-        const contents = rendered('kimi-code/wakeEnvelopeHook.mjs');
-
-        // Rewritten, this resolved to <runtimeRoot>/ai/scripts/lifecycle — the Brain's own tree — so
-        // every projected Kimi seat read another repository's state, and reported no problem doing it.
-        expect(contents).toContain("path.resolve(import.meta.dirname, '../..')");
-        expect(contents).not.toContain(path.join(REPO_ROOT, 'ai/scripts/lifecycle') + "')")
-    });
-
     test('MUTANT — the Codex seat keeps the relative URL of its own CODEX.md', () => {
         const contents = rendered('codex/codex-context.mjs');
 
@@ -296,14 +286,11 @@ test.describe('projectSeatHooks — the real corpus, rendered', () => {
         expect(contents).not.toContain(path.join(REPO_ROOT, 'ai/scripts/lifecycle/hooks/CODEX.md'))
     });
 
-    test('CONTROL — the same two files still get their module specifiers bound', () => {
-        // Without this, both mutants above are satisfied by a rewriter that does nothing at all.
-        ['kimi-code/wakeEnvelopeHook.mjs', 'codex/codex-context.mjs'].forEach(suffix => {
-            const contents = rendered(suffix);
+    test('CONTROL — the Codex hook still gets its module specifiers bound', () => {
+        const contents = rendered('codex/codex-context.mjs');
 
-            expect(contents, `${suffix} bound no Brain specifier`).toContain(`from '${path.join(REPO_ROOT, 'ai')}`);
-            expect(contents, `${suffix} left a relative Brain import`).not.toMatch(/\bfrom\s+'\.\.\//)
-        })
+        expect(contents, 'codex/codex-context.mjs bound no Brain specifier').toContain(`from '${path.join(REPO_ROOT, 'ai')}`);
+        expect(contents, 'codex/codex-context.mjs left a relative Brain import').not.toMatch(/\bfrom\s+'\.\.\//)
     })
 });
 
@@ -598,24 +585,19 @@ function codexConfig(script) {
     }, null, 2) + '\n'
 }
 
-/** A Kimi seat config that also interpolates `.env`, exactly as the recovered original does. */
-const KIMI_CONFIG = '[[hooks]]\nevent = "Stop"\ncommand = \'node ' +
-    '--env-file-if-exists="$(git rev-parse --show-toplevel)/.env" ' +
-    '"$(git rev-parse --show-toplevel)/.kimi-code/hooks/turnPresenceHook.mjs"\'\ntimeout = 5\n';
-
 test.describe('projectSeatHooks — the deleted config artifacts (#250 census kind 2)', () => {
-    test('the real census is 12 executables + 2 config artifacts, and never re-conflates them', () => {
+    test('the real census is 10 executables + 1 config artifact, and never re-conflates them', () => {
         const
             configs    = enumerateConfigs(REPO_ROOT),
             projection = enumerateProjection(REPO_ROOT);
 
         // The counts are the ticket's own, asserted so a re-read cannot silently merge the kinds.
-        expect(enumerateHooks(REPO_ROOT).length).toBe(12);
-        expect(configs.length).toBe(2);
-        expect(projection.length).toBe(14);
+        expect(enumerateHooks(REPO_ROOT).length).toBe(10);
+        expect(configs.length).toBe(1);
+        expect(projection.length).toBe(11);
 
         expect(configs.map(entry => entry.target).sort())
-            .toEqual(['.codex/hooks.json', '.kimi-code/hooks/turn-presence.example.toml']);
+            .toEqual(['.codex/hooks.json']);
 
         // Claude's surviving surface is the Engine's settings.template.json — not a write this
         // repository may make. Its absence here is the carve-out, not an oversight.
@@ -630,8 +612,7 @@ test.describe('projectSeatHooks — the deleted config artifacts (#250 census ki
     test('projects the config artifacts beside the executables, each in its own shape', () => {
         const
             root = runtimeRoot({
-                codex      : {'codex-context.mjs': HOOK_SOURCE, 'hooks.json': codexConfig('.codex/hooks/codex-context.mjs')},
-                'kimi-code': {'turnPresenceHook.mjs': HOOK_SOURCE, 'turn-presence.example.toml': KIMI_CONFIG}
+                codex: {'codex-context.mjs': HOOK_SOURCE, 'hooks.json': codexConfig('.codex/hooks/codex-context.mjs')}
             }),
             target = targetRepo(),
             {written} = projectHooks({agentosRuntimeRoot: root, targetRepoRoot: target});
@@ -639,22 +620,15 @@ test.describe('projectSeatHooks — the deleted config artifacts (#250 census ki
         expect(written.sort()).toEqual([
             '.agents/seat-projection.json',
             '.codex/hooks.json',
-            '.codex/hooks/codex-context.mjs',
-            '.kimi-code/hooks/turn-presence.example.toml',
-            '.kimi-code/hooks/turnPresenceHook.mjs'
+            '.codex/hooks/codex-context.mjs'
         ]);
 
-        const
-            json = fs.readFileSync(path.join(target, '.codex/hooks.json'), 'utf8'),
-            toml = fs.readFileSync(path.join(target, '.kimi-code/hooks/turn-presence.example.toml'), 'utf8');
+        const json = fs.readFileSync(path.join(target, '.codex/hooks.json'), 'utf8');
 
         // JSON has no comment syntax, so a banner would make the config unparseable to the very
         // harness that has to read it. This is the assertion that keeps the banner out.
         expect(() => JSON.parse(json)).not.toThrow();
         expect(json).not.toContain('GENERATED');
-
-        // TOML does have one, so the marking obligation is met where the format permits it.
-        expect(toml.startsWith('# GENERATED by')).toBe(true);
 
         // A config is read, never run. Marking it executable would misdescribe it.
         expect(fs.statSync(path.join(target, '.codex/hooks.json')).mode & 0o111).toBe(0);
@@ -687,8 +661,7 @@ test.describe('projectSeatHooks — AC-5: every declared command resolves to som
     function projected(codexScript = '.codex/hooks/codex-context.mjs') {
         const
             root = runtimeRoot({
-                codex      : {'codex-context.mjs': HOOK_SOURCE, 'hooks.json': codexConfig(codexScript)},
-                'kimi-code': {'turnPresenceHook.mjs': HOOK_SOURCE, 'turn-presence.example.toml': KIMI_CONFIG}
+                codex: {'codex-context.mjs': HOOK_SOURCE, 'hooks.json': codexConfig(codexScript)}
             }),
             target = targetRepo();
 
@@ -702,20 +675,34 @@ test.describe('projectSeatHooks — AC-5: every declared command resolves to som
         // Asserted per harness, per the AC — a single merged list would let one correct surface
         // vouch for another that names nothing at all.
         expect(declaredHookCommands(root, target)).toEqual({
-            codex      : ['.codex/hooks/codex-context.mjs'],
-            'kimi-code': ['.kimi-code/hooks/turnPresenceHook.mjs']
+            codex: ['.codex/hooks/codex-context.mjs']
         });
 
         expect(checkProjection({agentosRuntimeRoot: root, targetRepoRoot: target}).ok).toBe(true)
     });
 
     test('CONTROL — the interpolated .env is not counted as an unplaced command', () => {
-        // The Kimi commands also interpolate `$(git rev-parse --show-toplevel)/.env`, which is seat
-        // identity state provisioned elsewhere. Collecting it would red every correct seat, so this
-        // is the control that would fire if the extraction were widened past `.mjs`.
-        const {root, target} = projected();
+        const
+            root = runtimeRoot({
+                codex: {
+                    'codex-context.mjs': HOOK_SOURCE,
+                    'hooks.json'       : JSON.stringify({
+                        hooks: {
+                            UserPromptSubmit: [{
+                                hooks: [{
+                                    type   : 'command',
+                                    command: 'node --env-file-if-exists="$(git rev-parse --show-toplevel)/.env" "$(git rev-parse --show-toplevel)/.codex/hooks/codex-context.mjs"'
+                                }]
+                            }]
+                        }
+                    }, null, 2) + '\n'
+                }
+            }),
+            target = targetRepo();
 
-        expect(declaredHookCommands(root, target)['kimi-code']).not.toContain('.env');
+        projectHooks({agentosRuntimeRoot: root, targetRepoRoot: target});
+
+        expect(declaredHookCommands(root, target).codex).not.toContain('.env');
         expect(checkProjection({agentosRuntimeRoot: root, targetRepoRoot: target}).unplacedCommands).toEqual([])
     });
 
@@ -733,34 +720,6 @@ test.describe('projectSeatHooks — AC-5: every declared command resolves to som
         expect(report.missing).toEqual([]);
         expect(report.stale).toEqual([]);
         expect(report.orphans).toEqual([])
-    });
-
-    test('MUTANT — the same condition on the KIMI surface, asserted rather than inferred', () => {
-        // AC-5 says "asserted per harness, not inferred from one", and it is right to insist. The
-        // codex arm above proves the mechanism works where the config is an enumerated artifact the
-        // projector generates. Kimi's config is a different FORMAT (TOML), reached by the same
-        // extraction — a regression narrowing that extraction to JSON would leave this arm as the
-        // only thing that noticed.
-        //
-        // Built directly rather than through `projected()`, which only parameterizes the codex
-        // script — passing it a kimi path would have been silently ignored and this would have been
-        // the codex arm wearing a different name.
-        const
-            root = runtimeRoot({
-                'kimi-code': {
-                    'turnPresenceHook.mjs'      : HOOK_SOURCE,
-                    'turn-presence.example.toml': KIMI_CONFIG.replace('turnPresenceHook.mjs', 'never-placed.mjs')
-                }
-            }),
-            target = targetRepo();
-
-        projectHooks({agentosRuntimeRoot: root, targetRepoRoot: target});
-
-        const report = checkProjection({agentosRuntimeRoot: root, targetRepoRoot: target});
-
-        expect(report.ok).toBe(false);
-        expect(report.unplacedCommands)
-            .toEqual([{harness: 'kimi-code', target: '.kimi-code/hooks/never-placed.mjs'}])
     });
 
     test('MUTANT — the same condition on the CLAUDE surface, which is not an enumerated config', () => {
@@ -817,15 +776,13 @@ test.describe('projectSeatHooks — AC-5: every declared command resolves to som
         expect(checkProjection({agentosRuntimeRoot: root, targetRepoRoot: target}).unplacedCommands).toEqual([])
     });
 
-    test('MUTANT — a retired .toml left in an owned directory is pruned, not left executing', () => {
-        // Before the manifest drove the sweep, orphan detection was hardcoded to `.mjs`, so a
-        // retired config artifact would have stayed behind and kept being read forever.
+    test('MUTANT — a retired .mjs left in an owned directory is pruned, not left executing', () => {
         const {root, target} = projected(),
-            stale            = path.join(target, '.kimi-code/hooks/retired.example.toml');
+            stale            = path.join(target, '.codex/hooks/retired.mjs');
 
-        fs.writeFileSync(stale, '# left over\n', 'utf8');
+        fs.writeFileSync(stale, '// left over\n', 'utf8');
 
-        expect(findOrphans(root, target)).toContain('.kimi-code/hooks/retired.example.toml');
+        expect(findOrphans(root, target)).toContain('.codex/hooks/retired.mjs');
 
         projectHooks({agentosRuntimeRoot: root, targetRepoRoot: target});
         expect(fs.existsSync(stale)).toBe(false)

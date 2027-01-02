@@ -84,22 +84,46 @@ function applyOpenCodeQuirks(env) {
 }
 
 /**
+ * @summary Keeps Kimi Code state, sessions, and terminal-auth credentials inside the seat's
+ * isolated home by setting `KIMI_CODE_HOME` from `instanceHome`, `XDG_CONFIG_HOME`, or an
+ * explicit isolated `HOME` (as passed by `Walk --fresh-home`) without overriding an explicit
+ * caller-provided `KIMI_CODE_HOME`.
+ * @param {Object}      env
+ * @param {Object}      [context]
+ * @param {String|null} [context.instanceHome=null]
+ * @returns {Object}
+ * @private
+ */
+function applyKimiCodeQuirks(env, {instanceHome = null} = {}) {
+    if (typeof env.KIMI_CODE_HOME === 'string' && env.KIMI_CODE_HOME.trim()) {
+        return env
+    }
+
+    const candidate = [instanceHome, env.XDG_CONFIG_HOME, env.HOME]
+        .find(value => typeof value === 'string' && value.trim());
+
+    return candidate ? {...env, KIMI_CODE_HOME: candidate.trim()} : env
+}
+
+/**
  * Frozen registry of per-agent ACP quirk handlers keyed by canonical `acpAgent` identifier.
  * @type {Readonly<Record<String, Function>>}
  */
 export const ACP_AGENT_QUIRKS = Object.freeze({
-    opencode: applyOpenCodeQuirks
+    'kimi-code': applyKimiCodeQuirks,
+    opencode   : applyOpenCodeQuirks
 });
 
 /**
  * @summary Applies any registered vendor quirk defaults for `acpAgent` to a seat's environment
  * without mutating the caller's object or overriding explicit caller-provided settings.
  * @param {Object}      options
- * @param {String|null} [options.acpAgent] Canonical ACP registry agent identifier.
- * @param {Object}      [options.env={}]   Base environment key/value map for the spawned process.
+ * @param {String|null} [options.acpAgent]     Canonical ACP registry agent identifier.
+ * @param {Object}      [options.env={}]       Base environment key/value map for the spawned process.
+ * @param {String|null} [options.instanceHome] Optional seat isolated harness home directory.
  * @returns {Object} New environment map with applicable agent quirks applied.
  */
-export function applyAcpAgentQuirks({acpAgent = null, env = {}} = {}) {
+export function applyAcpAgentQuirks({acpAgent = null, env = {}, instanceHome = null} = {}) {
     const base = env && typeof env === 'object' ? {...env} : {};
 
     if (typeof acpAgent !== 'string') return base;
@@ -108,5 +132,5 @@ export function applyAcpAgentQuirks({acpAgent = null, env = {}} = {}) {
         key     = acpAgent.trim(),
         handler = key && Object.hasOwn(ACP_AGENT_QUIRKS, key) ? ACP_AGENT_QUIRKS[key] : null;
 
-    return handler ? handler(base) : base
+    return handler ? handler(base, {instanceHome}) : base
 }

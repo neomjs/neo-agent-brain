@@ -92,7 +92,7 @@ export const MANAGED_WORKSPACE_MCP_SERVER_DESCRIPTORS = Object.freeze({
  * @type {ReadonlyArray<String>}
  * @private
  */
-const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze(['kimi-code']);
+const HARNESSES_WITHOUT_GITLAB_WORKFLOW = Object.freeze([]);
 
 {
     const catalogKeys = new Set(MCP_SERVERS.map(entry => entry.key));
@@ -668,32 +668,6 @@ export function localizePlan(plan) {
     return plan.map(server => server.target === 'tenant' || server.transport === 'streamable-http'
         ? {...server, target: 'resident', transport: 'stdio', url: null, credentialEnvVar: null}
         : {...server})
-}
-
-/**
- * @summary Build the remote-server map `{[name]: {url, credentialEnvVar}}` for tenant-targeted rows in a workspace plan.
- * @param {Object[]} plan Resolved MCP server plan rows.
- * @returns {Object}
- */
-export function createRemoteServerMap(plan) {
-    return Object.fromEntries(plan
-        .filter(server => server.target === 'tenant')
-        .map(server => [server.name, {
-            url             : server.url,
-            credentialEnvVar: server.credentialEnvVar
-        }]))
-}
-
-/**
- * @summary Filter a fixed seat-server catalog by the enabled entries in a workspace plan.
- * @param {Object[]} catalog Fixed harness server catalog (`KIMI_SEAT_SERVERS`).
- * @param {Object[]} plan    Resolved MCP server plan rows.
- * @param {String}   prefix  Managed server name prefix (`neo-mjs-`).
- * @returns {Object[]}
- */
-export function selectEnabledSeatServers(catalog, plan, prefix) {
-    const enabledKeys = new Set(plan.filter(server => server.enabled).map(server => server.key));
-    return catalog.filter(server => enabledKeys.has(server.name.slice(prefix.length)))
 }
 
 export default createManagedAgentWorkspacePlan;

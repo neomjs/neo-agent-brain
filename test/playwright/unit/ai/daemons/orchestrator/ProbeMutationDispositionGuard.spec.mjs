@@ -66,8 +66,8 @@ const
         },
         'daemons/wake/localWakeAdapters.mjs': {
             probeSurface     : false,
-            deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
-            role             : 'Outbound local wake delivery adapters (`dispatchLocalWake`, `deliverKimiServer`).'
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Outbound local wake delivery adapters (`dispatchLocalWake`).'
         },
         'mcp/server/memory-core/helpers/recordTurnPresenceOverMcp.mjs': {
             probeSurface     : false,

@@ -80,6 +80,34 @@ test.describe('ai/services/fleet/acp/quirks/index', () => {
         expect(malformed.OPENCODE_CONFIG_CONTENT).toBe('{not-json')
     });
 
+    test('sets KIMI_CODE_HOME for kimi-code from instanceHome, XDG_CONFIG_HOME, or HOME without overriding explicit values', () => {
+        expect(applyAcpAgentQuirks({
+            acpAgent    : 'kimi-code',
+            instanceHome: '/seats/iris/harness/kimi-code',
+            env         : {HOME: '/host/home', XDG_CONFIG_HOME: '/xdg/home'}
+        })).toEqual({
+            HOME           : '/host/home',
+            XDG_CONFIG_HOME: '/xdg/home',
+            KIMI_CODE_HOME : '/seats/iris/harness/kimi-code'
+        });
+
+        expect(applyAcpAgentQuirks({
+            acpAgent: 'kimi-code',
+            env     : {HOME: '/tmp/walk-home'}
+        })).toEqual({
+            HOME          : '/tmp/walk-home',
+            KIMI_CODE_HOME: '/tmp/walk-home'
+        });
+
+        expect(applyAcpAgentQuirks({
+            acpAgent    : 'kimi-code',
+            instanceHome: '/seats/iris/harness/kimi-code',
+            env         : {KIMI_CODE_HOME: '/explicit/kimi'}
+        })).toEqual({
+            KIMI_CODE_HOME: '/explicit/kimi'
+        })
+    });
+
     test('leaves unrelated agents and empty agent ids untouched', () => {
         expect(applyAcpAgentQuirks({acpAgent: 'codex', env: {A: '1'}})).toEqual({A: '1'});
         expect(applyAcpAgentQuirks({acpAgent: null,    env: {A: '1'}})).toEqual({A: '1'})

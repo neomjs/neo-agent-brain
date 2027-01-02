@@ -1827,8 +1827,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
             codex           : process.execPath,
             'codex-desktop' : process.execPath,
             'claude-code'   : process.execPath,
-            'claude-desktop': process.execPath,
-            'kimi-code'     : process.execPath
+            'claude-desktop': process.execPath
         };
 
         const
@@ -1836,8 +1835,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
                 ['codex',          'Usage: mcp add --url <URL> --bearer-token-env-var <ENV>'],
                 ['codex-desktop',  'Usage: mcp add --url <URL> --bearer-token-env-var <ENV>'],
                 ['claude-desktop', null],
-                ['claude-code',    'Usage: mcp add --transport http --header Header'],
-                ['kimi-code',      'kimi 0.29.1']
+                ['claude-code',    'Usage: mcp add --transport http --header Header']
             ]),
             calls   = [];
 
@@ -1867,8 +1865,7 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
         expect(probeCalls.map(call => call.args)).toEqual([
             ['mcp', 'add', '--help'],
             ['mcp', 'add', '--help'],
-            ['mcp', 'add', '--help'],
-            ['--version']
+            ['mcp', 'add', '--help']
         ])
     });
 
@@ -2173,14 +2170,12 @@ test.describe('Neo.ai.services.fleet.FleetLifecycleService — remote MCP capabi
         FleetLifecycleService.harnessBinaryPaths = {
             codex           : process.execPath,
             'claude-code'   : process.execPath,
-            'claude-desktop': process.execPath,
-            'kimi-code'     : process.execPath
+            'claude-desktop': process.execPath
         };
 
         const rejects = [
             {harnessType: 'codex',       output: '--url only'},
-            {harnessType: 'claude-code', output: '--transport only'},
-            {harnessType: 'kimi-code',   output: 'kimi 0.29.0'}
+            {harnessType: 'claude-code', output: '--transport only'}
         ];
 
         for (const {harnessType, output} of rejects) {

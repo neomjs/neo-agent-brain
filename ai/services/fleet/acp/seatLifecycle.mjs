@@ -1,20 +1,23 @@
 import fs                                                                       from 'node:fs';
 import path                                                                     from 'node:path';
 import {isSelfOwningHarness}                                                    from '../../../../src/fleet/contract/harnessTypes.mjs';
+import {recordTurnPresenceOverMcp}                                              from '../../../mcp/server/memory-core/helpers/recordTurnPresenceOverMcp.mjs';
 import {deriveAgentInstanceHome}                                                from '../deriveAgentInstanceHome.mjs';
 import {assertSeatSegment}                                                      from '../deriveAgentRepoPath.mjs';
 import {AGENT_IDENTITY_ENV_VAR, AGENT_IDENTITY_PATTERN, normalizeAgentIdentity} from '../deriveHarnessLaunchSpec.mjs';
 import FleetRegistryService                                                     from '../FleetRegistryService.mjs';
 import {REMOTE_MCP_CREDENTIAL_ENV_VAR, SEAT_PLANE_BASE_ENV_VAR}                 from '../mcpServers.mjs';
-import {leaseEvidence}                                                          from '../moveSeatHomes.mjs';
+import {leaseEvidenceDetail}                                                    from '../moveSeatHomes.mjs';
 import {gitIdentityEnv}                                                         from '../seatGitIdentity.mjs';
 import {BASE_PROCESS_RECORD, gitlabProjectOf}                                   from '../seatRuntimeRecord.mjs';
+import {ERROR_CODES}                                                            from './framing.mjs';
 import InstallService                                                           from './InstallService.mjs';
 import LoginService                                                             from './LoginService.mjs';
 import PermissionService                                                        from './PermissionService.mjs';
 import AcpRegistryService                                                       from './RegistryService.mjs';
 import Seat                                                                     from './Seat.mjs';
 import WakeService                                                              from './WakeService.mjs';
+import {isLegacyHarnessType}                                                    from './legacyDefinitions.mjs';
 import {applyAcpAgentQuirks}                                                    from './quirks/index.mjs';
 
 /**
@@ -27,12 +30,252 @@ import {applyAcpAgentQuirks}                                                    
  */
 
 const
-    activePinGeneration    = new Map(),
-    inFlightStarts         = new WeakMap(),
-    pendingAttemptPromises = new WeakMap(),
-    RUNNING_SEAT_STATES    = new Set(['asks', 'busy', 'idle', 'login', 'starting']);
+    activePinGeneration          = new Map(),
+    inFlightStarts               = new WeakMap(),
+    pendingAttemptPromises       = new WeakMap(),
+    RUNNING_SEAT_STATES          = new Set(['asks', 'busy', 'idle', 'login', 'starting']),
+    ACP_RESOURCE_NOT_FOUND_CODE  = -32002,
+    ACP_INVALID_PARAMS_CODE      = -32602,
+    MISSING_SESSION_DATA_PATTERN = /^(?:no_such_session|session_not_found)$/i,
+    MISSING_SESSION_MSG_PATTERN  = /^(?:(?:no such|unknown|missing)\s+(?:session|conversation)\b|(?:session|conversation)(?:\s+id)?\s+(?:not found|was not found|does not exist|doesn't exist|no longer exists|is missing|is unknown|was deleted)\b)/i;
 
 let nextGeneration = 0;
+
+/**
+ * @summary Escapes a literal identifier for exact regex matching.
+ * @param {String} value
+ * @returns {String}
+ * @private
+ */
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * @summary Reports whether a session error message directly names `requestedId` as missing,
+ * rejecting arbitrary nouns (e.g. `"Session database missing..."`) or unrelated paths containing
+ * `requestedId` as a directory segment (e.g. `"/fixture/amber/preferences.json"`).
+ * @param {String} message
+ * @param {String} requestedId
+ * @returns {Boolean}
+ * @private
+ */
+function matchesMissingSessionMessage(message, requestedId) {
+    if (MISSING_SESSION_MSG_PATTERN.test(message)) {
+        return true
+    }
+
+    if (!requestedId) return false;
+
+    const escaped = escapeRegExp(requestedId);
+
+    return new RegExp(
+        `^(?:session|conversation)(?:\\s+id)?\\s+['"\`]?${escaped}['"\`]?\\s+(?:not found|was not found|does not exist|doesn't exist|no longer exists|is missing|is unknown|was deleted)\\b`,
+        'i'
+    ).test(message)
+}
+
+/**
+ * @summary Reports whether an `ENOENT` error message specifically names `<requestedId>.session.json`
+ * as the missing file basename rather than an unrelated file under a path containing `requestedId`.
+ * @param {String} message
+ * @param {String} requestedId
+ * @returns {Boolean}
+ * @private
+ */
+function isMissingSessionFileMessage(message, requestedId) {
+    if (!requestedId) return false;
+
+    const escaped = escapeRegExp(requestedId);
+
+    return new RegExp(`(?:^|[/\\\\'"])${escaped}\\.session\\.json(?:['"\\s,)]|$)`).test(message)
+}
+
+/**
+ * @summary Reports whether a failed `session/load` or `session/resume` error proves the target
+ * session is absent on the agent side, as opposed to a transient or indeterminate failure (such as
+ * JSON-RPC `-32603` internal/database errors, timeouts, transport disconnects, or `-32002` /
+ * `ENOENT` for an unrelated file whose path happens to contain the session id) where abandoning
+ * the saved conversation would lose history permanently.
+ * @param {*}           error            Error thrown by `Seat#start()` / `Connection#request()`.
+ * @param {String|null} [sessionId=null] Requested session identifier, used to confirm structured
+ *                                       `data.sessionId` or exact `<sessionId>.session.json` `ENOENT`.
+ * @returns {Boolean}
+ */
+export function isProvenMissingSessionError(error, sessionId = null) {
+    if (!error || (error.method !== 'session/load' && error.method !== 'session/resume')) {
+        return false
+    }
+
+    const
+        data          = error.data && typeof error.data === 'object' ? error.data : null,
+        dataCode      = data ? (data.code ?? data.reason ?? null) : null,
+        dataSessionId = typeof data?.sessionId === 'string' ? data.sessionId.trim() : '',
+        rawMessage    = typeof error.message === 'string' ? error.message : '',
+        message       = rawMessage.replace(/^session\/(?:load|resume)\s*:\s*/i, '').trim(),
+        requestedId   = typeof sessionId === 'string' ? sessionId.trim() : '';
+
+    if (typeof dataCode === 'string' && MISSING_SESSION_DATA_PATTERN.test(dataCode.trim())) {
+        return true
+    }
+
+    if (error.code === ACP_RESOURCE_NOT_FOUND_CODE) {
+        return Boolean((requestedId && dataSessionId === requestedId) || matchesMissingSessionMessage(message, requestedId))
+    }
+
+    if (error.code === 'ENOENT') {
+        return isMissingSessionFileMessage(message, requestedId) || matchesMissingSessionMessage(message, requestedId)
+    }
+
+    if (error.code === ACP_INVALID_PARAMS_CODE) {
+        return matchesMissingSessionMessage(message, requestedId)
+    }
+
+    return false
+}
+
+/**
+ * @summary Builds a presence writer bound to one ACP seat's canonical identity and resolved
+ * Memory Core endpoint, forwarding `Usage` turn/capacity beacons through `recordTurnPresenceOverMcp`.
+ * Returns a named skip when no Memory Core plane endpoint is configured rather than guessing a URL.
+ * @param {Object}   options
+ * @param {String}   options.agentId            Fleet seat identifier.
+ * @param {String}   [options.baseUrl='']       Resolved Memory Core MCP endpoint (`/mc/mcp`).
+ * @param {String}   [options.credential='']    Seat bearer credential for the Memory Core plane.
+ * @param {String}   options.identity           Canonical `@login` agent identity.
+ * @param {Function} [options.recordTurnPresence=recordTurnPresenceOverMcp] Transport seam.
+ * @returns {Function} Async `(payload) => Promise<Object>` presence writer for `Seat#recordPresence`.
+ */
+export function createAcpPresenceWriter({
+    agentId,
+    baseUrl            = '',
+    credential         = '',
+    identity,
+    recordTurnPresence = recordTurnPresenceOverMcp
+}) {
+    const
+        resolvedBaseUrl = typeof baseUrl === 'string' ? baseUrl.trim() : '',
+        writerKey       = `acp:${agentId}`;
+
+    return async (payload = {}) => {
+        const action = typeof payload?.action === 'string' ? payload.action : 'terminal';
+
+        if (!resolvedBaseUrl) {
+            return {
+                action,
+                agentIdentity: identity,
+                reason       : 'no Memory Core plane is configured, so there is no served store to record presence in',
+                status       : 'skipped'
+            }
+        }
+
+        return recordTurnPresence({
+            action,
+            baseUrl: resolvedBaseUrl,
+            credential,
+            identity,
+            source : payload.source ?? 'acp',
+            writerKey,
+            ...(payload.capacity !== undefined      ? {capacity: payload.capacity}           : {}),
+            ...(payload.note !== undefined          ? {note: payload.note}                   : {}),
+            ...(payload.terminalState !== undefined ? {terminalState: payload.terminalState} : {}),
+            ...(payload.turnId !== undefined        ? {turnId: payload.turnId}               : {})
+        })
+    }
+}
+
+/**
+ * @summary Builds a structured, non-destructive `ACP_AGENT_NOT_INSTALLED` error when a seat's
+ * required ACP registry agent has no local `InstallService` receipt yet.
+ * @param {Object}      options
+ * @param {String}      options.acpAgent
+ * @param {Object}      options.agent
+ * @param {Object|null} options.entry
+ * @param {String|null} options.requestedVersion
+ * @returns {Error}
+ * @private
+ */
+function createMissingAcpInstallError({acpAgent, agent, entry, requestedVersion}) {
+    const
+        dist               = entry?.distribution ?? null,
+        distributionMethod = dist?.binary ? 'binary' : (dist?.npx ? 'npx' : (dist?.uvx ? 'uvx' : null)),
+        packageSpec        = dist?.npx?.package ?? dist?.uvx?.package ?? null,
+        availableVersion   = typeof entry?.version === 'string' && entry.version.trim() ? entry.version.trim() : null,
+        legacyHarnessType  = isLegacyHarnessType(agent?.legacyHarnessType) ? agent.legacyHarnessType : null,
+        versionSuffix      = requestedVersion ? `@${requestedVersion}` : (availableVersion ? `@${availableVersion}` : ''),
+        message            = legacyHarnessType
+            ? `FleetLifecycleService.start: migrated '${legacyHarnessType}' seat '${agent.id}' requires ACP agent '${acpAgent}${versionSuffix}' to be installed first; its existing seat home and conversation were left untouched. Install '${acpAgent}' via InstallService and start the seat again.`
+            : `FleetLifecycleService.start: ACP agent '${acpAgent}${requestedVersion ? `@${requestedVersion}` : ''}' is not installed. Install '${acpAgent}' via InstallService and start the seat again.`;
+
+    return Object.assign(new Error(message), {
+        acpAgent,
+        availableVersion,
+        code           : 'ACP_AGENT_NOT_INSTALLED',
+        distributionMethod,
+        installRequired: true,
+        legacyHarnessType,
+        packageSpec,
+        requestedVersion
+    })
+}
+
+/**
+ * @summary Explicitly installs the ACP registry agent required by a seat via `InstallService`
+ * without mutating the seat's `registry.json` entry, `seatHome`, credentials, or prior sessions.
+ * Idempotent when the required version is already installed.
+ * @param {Object}      options
+ * @param {Boolean}     [options.acceptWithoutScripts=false]
+ * @param {Object}      options.agent
+ * @param {Boolean}     [options.allowScripts=false]
+ * @param {Boolean}     [options.allowUnverifiedChecksum=false]
+ * @param {Object}      [options.installService=InstallService]
+ * @param {Object}      [options.registryService=AcpRegistryService]
+ * @param {AbortSignal} [options.signal=null]
+ * @param {String|null} [options.version=null]
+ * @returns {Promise<{acpAgent: String, alreadyInstalled: Boolean, args: String[], command: String, env: Object, installDir: String, method: String, version: String}>}
+ */
+export async function installAcpAgentForSeat({
+    acceptWithoutScripts    = false,
+    agent,
+    allowScripts            = false,
+    allowUnverifiedChecksum = false,
+    installService          = InstallService,
+    registryService         = AcpRegistryService,
+    signal                  = null,
+    version                 = null
+}) {
+    const
+        acpAgent      = typeof agent?.acpAgent === 'string' ? agent.acpAgent.trim() : '',
+        targetVersion = typeof version === 'string' && version.trim()
+            ? version.trim()
+            : (typeof agent?.acpVersion === 'string' && agent.acpVersion.trim() ? agent.acpVersion.trim() : null);
+
+    if (!acpAgent) {
+        throw new Error(`installAcpAgentForSeat: agent '${agent?.id ?? 'unknown'}' has no acpAgent configured.`)
+    }
+
+    const entry     = registryService?.getAgent?.(acpAgent) ?? null;
+    const installed = await installService.install({
+        acceptWithoutScripts,
+        allowScripts,
+        allowUnverifiedChecksum,
+        ...(entry ? {entry} : {}),
+        id     : acpAgent,
+        signal,
+        version: targetVersion
+    });
+
+    return {
+        acpAgent,
+        alreadyInstalled: Boolean(installed.alreadyInstalled),
+        args            : [...installed.args],
+        command         : installed.command,
+        env             : {...installed.env},
+        installDir      : installed.installDir,
+        method          : installed.method,
+        version         : installed.version
+    }
+}
 
 /**
  * @summary Resolves the five ACP host service collaborators and optional test launch override.
@@ -134,7 +377,7 @@ export function pruneUnusedAcpAgentVersions({
  * @returns {Promise<{args: String[], command: String, env: Object, installDir: String|null, version: String|null}>}
  * @private
  */
-async function resolveAcpAgentLaunch({agent, services, signal = null}) {
+async function resolveAcpAgentLaunch({agent, opts = {}, services, signal = null}) {
     const
         acpAgent         = typeof agent.acpAgent === 'string' ? agent.acpAgent.trim() : '',
         requestedVersion = typeof agent.acpVersion === 'string' && agent.acpVersion.trim() ? agent.acpVersion.trim() : null;
@@ -166,25 +409,41 @@ async function resolveAcpAgentLaunch({agent, services, signal = null}) {
         }
     }
 
-    const {installService, registryService} = services;
+    const
+        {installService, registryService} = services,
+        entry                             = registryService.getAgent?.(acpAgent) ?? null,
+        installConsent                    = opts?.installIfMissing;
 
     if (requestedVersion) {
         const installed = await installService.resolveInstalled({id: acpAgent, version: requestedVersion});
 
-        if (!installed) {
-            throw new Error(`FleetLifecycleService.start: ACP agent '${acpAgent}@${requestedVersion}' is not installed.`)
+        if (installed) {
+            return {
+                args      : [...installed.args],
+                command   : installed.command,
+                env       : {...installed.env},
+                installDir: installed.installDir,
+                version   : installed.receipt.version
+            }
         }
 
-        return {
-            args      : [...installed.args],
-            command   : installed.command,
-            env       : {...installed.env},
-            installDir: installed.installDir,
-            version   : installed.receipt.version
+        if (installConsent) {
+            const consentOpts = typeof installConsent === 'object' ? installConsent : {};
+
+            return installAcpAgentForSeat({
+                acceptWithoutScripts   : Boolean(consentOpts.acceptWithoutScripts),
+                agent,
+                allowScripts           : Boolean(consentOpts.allowScripts),
+                allowUnverifiedChecksum: Boolean(consentOpts.allowUnverifiedChecksum),
+                installService,
+                registryService,
+                signal,
+                version                : requestedVersion
+            })
         }
+
+        throw createMissingAcpInstallError({acpAgent, agent, entry, requestedVersion})
     }
-
-    const entry = registryService.getAgent?.(acpAgent) ?? null;
 
     if (entry?.version) {
         const exact = await installService.resolveInstalled({id: acpAgent, version: entry.version});
@@ -217,7 +476,21 @@ async function resolveAcpAgentLaunch({agent, services, signal = null}) {
         }
     }
 
-    throw new Error(`FleetLifecycleService.start: ACP agent '${acpAgent}' is not installed.`)
+    if (installConsent) {
+        const consentOpts = typeof installConsent === 'object' ? installConsent : {};
+
+        return installAcpAgentForSeat({
+            acceptWithoutScripts   : Boolean(consentOpts.acceptWithoutScripts),
+            agent,
+            allowScripts           : Boolean(consentOpts.allowScripts),
+            allowUnverifiedChecksum: Boolean(consentOpts.allowUnverifiedChecksum),
+            installService,
+            registryService,
+            signal
+        })
+    }
+
+    throw createMissingAcpInstallError({acpAgent, agent, entry, requestedVersion: null})
 }
 
 /**
@@ -352,13 +625,14 @@ function resolveAcpInstanceHome({instanceRoot, agentId, agent}) {
  * when `agent.sessionId` is not yet stored in `registry.json`. Checks
  * `<instanceHome>/<acpAgent>/wake-envelope.json` first and falls back to
  * `<instanceHome>/wake-envelope.json`. Fails closed to `null` on missing, unreadable, or malformed files.
- * @param {Object} options
- * @param {Object} options.agent        Seat definition carrying `acpAgent` and `legacyHarnessType`.
- * @param {String} options.instanceHome Resolved isolated harness home for the seat.
+ * @param {Object}      options
+ * @param {Object}      options.agent        Seat definition carrying `acpAgent` and `legacyHarnessType`.
+ * @param {String}      options.instanceHome Resolved isolated harness home for the seat.
+ * @param {String|null} [options.cwd=null]   Working directory the seat is starting in; envelopes naming another `cwd` are ignored.
  * @returns {String|null}
  * @private
  */
-function readLegacyWakeEnvelopeSessionId({agent, instanceHome}) {
+function readLegacyWakeEnvelopeSessionId({agent, instanceHome, cwd = null}) {
     if (typeof agent.legacyHarnessType !== 'string' || !agent.legacyHarnessType.trim()) return null;
 
     const
@@ -377,6 +651,10 @@ function readLegacyWakeEnvelopeSessionId({agent, instanceHome}) {
     for (const filePath of candidates) {
         try {
             const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+
+            if (typeof parsed?.cwd === 'string' && parsed.cwd.trim() && typeof cwd === 'string' && cwd) {
+                if (path.resolve(parsed.cwd.trim()) !== path.resolve(cwd)) continue
+            }
 
             if (typeof parsed?.sessionId === 'string' && parsed.sessionId.trim()) {
                 return parsed.sessionId.trim()
@@ -423,19 +701,19 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
     if (agent.legacyHarnessType) {
-        const legacyRunning = await leaseEvidence({agent, source: instanceRoot});
+        const legacyRunning = await leaseEvidenceDetail({agent, source: instanceRoot});
 
         if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
         if (legacyRunning) {
-            fail(`seat '${id}' may still be running under '${agent.legacyHarnessType}': ${legacyRunning}. Quit it, or remove a lease you know is stale, then start again.`)
+            fail(`seat '${id}' may still be running under '${agent.legacyHarnessType}': ${legacyRunning.evidence} (${legacyRunning.leasePath}). Quit it, or remove '${legacyRunning.leasePath}' if you know it is stale, then start again.`)
         }
     }
 
     let launch;
 
     try {
-        launch = await resolveAcpAgentLaunch({agent, services, signal: startSignal})
+        launch = await resolveAcpAgentLaunch({agent, opts, services, signal: startSignal})
     } catch (error) {
         if (startSignal?.aborted) return lifecycle.canceledStart(id);
         throw error
@@ -444,17 +722,20 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     if (startSignal?.aborted) return lifecycle.canceledStart(id);
 
     const
-        instanceHome     = resolveAcpInstanceHome({instanceRoot, agentId: id, agent}),
-        seatRoot         = agent.seatHome || path.resolve(instanceRoot, id),
-        transcriptDir    = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),
-        usageDir         = opts.usageDir      ?? path.join(seatRoot, 'usage'),
-        cwd              = opts.cwd           ?? seatRoot,
-        initialSessionId = typeof agent.sessionId === 'string' && agent.sessionId.trim()
-            ? agent.sessionId.trim()
-            : readLegacyWakeEnvelopeSessionId({agent, instanceHome}),
-        needsBridge      = Array.isArray(opts.acpServerPlan) && opts.acpServerPlan.some(row => row.key === 'neural-link' && row.enabled),
-        bridgeToken      = needsBridge ? registry.mintBridgeToken(id)?.token ?? null : null,
-        serverPlan       = buildAcpServerPlan({
+        instanceHome      = resolveAcpInstanceHome({instanceRoot, agentId: id, agent}),
+        seatRoot          = agent.seatHome || path.resolve(instanceRoot, id),
+        transcriptDir     = opts.transcriptDir ?? path.join(seatRoot, 'transcripts'),
+        usageDir          = opts.usageDir      ?? path.join(seatRoot, 'usage'),
+        cwd               = opts.cwd           ?? seatRoot,
+        freshSession      = Boolean(opts.freshSession),
+        explicitSessionId = !freshSession && typeof agent.sessionId === 'string' && agent.sessionId.trim() ? agent.sessionId.trim() : null,
+        envelopeSessionId = !freshSession && !explicitSessionId && !opts.skipLegacyWakeEnvelope && isLegacyHarnessType(agent.legacyHarnessType)
+            ? readLegacyWakeEnvelopeSessionId({agent, instanceHome, cwd})
+            : null,
+        initialSessionId  = explicitSessionId ?? envelopeSessionId,
+        needsBridge       = Array.isArray(opts.acpServerPlan) && opts.acpServerPlan.some(row => row.key === 'neural-link' && row.enabled),
+        bridgeToken       = needsBridge ? registry.mintBridgeToken(id)?.token ?? null : null,
+        serverPlan        = buildAcpServerPlan({
             agent,
             agentIdentity,
             bridgeToken,
@@ -463,8 +744,9 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             opts,
             pat
         }),
-        seatEnv          = applyAcpAgentQuirks({
+        seatEnv           = applyAcpAgentQuirks({
             acpAgent: agent.acpAgent,
+            instanceHome,
             env     : {
                 XDG_CONFIG_HOME: instanceHome,
                 XDG_DATA_HOME  : instanceHome,
@@ -473,7 +755,21 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
                 ...launch.env,
                 ...(opts.gitIdentity ? gitIdentityEnv(opts.gitIdentity) : {})
             }
-        });
+        }),
+        presenceBaseUrl   = typeof opts.presenceBaseUrl === 'string'
+            ? opts.presenceBaseUrl.trim()
+            : (typeof opts.resolvedMcpEndpoint === 'string' && opts.resolvedMcpEndpoint.trim()
+                ? `${opts.resolvedMcpEndpoint.trim().replace(/\/+$/, '')}/mc/mcp`
+                : ''),
+        recordPresence    = typeof opts.recordPresence === 'function'
+            ? opts.recordPresence
+            : createAcpPresenceWriter({
+                agentId   : id,
+                baseUrl   : presenceBaseUrl,
+                credential: opts.resolvedMcpCredential ?? '',
+                identity  : `@${agentIdentity}`,
+                ...(typeof opts.recordTurnPresence === 'function' ? {recordTurnPresence: opts.recordTurnPresence} : {})
+            });
 
     // Release and destroy any superseded ACP seat instance before registering the replacement generation.
     const prior = lifecycle.processes.get(id);
@@ -493,7 +789,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         mcpServers         : opts.mcpServers ?? null,
         nodePath           : opts.nodePath ?? null,
         permissionTimeoutMs: opts.permissionTimeoutMs ?? null,
-        recordPresence     : opts.recordPresence ?? null,
+        recordPresence,
         serverPlan,
         serverToken        : opts.resolvedMcpCredential ?? null,
         sessionId          : initialSessionId,
@@ -700,6 +996,19 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     try {
         await seat.start()
     } catch (error) {
+        if (
+            envelopeSessionId &&
+            isProvenMissingSessionError(error, envelopeSessionId) &&
+            !startSignal?.aborted &&
+            !record.stopRequested
+        ) {
+            cleanup({destroySeat: true, terminalState: 'failed'});
+            return startSelfOwningSeatOnce(lifecycle, {
+                id,
+                agent,
+                opts: {...opts, skipLegacyWakeEnvelope: true}
+            })
+        }
         if (startSignal?.aborted || record.stopRequested) {
             return settleCanceledStart()
         }

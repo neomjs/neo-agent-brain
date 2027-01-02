@@ -85,7 +85,7 @@ test.describe('installed Fleet client contract', () => {
     });
 
     test('public harness capabilities preserve tenant support without exposing target policy', () => {
-        const supported = ['antigravity', 'codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'kimi-code', 'acp'];
+        const supported = ['antigravity', 'codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'acp'];
         for (const entry of contract.listHarnessTypes()) {
             expect(entry.tenantMcpTarget).toBe(supported.includes(entry.type));
             expect(contract.supportsTenantMcpTarget(entry.type)).toBe(entry.tenantMcpTarget);
@@ -116,7 +116,7 @@ test.describe('installed Fleet client contract', () => {
         expect(contract.listHarnessTypes().map(({type, modelFamily}) => [type, modelFamily])).toEqual([
             ['codex', 'gpt'], ['codex-desktop', 'gpt'],
             ['claude-code', 'claude'], ['claude-desktop', 'claude'],
-            ['kimi-code', 'kimi'], ['antigravity', 'gemini'], ['acp', null], ['native-neo', null]
+            ['antigravity', 'gemini'], ['acp', null], ['native-neo', null]
         ]);
         expect(contract.resolveHarnessFamily('codex-desktop')).toBe('gpt');
         const copy = contract.resolveHarnessType('codex-desktop');
@@ -131,7 +131,6 @@ test.describe('installed Fleet client contract', () => {
         expect(contract.listHarnessTypes().map(({type, product, runsAs}) => [type, product, runsAs])).toEqual([
             ['codex', 'codex', 'cli'], ['codex-desktop', 'codex', 'app'],
             ['claude-code', 'claude', 'cli'], ['claude-desktop', 'claude', 'app'],
-            ['kimi-code', 'kimi-code', 'cli'],
             ['antigravity', 'antigravity', 'app'], ['acp', 'acp', 'cli'], ['native-neo', 'native-neo', null]
         ]);
     });
@@ -142,7 +141,6 @@ test.describe('installed Fleet client contract', () => {
         expect(products.map(({product, label, types}) => [product, label, types.map(entry => entry.type)])).toEqual([
             ['codex', 'Codex', ['codex', 'codex-desktop']],
             ['claude', 'Claude', ['claude-code', 'claude-desktop']],
-            ['kimi-code', 'Kimi Code', ['kimi-code']],
             ['antigravity', 'Antigravity', ['antigravity']],
             ['acp', 'ACP Agent', ['acp']],
             ['native-neo', 'Native', ['native-neo']]

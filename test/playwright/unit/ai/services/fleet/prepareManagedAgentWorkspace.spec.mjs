@@ -586,12 +586,8 @@ test.describe('managed workspace logical plan → host apply boundary', () => {
             })
         }
 
-        // a GitHub seat holds no GitLab PAT; Kimi renders a fixed server list without the server
+        // a GitHub seat holds no GitLab PAT
         expect(mcpDeclarationRefusal({harnessType: 'codex', mcpMatrix: gitlab})).toMatch(/needs a seat bound to a GitLab instance/);
-
-        for (const harnessType of ['kimi-code']) {
-            expect(mcpDeclarationRefusal({harnessType, mcpMatrix: gitlab, forge: 'gitlab'}), harnessType).toMatch(/fixed server list without it/)
-        }
 
         // GitHub stays implicit, so a GitHub seat's plan is unchanged; an unknown forge is malformed input
         expect(createManagedAgentWorkspacePlan(logicalInput()).agent).toEqual({id: 'agent-a', harnessType: 'codex'});
@@ -1237,7 +1233,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(deriveNodeRuntimeEnv('/app/Electron', {...runtime, versions: {}})).toEqual({});
     });
 
-    for (const harnessType of ['codex', 'codex-desktop', 'claude-code', 'claude-desktop', 'kimi-code']) {
+    for (const harnessType of ['codex', 'codex-desktop', 'claude-code', 'claude-desktop']) {
         test(`${harnessType}: upgrade the exact prior MCP runtime without changing login files`, async () => {
             const opts = {
                 ...options(makeAgent(harnessType)),
@@ -1248,8 +1244,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
                 codex           : path.join(opts.targetRepoRoot, '.codex/config.toml'),
                 'codex-desktop' : path.join(opts.targetRepoRoot, '.codex/config.toml'),
                 'claude-code'   : path.join(first.instanceHome, 'mcp-config.json'),
-                'claude-desktop': path.join(first.instanceHome, 'claude_desktop_config.json'),
-                'kimi-code'     : path.join(opts.targetRepoRoot, '.kimi-code/mcp.json')
+                'claude-desktop': path.join(first.instanceHome, 'claude_desktop_config.json')
             }[harnessType];
             const before     = await read(configPath);
             const authPath   = path.join(first.instanceHome, 'auth.json');
@@ -1744,42 +1739,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
         await prepareManagedAgentWorkspace(options(makeAgent('codex')));
 
         expect(await read(envFile), 'a re-entry rewrites nothing of the operator\'s').toBe(operatorBytes)
-    });
-
-    test('Kimi points --env-file at the seat-folder .env and upgrades legacy repo-root .env configs', async () => {
-        for (const harnessType of ['kimi-code']) {
-            const
-                agentId = `seat-env-${harnessType}`,
-                opts    = options(makeAgent(harnessType, {id: agentId})),
-                envFile = path.join(instanceRoot, agentId, '.env'),
-                repoEnv = path.join(opts.targetRepoRoot, '.env'),
-                cfgPath = path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json');
-
-            const first = await prepareManagedAgentWorkspace(opts);
-
-            expect((await fs.stat(envFile)).isFile(), `${harnessType} seat .env exists`).toBe(true);
-            const firstText = await read(cfgPath);
-            expect(firstText, `${harnessType} points --env-file at seat folder`).toContain(`--env-file=${envFile}`);
-            expect(firstText, `${harnessType} does not point at nonexistent repo .env`).not.toContain(`--env-file=${repoEnv}`);
-
-            // Simulate a pre-fix seat whose config still carries the legacy repo-root .env path (with no receipt).
-            await fs.writeFile(cfgPath, firstText.replaceAll(`--env-file=${envFile}`, `--env-file=${repoEnv}`), 'utf8');
-            await fs.rm(path.join(first.instanceHome, '.neo-fleet-mcp-project.json'), {force: true});
-
-            if (harnessType === 'kimi-code') {
-                const tomlPath = path.join(first.instanceHome, 'config.toml');
-                const tomlText = await read(tomlPath);
-                expect(tomlText).toContain(`--env-file="${envFile}"`);
-                await fs.writeFile(tomlPath, tomlText.replaceAll(`--env-file="${envFile}"`, `--env-file="${repoEnv}"`), 'utf8');
-            }
-
-            const upgraded = await prepareManagedAgentWorkspace(opts);
-            expect(upgraded.artifacts.find(a => a.path === cfgPath)?.status, `${harnessType} upgrades cleanly`).toBe('UPDATED');
-            expect(await read(cfgPath)).toContain(`--env-file=${envFile}`);
-            if (harnessType === 'kimi-code') {
-                expect(await read(path.join(first.instanceHome, 'config.toml'))).toContain(`--env-file="${envFile}"`);
-            }
-        }
     });
 
     test('a linked .env in the seat folder refuses preparation, and is neither followed nor replaced', async () => {
@@ -2628,7 +2587,7 @@ test.describe('prepareManagedAgentWorkspace', () => {
     });
 
     test('every family keeps common seat memory; only Claude families get an auto-memory pin', async () => {
-        for (const harnessType of ['claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code']) {
+        for (const harnessType of ['claude-code', 'claude-desktop', 'codex', 'codex-desktop']) {
             const
                 opts      = options(makeAgent(harnessType, {id: harnessType})),
                 memoryDir = path.join(instanceRoot, harnessType, 'memory');
@@ -2897,71 +2856,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
         expect(hydrationCalls).toHaveLength(0);
     });
 
-    test('Kimi Code: birth emits the full seat artifact set, matrix-narrowed, with the memory layer', async () => {
-        const
-            opts   = options(makeAgent('kimi-code')),
-            result = await prepareManagedAgentWorkspace(opts),
-            config = await read(path.join(result.instanceHome, 'config.toml')),
-            mcp    = JSON.parse(await read(path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json'))),
-            hook   = await read(path.join(result.instanceHome, 'hooks', 'identityAnchorHook.mjs')),
-            memory = await read(path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md'));
-
-        // 9 artifacts: common seat memory directory + config.toml + mcp.json + 4 memory-layer files + hook + transport receipt.
-        expect(result.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.CREATED));
-
-        // The curated matrix narrows the wiring: gitlab stays OUT, the four enabled servers wire in.
-        expect(Object.keys(mcp.mcpServers).sort()).toEqual(['neo-mjs-github-workflow', 'neo-mjs-knowledge-base', 'neo-mjs-memory-core', 'neo-mjs-neural-link']);
-        expect(config).toContain('pattern  = "mcp__neo-mjs-memory-core__*"');
-        expect(config).toContain('pattern  = "mcp__neo-mjs-github-workflow__*"');
-        expect(config).not.toContain('mcp__neo-mjs-gitlab-workflow__*');
-
-        // The identity-anchor hook pair is wired against the emitted script in the instance home.
-        expect(config.match(/\[\[hooks\]\]/g)).toHaveLength(8); // SessionStart + 2 identity-anchor + 5 presence
-        expect(config).toContain(`"${NODE_PATH}" "${path.join(result.instanceHome, 'hooks', 'identityAnchorHook.mjs')}"`);
-
-        // The emitted hook is generated code with the seat memory dir baked in.
-        expect(hook).toContain('GENERATED by ai/services/fleet/generateKimiSeatConfig.mjs');
-        expect(hook).toContain(`const MEMORY_DIR  = "${path.join(instanceRoot, 'agent-a', 'memory')}";`);
-
-        // The Grace-pattern layer lands capped + story-sovereign.
-        expect(memory).toContain('<17KB');
-        expect(memory).toContain('Weak-spots');
-        expect((await read(path.join(instanceRoot, 'agent-a', 'memory', 'identity.md'))).length).toBeLessThan(600);
-    });
-
-    test('Kimi Code: re-entry is MATCH across all artifacts and bearer edits are never clobbered', async () => {
-        const
-            opts         = options(makeAgent('kimi-code')),
-            first        = await prepareManagedAgentWorkspace(opts),
-            identityPath = path.join(instanceRoot, 'agent-a', 'memory', 'identity.md'),
-            indexPath    = path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md');
-
-        // The bearer authors their layer after first boot — re-provisioning must not even flag it.
-        await fs.writeFile(identityPath, '# Identity — MINE\n\nThe bearer wrote this.\n', 'utf8');
-        await fs.writeFile(indexPath, '# Seat memory index\n\n- bearer-accreted line\n', 'utf8');
-
-        const second = await prepareManagedAgentWorkspace(opts);
-
-        expect(second.artifacts.map(item => item.status)).toEqual(new Array(9).fill(WORKSPACE_ARTIFACT_STATES.MATCH));
-        expect(await read(identityPath)).toBe('# Identity — MINE\n\nThe bearer wrote this.\n');
-        expect(await read(indexPath)).toContain('bearer-accreted line');
-    });
-
-    test('Kimi Code: divergence on Fleet-owned surfaces fails closed without overwrite', async () => {
-        const
-            opts       = options(makeAgent('kimi-code')),
-            first      = await prepareManagedAgentWorkspace(opts),
-            configPath = path.join(first.instanceHome, 'config.toml');
-
-        await fs.writeFile(configPath, (await read(configPath)).replace('default_permission_mode = "auto"', 'default_permission_mode = "ask"'), 'utf8');
-
-        await expect(prepareManagedAgentWorkspace(opts)).rejects.toMatchObject({
-            code: 'FLEET_WORKSPACE_DIVERGENT'
-        });
-        // The divergent file is left exactly as found — fail closed, never a silent repair.
-        expect(await read(configPath)).toContain('default_permission_mode = "ask"');
-    });
-
     test('remote adapters emit each harness exact grammar while Neural Link remains local', async () => {
         const cases = [{
             harnessType: 'codex',
@@ -3004,23 +2898,6 @@ test.describe('prepareManagedAgentWorkspace', () => {
                 const config = JSON.parse(await read(path.join(result.instanceHome, 'claude_desktop_config.json')));
 
                 expect(config.mcpServers['neo-mjs-memory-core'].args.slice(1)).toEqual(['--server', 'memory-core']);
-                expect(config.mcpServers['neo-mjs-neural-link'].command).toBe(NODE_PATH)
-            }
-        }, {
-            harnessType: 'kimi-code',
-            inspect    : async opts => {
-                const config = JSON.parse(await read(path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json')));
-
-                expect(config.mcpServers['neo-mjs-memory-core']).toEqual({
-                    url              : 'https://tenant.example.com/agentos/mc/mcp',
-                    bearerTokenEnvVar: 'NEO_MCP_REMOTE_TOKEN',
-                    enabled          : true
-                });
-                expect(config.mcpServers['neo-mjs-knowledge-base']).toEqual({
-                    url              : 'https://tenant.example.com/agentos/kb/mcp',
-                    bearerTokenEnvVar: 'NEO_MCP_REMOTE_TOKEN',
-                    enabled          : true
-                });
                 expect(config.mcpServers['neo-mjs-neural-link'].command).toBe(NODE_PATH)
             }
         }];
@@ -3287,16 +3164,12 @@ test.describe('prepareManagedAgentWorkspace', () => {
         }
     });
 
-    test('Claude and Kimi preserve operator bytes across the full transport lifecycle', async () => {
+    test('Claude preserves operator bytes across the full transport lifecycle', async () => {
         const
             strictOperatorBlock = '  "operatorOwned": {\n    "keep": true\n  },\n',
             cases               = [{
                 harnessType  : 'claude-code',
                 artifactPath : (opts, result) => path.join(result.instanceHome, 'mcp-config.json'),
-                operatorBlock: strictOperatorBlock
-            }, {
-                harnessType  : 'kimi-code',
-                artifactPath : opts => path.join(opts.targetRepoRoot, '.kimi-code', 'mcp.json'),
                 operatorBlock: strictOperatorBlock
             }];
 
@@ -3836,62 +3709,6 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
         await absent(receipt)
     });
 
-    test('Kimi loaders follow common seat memory across an agents-root move', async () => {
-        const movedRoot = path.join(root, 'agents-root-moved');
-
-        for (const harnessType of ['kimi-code']) {
-            const
-                id        = `memory-root-${harnessType}`,
-                opts      = options(makeAgent(harnessType, {id})),
-                first     = await prepareManagedAgentWorkspace(opts),
-                oldSeat   = path.join(instanceRoot, id),
-                oldMemory = path.join(oldSeat, 'memory'),
-                newOpts   = {...opts, instanceRoot: movedRoot, previousInstanceRoot: instanceRoot},
-                moved     = await prepareManagedAgentWorkspace(newOpts),
-                newSeat   = path.join(movedRoot, id),
-                newMemory = path.join(newSeat, 'memory');
-
-            expect(first.instanceHome).toBe(path.join(oldSeat, 'harness', harnessType));
-            expect(await fs.stat(path.join(newMemory, 'MEMORY.md'))).toBeTruthy();
-            expect(await fs.stat(path.join(newMemory, 'identity.md'))).toBeTruthy();
-            await absent(path.join(first.instanceHome, 'memory', 'MEMORY.md'));
-
-            const hook = await read(path.join(moved.instanceHome, 'hooks', 'identityAnchorHook.mjs'));
-
-            expect(hook).toContain(`const MEMORY_DIR  = "${newMemory}";`);
-            expect(hook).not.toContain(oldMemory)
-        }
-    });
-
-    test('a renamed seat\'s Kimi files rendered under its previous id are re-derived, not read as hand edits (#1173)', async () => {
-        for (const harnessType of ['kimi-code']) {
-            const
-                previousId = `neo-${harnessType}`,
-                id         = `${previousId}-renamed`,
-                opts       = options(makeAgent(harnessType, {id: previousId})),
-                first      = await prepareManagedAgentWorkspace(opts),
-                oldMemory  = path.join(instanceRoot, previousId, 'memory'),
-                newMemory  = path.join(instanceRoot, id, 'memory'),
-                renamed    = {...options(makeAgent(harnessType, {id}), previousId), previousInstanceRoot: instanceRoot};
-
-            // the rename copied the seat's folder under its new id; the checkout keeps its place
-            await fs.cp(path.join(instanceRoot, previousId), path.join(instanceRoot, id), {recursive: true, verbatimSymlinks: true});
-
-            await expect(prepareManagedAgentWorkspace(renamed), 'without the previous id, the old rendering is a hand edit')
-                .rejects.toMatchObject({code: 'FLEET_WORKSPACE_DIVERGENT'});
-
-            const moved = await prepareManagedAgentWorkspace({...renamed, previousAgentId: previousId});
-
-            expect(first.instanceHome).toBe(path.join(instanceRoot, previousId, 'harness', harnessType));
-            expect(moved.instanceHome).toBe(path.join(instanceRoot, id, 'harness', harnessType));
-
-            const hook = await read(path.join(moved.instanceHome, 'hooks', 'identityAnchorHook.mjs'));
-
-            expect(hook).toContain(`const MEMORY_DIR  = "${newMemory}";`);
-            expect(hook).not.toContain(oldMemory)
-        }
-    });
-
     test('a renamed Antigravity seat starts on its same project, and its loader rendered under the old id and login is re-derived; a hand-edited loader is still refused (#1173)', async () => {
         const
             previous          = makeAgent('antigravity', {id: 'neo-gemini-pro'}),
@@ -3936,48 +3753,6 @@ test.describe('prepareManagedAgentWorkspace: the seat\'s instructions in its har
         expect(result.artifacts.at(-1)).toMatchObject({path: homeOf(result, 'codex'), status: WORKSPACE_ARTIFACT_STATES.CREATED});
         expect(result.seatInstructions.state).toBe('projected');
         expect(await read(homeOf(result, 'codex'))).toContain(await read(path.join(instanceRoot, 'agent-a', 'memory', 'MEMORY.md')))
-    });
-
-    test('populated legacy Kimi memory is preserved and refuses before writing a new seat-memory scaffold', async () => {
-        const observedNewFiles = {};
-
-        for (const harnessType of ['kimi-code']) {
-            const
-                agent       = makeAgent(harnessType, {id: `legacy-${harnessType}`}),
-                opts        = options(agent),
-                first       = await prepareManagedAgentWorkspace(opts),
-                oldMemory   = path.join(first.instanceHome, 'memory'),
-                seatMemory  = memoryOf(instanceRoot, agent.id),
-                legacyFiles = {
-                    'MEMORY.md'          : `# Existing ${harnessType} memory\nBearer-authored notes.\n`,
-                    'identity.md'        : '# Existing identity\n',
-                    'seat-pointers.md'   : '# Existing pointers\n',
-                    'about-this-layer.md': '# Existing layer notes\n'
-                };
-
-            await fs.mkdir(oldMemory, {recursive: true});
-            for (const [name, contents] of Object.entries(legacyFiles)) await fs.writeFile(path.join(oldMemory, name), contents);
-
-            const hookPath = path.join(first.instanceHome, 'hooks', 'identityAnchorHook.mjs'),
-                  hook     = (await read(hookPath)).split(seatMemory).join(oldMemory);
-
-            await fs.writeFile(hookPath, hook);
-
-            await fs.rm(seatMemory, {recursive: true, force: true});
-
-            await expect(prepareManagedAgentWorkspace(opts)).rejects.toMatchObject({code: 'FLEET_WORKSPACE_DIVERGENT'});
-
-            for (const [name, contents] of Object.entries(legacyFiles)) {
-                expect(await read(path.join(oldMemory, name)), `${harnessType} ${name}`).toBe(contents)
-            }
-
-            observedNewFiles[harnessType] = await fs.readdir(seatMemory).catch(error => {
-                if (error.code === 'ENOENT') return [];
-                throw error
-            })
-        }
-
-        expect(observedNewFiles).toEqual({'kimi-code': []})
     })
 });
 

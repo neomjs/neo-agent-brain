@@ -57,7 +57,7 @@ test.describe('seatMemoryImport — an adopted seat keeps its memory', () => {
     test('every memory-capable family uses its seat-owned memory folder', () => {
         expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType: 'claude-desktop'})).toBe(path.join(agents, 'a', 'memory'));
         expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType: 'claude-code'})).toBe(path.join(agents, 'a', 'memory'));
-        for (const harnessType of ['codex', 'codex-desktop', 'kimi-code']) {
+        for (const harnessType of ['codex', 'codex-desktop']) {
             expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType})).toBe(path.join(agents, 'a', 'memory'))
         }
         expect(memoryDestination({instanceRoot: agents, agentId: 'a', harnessType: 'antigravity'})).toBeNull()

@@ -213,14 +213,12 @@ class WakeSubscriptionService extends Base {
      *
      * Delivery-adapter identifiers accepted in `harnessTargetMetadata.adapter`. The first three
      * dispatch through GUI/CLI control planes (osascript, tmux, the Codex app-server);
-     * `kimi-server` routes through the seat's local `kimi server` REST surface via its wake envelope
-     * and is exempt from the bridge-daemon `appName` requirement; `kimi-pull-bridge` appends the
-     * digest to the seat's local wake-outbox for the owning session's own cron poll to steer
-     * in-process (same envelope authority, same exemption; never touches the web-server twin surface).
+     * `acp-session` routes through the ACP seat lifecycle wake surface and is exempt from the
+     * bridge-daemon `appName` requirement.
      *
      * @protected
      */
-    validAdapters = ['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'kimi-server', 'kimi-pull-bridge', 'primary-session', 'acp-session']
+    validAdapters = ['osascript', 'tmux', 'claude-courier', 'codex-app-server', 'primary-session', 'acp-session']
 
     /**
      * In-memory write-through cache for sub-millisecond trigger evaluation.
@@ -1173,7 +1171,7 @@ class WakeSubscriptionService extends Base {
         this._assertValidEnum('trigger', trigger, this.validTriggers);
         this._assertValidEnum('harnessTarget', harnessTarget, this.validHarnessTargets);
 
-        const finalMetadata = this._retireWebCoordinatesForPullBridge({...harnessTargetMetadata});
+        const finalMetadata = {...harnessTargetMetadata};
         this._assertPrimarySessionTrigger(trigger, finalMetadata);
 
         if (harnessTarget === 'a2a-webhook' && !finalMetadata.url) {
@@ -1357,7 +1355,7 @@ class WakeSubscriptionService extends Base {
         const updated = {...subscription};
         if (filters               !== undefined) updated.filters               = filters;
         if (harnessTarget         !== undefined) updated.harnessTarget         = harnessTarget;
-        if (harnessTargetMetadata !== undefined) updated.harnessTargetMetadata = this._retireWebCoordinatesForPullBridge({...subscription.harnessTargetMetadata, ...harnessTargetMetadata});
+        if (harnessTargetMetadata !== undefined) updated.harnessTargetMetadata = {...subscription.harnessTargetMetadata, ...harnessTargetMetadata};
         this._assertPrimarySessionTrigger(updated.trigger, updated.harnessTargetMetadata);
         this.validateHarnessTargetMetadata(updated.harnessTarget, updated.harnessTargetMetadata || {});
         updated.updatedAt = new Date().toISOString();
@@ -1365,28 +1363,6 @@ class WakeSubscriptionService extends Base {
         const currentState = this._persistSubscription(subscriptionId, updated);
 
         return {subscriptionId, currentState};
-    }
-
-    /**
-     * Retires `kimi-server` web coordinates (`lockPath`, `tokenPath`) from subscription metadata
-     * when the route is the `kimi-pull-bridge`. The pull route reads the wake envelope and writes
-     * the seat outbox; a stale web coordinate merge-retained across the adapter switch would
-     * resurrect the twin surface the migration exists to leave behind. Retirement is atomic with
-     * the route change, on subscribe and update alike; re-selecting `kimi-server` later requires
-     * re-adding coordinates explicitly.
-     * @param {Object} metadata The harnessTargetMetadata candidate.
-     * @returns {Object} Metadata with web coordinates retired when the adapter is the pull-bridge.
-     * @protected
-     */
-    _retireWebCoordinatesForPullBridge(metadata = {}) {
-        if (metadata?.adapter !== 'kimi-pull-bridge') return metadata;
-
-        const retired = {...metadata};
-
-        delete retired.lockPath;
-        delete retired.tokenPath;
-
-        return retired
     }
 
     /**
@@ -1411,10 +1387,9 @@ class WakeSubscriptionService extends Base {
             Object.keys(metadata).some(key => !['adapter', 'url', 'signingKey', 'coalesceWindow'].includes(key)))) {
             throw new Error('primary-session requires a2a-webhook and carries no host coordinates');
         }
-        // The osascript-style bridge-daemon routes need an appName target; kimi-server and
-        // kimi-pull-bridge route by seat envelope instead and are exempt (their authority is
-        // the envelope file); acp-session routes directly through the resident ACP Seat.
-        if (harnessTarget === 'bridge-daemon' && !['kimi-server', 'kimi-pull-bridge', 'acp-session'].includes(metadata.adapter) && !metadata.appName) {
+        // The osascript-style bridge-daemon routes need an appName target; acp-session routes
+        // directly through the resident ACP Seat and is exempt.
+        if (harnessTarget === 'bridge-daemon' && metadata.adapter !== 'acp-session' && !metadata.appName) {
             throw new Error('Shape C (bridge-daemon) requires harnessTargetMetadata.appName.');
         }
         for (const field of ['envelopePath', 'outboxPath']) {

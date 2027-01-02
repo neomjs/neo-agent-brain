@@ -310,16 +310,14 @@ async function sha256(file) {
 }
 
 /**
- * @summary Why a seat may still be running, or `null` when nothing says so. A lease outlives its server, so a
- * seat whose app still runs writes into the home it started in (including a migrated ACP seat's preserved
- * `legacyHarnessType` home). Only a missing lease, or one naming a process that is gone, says the seat is not
- * running; a lease that cannot be read or names no process leaves it open.
+ * @summary Like {@link leaseEvidence}, returning `{evidence, leasePath}` so callers can tell an
+ * operator which exact lease file to inspect or remove if a reboot reused the stale pid.
  * @param {Object} options
  * @param {Object} options.agent  The row's public definition.
  * @param {String} options.source The root the seat's home lives under.
- * @returns {Promise<String|null>}
+ * @returns {Promise<{evidence: String, leasePath: String}|null>}
  */
-export async function leaseEvidence({agent, source}) {
+export async function leaseEvidenceDetail({agent, source}) {
     const
         primary = deriveAgentInstanceHome({
             instanceRoot     : source,
@@ -331,12 +329,27 @@ export async function leaseEvidence({agent, source}) {
         homes   = current === primary ? [primary] : [primary, current];
 
     for (const home of homes) {
-        const evidence = await leaseFileEvidence(path.join(home, SEAT_LEASE_FILE));
+        const leasePath = path.join(home, SEAT_LEASE_FILE);
+        const evidence  = await leaseFileEvidence(leasePath);
 
-        if (evidence) return evidence
+        if (evidence) return {evidence, leasePath}
     }
 
     return null
+}
+
+/**
+ * @summary Why a seat may still be running, or `null` when nothing says so. A lease outlives its server, so a
+ * seat whose app still runs writes into the home it started in (including a migrated ACP seat's preserved
+ * `legacyHarnessType` home). Only a missing lease, or one naming a process that is gone, says the seat is not
+ * running; a lease that cannot be read or names no process leaves it open.
+ * @param {Object} options
+ * @param {Object} options.agent  The row's public definition.
+ * @param {String} options.source The root the seat's home lives under.
+ * @returns {Promise<String|null>}
+ */
+export async function leaseEvidence({agent, source}) {
+    return (await leaseEvidenceDetail({agent, source}))?.evidence ?? null
 }
 
 /**

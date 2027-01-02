@@ -243,7 +243,6 @@
         "fleet.harnessBinaries.claudeDesktop",
         "fleet.harnessBinaries.codex",
         "fleet.harnessBinaries.codexDesktop",
-        "fleet.harnessBinaries.kimiCode",
         "fleet.harnessGenerations",
         "fleet.harnessGenerations.antigravity",
         "fleet.harnessGenerations.checkIntervalHours",

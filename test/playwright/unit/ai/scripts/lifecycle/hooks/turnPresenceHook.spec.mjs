@@ -29,7 +29,6 @@ import {pathToFileURL}                           from 'node:url';
 import {z}                                       from 'zod';
 import {reconcileClaudeEvents, renderProjection} from '../../../../../../../ai/scripts/lifecycle/hooks/projectSeatHooks.mjs';
 import {HOOK_PROCESS_SHARE_MS}                   from '../../../../../../../ai/scripts/lifecycle/hooks/seatConfig.mjs';
-import {generateKimiSeatConfig}                  from '../../../../../../../ai/services/fleet/generateKimiSeatConfig.mjs';
 import {
     CAPACITY_ACTIONS,
     deriveWriterKey,
@@ -48,9 +47,8 @@ const
     PRESENCE    = '/.claude/hooks/turnPresenceHook.mjs',
     // each harness's presence hook: its source, and where a seat receives the projected copy
     HOOKS       = {
-        claude: [HOOK_SOURCE,                                            '.claude/hooks/turnPresenceHook.mjs'],
-        codex : [path.join(HOOKS_DIR, 'codex/codex-context.mjs'),        '.codex/hooks/codex-context.mjs'],
-        kimi  : [path.join(HOOKS_DIR, 'kimi-code/turnPresenceHook.mjs'), '.kimi-code/hooks/turnPresenceHook.mjs']
+        claude: [HOOK_SOURCE,                                     '.claude/hooks/turnPresenceHook.mjs'],
+        codex : [path.join(HOOKS_DIR, 'codex/codex-context.mjs'), '.codex/hooks/codex-context.mjs']
     };
 
 let scratchDirs = [];
@@ -398,23 +396,15 @@ test.describe('turnPresenceHook — the writer\'s deadline fits inside every syn
             deadlineMs               = memoryCoreConfig.turnPresence.hookWriteTimeoutMs,
             {SYNC_REGISTRATION_MS}   = await projectedAt('registration-claude'),
             {PROMPT_REGISTRATION_MS} = await projectedAt('registration-codex', 'codex'),
-            {REGISTRATION_MS}        = await projectedAt('registration-kimi', 'kimi'),
             claudeStart              = MANIFEST.events.UserPromptSubmit.flatMap(bucket => bucket.hooks).find(entry => entry.command.includes(PRESENCE)),
             codexConfig              = JSON.parse(fs.readFileSync(path.join(HOOKS_DIR, 'codex/hooks.json'), 'utf8')),
-            codexPrompt              = (codexConfig.hooks ?? codexConfig).UserPromptSubmit.flatMap(bucket => bucket.hooks ?? [bucket]).find(entry => entry.command.includes('codex-context.mjs')),
-            {files}                  = generateKimiSeatConfig({
-                agentosRuntimeRoot: '/runtime', targetRepoRoot: '/repo', seatEnvFile: '/seat.env', kimiHome: '/kimi-home', memoryDir: '/memory', nodeBinary: '/node'
-            }),
-            kimiToml                 = files.find(file => file.path.endsWith('config.toml')).content,
-            kimiTimeouts             = [...kimiToml.matchAll(/command = '[^']*turnPresenceHook\.mjs'\ntimeout = (\d+)/g)].map(match => Number(match[1]));
+            codexPrompt              = (codexConfig.hooks ?? codexConfig).UserPromptSubmit.flatMap(bucket => bucket.hooks ?? [bucket]).find(entry => entry.command.includes('codex-context.mjs'));
 
         expect(claudeStart.async, 'Claude\'s start is synchronous').toBeUndefined();
         expect(claudeStart.timeout * 1000, 'Claude\'s start').toBe(SYNC_REGISTRATION_MS);
         expect(codexPrompt.timeout * 1000, 'Codex\'s prompt hook').toBe(PROMPT_REGISTRATION_MS);
-        expect(kimiTimeouts, 'Kimi registers presence on five events, all synchronous').toHaveLength(5);
-        kimiTimeouts.forEach(timeout => expect(timeout * 1000, 'a Kimi presence hook').toBe(REGISTRATION_MS));
 
-        [SYNC_REGISTRATION_MS, PROMPT_REGISTRATION_MS, REGISTRATION_MS].forEach(registrationMs =>
+        [SYNC_REGISTRATION_MS, PROMPT_REGISTRATION_MS].forEach(registrationMs =>
             expect(deadlineMs, `the default deadline inside ${registrationMs} ms`).toBeLessThanOrEqual(registrationMs - HOOK_PROCESS_SHARE_MS))
     });
 
@@ -469,8 +459,7 @@ test.describe('turnPresenceHook — a spent deadline is a visible skip, never a 
 test.describe('turnPresenceHook — a synchronous deadline that cannot fit its registration is refused by name', () => {
     for (const [harness, registrationMs, warning, run] of [
         ['claude', 2000,  '[WARN] [turn-presence] not recorded — ', {args: ['start']}],
-        ['codex',  10000, '[WARN] [turn-presence] not recorded — ', {}],
-        ['kimi',   5000,  'kimi turnPresenceHook: not recorded — ', {stdin: JSON.stringify({hook_event_name: 'UserPromptSubmit'})}]
+        ['codex',  10000, '[WARN] [turn-presence] not recorded — ', {}]
     ]) {
         test(`${harness}: a 15000 ms deadline is refused against its ${registrationMs} ms registration, the plane is never dialled, and the hook exits 0`, async () => {
             const

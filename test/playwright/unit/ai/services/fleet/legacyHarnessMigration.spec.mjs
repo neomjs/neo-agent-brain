@@ -176,10 +176,11 @@ test.describe.serial('Legacy harness migration to ACP (#2856)', () => {
         fs.rmSync(tmpRoot, {force: true, recursive: true})
     });
 
-    test('LEGACY_HARNESS_MIGRATIONS normalizes opencode and opencode-desktop on load, persists new form, and survives restart', () => {
+    test('LEGACY_HARNESS_MIGRATIONS normalizes kimi-code, opencode, and opencode-desktop on load, persists new form, and survives restart', () => {
         expect(LEGACY_HARNESS_MIGRATIONS).toEqual({
-            'opencode'        : {harnessType: 'acp', acpAgent: 'opencode', legacyHarnessType: 'opencode'},
-            'opencode-desktop': {harnessType: 'acp', acpAgent: 'opencode', legacyHarnessType: 'opencode-desktop'}
+            'kimi-code'       : {harnessType: 'acp', acpAgent: 'kimi-code', legacyHarnessType: 'kimi-code'},
+            'opencode'        : {harnessType: 'acp', acpAgent: 'opencode',  legacyHarnessType: 'opencode'},
+            'opencode-desktop': {harnessType: 'acp', acpAgent: 'opencode',  legacyHarnessType: 'opencode-desktop'}
         });
 
         writeRawRegistry({
@@ -517,8 +518,10 @@ test.describe.serial('Legacy harness migration to ACP (#2856)', () => {
         // leaseEvidence detects the living legacy opencode-desktop lease in harness/opencode-desktop.
         expect(await leaseEvidence({agent: migrated, source: agentsRoot})).toBe(liveEvidence);
 
-        // Start, moveSeatHomes, and renameSeat all refuse with the live-pid sentence while the app runs.
+        // Start, moveSeatHomes, and renameSeat all refuse with the live-pid sentence while the app runs;
+        // Start also names the exact lease file path so an operator after a reboot knows which file to inspect.
         await expect(FleetLifecycleService.start(seatId, {cwd: workDir})).rejects.toThrow(liveEvidence);
+        await expect(FleetLifecycleService.start(seatId, {cwd: workDir})).rejects.toThrow(leasePath);
 
         const refusedMove = await moveSeatHomes({registry: FleetRegistryService, from: agentsRoot, to: movedRoot});
         expect(refusedMove.state).toBe('refused');

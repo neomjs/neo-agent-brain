@@ -154,7 +154,7 @@ test.describe('onboardPeer — intent construction (pure half)', () => {
     test('only curated harness families are accepted, with a named refusal', () => {
         // The curated set IS the launch-templated subset — one derived truth, widened in lockstep
         // with deriveHarnessLaunchSpec. `native-neo` stays registered-but-unlaunchable.
-        expect(CURATED_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop', 'kimi-code']);
+        expect(CURATED_HARNESS_TYPES).toEqual(['acp', 'antigravity', 'claude-code', 'claude-desktop', 'codex', 'codex-desktop']);
         expect(CURATED_HARNESS_TYPES).not.toContain('native-neo');
 
         const built = buildOnboardingIntent({...BASE_OPTIONS, harnessType: 'gemini-cli'});
@@ -498,18 +498,24 @@ test.describe('onboardPeer — auth handoff', () => {
         expect(() => buildLoginCommand({harnessType: 'native-neo', instanceHome: '/srv/homes/c', launchCommand: '/bin/x'})).toThrow(/unsupported harnessType/);
     });
 
-    test('the executable login helper names the actual authMode for non-marker families — env-key is not mislabeled in-app', () => {
+    test('the executable login helper names the actual authMode for non-marker families — protocol is not mislabeled in-app', () => {
+        expect(() => buildLoginCommand({harnessType: 'acp', authHome: '/srv/homes/p', authCommand: '/usr/local/bin/kimi'}))
+            .toThrow(/authMode 'protocol'; login commands are marker-family only/);
         expect(() => buildLoginCommand({harnessType: 'kimi-code', authHome: '/srv/homes/p', authCommand: '/usr/local/bin/kimi'}))
-            .toThrow(/authMode 'env-key'; login commands are marker-family only/);
+            .toThrow(/unsupported harnessType 'kimi-code'/);
     });
 
-    test('kimi-code (env-key): the post-launch handoff is done plus the provisioning reminder — no login, no sign-in, no guessed command', () => {
-        const handoff = deriveAuthHandoff({harnessType: 'kimi-code', status: {authRequired: null, instanceHome: '/srv/homes/p'}});
-        const output  = handoff.lines.join('\n');
+    test('acp (protocol): the post-launch handoff routes login through startSeatLogin when required and done otherwise', () => {
+        const loginHandoff = deriveAuthHandoff({harnessType: 'acp', status: {authRequired: true, instanceHome: '/srv/homes/p'}});
 
-        expect(handoff.kind).toBe('done');
-        expect(output).toContain('env-key family');
-        expect(output).toContain('no per-home login step');
+        expect(loginHandoff.kind).toBe('login-required');
+        expect(loginHandoff.lines.join('\n')).toContain('startSeatLogin');
+
+        const doneHandoff = deriveAuthHandoff({harnessType: 'acp', status: {authRequired: null, instanceHome: '/srv/homes/p'}});
+        const output      = doneHandoff.lines.join('\n');
+
+        expect(doneHandoff.kind).toBe('done');
+        expect(output).toContain('protocol-managed seat');
         expect(output).not.toContain('SIGN-IN REQUIRED');
         expect(output).not.toContain('LOGIN REQUIRED');
     });

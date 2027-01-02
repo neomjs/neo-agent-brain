@@ -381,9 +381,8 @@ Fleet does not launch has two supported options:
    `manage_wake_subscription` `poll-digest` directly and needs no entry in
    `routes.json`.
 2. **A supported receiver adapter** (`a2a-webhook` + `ai:wake-manifest`):
-   `codex-app-server` (Codex CLI with `--adapter-config`), `acp-session`,
-   `kimi-server`, `kimi-pull-bridge`, or `tmux` (explicit `tmuxSession` or
-   loopback `webhookUrl`).
+   `codex-app-server` (Codex CLI with `--adapter-config`), `acp-session`, or
+   `tmux` (explicit `tmuxSession` or loopback `webhookUrl`).
 
 For a fresh install of an unmanaged receiver-backed seat (for example a Codex
 CLI seat using `codex-app-server`), each resident creates its own signed

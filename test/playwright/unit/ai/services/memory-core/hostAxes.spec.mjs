@@ -200,7 +200,7 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
             seats      : [
                 {identity: '@axes-multi',   seatId: 'z-desktop', harnessType: 'claude-desktop'},
                 {identity: '@axes-multi',   seatId: 'a-cli',     harnessType: 'codex'},
-                {identity: '@axes-benched', seatId: 'bench-1',   harnessType: 'kimi-code'},
+                {identity: '@axes-benched', seatId: 'bench-1',   harnessType: 'acp'},
                 {identity: '@axes-dark',    seatId: 'dark-1',    harnessType: 'antigravity'}
             ]
         }));
@@ -223,7 +223,7 @@ test.describe('publishHostAxes & who_is_online integration (AC-2, AC-3, AC-4)', 
             {seatId: 'a-cli',     harnessType: 'codex'},
             {seatId: 'z-desktop', harnessType: 'claude-desktop'}
         ]);
-        expect(byId('@axes-benched').seats).toEqual([{seatId: 'bench-1', harnessType: 'kimi-code'}]);
+        expect(byId('@axes-benched').seats).toEqual([{seatId: 'bench-1', harnessType: 'acp'}]);
         expect(byId('@axes-dark').seats).toEqual([{seatId: 'dark-1', harnessType: 'antigravity'}]);
         expect(byId('@axes-unmanaged').seats, 'fresh snapshot positively reporting zero seats emits []').toEqual([]);
 
