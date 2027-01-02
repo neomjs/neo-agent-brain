@@ -338,7 +338,7 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             enabled             : false
         });
         expect(Object.keys(unconfirmed.result.asked).sort()).toEqual([
-            'command', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
+            'agentTitle', 'command', 'details', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
         ]);
         expect(unconfirmed.result.asked.kind).toBe('model_lane');
         expect(unconfirmed.result.asked.summary).toContain('LM Studio chat lane: On -> Off');
@@ -542,7 +542,7 @@ test.describe('devFleetServer real wiring — model-lane verbs over live HTTP /f
                 enabled             : false
             });
             expect(Object.keys(confirmRes.result.asked).sort()).toEqual([
-                'command', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
+                'agentTitle', 'command', 'details', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
             ]);
             expect(fs.existsSync(laneRecordPath)).toBe(false);
 
