@@ -2,15 +2,13 @@
  * @module ai/services/fleet/acp/optionStore
  * @summary Durable per-seat atomic JSON persistence for ACP config-option choices (`options.json`).
  *
- * Each seat stores its choices independently inside its own folder (`<agentsRoot>/<agentId>/options.json`
- * or an explicit `optionsDir` override for isolated unit tests), written atomically with owner-only
- * permissions (`0o700` dir / `0o600` file) and redacted through the shared credential redactor.
- * Reads `AiConfig.fleet.agentsRoot` directly at the use site.
+ * Each seat stores its choices inside the folder its lifecycle names (`Seat#optionsDir`), written
+ * atomically with owner-only permissions (`0o700` dir / `0o600` file) and redacted through the shared
+ * credential redactor.
  */
 
 import fs                    from 'node:fs';
 import path                  from 'node:path';
-import AiConfig              from '../../../config.mjs';
 import {writeFileAtomicSync} from '../../shared/atomicFileWrite.mjs';
 import {isValidOptionValue}  from './optionHelpers.mjs';
 import {redactValue}         from './transcriptParts.mjs';
@@ -22,25 +20,12 @@ const
     STORE_SCHEMA = 1;
 
 /**
- * @summary Resolves the on-disk path for a seat's durable option store (`options.json`).
- * Uses `optionsDir` when provided; otherwise reads `AiConfig.fleet.agentsRoot` at the use site when
- * `persistOptions` is enabled and `agentId` is set.
- * @param {Object}      [options={}]
- * @param {String|null} [options.agentId=null]
- * @param {String|null} [options.optionsDir=null]
- * @param {Boolean}     [options.persistOptions=false]
+ * @summary The path of a seat's option store, or `null` for a seat without a folder, which keeps no choices.
+ * @param {String|null} [optionsDir=null]
  * @returns {String|null}
  */
-export function resolveSeatOptionsPath({agentId=null, optionsDir=null, persistOptions=false}={}) {
-    if (typeof optionsDir === 'string' && optionsDir.trim().length > 0) {
-        return path.resolve(optionsDir.trim(), STORE_FILE)
-    }
-
-    if (persistOptions && typeof agentId === 'string' && agentId.trim().length > 0) {
-        return path.resolve(AiConfig.fleet.agentsRoot, agentId.trim(), STORE_FILE)
-    }
-
-    return null
+export function resolveSeatOptionsPath(optionsDir=null) {
+    return optionsDir ? path.resolve(optionsDir, STORE_FILE) : null
 }
 
 /**

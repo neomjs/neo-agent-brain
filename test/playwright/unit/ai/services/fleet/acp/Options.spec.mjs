@@ -12,7 +12,6 @@ import path               from 'node:path';
 import {fileURLToPath}    from 'node:url';
 import Neo                from 'neo.mjs/src/Neo.mjs';
 import * as core          from 'neo.mjs/src/core/_export.mjs';
-import AiConfig           from '../../../../../../../ai/config.template.mjs';
 import FleetControlBridge from '../../../../../../../ai/services/fleet/FleetControlBridge.mjs';
 import OptionService      from '../../../../../../../ai/services/fleet/acp/OptionService.mjs';
 import Seat               from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
@@ -265,10 +264,10 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             expect(modeEvents[0]).toMatchObject({currentModeId: 'plan', type: 'current_mode'})
         }
 
-        // 4. Option store atomic write, 0o600 permissions, corrupt-file recovery, and AiConfig.fleet.agentsRoot resolution
+        // 4. Option store atomic write, 0o600 permissions and corrupt-file recovery
         const
             storeDir  = mkDir('store-check'),
-            storePath = resolveSeatOptionsPath({optionsDir: storeDir});
+            storePath = resolveSeatOptionsPath(storeDir);
 
         expect(saveSeatOptions(storePath, {model: 'm1', stream_thoughts: true})).toBe(true);
         expect(fs.statSync(storePath).mode & 0o777).toBe(0o600);
@@ -277,9 +276,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         fs.writeFileSync(storePath, '{truncated-json', 'utf8');
         expect(loadSeatOptions(storePath).choices).toEqual({});
 
-        expect(resolveSeatOptionsPath({agentId: 'seat-z', persistOptions: true}))
-            .toBe(path.resolve(AiConfig.fleet.agentsRoot, 'seat-z', 'options.json'));
-        expect(resolveSeatOptionsPath({agentId: 'seat-z', persistOptions: false})).toBeNull();
+        expect(resolveSeatOptionsPath()).toBeNull();
 
         // 5. Complete-replacement diff catches changed, appeared, and removed options
         const diff = diffConfigOptions(
@@ -678,33 +675,29 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(readRpcLog(rpcLog2).filter(r => r.method === 'session/set_config_option')).toHaveLength(0);
         await seat2.stop();
 
-        // 5. Restart WITH permissionFn declining -> asks, leaves safe `build`
+        // 5. Restart WITH a permissionFn that never answers: the start asks nobody, so it can't wait for a person
         const
             restartPrompts = [],
             seat3          = createSeat(['--profile', 'opencode', '--with-oversight'], {
                 agentId     : 'seat-a',
                 optionsDir,
-                permissionFn: async params => {
+                permissionFn: params => {
                     restartPrompts.push(params);
-                    return {decidedBy: OWNER_A, optionId: 'reject_once'}
+                    return new Promise(() => {})
                 }
             });
 
         expect(await seat3.start()).toBe('idle');
-        expect(restartPrompts).toHaveLength(1);
+        expect(restartPrompts).toHaveLength(0);
         expect(seat3.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
-        await seat3.stop();
+        expect(seat3.optionState.pendingConfirmations.map(p => p.optionId)).toEqual(['mode']);
 
-        // 6. Restart WITH permissionFn approving -> asks in this session, then applies `yolo`
-        const seat4 = createSeat(['--profile', 'opencode', '--with-oversight'], {
-            agentId     : 'seat-a',
-            optionsDir,
-            permissionFn: async () => ({decidedBy: OWNER_A, optionId: 'allow_once'})
-        });
-
-        expect(await seat4.start()).toBe('idle');
-        expect(seat4.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('yolo');
-        await seat4.stop()
+        // 6. Somebody sets it again in this session -> that asks, applies `yolo` and settles the confirmation
+        seat3.permissionFn = async () => ({decidedBy: OWNER_A, optionId: 'allow_once'});
+        expect(await seat3.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).toMatchObject({ok: true, status: 'applied'});
+        expect(seat3.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('yolo');
+        expect(seat3.optionState.pendingConfirmations).toEqual([]);
+        await seat3.stop()
     });
 
     test('mid-turn deferral queues option changes while busy and applies them right after the turn, before the next prompt', async () => {
@@ -933,7 +926,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         await denyingSeat.stop();
 
         // 3. Persist brave_mode=true + custom_fast_lane=true + show_line_numbers=true on disk, then restart:
-        //    (a) with rejecting permissionFn -> asks for both oversight toggles, sends ZERO RPCs for them, restores benign toggle
+        //    (a) with a permissionFn -> asks nobody, sends ZERO RPCs for both oversight toggles, restores benign toggle
         saveSeatOptions(path.join(optionsDir, 'options.json'), {
             brave_mode       : true,
             custom_fast_lane : true,
@@ -941,9 +934,9 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         });
 
         const
-            restoreDenyLog = path.join(rootDir, 'brave-restore-deny.jsonl'),
-            askedRestore   = [],
-            restoreDeny    = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', restoreDenyLog], {
+            restoreAskLog = path.join(rootDir, 'brave-restore-ask.jsonl'),
+            askedRestore  = [],
+            restoreAsk    = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', restoreAskLog], {
                 agentId     : 'seat-brave',
                 optionsDir,
                 permissionFn: request => {
@@ -952,13 +945,14 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
                 }
             });
 
-        expect(await restoreDeny.start()).toBe('idle');
-        expect(askedRestore.sort()).toEqual(['brave_mode', 'custom_fast_lane']);
-        expect(restoreDeny.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
-        expect(restoreDeny.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
-        expect(restoreDeny.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
-        expect(readRpcLog(restoreDenyLog).filter(r => r.method === 'session/set_config_option').map(r => r.params.configId)).toEqual(['show_line_numbers']);
-        await restoreDeny.stop();
+        expect(await restoreAsk.start()).toBe('idle');
+        expect(askedRestore).toEqual([]);
+        expect(restoreAsk.optionState.pendingConfirmations.map(p => p.optionId).sort()).toEqual(['brave_mode', 'custom_fast_lane']);
+        expect(restoreAsk.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
+        expect(restoreAsk.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
+        expect(restoreAsk.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
+        expect(readRpcLog(restoreAskLog).filter(r => r.method === 'session/set_config_option').map(r => r.params.configId)).toEqual(['show_line_numbers']);
+        await restoreAsk.stop();
 
         //    (b) without permissionFn -> pendingConfirmations recorded, ZERO RPCs for oversight toggles, benign toggle restored
         const
@@ -974,23 +968,11 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(restoreAbsent.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
         expect(restoreAbsent.optionState.pendingConfirmations.map(p => p.optionId).sort()).toEqual(['brave_mode', 'custom_fast_lane']);
         expect(readRpcLog(restoreAbsentLog).filter(r => r.method === 'session/set_config_option').map(r => r.params.configId)).toEqual(['show_line_numbers']);
-        await restoreAbsent.stop();
-
-        //    (c) with approving permissionFn -> enables brave_mode for this session
-        const restoreAllow = createSeat(['--profile', 'opencode', '--with-oversight'], {
-            agentId     : 'seat-brave',
-            optionsDir,
-            permissionFn: () => ({decidedBy: OWNER_A, optionId: 'allow_once'})
-        });
-
-        expect(await restoreAllow.start()).toBe('idle');
-        expect(restoreAllow.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(true);
-        expect(restoreAllow.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(true);
-        expect(restoreAllow.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true)
+        await restoreAbsent.stop()
     });
 
     test('deferred settlement: wire and reactive paths own queued outcomes across stop, RPC failure, and normal drain with zero unhandled rejections', async () => {
-        const unhandled = [];
+        const unhandled   = [];
         const onUnhandled = reason => unhandled.push(reason);
 
         process.on('unhandledRejection', onUnhandled);

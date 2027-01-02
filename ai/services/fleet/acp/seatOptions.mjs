@@ -89,19 +89,6 @@ function runSerializedOptionRpc(seat, fn) {
 }
 
 /**
- * @summary Resolves this seat's durable `options.json` path (or `null` when persistence is disabled).
- * @param {Neo.ai.services.fleet.acp.Seat} seat
- * @returns {String|null}
- */
-export function getSeatOptionsPath(seat) {
-    return resolveSeatOptionsPath({
-        agentId       : seat.agentId,
-        optionsDir    : seat.optionsDir,
-        persistOptions: seat.persistOptions
-    })
-}
-
-/**
  * @summary Refreshes the seat's reactive `optionState` snapshot from live options, choices, notices,
  * pending mid-turn changes, and pending oversight confirmations.
  * @param {Neo.ai.services.fleet.acp.Seat} seat
@@ -142,7 +129,7 @@ export function syncSeatOptionChoices(seat) {
 export function initSeatOptions(seat) {
     const
         bag       = ensureOptionBag(seat),
-        storePath = getSeatOptionsPath(seat),
+        storePath = resolveSeatOptionsPath(seat.optionsDir),
         stored    = storePath ? loadSeatOptions(storePath).choices : {},
         initial   = seat.optionChoices && typeof seat.optionChoices === 'object' && !Array.isArray(seat.optionChoices)
             ? seat.optionChoices
@@ -171,7 +158,7 @@ export function initSeatOptions(seat) {
 export function persistSeatOptions(seat) {
     const
         bag       = ensureOptionBag(seat),
-        storePath = getSeatOptionsPath(seat);
+        storePath = resolveSeatOptionsPath(seat.optionsDir);
 
     storePath && saveSeatOptions(storePath, bag.desiredChoices)
 }
@@ -438,8 +425,9 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
  *   the restored model are present before their own restore step runs.
  * - Leaves the agent's default and records a clear notice + `optionChange` entry if a saved choice
  *   vanished or is no longer offered.
- * - Never auto-applies an oversight-removing mode from stored choices: asks via `permissionFn` or
- *   records an explicit pending confirmation while leaving the agent's safe default active.
+ * - Never applies an oversight-removing mode from stored choices, and never asks for it here either: a
+ *   start would wait for a person. The choice stands in `pendingConfirmations` until somebody sets it
+ *   again, and the agent's safe default stays active.
  * @param {Neo.ai.services.fleet.acp.Seat} seat
  * @param {Object}                         answer Session open/resume/load RPC response.
  * @returns {Promise<void>}
@@ -447,7 +435,7 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
 export async function applySessionOpenOptions(seat, answer) {
     const
         bag                            = ensureOptionBag(seat),
-        storePath                      = getSeatOptionsPath(seat),
+        storePath                      = resolveSeatOptionsPath(seat.optionsDir),
         {configOptions, legacyMethods} = extractSessionConfigOptions(answer);
 
     if (storePath && Object.keys(bag.desiredChoices).length === 0) {
@@ -501,69 +489,43 @@ export async function applySessionOpenOptions(seat, answer) {
             continue
         }
 
-        const {choice, option} = validation;
+        const {option} = validation;
 
         if (option.currentValue === desiredValue) continue;
 
         if (isOversightRemovingOption(option, desiredValue)) {
-            const approval = await askOversightConfirmation(seat, {
-                choice,
-                option,
-                reason: 'restore-oversight-mode',
-                value : desiredValue
-            });
+            const
+                code    = 'oversight-confirmation-required',
+                message = `Saved choice '${desiredValue}' for '${option.name}' removes human oversight and requires confirmation before enabling; keeping safe default '${option.currentValue}'.`;
 
-            if (seat.isDestroyed || seat.ending || !seat.connection || seat.connection.closeReason) break;
-
-            if (!approval.approved) {
-                const
-                    code    = approval.hasHandler ? 'oversight-confirmation-declined' : 'oversight-confirmation-required',
-                    message = approval.hasHandler
-                        ? `Saved oversight-removing choice '${desiredValue}' for '${option.name}' was not confirmed; keeping safe default '${option.currentValue}'.`
-                        : `Saved choice '${desiredValue}' for '${option.name}' removes human oversight and requires confirmation before enabling; keeping safe default '${option.currentValue}'.`;
-
-                if (!approval.hasHandler) {
-                    bag.pendingConfirmations.push({
-                        category    : option.category ?? null,
-                        currentValue: option.currentValue,
-                        desiredValue,
-                        message,
-                        name        : option.name,
-                        optionId,
-                        reason      : 'oversight-removing-mode'
-                    })
-                }
-
-                bag.notices.push({
-                    code,
-                    currentValue: option.currentValue,
-                    desiredValue,
-                    message,
-                    optionId
-                });
-                refreshSeatOptionState(seat);
-                emitOptionChange(seat, {
-                    actor        : 'seat',
-                    category     : option.category ?? null,
-                    changeKind   : 'notice',
-                    name         : option.name,
-                    optionId,
-                    previousValue: desiredValue,
-                    reason       : code,
-                    sessionId    : seat.sessionId,
-                    value        : option.currentValue
-                });
-                continue
-            }
-
-            await runSerializedOptionRpc(seat, () => sendOptionChangeRpc(seat, {
-                actor  : approval.decidedBy ?? 'user',
-                option,
+            bag.pendingConfirmations.push({
+                category    : option.category ?? null,
+                currentValue: option.currentValue,
+                desiredValue,
+                message,
+                name        : option.name,
                 optionId,
-                persist: false,
-                reason : 'restore-confirmed',
-                value  : desiredValue
-            }));
+                reason      : 'oversight-removing-mode'
+            });
+            bag.notices.push({
+                code,
+                currentValue: option.currentValue,
+                desiredValue,
+                message,
+                optionId
+            });
+            refreshSeatOptionState(seat);
+            emitOptionChange(seat, {
+                actor        : 'seat',
+                category     : option.category ?? null,
+                changeKind   : 'notice',
+                name         : option.name,
+                optionId,
+                previousValue: desiredValue,
+                reason       : code,
+                sessionId    : seat.sessionId,
+                value        : option.currentValue
+            });
             continue
         }
 
@@ -687,7 +649,7 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
     if (!hasOpenSession) {
         const
             knownOption = findConfigOption(seat.configOptions, id) ?? {category: id === 'mode' ? 'mode' : null, id, name: id},
-            storePath   = getSeatOptionsPath(seat);
+            storePath   = resolveSeatOptionsPath(seat.optionsDir);
 
         if (isOversightRemovingOption(knownOption, value) && !confirmed) {
             return {
