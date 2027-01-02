@@ -87,10 +87,11 @@ export function parseSeatStreamAfter({lastEventId=null, queryAfter=null}={}) {
 
 /**
  * @summary Coordinates live ACP seat SSE streams across viewers and seats: attaches to live
- * {@link Neo.ai.services.fleet.acp.Transcript} instances, enforces per-viewer (max 3 distinct seats)
- * and per-viewer-per-seat (max 1; reconnecting replaces that viewer's prior stream for the seat,
- * while multiple viewers may watch the same seat concurrently) concurrency bounds, resolves each
- * seat's durable transcript folder for `?after=<n>` catch-up, and cleans up every open
+ * {@link Neo.ai.services.fleet.acp.Transcript} instances, enforces per-viewer (max 24 concurrent
+ * streams) and per-viewer-per-seat (max 4; exceeding that limit replaces the viewer's oldest
+ * stream for the seat after emitting a terminal `replaced` SSE event, while multiple viewers may
+ * watch the same seat concurrently) concurrency bounds, resolves each seat's durable transcript
+ * folder for `?after=<n>` catch-up, and cleans up every open
  * {@link Neo.ai.services.fleet.acp.SeatStream} on shutdown.
  *
  * Intentionally holds zero historical transcript entries in memory: durable history lives on disk in
@@ -127,16 +128,18 @@ class SeatStreamHub extends Base {
          */
         maxBufferBytes: 256 * 1024,
         /**
-         * Maximum concurrent live streams permitted per viewer for the same seat; reconnecting replaces
-         * that viewer's prior stream for the seat while separate viewers may watch the same seat concurrently.
-         * @member {Number} maxStreamsPerSeat=1
+         * Maximum concurrent live streams permitted per viewer for the same seat; opening another stream
+         * above this limit evicts that viewer's oldest stream(s) for the seat via {@link SeatStream#replace}
+         * so the superseded reader receives a terminal `replaced` event, while separate viewers may watch
+         * the same seat concurrently.
+         * @member {Number} maxStreamsPerSeat=4
          */
-        maxStreamsPerSeat: 1,
+        maxStreamsPerSeat: 4,
         /**
          * Maximum concurrent live streams permitted for one viewer across all seats.
-         * @member {Number} maxStreamsPerViewer=3
+         * @member {Number} maxStreamsPerViewer=24
          */
-        maxStreamsPerViewer: 3,
+        maxStreamsPerViewer: 24,
         /**
          * Injectable clock passed through to opened streams.
          * @member {Function} now=Date.now
@@ -388,9 +391,9 @@ class SeatStreamHub extends Base {
             return {accepted: false, code: 'handshake-failed', reason: 'stream rejected at handshake', status: 500}
         }
 
-        // Replace prior stream(s) owned by this same viewer on this seat (never locking out a viewer on hang/reconnect).
+        // Evict oldest prior stream(s) owned by this viewer on this seat with a terminal `replaced` event.
         for (const prior of toReplace) {
-            prior.destroy()
+            prior.replace()
         }
 
         let vSet = me.streamsByViewer.get(viewerKey);

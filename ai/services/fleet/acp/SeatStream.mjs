@@ -38,6 +38,10 @@ function responseBufferedBytes(res) {
  *   strictly under 1 MB), buffered frames drop immediately, one `event: gap` (`{"gap": true, "from": n}`)
  *   is emitted, the stream detaches from the hub so neither the agent nor sibling readers slow down,
  *   and the response ends cleanly for transcript catch-up.
+ * - **Replacement:** when the same viewer exceeds `maxStreamsPerSeat` on a seat, {@link #replace}
+ *   detaches the oldest stream immediately and emits one terminal `event: replaced`
+ *   (`{"replaced": true, "seatId": ..., "sessionId": ...}`) before ending the response so the
+ *   superseded reader knows not to reconnect automatically.
  * - **Keep-alive:** a quiet stream writes `:hb\n\n` every `heartbeatMs` (default 20 s).
  * @class Neo.ai.services.fleet.acp.SeatStream
  * @extends Neo.core.Base
@@ -214,6 +218,11 @@ class SeatStream extends Base {
      * @member {Boolean} overflowed=false
      */
     overflowed = false
+    /**
+     * True once this stream was superseded by a newer stream of the same viewer on the same seat.
+     * @member {Boolean} replaced=false
+     */
+    replaced = false
     /**
      * True while {@link #res} returned `false` on write and has not yet emitted `drain`.
      * @member {Boolean} paused=false
@@ -1257,18 +1266,30 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Enforces the backpressure ceiling: drops queued frames, emits one `{"gap": true, "from": n}`
-     * SSE event, detaches from the hub so the agent and sibling streams are unaffected, ends the
-     * response cleanly, and arms a bounded socket-eviction fallback for peers that never drain.
-     * @param {Number} fromSeq First sequence number the slow reader missed.
-     * @protected
+     * @summary Ends this stream because the same viewer exceeded `maxStreamsPerSeat` on this seat:
+     * detaches immediately from the hub and emits one terminal `event: replaced` frame so the
+     * superseded reader knows not to reconnect automatically.
      */
-    triggerGap(fromSeq) {
+    replace() {
         let me = this;
 
-        if (me.overflowed || me.isDestroyed) return;
+        if (me.overflowed || me.replaced || me.isDestroyed) return;
 
-        me.overflowed        = true;
+        me.replaced = true;
+        me.terminateWithFrame(
+            `event: replaced\ndata: ${JSON.stringify({replaced: true, seatId: me.seatId, sessionId: me.activeSessionId})}\n\n`
+        )
+    }
+
+    /**
+     * @summary Shared terminal teardown for `gap` and `replaced`: drops queued frames, detaches
+     * from the hub, writes one final SSE frame, ends the response, and arms {@link #stallEvictMs}.
+     * @param {String} frameStr
+     * @protected
+     */
+    terminateWithFrame(frameStr) {
+        let me = this;
+
         me.catchingUp        = false;
         me.paused            = false;
         me.coalescedItems    = [];
@@ -1282,16 +1303,13 @@ class SeatStream extends Base {
         me.detachFromHub();
         me.notifyCatchupDrain();
 
-        const
-            res      = me.res,
-            safeFrom = Number.isInteger(fromSeq) && fromSeq > 0 ? fromSeq : me.lastSentSeq + 1,
-            gapFrame = `event: gap\ndata: ${JSON.stringify({from: safeFrom, gap: true})}\n\n`;
+        const res = me.res;
 
         if (res && !res.destroyed && !res.writableEnded) {
             res.removeListener?.('drain', me.onDrain);
 
             try {
-                res.write(gapFrame);
+                res.write(frameStr);
                 res.end()
             } catch {
                 me.destroy();
@@ -1314,6 +1332,24 @@ class SeatStream extends Base {
         } else {
             me.destroy()
         }
+    }
+
+    /**
+     * @summary Enforces the backpressure ceiling: drops queued frames, emits one `{"gap": true, "from": n}`
+     * SSE event, detaches from the hub so the agent and sibling streams are unaffected, ends the
+     * response cleanly, and arms a bounded socket-eviction fallback for peers that never drain.
+     * @param {Number} fromSeq First sequence number the slow reader missed.
+     * @protected
+     */
+    triggerGap(fromSeq) {
+        let me = this;
+
+        if (me.overflowed || me.replaced || me.isDestroyed) return;
+
+        const safeFrom = Number.isInteger(fromSeq) && fromSeq > 0 ? fromSeq : me.lastSentSeq + 1;
+
+        me.overflowed = true;
+        me.terminateWithFrame(`event: gap\ndata: ${JSON.stringify({from: safeFrom, gap: true})}\n\n`)
     }
 
     /**
@@ -1389,7 +1425,7 @@ class SeatStream extends Base {
         let me    = this,
             {res} = me;
 
-        if (me.isDestroyed || me.overflowed || !res || res.destroyed || res.writableEnded) {
+        if (me.isDestroyed || me.overflowed || me.replaced || !res || res.destroyed || res.writableEnded) {
             return false
         }
 

@@ -321,8 +321,8 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
         expect(parseSeatStreamAfter({lastEventId: 'bad-id'})).toMatchObject({ok: false});
         expect(SeatStreamHub.config.heartbeatMs).toBe(20_000);
         expect(SeatStreamHub.config.coalesceMs).toBe(50);
-        expect(SeatStreamHub.config.maxStreamsPerViewer).toBe(3);
-        expect(SeatStreamHub.config.maxStreamsPerSeat).toBe(1)
+        expect(SeatStreamHub.config.maxStreamsPerViewer).toBe(24);
+        expect(SeatStreamHub.config.maxStreamsPerSeat).toBe(4)
     });
 
     test('AC-1: 200 updates/s coalesce within 50 ms (~20 SSE messages/s), stay in order, and hold p95 delay < 150 ms', async () => {
@@ -891,7 +891,7 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
                     req.auth  = {authProvider: 'github', providerUserId: who === 'bob' ? '202' : '101', providerUsername: who, source: 'github-pat', userId: who};
                     next()
                 },
-                hubOptions: {coalesceMs: 10, heartbeatMs: 50}
+                hubOptions: {coalesceMs: 10, heartbeatMs: 50, maxStreamsPerSeat: 1, maxStreamsPerViewer: 3}
             });
 
         try {
@@ -934,6 +934,9 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
                 s1Replaced = await openSseClient(`${fleet.baseUrl}/fleet/seats/seat-1/stream`);
                 expect(s1Replaced.status).toBe(200);
                 await s1.ended;
+                expect(s1.frames.filter(f => f.event === 'replaced').map(f => f.json)).toEqual([
+                    {replaced: true, seatId: 'seat-1', sessionId: 'sess-shared'}
+                ]);
                 await expect.poll(() => fleet.hub.getStats()).toEqual({activeStreams: 4, attachedSeats: 1, viewers: 2});
 
                 // Closing seat-2 invokes SeatStream#destroy() and frees a viewer slot for alice.
@@ -1560,6 +1563,126 @@ test.describe('ACP SeatStream & GET /fleet/seats/:id/stream', () => {
             await fleet.close();
             transcript.destroy();
             seat.destroy()
+        }
+    });
+
+    test('one viewer follows 8 agents, opens up to 4 concurrent streams per seat, evicts oldest with replaced on 5th, caps at 24, and releases closed sockets immediately', async () => {
+        const
+            seats       = [],
+            transcripts = [],
+            fleet       = await startTestFleetServer({
+                agentsRoot         : tempDir,
+                authorizeSeatStream: () => true,
+                authMiddleware(req, _res, next) {
+                    req.auth = {authProvider: 'github', providerUserId: '101', providerUsername: 'alice', source: 'github-pat', userId: 'alice'};
+                    next()
+                },
+                hubOptions: {coalesceMs: 10, heartbeatMs: 20_000}
+            });
+
+        const opened = [];
+
+        try {
+            for (let i = 1; i <= 8; i++) {
+                const
+                    seatId     = `agent-${i}`,
+                    seat       = Neo.create(SeatStreamMockSeat, {sessionId: `sess-${i}`}),
+                    transcript = Neo.create(Transcript, {agentId: seatId, dir: path.join(tempDir, seatId, 'transcripts'), seat});
+
+                transcript.openSession(`sess-${i}`);
+                fleet.hub.attachSeat(seatId, {seat, transcript});
+                seats.push(seat);
+                transcripts.push(transcript)
+            }
+
+            // 1. One viewer watches all 8 agents simultaneously with strict per-seat isolation.
+            const eightStreams = [];
+
+            for (let i = 1; i <= 8; i++) {
+                const client = await openSseClient(`${fleet.baseUrl}/fleet/seats/agent-${i}/stream`);
+
+                opened.push(client);
+                eightStreams.push(client);
+                expect(client.status).toBe(200)
+            }
+
+            for (let i = 0; i < 8; i++) {
+                transcripts[i].writeEntry({kind: 'message', role: 'agent', text: `only-agent-${i + 1}`})
+            }
+
+            for (let i = 0; i < 8; i++) {
+                await expect.poll(() =>
+                    eightStreams[i].frames.filter(f => f.event === 'entries').flatMap(f => f.json?.entries ?? []).map(e => e.text)
+                ).toEqual([`only-agent-${i + 1}`])
+            }
+
+            // 2. Streams 2..4 on agent-1 stay live concurrently alongside stream 1; closing one leaves siblings live.
+            const seat1Extra = [];
+
+            for (let k = 0; k < 3; k++) {
+                const client = await openSseClient(`${fleet.baseUrl}/fleet/seats/agent-1/stream`);
+
+                opened.push(client);
+                seat1Extra.push(client);
+                expect(client.status).toBe(200)
+            }
+
+            const seat1Quad = [eightStreams[0], ...seat1Extra];
+
+            transcripts[0].onTurnStart({content: 'dual-check', sessionId: 'sess-1'});
+            transcripts[0].onUpdate({sessionId: 'sess-1', update: {content: {text: 'chunk-all', type: 'text'}, sessionUpdate: 'agent_message_chunk'}});
+            transcripts[0].onTurnEnd({sessionId: 'sess-1', stopReason: 'end_turn'});
+
+            for (const client of seat1Quad) {
+                await expect.poll(() =>
+                    client.frames.filter(f => f.event === 'entries').flatMap(f => f.json?.entries ?? []).some(e => e.text === 'chunk-all')
+                ).toBe(true);
+                expect(client.frames.some(f => f.event === 'chunk' && f.json?.text === 'chunk-all')).toBe(true)
+            }
+
+            // 3. A 5th stream on agent-1 evicts only the oldest stream with a terminal `replaced` frame.
+            const seat1Fifth = await openSseClient(`${fleet.baseUrl}/fleet/seats/agent-1/stream`);
+
+            opened.push(seat1Fifth);
+            expect(seat1Fifth.status).toBe(200);
+            await seat1Quad[0].ended;
+            expect(seat1Quad[0].frames.filter(f => f.event === 'replaced').map(f => f.json)).toEqual([
+                {replaced: true, seatId: 'agent-1', sessionId: 'sess-1'}
+            ]);
+
+            // Closing one surviving stream leaves its siblings live and receiving new entries.
+            seat1Quad[1].close();
+            await seat1Quad[1].ended;
+            transcripts[0].writeEntry({kind: 'message', role: 'agent', text: 'after-sibling-close'});
+
+            for (const survivor of [seat1Quad[2], seat1Quad[3], seat1Fifth]) {
+                await expect.poll(() =>
+                    survivor.frames.filter(f => f.event === 'entries').flatMap(f => f.json?.entries ?? []).some(e => e.text === 'after-sibling-close')
+                ).toBe(true)
+            }
+
+            // 4. Fill remaining slots up to default 24 per viewer; 25th is rejected with 429; abrupt close frees slot immediately.
+            while (fleet.hub.getStats().activeStreams < 24) {
+                const slot = await openSseClient(`${fleet.baseUrl}/fleet/seats/agent-extra-${opened.length}/stream`);
+
+                opened.push(slot);
+                expect(slot.status).toBe(200)
+            }
+
+            expect((await fetch(`${fleet.baseUrl}/fleet/seats/agent-overflow/stream`)).status).toBe(429);
+
+            const victim = opened.pop();
+
+            victim.close();
+            await victim.ended;
+            await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(23)
+        } finally {
+            for (const client of opened) client.close();
+            await Promise.all(opened.map(client => client.ended));
+            await expect.poll(() => fleet.hub.getStats().activeStreams).toBe(0);
+            await fleet.close();
+            transcripts.forEach(item => item.destroy());
+            seats.forEach(item => item.destroy())
         }
     })
 });
