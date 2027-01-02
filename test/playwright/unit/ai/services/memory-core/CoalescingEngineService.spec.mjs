@@ -1718,6 +1718,47 @@ test.describe('CoalescingEngineService', () => {
 
             expect(deliverCalls).toHaveLength(1);
             expect(deliverCalls[0].eventData.payload.sourceEventIds).toEqual(['MESSAGE:keep-on-throw'])
+        });
+
+        test('a seat that an open P0 binds is woken by a peer and not by its own work elsewhere, and its digest carries the P0', async () => {
+            const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}}),
+                  ask = async (resolveOpenP0, logId) => {
+                      deliverCalls.length = 0;
+                      CoalescingEngineService.clearAll();
+                      CoalescingEngineService.configure(dispatchDefaults, {nowFn: () => NOW_MS, resolveOpenWork: () => null, resolveOpenP0});
+                      CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                          messageId: 'MESSAGE:closeout',
+                          from     : '@system',
+                          sentAt   : SENT_AT,
+                          openWork : {repo: 'neomjs/neo', number: 7, kind: 'closeout'}
+                      }, logId));
+                      CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
+                          messageId: 'MESSAGE:peer', from: '@bob', subject: 'about the P0', sentAt: SENT_AT
+                      }, logId + 1));
+                      await CoalescingEngineService.flushAll();
+                      return deliverCalls.flatMap(({eventData}) => eventData.payload)
+                  },
+                  asked = [],
+                  [bound, ...more] = await ask(identity => {
+                      asked.push(identity);
+                      return {id: 'p0-fire', item: 'the fire', kind: 'p0', scope: ['neomjs/neo-stage'], seats: ['alice']}
+                  }, 910);
+
+            expect(more).toEqual([]);
+            expect(bound.sourceEventIds).toEqual(['MESSAGE:peer']);
+            // the host prints the row and needs no more of a private register
+            expect(bound.p0).toEqual({id: 'p0-fire', item: 'the fire'});
+            expect(new Set(asked)).toEqual(new Set([sub.agentIdentity]));
+
+            // no P0, and a reader that fails: both wakes, and the digest of today
+            for (const resolveOpenP0 of [() => null, () => { throw new Error('the fire') }, null]) {
+                const payloads = await ask(resolveOpenP0, 920);
+
+                expect(payloads.flatMap(({sourceEventIds}) => sourceEventIds)).toEqual(['MESSAGE:closeout', 'MESSAGE:peer']);
+                payloads.forEach(payload => expect(payload).not.toHaveProperty('p0'))
+            }
+
+            expect(() => CoalescingEngineService.configure(dispatchDefaults, {resolveOpenP0: 'bad'})).toThrow(/resolveOpenP0/)
         })
     });
 

@@ -76,7 +76,7 @@ function resolveBucketTimestamp(bucket, envelope) {
  * @summary Renders one digest using the existing wake summaries across the selected batch.
  * Counts accumulate across all members. Each category resolves `latest` by true wire-contract
  * event recency (falling back to acceptance order only when timestamps are absent), and the
- * message category keeps the highest priority seen across the batch.
+ * message category keeps the highest priority seen across the batch. The newest member says whether a P0 binds the seat.
  * @param {Object[]} records Ordered accepted receiver records from one subscription.
  * @returns {String} The wake text before the native receipt marker is appended.
  */
@@ -108,7 +108,7 @@ export function formatPrimaryWakeBatch(records) {
             }
         }
     }
-    return formatLocalWakeDigest({agentIdentity: records[0]?.envelope?.agentIdentity, payload: {totalEvents, breakdown}})
+    return formatLocalWakeDigest({agentIdentity: records[0]?.envelope?.agentIdentity, payload: {totalEvents, breakdown, p0: records.at(-1)?.envelope?.payload?.p0}})
 }
 
 /**

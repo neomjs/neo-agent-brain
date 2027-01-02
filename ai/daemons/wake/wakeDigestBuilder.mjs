@@ -165,15 +165,17 @@ function latestByEventTime(events, field) {
  *      daemon entrypoint) — repair one, check the other.
  *
  * The pull path also passes the recipient's own open work, state rather than an event: it renders after the events
- * ({@link formatOwnOpenWork}) and never makes a digest on its own.
+ * ({@link formatOwnOpenWork}) and never makes a digest on its own. While an open P0 binds the recipient, the digest
+ * names no other work: neither that list nor the next step of an idle nudge.
  *
  * @param {String} identity Recipient agent identity.
  * @param {Object} events `{messages, tasks, permissions, heartbeats}` arrays.
  * @param {Object} [context]
  * @param {Object|null} [context.openWork] The recipient's own open work; the push path passes none.
+ * @param {Object|null} [context.p0] The open P0 that binds the recipient, `{id, item}`.
  * @returns {String}
  */
-export function buildWakeDigest(identity, {messages = [], tasks = [], permissions = [], heartbeats = []} = {}, {openWork = null} = {}) {
+export function buildWakeDigest(identity, {messages = [], tasks = [], permissions = [], heartbeats = []} = {}, {openWork = null, p0 = null} = {}) {
     const N              = messages.length + tasks.length + permissions.length + heartbeats.length,
           digestPriority = getHighestWakePriority(messages);
 
@@ -207,9 +209,10 @@ export function buildWakeDigest(identity, {messages = [], tasks = [], permission
         } else if (summary?.source === 'idle-out-nudge') {
             // The nudge quotes the seat's own last lane-state line and the sunset rule when the
             // producer supplied them; an older pulse without them still renders its reason.
-            extra = `; idle-out nudge — ${summary.reason || 'idle'}; next: ${summary.nextAction || 'take the plan\'s next step'}` +
-                (summary.laneState  ? `; your last ${summary.laneState}` : '') +
-                (summary.sunsetRule ? `; ${summary.sunsetRule}`          : '');
+            extra = `; idle-out nudge — ${summary.reason || 'idle'}` +
+                (p0 ? '' : `; next: ${summary.nextAction || 'take the plan\'s next step'}`) +
+                (summary.laneState && !p0 ? `; your last ${summary.laneState}` : '') +
+                (summary.sunsetRule       ? `; ${summary.sunsetRule}`          : '');
         }
 
         breakdown += `\n- ${heartbeats.length} heartbeat pulses (latest GraphLog: ${latest.logId}${extra})`;
@@ -218,8 +221,9 @@ export function buildWakeDigest(identity, {messages = [], tasks = [], permission
     const directive = selectWakeDirective({
         content  : messages.length + tasks.length + permissions.length > 0,
         heartbeat: heartbeats.length > 0,
-        priority : digestPriority
+        priority : digestPriority,
+        p0
     });
 
-    return `[WAKE][priority:${digestPriority}] ${N} events for ${identity}: ${breakdown}${formatOwnOpenWork(openWork)}${directive ? `\n\n${directive}` : ''}`
+    return `[WAKE][priority:${digestPriority}] ${N} events for ${identity}: ${breakdown}${formatOwnOpenWork(p0 ? null : openWork)}${directive ? `\n\n${directive}` : ''}`
 }

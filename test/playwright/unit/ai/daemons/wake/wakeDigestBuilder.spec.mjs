@@ -178,6 +178,29 @@ test.describe('ai/daemons/wake/wakeDigestBuilder', () => {
         expect(pureHeartbeat.endsWith(`\n\n${WAKE_LANE_DIRECTIVE}`)).toBe(true);
         expect(pureHeartbeat).not.toContain(WAKE_DEFER_DIRECTIVE);
     });
+
+    test('while an open P0 binds the seat, every digest ends with it and names no other work', () => {
+        const
+            idle    = heartbeat(5, {source: 'idle-out-nudge', reason: 'idle: 34 min', nextAction: 'run /post-review-pickup', laneState: 'lane-state: next-lane (#1380)'}),
+            context = {
+                openWork: {state: 'ok', observedAt: FRESH, coverage: 'complete', authored: [{repo: 'acme/app', number: 7, title: 'a fix', holder: {role: 'author', kind: 'repair-ci'}}], reviewing: []},
+                p0      : {id: 'p0-fire', item: 'the fire\n   in the hall'}
+            },
+            ending  = '\n\nDirective — an open P0 binds you: the fire in the hall (row p0-fire). Nothing else comes before it, and only the operator closes it.';
+
+        for (const [name, events] of Object.entries({
+            high  : {messages: [msg('stop and fix', FRESH, {priority: 'high'})]},
+            idle  : {heartbeats: [idle]},
+            normal: {messages: [msg('review this', FRESH)], heartbeats: [idle]}
+        })) {
+            const digest = buildWakeDigest('@alice', events, context);
+
+            expect(digest.endsWith(ending), name).toBe(true);
+            for (const other of [WAKE_DEFER_DIRECTIVE, WAKE_LANE_DIRECTIVE, 'next:', 'lane-state', 'Your open work', 'acme/app']) expect(digest, name).not.toContain(other)
+        }
+
+        expect(buildWakeDigest('@alice', {heartbeats: [idle]}, context)).toContain('idle-out nudge — idle: 34 min')
+    });
 });
 
 test.describe('wakeDigestBuilder — the recipient\'s own open work (#762)', () => {

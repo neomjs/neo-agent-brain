@@ -46,6 +46,7 @@ import {normalizeAgentIdentityNodeId}   from '../../../graph/normalizeAgentIdent
 import ConfigBase, {PLANE_MEMBER_PATHS} from './configBase.mjs';
 import {readBackgroundDeliveryState}    from '../../../services/memory-core/MailboxService.mjs';
 import {ownOpenWorkOf}                  from '../../../services/memory-core/openWorkCopyStore.mjs';
+import {readOpenP0}                     from '../../../services/graph/datedItemsSection.mjs';
 import {
     participationByIdentity,
     readAgentIdentityNodes
@@ -358,6 +359,7 @@ class Server extends BaseServer {
             resolveDeliveryHold     : identity => WakeSubscriptionService.holdsWakesForRotation(identity),
             resolveParticipation    : identity => participationByIdentity(readAgentIdentityNodes(GraphService.db.storage.db)).get(identity),
             resolveOpenWork         : (identity, opts) => ownOpenWorkOf(identity, opts),
+            resolveOpenP0           : identity => readOpenP0({identity, sourcePath: aiConfig.datedItemsSourcePath}),
             trackJob                : this.getBackgroundJobTracker()
         });
         WebhookDeliveryService.configure(wakeDispatch);

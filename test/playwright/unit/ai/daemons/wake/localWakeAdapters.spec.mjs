@@ -6,6 +6,7 @@ import {
     formatLocalWakeDigest,
     probeSessionContext
 } from '../../../../../../ai/daemons/wake/localWakeAdapters.mjs';
+import {formatPrimaryWakeBatch} from '../../../../../../ai/daemons/wake/primaryWakeBatch.mjs';
 import {
     ROTATION_ATTEMPT_TIMED_OUT,
     ROTATION_SUPERSEDED,
@@ -152,6 +153,33 @@ test.describe.serial('ai/daemons/wake/localWakeAdapters', () => {
 
         expect(pureHeartbeat.endsWith(`\n\n${WAKE_LANE_DIRECTIVE}`)).toBe(true);
         expect(pureHeartbeat).not.toContain(WAKE_DEFER_DIRECTIVE);
+    });
+
+    test('while an open P0 binds the seat, every digest and a merged batch end with it and name no other work', () => {
+        const
+            p0       = {id: 'p0-fire', item: 'the fire\n   in the hall'},
+            ending   = '\n\nDirective — an open P0 binds you: the fire in the hall (row p0-fire). Nothing else comes before it, and only the operator closes it.',
+            message  = priority => ({sent_to_me: {count: 1, highestPriority: priority, latest: {from: '@neo-opus-vega', priority, sentAt: '2026-08-01T11:21:47.000Z', subject: 'review'}}}),
+            idle     = {heartbeat_pulse: {count: 1, latest: {pulseId: `idle-out-nudge.${Buffer.from(JSON.stringify({
+                source: 'idle-out-nudge', reason: 'idle: 34 min', nextAction: 'run /post-review-pickup', laneState: 'lane-state: next-lane (#1380)'
+            })).toString('base64url')}`}}},
+            envelope = (breakdown, more = {p0}) => ({agentIdentity, payload: {totalEvents: 1, breakdown, ...more}}),
+            merged   = (...envelopes) => formatPrimaryWakeBatch(envelopes.map(envelope => ({envelope, sourceEventIds: ['MESSAGE:1']}))),
+            digests  = {
+                batch : merged(envelope(message('normal'), {}), envelope(message('normal'))),
+                high  : formatLocalWakeDigest(envelope(message('high'))),
+                idle  : formatLocalWakeDigest(envelope(idle)),
+                normal: formatLocalWakeDigest(envelope({...message('normal'), ...idle}))
+            };
+
+        for (const [name, digest] of Object.entries(digests)) {
+            expect(digest.endsWith(ending), name).toBe(true);
+            for (const other of [WAKE_DEFER_DIRECTIVE, WAKE_LANE_DIRECTIVE, 'next:', 'lane-state']) expect(digest, name).not.toContain(other)
+        }
+        expect(digests.idle).toContain('idle-out nudge — idle: 34 min');
+
+        // closed while the older wake still waited: the newest one says so
+        expect(merged(envelope(message('normal')), envelope(message('normal'), {})).endsWith(WAKE_DEFER_DIRECTIVE)).toBe(true)
     });
 
     test('test adapter returns delivered without host process effects', async () => {

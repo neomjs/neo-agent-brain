@@ -115,10 +115,10 @@ export function formatLocalWakeDigest(envelope = {}) {
                 `${summary.latest?.url ? ` (${summary.latest.url})` : ''}`;
         } else if (summary?.source === 'idle-out-nudge') {
             // Same shape as `wakeDigestBuilder.mjs` — the two renderers move together.
-            extra = `; idle-out nudge — ${summary.reason || 'idle'}; ` +
-                `next: ${summary.nextAction || 'take the plan\'s next step'}` +
-                (summary.laneState  ? `; your last ${summary.laneState}` : '') +
-                (summary.sunsetRule ? `; ${summary.sunsetRule}`          : '');
+            extra = `; idle-out nudge — ${summary.reason || 'idle'}` +
+                (payload.p0 ? '' : `; next: ${summary.nextAction || 'take the plan\'s next step'}`) +
+                (summary.laneState && !payload.p0 ? `; your last ${summary.laneState}` : '') +
+                (summary.sunsetRule               ? `; ${summary.sunsetRule}`          : '');
         }
 
         lines.push(`- ${breakdown.heartbeat_pulse.count} heartbeat pulses${extra}`);
@@ -127,7 +127,8 @@ export function formatLocalWakeDigest(envelope = {}) {
     const directive = selectWakeDirective({
         content  : Boolean(breakdown.sent_to_me?.count || breakdown.task_state_changed?.count || breakdown.permission_granted?.count),
         heartbeat: breakdown.heartbeat_pulse?.count > 0,
-        priority
+        priority,
+        p0       : payload.p0
     });
 
     if (directive) {

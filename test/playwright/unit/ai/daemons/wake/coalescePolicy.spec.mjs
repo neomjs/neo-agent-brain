@@ -536,6 +536,56 @@ test.describe('ai/services/memory-core/wakeCoalescePolicy', () => {
             expect(buckets.pending).toBe(2);
             expect(buckets.messages).toHaveLength(1);
             expect(buckets.tasks).toHaveLength(1)
+        });
+
+        test('an open P0 holds back the seat\'s own work elsewhere, and nothing else', () => {
+            const
+                repo  = 'neomjs/neo-agent-brain',
+                row   = {repo, number: 2160, stale: false, observedAt: OLDER, holder: {role: 'author', kind: 'repair-ci'}},
+                p0    = {scope: ['neomjs/neo-stage', 'neomjs/business#256']},
+                held  = (event, copy = makeCopy({authored: [row], reviewing: [row]}), by = p0) =>
+                    partitionSupersededOpenWorkWakes([event], copy, by).suppressed.length === 1,
+                OWN   = ['address-changes', 'await-prerequisite', 'closeout', 'post-merge', 'rebase', 'repair-ci', 'review', 'route-review', 'unblocked'],
+                OTHER = ['approve-runs', 'deployment-update', 'holder-silent', 'holder-unreachable', 'host-disk-pressure', 'respond-comment', 'triage-outside', 'unowned'];
+
+            for (const kind of OWN) {
+                expect(held(makeEvt({kind})), kind).toBe(true);
+                // no P0 on the seat, or the work belongs to it: by its repository, or by its number
+                expect(held(makeEvt({kind}), undefined, null), `${kind} without a P0`).toBe(false);
+                expect(held(makeEvt({kind}), undefined, {scope: [repo]}), `${kind} in the repository`).toBe(false);
+                expect(held(makeEvt({kind}), undefined, {scope: [`${repo}#2160`]}), `${kind} by number`).toBe(false);
+                expect(held(makeEvt({kind}), undefined, {scope: [`${repo}#216`]}), `${kind} beside a shorter number`).toBe(true);
+                expect(held(makeEvt({kind}), undefined, {}), `${kind} without a scope`).toBe(true)
+            }
+
+            for (const kind of OTHER) expect(held(makeEvt({kind})), kind).toBe(false);
+
+            // handed to this seat for an outside contributor: its copy lists no such pull request
+            for (const kind of ['rebase', 'repair-ci', 'review']) {
+                for (const copy of [makeCopy(), makeCopy({state: 'stale'}), {state: 'unavailable'}, null]) {
+                    expect(held(makeEvt({kind}), copy), kind).toBe(false)
+                }
+            }
+
+            // a wake names the pull request, and the scope often only its ticket: the title joins them
+            const titled = title => makeCopy({authored: [{...row, title}], reviewing: [{...row, title}]}),
+                  ticket = {scope: [`${repo}#2150`]};
+
+            for (const kind of ['address-changes', 'repair-ci', 'review', 'route-review']) {
+                expect(held(makeEvt({kind}), titled('fix(wake): hold it back (#2150)'), ticket), kind).toBe(false);
+                expect(held(makeEvt({kind}), titled('fix(wake): hold it back (neomjs/business#256)')), kind).toBe(false);
+                for (const title of ['fix(wake): hold it back (#215)', 'fix(wake): as in #2150', 'fix (neomjs/neo#2150)', undefined]) {
+                    expect(held(makeEvt({kind}), titled(title), ticket), `${kind}: ${title}`).toBe(true)
+                }
+            }
+
+            // a stale copy still says whose pull request it is
+            expect(held(makeEvt({kind: 'review'}), makeCopy({state: 'stale', reviewing: [row]}))).toBe(true);
+
+            const peer = {eventType: 'wake/sent_to_me', payload: {messageId: 'MESSAGE:peer', from: '@bob', sentAt: SENT_AT}},
+                  beat = {eventType: 'wake/heartbeat_pulse', payload: {pulseId: 'HEARTBEAT:1'}};
+
+            expect(partitionSupersededOpenWorkWakes([peer, makeEvt({kind: 'closeout'}), beat], null, p0).eligible).toEqual([peer, beat])
         })
     })
 });

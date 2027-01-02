@@ -50,6 +50,7 @@ export const WAKE_DEFER_DIRECTIVE =
 /**
  * @summary Picks the directive a wake digest ends with, or none.
  *
+ * - A seat that an open P0 binds: that P0, whatever the wake is about.
  * - Message, task or permission events at normal or low priority: `WAKE_DEFER_DIRECTIVE`.
  * - The same at high priority (operator steering, drain-first): none, since the wake interrupts.
  * - Heartbeat pulses alone, the idle watchdog's nudge: `WAKE_LANE_DIRECTIVE`. Content wakes vastly
@@ -59,9 +60,15 @@ export const WAKE_DEFER_DIRECTIVE =
  * @param {Boolean} digest.content   The digest carries message, task or permission events.
  * @param {Boolean} digest.heartbeat The digest carries heartbeat pulses.
  * @param {String}  digest.priority  The digest's header priority: `low`, `normal` or `high`.
+ * @param {Object|null} [digest.p0]  The open P0 that binds the seat, `{id, item}`.
  * @returns {String|null}
  */
-export function selectWakeDirective({content, heartbeat, priority}) {
+export function selectWakeDirective({content, heartbeat, priority, p0}) {
+    if (p0) {
+        return `Directive — an open P0 binds you: ${String(p0.item).replace(/\s+/g, ' ').trim()} (row ${p0.id}). ` +
+            'Nothing else comes before it, and only the operator closes it.'
+    }
+
     if (content) {
         return priority === 'high' ? null : WAKE_DEFER_DIRECTIVE
     }
