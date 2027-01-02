@@ -702,6 +702,21 @@ test.describe('OpenApiValidator: strict-client JSON-Schema compliance', () => {
         expect(stageTimings.properties.presenceReason.nullable).toBe(true);
         expect(stageTimings.properties.presenceReason.maxLength).toBe(240);
         expect(stageTimings.properties.postWalBudgetMs.example).toBe(1_000);
+
+        // Logical session binding disclosures on add_memory & add_message.
+        expect(response.properties.groupingStatus.enum).toEqual(['bound', 'explicit', 'unresolved']);
+        expect(response.properties.groupingHint.type).toBe('string');
+        expect(response.properties.sessionBindingConflict.properties.code.enum).toEqual(['SESSION_BINDING_CONFLICT']);
+        expect(response.properties.sessionBindingConflict.required).toEqual([
+            'code',
+            'requestedSessionId',
+            'savedSessionId',
+            'message'
+        ]);
+
+        const addMessageResponse = doc.paths['/mailbox/messages'].post.responses['200'].content['application/json'].schema;
+        expect(addMessageResponse.properties.sessionId.type).toBe('string');
+        expect(addMessageResponse.required).not.toContain('sessionId');
     });
 
     test('memory-core session rows declare compact summary provenance (#210)', () => {

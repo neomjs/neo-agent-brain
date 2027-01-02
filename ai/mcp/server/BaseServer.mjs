@@ -551,7 +551,7 @@ class BaseServer extends Base {
                 }
 
                 const dispatch = () => toolService.callTool(name, args, {toolProjection});
-                const result   = await this.wrapDispatch(dispatch);
+                const result   = await this.wrapDispatch(dispatch, {request, toolName: name, args});
 
                 return this.formatToolResult(this.attachAdvertisedSurface({name, result, toolProjection}));
             } catch (error) {

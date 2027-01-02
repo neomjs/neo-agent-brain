@@ -12,6 +12,7 @@ import {
     readSunsetReceipt,
     writeSessionRotation
 } from '../../wake/sunsetReceipt.mjs';
+import {retireSessionFromSettledSunsetReceipt} from '../../../services/memory-core/helpers/sessionBindingStore.mjs';
 import {
     WRITER_CLOSE_WAIT_MS,
     buildRotationEnvelope,
@@ -507,6 +508,13 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
                   heldMessages                                                    = countDirectMessagesBetween(db, identity, {afterIso: receipt.sentAt, untilIso: sentAt});
 
             writeSessionRotation(db, receipt.id, {...rotation, state: 'completed', completedAt: nowIso, successorMessageId, newSessionId, heldMessages});
+            retireSessionFromSettledSunsetReceipt(db, {
+                identity,
+                receiptId        : receipt.id,
+                fallbackSessionId: rotation?.oldSessionId || read.oldSessionId,
+                excludedSessionId: newSessionId,
+                now
+            });
             writeLog('INFO', `[Orchestrator] session-rotation: completed for ${identity}, session ${rotation.oldSessionId} → successor ${successorMessageId} in session ${newSessionId ?? 'unstamped'}, receipt ${receipt.id}, ${heldMessages} held message(s)`);
             outcome.completed++;
             continue

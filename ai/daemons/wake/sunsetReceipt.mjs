@@ -1,4 +1,5 @@
-import {activeWakeSubscriptionStatusSql} from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
+import {activeWakeSubscriptionStatusSql}    from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
+import {validateExplicitSessionOwnership}   from '../../services/memory-core/helpers/sessionBindingStore.mjs';
 import {
     readActiveSeatSleep,
     readActiveVoluntarySleeps,
@@ -102,26 +103,57 @@ export function writerStamp({writerKey, writerTurn} = {}) {
 }
 
 /**
+ * @summary Whether a message is a seat's own sunset handover or successor marker.
+ * @param {Object} message
+ * @param {String} message.from Canonical sender.
+ * @param {String} message.to Canonical recipient.
+ * @param {String[]} message.taggedConcepts
+ * @returns {Boolean}
+ */
+export function isSunsetMessage({from, to, taggedConcepts}) {
+    return from === to && (hasConceptTag(taggedConcepts, SUNSET_HANDOVER_TAG) || hasConceptTag(taggedConcepts, SUNSET_SUCCESSOR_TAG));
+}
+
+/**
  * @summary What a seat's own sunset message keeps beside its text: the Memory Core session that sent it, and the wake
  * time its handover names.
  *
- * Every refusal happens here, while the session that can correct it still runs: a wake time on any other message, one
- * the clock cannot meet, and one for a seat without a rotation route, which the plane could never wake.
+ * A wrong or foreign explicit `originSessionId` is omitted rather than refusing the handover: the message still sends
+ * without an `originSessionId`. Wake-time refusals stay fail-loud while the session that can correct them still runs.
  * @param {Object} db Open `better-sqlite3` handle on the graph store.
  * @param {Object} message
  * @param {String} message.from Canonical sender.
  * @param {String} message.to Canonical recipient.
  * @param {String[]} message.taggedConcepts
- * @param {String|null} [message.serverSessionId] The request's Memory Core session.
+ * @param {String|null} [message.serverSessionId] The request's resolved logical Memory Core session.
+ * @param {String|null} [message.originSessionId] Caller-supplied originSessionId (kept under Option C when owner-validated and `serverSessionId` is absent; omitted when invalid or foreign).
  * @param {String} [message.wakeAt] {@link parseWakeAt}'s `value`.
  * @param {Boolean} [message.wakeEarly] `false` when no message may wake the seat before `wakeAt`.
  * @param {Number} message.now The plane's clock.
  * @returns {{originSessionId?: String, wakeAt?: String, wakeEarly?: Boolean}}
  */
-export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId, wakeAt: requested, wakeEarly, now}) {
+export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId, originSessionId, wakeAt: requested, wakeEarly, now}) {
     const own        = from === to,
           isHandover = own && hasConceptTag(taggedConcepts, SUNSET_HANDOVER_TAG),
-          session    = serverSessionId && (isHandover || own && hasConceptTag(taggedConcepts, SUNSET_SUCCESSOR_TAG)) ? {originSessionId: serverSessionId} : {};
+          isSunset   = isSunsetMessage({from, to, taggedConcepts});
+
+    let resolvedSessionId = serverSessionId || null;
+
+    if (!resolvedSessionId && isSunset && typeof originSessionId === 'string' && originSessionId.trim()) {
+        const candidate  = originSessionId.trim(),
+              ownerScope = typeof from === 'string' ? from.replace(/^@/, '') : null,
+              ownership  = validateExplicitSessionOwnership(db, {
+                  ownerScope,
+                  sessionId             : candidate,
+                  includeUnboundMemories: true
+              });
+
+        if (ownership.ok) {
+            resolvedSessionId = candidate;
+        }
+    }
+
+    const session = resolvedSessionId && isSunset ? {originSessionId: resolvedSessionId} : {};
 
     if (requested === undefined && wakeEarly === undefined) return session;
 

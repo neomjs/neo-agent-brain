@@ -18,6 +18,16 @@ import {
     recoverSessionSummaryReceipts,
     stageSessionSummaryReceipt
 } from './helpers/sessionSummaryReceiptStore.mjs';
+import {
+    getFinalizedSessionIds,
+    getFreshTurnPresenceSessionIds,
+    hasFreshTurnPresenceForSession,
+    isSessionFinalized,
+    resolveLogicalSessionId          as lookupLogicalSessionId,
+    resolveOwnerScope,
+    resolveServerSessionIdForMessage as resolveMessageSessionId,
+    resolveSessionForMemoryWrite     as resolveMemorySessionWrite
+} from './helpers/sessionBindingStore.mjs';
 import crypto                                                from 'crypto';
 import GraphService                                          from './GraphService.mjs';
 import {CORPUS_GRAPH_ORIGIN, CORPUS_PROJECTION_ORIGIN}       from '../graph/corpusProjectionContract.mjs';
@@ -250,13 +260,7 @@ class SessionService extends Base {
          * @member {Boolean} singleton=true
          * @protected
          */
-        singleton: true,
-        /**
-         * Session ids under which this process wrote a memory, until their transport closes.
-         * @member {Set<String>|null} writtenSessionIds=null
-         * @protected
-         */
-        writtenSessionIds: null
+        singleton: true
     }
 
     static trustTierRanks = TRUST_TIER_RANKS
@@ -309,7 +313,7 @@ class SessionService extends Base {
     construct(config) {
         super.construct(config);
 
-        this.writtenSessionIds = new Set();
+        this._degradedSessionBindings = new Map();
 
         logger.info(`[SessionService] Initialized new fallback session: ${this._legacySessionId}`);
 
@@ -354,6 +358,51 @@ class SessionService extends Base {
      */
     set currentSessionId(value) {
         this._legacySessionId = value;
+    }
+
+    /**
+     * @summary Resolves the logical Memory Core session id for an `add_memory` write.
+     * @param {Object} [options]
+     * @param {String} [options.sessionId] Explicit caller-supplied session id (Option C).
+     * @param {String} [options.writerKey] Stamped writerKey carried on the call.
+     * @returns {Object} Resolved session descriptor (never refuses a save for its grouping).
+     */
+    resolveSessionForMemoryWrite({sessionId, writerKey} = {}) {
+        return resolveMemorySessionWrite(getGraphDb(), {
+            explicitSessionId: sessionId,
+            writerKey,
+            context          : RequestContextService.get() || {},
+            fallbackMap      : this._degradedSessionBindings
+        });
+    }
+
+    /**
+     * @summary Resolves the server-owned logical session id for `add_message`.
+     * Returns `null` when the call carries no verified binding evidence so Option C callers retain
+     * their owner-validated `originSessionId`.
+     * @param {Object} [args]
+     * @returns {String|null}
+     */
+    resolveServerSessionIdForMessage(args = {}) {
+        return resolveMessageSessionId(getGraphDb(), {
+            writerKey  : args?.writerKey,
+            context    : RequestContextService.get() || {},
+            fallbackMap: this._degradedSessionBindings
+        });
+    }
+
+    /**
+     * @summary Read-only lookup of the caller's bound logical session id for `HealthService`.
+     * Returns `null` when no binding exists; never mints and never consults turn presence.
+     * @param {Object} [options]
+     * @returns {String|null}
+     */
+    resolveLogicalSessionId(options = {}) {
+        return lookupLogicalSessionId(getGraphDb(), {
+            writerKey  : options?.writerKey,
+            context    : RequestContextService.get() || {},
+            fallbackMap: this._degradedSessionBindings
+        });
     }
 
     /**
@@ -542,15 +591,23 @@ class SessionService extends Base {
         // Re-summary churn-gate threshold. Reuses the swarm idle definition — one idle
         // concept, no new config leaf. A session whose newest memory is within this window
         // is still actively receiving turns, so summarizing it now is stale-on-write and re-churns.
-        const churnCooldownMs            = aiConfig.orchestrator.swarmHeartbeat.idleThresholdMs,
+        const db                         = getGraphDb(),
+              churnCooldownMs            = aiConfig.orchestrator.swarmHeartbeat.idleThresholdMs,
               externallyActiveSessionIds = this.getExternallyActiveSessionIds({now: nowMs}),
+              freshPresenceSessionIds    = getFreshTurnPresenceSessionIds(db, {now: nowMs}),
+              finalizedSessionIds        = getFinalizedSessionIds(db),
               sessionsToUpdate           = [];
 
         sessions.forEach((sessionData, sessionId) => {
-            const summaryCount = summaryMap.get(sessionId);
+            const summaryCount = summaryMap.get(sessionId),
+                  isFinalized  = finalizedSessionIds.has(sessionId);
 
             // Skip the in-process current session (it summarizes on its own sunset).
-            if (sessionId === this.currentSessionId) return;
+            if (!isFinalized && sessionId === this.currentSessionId) return;
+
+            // AC-4 (E): summary work keys on the logical session and waits while it holds fresh
+            // turn presence (verified permanent retirements bypass the presence wait).
+            if (!isFinalized && freshPresenceSessionIds.has(sessionId)) return;
 
             // PRIMARY churn-gate: an actively-growing session trips the Case-B count mismatch
             // below on EVERY sweep (measured: 7 sessions re-summarized 16-22×/day while holding the
@@ -569,11 +626,11 @@ class SessionService extends Base {
             //     stays 0 (falsy) and bypasses this gate — fail-open, since a session we cannot time
             //     is better summarized than stranded.
             const idleMs = nowMs - sessionData.lastActivity;
-            if (sessionData.lastActivity && idleMs >= 0 && idleMs < churnCooldownMs) return;
+            if (!isFinalized && sessionData.lastActivity && idleMs >= 0 && idleMs < churnCooldownMs) return;
 
             // Secondary cross-harness skip — now largely subsumed by the idle-gate above; retained as
             // defense-in-depth pending the follow-up cleanup (idle-gate ⊇ this for fresh rows).
-            if (externallyActiveSessionIds.has(sessionId)) {
+            if (!isFinalized && externallyActiveSessionIds.has(sessionId)) {
                 logger.info(`[SessionService] Skipping externally active session ${sessionId} during drift detection.`);
                 return;
             }
@@ -1089,21 +1146,24 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
 
         // Fast SQLite check on summarization-job state — gates FINALIZED + BUSY error paths
         // before the more expensive Chroma read.
+        // AC-5 (S3): interim summaries (`status = 'completed'`, `finalized_at IS NULL`) stay
+        // resumable; only a verified retirement stamping `finalized_at` returns `SESSION_FINALIZED`.
         let   summarizationStatus = 'none';
         const jobRow              = withGraphDb(
             `validateSessionForResume: error checking SummarizationJobs for ${sessionId}`,
             null,
-            db => db.prepare('SELECT status, expires_at FROM SummarizationJobs WHERE session_id = ?').get(sessionId)
+            db => db.prepare('SELECT status, expires_at, finalized_at FROM SummarizationJobs WHERE session_id = ?').get(sessionId)
         );
         if (jobRow) {
             summarizationStatus = jobRow.status;
 
-            if (jobRow.status === 'completed') {
+            if (jobRow.finalized_at != null) {
                 return {
-                    error              : 'Session has been finalized via summarization. Resuming would append to a closed-book session; start fresh instead.',
+                    error              : 'Session has been finalized via verified retirement. Resuming would append to a closed-book session; start fresh instead.',
                     code               : 'SESSION_FINALIZED',
                     sessionId,
-                    summarizationStatus: 'completed'
+                    summarizationStatus: jobRow.status,
+                    finalizedAt        : new Date(jobRow.finalized_at).toISOString()
                 };
             }
 
@@ -1116,7 +1176,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                     leaseExpiresAt     : new Date(jobRow.expires_at).toISOString()
                 };
             }
-            // status === 'pending' / 'failed' / expired 'in_progress': resumable below.
+            // status === 'pending' / 'failed' / interim 'completed' / expired 'in_progress': resumable below.
         }
 
         // Memory-collection probe for count + last activity. Tenant-aware filter consistent
@@ -1191,25 +1251,7 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
     }
 
     /**
-     * @summary Records a durable memory write under `sessionId` for {@link takeSessionWrite}.
-     * @param {String} sessionId
-     */
-    noteSessionWrite(sessionId) {
-        sessionId && this.writtenSessionIds.add(sessionId)
-    }
-
-    /**
-     * @summary Whether this process wrote a memory under `sessionId`, forgetting the record. In-process
-     * only: after a restart, the periodic drift sweep still finds the session.
-     * @param {String} sessionId
-     * @returns {Boolean}
-     */
-    takeSessionWrite(sessionId) {
-        return this.writtenSessionIds.delete(sessionId)
-    }
-
-    /**
-     * Queues a low-latency summarization marker for a disconnected session.
+     * Queues a low-latency summarization marker for a logical session.
      *
      * @summary Writes an idempotent `pending` SummarizationJobs row without running
      * summarization inline. Multiple MCP server instances can race this cheap marker
@@ -1266,16 +1308,23 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
      *
      * @summary Reuses {@link summarizeSessions} with explicit session ids so each
      * `pending` row travels through `claimSummarizationJob()` and cannot be processed
-     * twice by overlapping pending/drift drains.
+     * twice by overlapping pending/drift drains. Defers non-finalized sessions holding
+     * fresh turn presence until quiet.
      * @param {Object} [options]
      * @param {Number} [options.limit=50] Maximum pending rows to drain in one child run.
+     * @param {Number} [options.now=Date.now()] Clock source for tests.
      * @returns {Promise<{processed: number, sessions: object[], pending: number}>}
      */
-    async summarizePendingSessions({limit = 50} = {}) {
-        const sessionIds = this.getPendingSummarizationJobIds({limit}),
+    async summarizePendingSessions({limit = 50, now = Date.now()} = {}) {
+        const db         = getGraphDb(),
+              sessionIds = this.getPendingSummarizationJobIds({limit}),
               processed  = [];
 
         for (const sessionId of sessionIds) {
+            if (!isSessionFinalized(db, sessionId) && hasFreshTurnPresenceForSession(db, sessionId, {now})) {
+                continue;
+            }
+
             const result = await this.summarizeSessions({sessionId});
 
             if (result?.error) {
@@ -1586,6 +1635,8 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
 
             withGraphDb(`Error cleaning up SummarizationJobs for ${sessionId}`, undefined, db => {
                 db.prepare('DELETE FROM SummarizationJobs WHERE session_id = ?').run(sessionId);
+                const ownerScope = resolveOwnerScope(RequestContextService.get() || {});
+                db.prepare('DELETE FROM SessionBindings WHERE session_id = ? AND owner_scope = ?').run(sessionId, ownerScope);
             });
 
             return {

@@ -136,24 +136,23 @@ test.describe('Neo.ai.services.memory-core.MemoryService.writeAhead', () => {
         expect((await readPendingWalRecords({dir: testWalDir})).length).toBe(before);
     });
 
-    test('#1349: a durable save records its session for the transport close; a rejected payload records none', async () => {
-        const SessionService = (await import('../../../../../../ai/services/memory-core/SessionService.mjs')).default;
+    test('#1885: a durable save resolves explicit or isolated session identity cleanly; a rejected payload writes none', async () => {
+        const before = (await readPendingWalRecords({dir: testWalDir})).length;
 
         const rejected = await asTenant(() => MemoryService.addMemory({
             prompt: '', decisionContext: '   ', response: 'real', sessionId: 'session-1349-rejected'
         }));
 
         expect(rejected.code).toBe('MEMORY_VALIDATION_ERROR');
-        expect(SessionService.takeSessionWrite('session-1349-rejected')).toBe(false);
+        expect((await readPendingWalRecords({dir: testWalDir})).length).toBe(before);
 
         const saved = await asTenant(() => MemoryService.addMemory({
             prompt: 'marker prompt', decisionContext: 'marker thought', response: 'marker response', sessionId: 'session-1349-saved'
         }));
 
         expect(saved.error).toBeUndefined();
-        expect(SessionService.takeSessionWrite('session-1349-saved')).toBe(true);
-        // Taking forgets: a second close of the same transport queues nothing.
-        expect(SessionService.takeSessionWrite('session-1349-saved')).toBe(false);
+        expect(saved.sessionId).toBe('session-1349-saved');
+        expect(saved.groupingStatus).toBe('explicit');
     });
 
     test('the response distinguishes ACCEPTED from QUERYABLE, and reports a measured backlog', async () => {
