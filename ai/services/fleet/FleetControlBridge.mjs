@@ -2036,14 +2036,17 @@ class FleetControlBridge extends Base {
     /**
      * @summary WRITE: record operator approval of a `requestPublish` revision digest via
      * `MailboxService#approvePublishRevision` under the transport-stamped operator identity.
-     * Refuses missing requests or digest mismatches before prompting; without `confirmed: true`,
-     * leaves storage untouched and returns the shared `confirmation-required` envelope built
-     * strictly from the stored revision matching `revisionDigest`.
+     * Refuses missing requests or digest/revision mismatches before prompting; without
+     * `confirmed: true`, leaves storage untouched and returns the shared `confirmation-required`
+     * envelope built strictly from the stored revision matching `revisionDigest`. With
+     * `confirmed: true`, requires a positive-integer `revisionNumber` and forwards it to the
+     * mailbox writer so edits that preserve `revisionDigest` (such as changing `scheduledFor`)
+     * cannot be approved under an older prompt.
      * @param {Object}  params
      * @param {String}  [params.taskId]
      * @param {String}  [params.messageId]
      * @param {String}  params.revisionDigest
-     * @param {Number}  [params.revisionNumber]
+     * @param {Number}  [params.revisionNumber] Optional before confirmation (validated if supplied); required positive integer when `confirmed: true`.
      * @param {Boolean} [params.confirmed=false] Explicit person confirmation required before persisting approval.
      * @returns {Promise<Object>|Object}
      */
@@ -2059,7 +2062,9 @@ class FleetControlBridge extends Base {
             refusedFallback: 'approval refused',
             buildPayload   : ({revisionDigest, revisionNumber}) => !isNonEmptyString(revisionDigest)
                 ? {status: 'rejected', reason: 'approvePublishRevision: revisionDigest must be a non-empty string'}
-                : {revisionDigest: revisionDigest.trim(), ...(revisionNumber !== undefined ? {revisionNumber} : {})}
+                : !(Number.isInteger(revisionNumber) && revisionNumber >= 1)
+                    ? {status: 'rejected', reason: 'approvePublishRevision: revisionNumber must be a positive integer'}
+                    : {revisionDigest: revisionDigest.trim(), revisionNumber}
         })
     }
 

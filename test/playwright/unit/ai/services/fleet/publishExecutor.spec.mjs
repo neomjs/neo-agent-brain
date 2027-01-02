@@ -2438,6 +2438,17 @@ test.describe('publishExecutor (#979)', () => {
             });
             expect(capturedApproveArgs).toBeNull();
 
+            // Approve with confirmed: true but missing revisionNumber is rejected before calling writer
+            expect(await FleetControlBridge.approvePublishRevision({
+                taskId        : REQ_ID,
+                revisionDigest: editRes.revisionDigest,
+                confirmed     : true
+            })).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+            expect(capturedApproveArgs).toBeNull();
+
             // Approve against revision 2 digest with confirmed: true succeeds
             const okApprove = await FleetControlBridge.approvePublishRevision({
                 taskId        : REQ_ID,
