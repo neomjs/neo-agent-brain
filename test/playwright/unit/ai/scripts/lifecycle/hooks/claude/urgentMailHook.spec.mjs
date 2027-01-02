@@ -196,6 +196,14 @@ test.describe('a batch', () => {
         expect((await batch({start: () => {throw new Error('EAGAIN')}})).line).toBe(formatUrgentMail([stop]))
     });
 
+    test('starts no watcher while a refusal of the plane stands, and one again once it is older than the lease', async () => {
+        record(watchOf(), {beatAt: NOW, pid: 4242, rows: [], refused: {reason: 'not this seat', at: NOW}});
+
+        expect(await batch({isAlive: () => false})).toEqual({line: null, started: []});
+        expect(await batch({after: LEASE_MS, isAlive: () => false}), 'at the limit').toEqual({line: null, started: []});
+        expect((await batch({after: LEASE_MS + 1, isAlive: () => false})).started, 'expired').toEqual([SESSION])
+    });
+
     test('of a subagent, and a payload that names no session, say nothing, write nothing and start nothing', async () => {
         record(watchOf(), {beatAt: NOW, identity: IDENTITY, pid: 4242, rows: [mail('stop')]});
 
@@ -298,6 +306,34 @@ test.describe('the watcher', () => {
         expect(fs.existsSync(young)).toBe(true)
     });
 
+    test('ends at once when the plane refused the seat, and records the refusal in place of the rows', async () => {
+        let reads = 0;
+
+        record(watchOf(), {beatAt: NOW - 5 * MINUTE, identity: IDENTITY, pid: 1, rows: [mail('stop')]});
+        await batch();
+
+        const {reason} = await watch(async () => (reads++, {refused: 'not this seat'}));
+
+        expect(reason).toBe('the plane refused the seat');
+        expect(reads).toBe(1);
+        expect(recorded(watchOf())).toEqual({beatAt: NOW, identity: IDENTITY, pid: 777, rows: [], refused: {reason: 'not this seat', at: NOW}})
+    });
+
+    test('drops the refusal of a record it takes over, so a seat wired since is read again', async () => {
+        const stop = mail('stop');
+        let taken;
+
+        record(watchOf(), {beatAt: NOW - 5 * MINUTE, pid: 1, rows: [], refused: {reason: 'no plane', at: NOW - LEASE_MS - 1}});
+        await batch();
+
+        await watch(async () => (taken = recorded(watchOf()), {identity: IDENTITY, rows: [stop]}), {
+            onSleep: () => runStop({homeDir, payload: PAYLOAD})
+        });
+
+        expect(taken, 'the first write').toEqual({beatAt: NOW, pid: 777, rows: []});
+        expect(recorded(watchOf())).toEqual({beatAt: NOW, identity: IDENTITY, pid: 777, rows: [stop]})
+    });
+
     test('starts as a process of its own that holds none of the hook\'s pipes', () => {
         const calls = [],
               child = {on: event => calls.push({event}), unref: () => calls.push('unref')};
@@ -358,14 +394,20 @@ test.describe('the read', () => {
         ])
     });
 
-    test('throws what the plane refused, and an answer without rows, with its session closed', async () => {
+    test('throws without a session the plane did not refuse, and on an answer without rows, with its session closed', async () => {
         const {calls, connect} = plane({totalCount: 0});
 
         await expect(readDirectMail({config: {}, connect, now: NOW})).rejects.toThrow('the plane answered without rows');
         expect(calls.at(-1)).toBe('close');
 
-        await expect(readDirectMail({config: {}, connect: async () => ({reason: 'seat.planeBase is not configured', refused: true})}))
-            .rejects.toThrow('seat.planeBase is not configured')
+        await expect(readDirectMail({config: {}, connect: async () => ({reason: 'the plane is down', refused: false})}))
+            .rejects.toThrow('the plane is down')
+    });
+
+    test('returns the reason of a refused seat instead of throwing', async () => {
+        const reason = 'seat.planeBase is not configured';
+
+        expect(await readDirectMail({config: {}, connect: async () => ({reason, refused: true})})).toEqual({refused: reason})
     })
 });
 

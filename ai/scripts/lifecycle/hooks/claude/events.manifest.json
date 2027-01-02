@@ -44,7 +44,8 @@
     "high-priority direct mail, each message once, because the listener speaks only when a turn ends. It is sync",
     "for the gauge's reason, and it reaches no plane: it reads the record its watcher keeps, a process of its",
     "own that the hook starts and that reads the plane every 15 s. On Stop and StopFailure it ends that watcher,",
-    "since the listener polls from there; an interrupted turn's watcher ends with its lease. Normal and low mail,",
+    "since the listener polls from there; an interrupted turn's watcher ends with its lease, and a refused seat's",
+    "at its first read. Normal and low mail,",
     "and every broadcast, keep arriving with the digest."
   ],
   "events": {
