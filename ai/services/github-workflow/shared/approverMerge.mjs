@@ -7,6 +7,7 @@
  * judgement: the approval names the commit, every changed path was read, and what could not be read refuses.
  */
 
+import crypto              from 'node:crypto';
 import {isDeepStrictEqual} from 'node:util';
 import {findMergeHold}     from './mergeHoldTokens.mjs';
 
@@ -27,6 +28,217 @@ const GOVERNED_PATHS = [
 
 /** Repositories that hold nothing but such rules. */
 const GOVERNED_REPOSITORIES = ['neomjs/neo-agent-skills'];
+
+const
+    STAGE_REPO           = 'neomjs/neo-stage',
+    STAGE_LOOKS          = 'learn/agentos/looks',
+    STAGE_GOVERNED_PATHS = [/^learn\/agentos\/looks\/running\.json$/],
+    STAGE_AVATAR         = /^(?:resources\/avatars|buildScripts\/avatar)\//,
+    STAGE_SHARED         = file => (file.startsWith('buildScripts/avatar/bust/') || file.startsWith('buildScripts/avatar/figure/')) && !file.endsWith('.md'),
+    STAGE_FOLDERS        = {amber_thread: 'emmy', euclid: 'euclid', julia: 'julia', sophie: 'sophie'},
+    STAGE_EXCLUDED       = /^(?:julia_courtyard(?:\.mjs|\/)|sophie_room(?:\.mjs|\/)|open_house\/(?:capture\/EmmySettle|euclidCamera|juliaBoothPack)\.mjs)$/,
+    STAGE_HEX64          = /^[0-9a-f]{64}$/;
+
+/** @summary Matches two actor handles or names case-insensitively across `neo-<family>-<name>` prefixes. */
+const sameStageActor = (a, b) => {
+    const norm = s => String(s ?? '').trim().toLowerCase(),
+          x    = norm(a),
+          y    = norm(b);
+
+    return Boolean(x && y) && (x === y || x.replace(/^neo-[a-z]+-/, '') === y.replace(/^neo-[a-z]+-/, ''))
+};
+
+/**
+ * @summary Selects the tracked Stage files that determine one bearer's rendered head state.
+ * @param {String}   name  Lowercase bearer stem, e.g. `sophie`.
+ * @param {String[]} paths Repository-relative POSIX paths.
+ * @param {Boolean}  route Whether this bearer builds through the shared bust/figure route.
+ * @returns {String[]} Lexicographically sorted input paths.
+ */
+function stageHeadInputs(name, paths, route) {
+    const belongs = rel => rel.startsWith(`${name}.`) || rel.startsWith(`${name}-`);
+
+    return paths.filter(file => {
+        if (file.startsWith(`${STAGE_LOOKS}/`)) return false;
+        if (file.startsWith('resources/avatars/references/')) return belongs(file.slice(29));
+        if (file.startsWith('resources/avatars/')) return belongs(file.slice(18));
+        if (!file.startsWith('buildScripts/avatar/')) return false;
+
+        const rel = file.slice(20);
+
+        if (route && STAGE_SHARED(file)) return true;
+        if (!/\.(?:py|mjs|cpp|h)$/.test(rel) || STAGE_EXCLUDED.test(rel)) return false;
+
+        const top  = rel.split('/')[0],
+              base = rel.split('/').at(-1);
+
+        return STAGE_FOLDERS[top] === name || (!STAGE_FOLDERS[top] && base.startsWith(`${name}_`))
+    }).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
+}
+
+/**
+ * @summary Verifies Stage's merge-time avatar look gate on exact head commit blobs purely via GitHub REST.
+ * @param {Object}        args
+ * @param {String}        args.repo        `owner/name`
+ * @param {Number}        args.number      Pull request number.
+ * @param {String}        args.head        Exact 40-char head commit SHA.
+ * @param {String[]}      args.paths       Complete changed paths of the pull request.
+ * @param {String|null}   args.authorLogin Pull request author login.
+ * @param {Function}      args.rest        `(method, path)` REST caller.
+ * @returns {Promise<Object[]>} Refusal reasons, empty when verified or outside Stage avatar surfaces.
+ */
+async function checkStageAvatarLooks({repo, number, head, paths, authorLogin, rest}) {
+    if (repo !== STAGE_REPO || !paths.some(file => STAGE_AVATAR.test(file))) return [];
+
+    const unreadable = message => [{code: 'STAGE_LOOK_UNREADABLE', message}],
+          failed     = message => [{code: 'STAGE_LOOK_GATE_FAILED', message}],
+          readJson   = async sha => JSON.parse(Buffer.from((await rest('GET', `/repos/${repo}/git/blobs/${sha}`)).content, 'base64').toString('utf8'));
+
+    let tree;
+
+    try {
+        tree = await rest('GET', `/repos/${repo}/git/trees/${head}?recursive=1`)
+    } catch {
+        return unreadable('Could not read Stage head tree for avatar look verification.')
+    }
+
+    if (!Array.isArray(tree?.tree) || tree.truncated) {
+        return unreadable('Stage head tree was incomplete or truncated; failing closed.')
+    }
+
+    const blobs    = tree.tree.filter(entry => entry?.type === 'blob' && (STAGE_AVATAR.test(entry.path) || entry.path.startsWith(`${STAGE_LOOKS}/`))),
+          byPath   = new Map(blobs.map(entry => [entry.path, entry.sha])),
+          allPaths = [...byPath.keys()],
+          bearers  = allPaths.map(file => /^resources\/avatars\/([a-z]+)\.sheet\.json$/.exec(file)?.[1]).filter(Boolean).sort();
+
+    let running = null;
+
+    if (byPath.has(`${STAGE_LOOKS}/running.json`)) {
+        try {
+            running = await readJson(byPath.get(`${STAGE_LOOKS}/running.json`))
+        } catch {
+            return unreadable('Stage learn/agentos/looks/running.json is unreadable.')
+        }
+    }
+
+    if (running?.stopped && paths.some(STAGE_SHARED)) {
+        return failed(`Stage cast stopped: ${running.word}`)
+    }
+
+    const onRoute = new Set(allPaths.map(file => /^resources\/avatars\/([a-z]+)\.bust\.json$/.exec(file)?.[1]).filter(Boolean)),
+          touched = bearers.filter(name => stageHeadInputs(name, paths, onRoute.has(name)).length > 0);
+
+    if (!touched.length) return [];
+
+    const authors = new Set([authorLogin].filter(Boolean));
+
+    try {
+        for (let page = 1; page <= 3; page++) {
+            const rows = await rest('GET', `/repos/${repo}/pulls/${number}/commits?per_page=100&page=${page}`);
+
+            if (!Array.isArray(rows) || (page === 3 && rows.length === 100)) {
+                return unreadable('PR commits could not be read completely for Stage cold-look author verification.')
+            }
+
+            for (const commit of rows) {
+                if (commit?.commit?.author?.name) authors.add(commit.commit.author.name);
+                if (commit?.author?.login) authors.add(commit.author.login)
+            }
+
+            if (rows.length < 100) break
+        }
+    } catch {
+        return unreadable('Could not read PR commits for Stage cold-look author verification.')
+    }
+
+    const authorList = [...authors],
+          refuses    = look => (!look.samePerson && look.againstBest !== 'first') || look.againstBest === 'worse' || (look.reader === 'operator' && !look.samePerson),
+          isGain     = look => look.samePerson && (look.againstBest === 'first' || look.againstBest === 'closer'),
+          newest     = list => list.reduce((a, b) => !a || b.date > a.date ? b : a, null);
+
+    for (const name of touched) {
+        if (running?.stopped) {
+            return failed(`${name}: ${running.word}`)
+        }
+        if (running && !running.heads?.includes(name)) {
+            return failed(`${name}: rests (running: ${running.heads?.join(', ') || 'none'}).`)
+        }
+
+        const inputs = stageHeadInputs(name, allPaths, onRoute.has(name)),
+              hash   = inputs.reduce((digest, file) => digest.update(`${byPath.get(file)} ${file}\n`), crypto.createHash('sha256')).digest('hex'),
+              prefix = `${STAGE_LOOKS}/${name}/`,
+              looks  = [],
+              ways   = [];
+
+        for (const file of allPaths.filter(candidate => candidate.startsWith(prefix) && candidate.endsWith('.json'))) {
+            let rec;
+
+            try {
+                rec = await readJson(byPath.get(file))
+            } catch {
+                return unreadable(`${file}: unreadable JSON.`)
+            }
+
+            if (rec?.kind === 'way') {
+                ways.push(rec)
+            } else if (
+                rec?.bearer === name &&
+                typeof rec.reader === 'string' &&
+                Number.isFinite(Date.parse(rec.date)) &&
+                STAGE_HEX64.test(rec.inputsHash ?? '') &&
+                typeof rec.samePerson === 'boolean' &&
+                ['first', 'closer', 'same', 'worse'].includes(rec.againstBest) &&
+                (rec.reader === 'operator' || (STAGE_HEX64.test(rec.strip?.sha256 ?? '') && STAGE_HEX64.test(rec.codeProof ?? '')))
+            ) {
+                looks.push(rec)
+            } else {
+                return unreadable(`${file}: invalid Stage look record.`)
+            }
+        }
+
+        const onState       = looks.filter(look => look.inputsHash === hash),
+              seats         = onState.filter(look => look.reader !== 'operator'),
+              verdict       = newest(looks.filter(look => look.reader === 'operator')),
+              release       = newest(ways.filter(way => (running?.leads ?? []).some(lead => sameStageActor(lead, way.by)))),
+              refusedHashes = new Set(looks.filter(refuses).map(look => look.inputsHash)),
+              moved         = newest(looks.filter(look => look.inputsHash !== hash && isGain(look) && !refusedHashes.has(look.inputsHash)))?.date ?? '',
+              wayActive     = release && release.date > moved ? release : null,
+              floor         = wayActive?.date ?? moved,
+              misses        = new Set(looks.filter(look => look.date > floor && look.inputsHash !== hash && refuses(look)).map(look => look.model?.sha256?.slice(0, 16) ?? look.inputsHash)),
+              hasEarlier    = looks.some(look => look.reader === 'operator' || look.inputsHash !== hash);
+
+        if (verdict && !verdict.samePerson && (!release || release.date <= verdict.date)) {
+            return failed(`${name}: operator stopped this head.`)
+        }
+        if (onState.some(look => refuses(look) || (!look.samePerson && look.againstBest === 'first' && hasEarlier))) {
+            return failed(`${name}: state ${hash.slice(0, 12)} was refused or left the first defect standing.`)
+        }
+        if (misses.size >= 2) {
+            return failed(`${name}: stuck after ${misses.size} misses; a lead must assign a new approach and builder.`)
+        }
+        if (wayActive?.builder && !authorList.some(actor => sameStageActor(actor, wayActive.builder))) {
+            return failed(`${name}: ${wayActive.by} assigned this head to ${wayActive.builder}.`)
+        }
+
+        const hasCold = seats.some(look => {
+            const at       = Date.parse(look.date),
+                  dayStart = new Date(at).setUTCHours(0, 0, 0, 0);
+
+            return look.cold === true &&
+                seats.some(other => !sameStageActor(other.reader, look.reader)) &&
+                !authorList.some(actor => sameStageActor(actor, look.reader)) &&
+                !looks.some(other => other.inputsHash === hash
+                    ? (other.maker && sameStageActor(other.maker, look.reader))
+                    : (Date.parse(other.date) >= dayStart && Date.parse(other.date) < at && sameStageActor(other.reader, look.reader)))
+        });
+
+        if (!hasCold) {
+            return failed(`${name}: head ${hash.slice(0, 12)} lacks a valid non-author cold look.`)
+        }
+    }
+
+    return []
+}
 
 /** GitHub answers at most 3,000 changed files, 100 on a page. */
 const FILES_PER_PAGE = 100, MAX_FILE_PAGES = 30;
@@ -167,14 +379,28 @@ export async function resolveApproverMerge({repo, snapshot, familyVerdict, ready
 
     if (!reasons.length) {
         const paths    = await readChangedPaths(rest, `/repos/${repo}/pulls/${number}`, changedFiles),
-              governed = paths?.filter(path => GOVERNED_REPOSITORIES.includes(repo) || GOVERNED_PATHS.some(rule => rule.test(path)));
+              governed = paths?.filter(file =>
+                  GOVERNED_REPOSITORIES.includes(repo) ||
+                  GOVERNED_PATHS.some(rule => rule.test(file)) ||
+                  (repo === STAGE_REPO && STAGE_GOVERNED_PATHS.some(rule => rule.test(file)))
+              );
 
         if (!paths) {
             reasons.push({code: 'PATHS_INCOMPLETE', message: `Not every one of the ${changedFiles ?? 'uncounted'} changed files was read.`})
         } else if (governed.length) {
             reasons.push({code: 'GOVERNED_PATH', message: `Waits for the operator: ${shorten(governed)}.`})
-        } else if (!isDeepStrictEqual(await readSnapshot().catch(() => null), snapshot)) {
-            reasons.push({code: 'CHANGED_DURING_READ', message: 'The pull request or its target moved while the files were read. Ask again.'})
+        } else {
+            reasons.push(...await checkStageAvatarLooks({
+                repo,
+                number,
+                head,
+                paths,
+                authorLogin: snapshot.authorLogin ?? null,
+                rest
+            }));
+            if (!reasons.length && !isDeepStrictEqual(await readSnapshot().catch(() => null), snapshot)) {
+                reasons.push({code: 'CHANGED_DURING_READ', message: 'The pull request or its target moved while the files were read. Ask again.'})
+            }
         }
     }
 

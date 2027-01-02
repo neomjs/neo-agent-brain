@@ -1510,4 +1510,44 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             expect(calls.filter(c => c.method === 'PUT'), label).toHaveLength(0);
         }
     });
+
+    test('STAGE_LOOK_GATE_FAILED and STAGE_LOOK_UNREADABLE refuse deterministically with zero retries', async () => {
+        for (const [code, message, expectedSnippet] of [
+            ['STAGE_LOOK_GATE_FAILED', 'sophie: head aaaaaaaaaaaa lacks a valid non-author cold look.', 'valid non-author cold look'],
+            ['STAGE_LOOK_UNREADABLE', 'Stage head tree was incomplete or truncated; failing closed.', 'could not be verified on this head']
+        ]) {
+            const {rest, calls} = makeRest();
+            let   reads         = 0;
+
+            const receipt = await executeApproverMerge({
+                mode             : 'post-approval',
+                owner            : OWNER,
+                repo             : 'neo-stage',
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                readReadiness    : async () => {
+                    reads++;
+                    return readyObservation({
+                        approverMerge: {
+                            allowed: false,
+                            head   : HEAD,
+                            review : {login: VIEWER.login, family: 'gpt', submittedAt: AT_10, commit: HEAD},
+                            reasons: [{code, message}]
+                        }
+                    })
+                },
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(reads, code).toBe(1);
+            expect(receipt.attempts, code).toBe(1);
+            expect(receipt.merged, code).toBe(false);
+            expect(receipt.attempted, code).toBe(false);
+            expect(receipt.reasons.map(r => r.code), code).toEqual([code]);
+            expect(receipt.summary, code).toContain(expectedSnippet);
+            expect(calls.filter(c => c.method === 'PUT'), code).toHaveLength(0)
+        }
+    });
 });

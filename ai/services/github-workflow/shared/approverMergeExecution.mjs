@@ -59,7 +59,9 @@ const DETERMINISTIC_APPROVER_REFUSAL_CODES = Object.freeze(new Set([
     'APPROVAL_BEFORE_FORCE_PUSH',
     'APPROVAL_SAME_FAMILY',
     'PATHS_INCOMPLETE',
-    'FORCE_PUSHES_UNREAD'
+    'FORCE_PUSHES_UNREAD',
+    'STAGE_LOOK_GATE_FAILED',
+    'STAGE_LOOK_UNREADABLE'
 ]));
 
 /**
@@ -423,6 +425,12 @@ function buildSummary({mode, prNumber, merged, alreadyMerged = false, mergedBy =
               }
               if (codes.has('GOVERNED_PATH')) {
                   return 'Changed governed path(s) wait for the human operator (@tobiu) to review and merge.';
+              }
+              if (codes.has('STAGE_LOOK_GATE_FAILED')) {
+                  return `${reasons.find(item => item.code === 'STAGE_LOOK_GATE_FAILED')?.message} Record a valid non-author cold look on the current head before merging.`;
+              }
+              if (codes.has('STAGE_LOOK_UNREADABLE')) {
+                  return 'Stage avatar look records could not be verified on this head; failing closed until readable or the operator merges.';
               }
               if (codes.has('BASE_NOT_DEFAULT')) {
                   return 'PR targets a non-default branch; the PR author can retarget to the default branch or the operator can merge.';
