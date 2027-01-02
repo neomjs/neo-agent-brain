@@ -95,6 +95,9 @@ import {readActiveWakeSubscriptionIdentities,
         readActiveWakeSubscriptionObservations}                          from '../memory-core/readActiveWakeSubscriptionIdentities.mjs';
 import {wireBootIdentityReadSource}                      from './wireBootIdentityReadSource.mjs';
 import {wireDeploymentStateReadSource}                   from './wireDeploymentStateReadSource.mjs';
+import {wireModelLaneService}                            from './modelLaneService.mjs';
+import {resolveHostEdgeModelLaneStateDir}                from '../graph/lmsModelLaneStore.mjs';
+import {resolveHostEdgeStateDir}                         from '../../../src/composition/orchestrator/hostEdgeProfile.mjs';
 import {wireFleetActivityReadSource}                     from './wireFleetActivityReadSource.mjs';
 import {wireFleetCatchUpSource}                          from './wireFleetCatchUpSource.mjs';
 import {wireFleetTasksSource}                            from './wireFleetTasksSource.mjs';
@@ -195,6 +198,7 @@ const MAILBOX_MUTATION_METHODS = new Set([
 export function topicsForFleetMethod(method) {
     if (ROSTER_MUTATION_METHODS.has(method))  return ['roster'];
     if (MAILBOX_MUTATION_METHODS.has(method)) return ['questions', 'activity'];
+    if (method === 'setModelLaneState')       return ['health'];
     return []
 }
 
@@ -582,6 +586,25 @@ async function boot() {
     // orchestrator's advisory fact from the shared runtime-state dir (read at this use site), instead of
     // the advisory-unknown fallback. Fail-soft — an absent dir leaves the seam honestly unwired.
     wireBootIdentityReadSource({dir: AiConfig.orchestrator.dataDir});
+
+    // Wire the host-edge LM Studio model-lane control surface BEFORE serving: reads decisions +
+    // observed residency from the host-edge state dir and refuses writes from seats or non-LMS hosts.
+    wireModelLaneService({
+        bridge  : FleetControlBridge,
+        stateDir: resolveHostEdgeModelLaneStateDir({
+            authorityProfile   : AiConfig.orchestrator.authorityProfile,
+            orchestratorDataDir: AiConfig.orchestrator.dataDir,
+            lmsEnabled         : AiConfig.orchestrator.lms.enabled,
+            fallbackHostEdgeDir: resolveHostEdgeStateDir()
+        }),
+        lmsEnabled      : AiConfig.orchestrator.lms.enabled,
+        host            : AiConfig.openAiCompatible.host,
+        configuredModels: {
+            embedding: AiConfig.openAiCompatible.embeddingModel,
+            chat     : AiConfig.openAiCompatible.model
+        },
+        listRegisteredSeatIds: () => FleetRegistryService.listAgents().map(entry => entry.id)
+    });
 
     // Wire the cross-process deployment-state reader the same way: fleetDeploymentState() then serves the
     // bounded projection of the orchestrator's snapshot instead of the honest unavailable fallback. The

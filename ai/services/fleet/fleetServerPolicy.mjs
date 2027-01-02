@@ -90,7 +90,9 @@ export const FLEET_S1_METHOD_POLICY = Object.freeze({
     cancelSeatTurn         : 'ready',
     listAcpRegistryAgents  : 'ready',
     inspectAcpRegistryAgent: 'ready',
-    getAcpRegistryIcon     : 'ready'
+    getAcpRegistryIcon     : 'ready',
+    getModelLaneState      : 'ready',
+    setModelLaneState      : 'ready'
 });
 
 /**
@@ -183,7 +185,9 @@ export const FLEET_METHOD_SCOPE_CLASSES = Object.freeze({
     cancelSeatTurn         : 'lifecycle-write',
     listAcpRegistryAgents  : 'read-observe',
     inspectAcpRegistryAgent: 'read-observe',
-    getAcpRegistryIcon     : 'read-observe'
+    getAcpRegistryIcon     : 'read-observe',
+    getModelLaneState      : 'read-observe',
+    setModelLaneState      : 'lifecycle-write'
 });
 
 const SLICE_LABELS = Object.freeze({

@@ -25,6 +25,7 @@ import {runSessionRotation}                                                     
 import kbConfig                                                                  from '../../mcp/server/knowledge-base/config.mjs';
 import memoryCoreConfig                                                          from '../../mcp/server/memory-core/config.mjs';
 import {resolveVectorGenerationElectionDir}                                      from '../../services/shared/vector/generationElectionStore.mjs';
+import {resolveHostEdgeModelLaneStateDir}                                        from '../../services/graph/lmsModelLaneStore.mjs';
 import MailboxService                                                            from '../../services/memory-core/MailboxService.mjs';
 import WakeSubscriptionService                                                   from '../../services/memory-core/WakeSubscriptionService.mjs';
 import WebhookDeliveryService                                                    from '../../services/memory-core/WebhookDeliveryService.mjs';
@@ -1324,8 +1325,16 @@ export class Orchestrator extends OrchestratorBase {
     get corpusProjectionEnabled()        { return AiConfig.orchestrator.corpusProjection.enabled;             }
     get tenantRepoSyncEnabled()          { return resolveCloudOnlyEnabled('tenantRepoSyncEnabled');           }
     get composeServiceRecoveryEnabled()  { return resolveCloudOnlyEnabled('composeServiceRecoveryEnabled');   }
-    get embedDrainLivenessWatchdogWalDir()      { return memoryCoreConfig.memoryWal.dir; }
-    get embedDrainLivenessWatchdogThresholdMs() { return memoryCoreConfig.memoryWal.embedDrainStallThresholdMs; }
+    get embedDrainLivenessWatchdogWalDir()            { return memoryCoreConfig.memoryWal.dir; }
+    get embedDrainLivenessWatchdogThresholdMs()       { return memoryCoreConfig.memoryWal.embedDrainStallThresholdMs; }
+    get embedDrainLivenessWatchdogModelLaneStateDir() {
+        return resolveHostEdgeModelLaneStateDir({
+            focusV1ProjectionPath: memoryCoreConfig.focusV1ProjectionPath,
+            orchestratorDataDir  : AiConfig.orchestrator.dataDir,
+            authorityProfile     : AiConfig.orchestrator.authorityProfile,
+            lmsEnabled           : AiConfig.orchestrator.lms.enabled
+        });
+    }
     get remConsolidationWatchdogRunStateDir()   { return memoryCoreConfig.remRunStateDir; }
     get remConsolidationWatchdogThresholdMs()   { return memoryCoreConfig.remConsolidationStallThresholdMs; }
     get datedItemsSourcePath()                  { return memoryCoreConfig.datedItemsSourcePath; }

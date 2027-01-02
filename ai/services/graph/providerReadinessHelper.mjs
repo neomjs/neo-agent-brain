@@ -9,6 +9,7 @@ import {PROVIDER_LANE_ENDPOINT_CONTRACT}                     from '../../scripts
 import {createLazyLogger}                                    from '../../mcp/server/shared/logger.mjs';
 import {buildOllamaEvalAttribution, extractOllamaEvalSample} from '../../provider/Ollama.mjs';
 import * as providerDispatch                                 from './providerDispatch.mjs';
+import * as lmsModelLaneGate                                 from './lmsModelLaneGate.mjs';
 import {withLmsEmbeddingInputSuffix}                         from '../shared/vector/lmsEmbeddingInputSuffix.mjs';
 import {observeUnqueuedProviderActivity}                     from '../shared/providerActivityLedger.mjs';
 import {readSecretCarrier}                                   from '../shared/secretCarrier.mjs';
@@ -738,12 +739,16 @@ const getDefaultLmsReplacementFailureStore = providerDispatch.createKeyedSinglet
  * @param {String|null} [defaults.replacementStatePath] Persisted failure-counter JSON path (defaults to the resolved `AiConfig` leaf; `null` keeps state in memory).
  * @param {Number} [defaults.maxReplacementFailures] Per-role consecutive failure budget.
  * @param {Object} [defaults.replacementFailureStore] Optional pre-constructed store.
- * @returns {{replacementFailureStore: Object, ensureLmsModelsLoaded: Function}}
+ * @param {String|null} [defaults.modelLaneStateDir] Optional host-edge state dir for operator lane switches.
+ * @param {Object|null} [defaults.modelLaneStore] Optional pre-constructed model-lane store.
+ * @returns {{replacementFailureStore: Object, modelLaneStore?: Object, ensureLmsModelsLoaded: Function}}
  */
 export function createLmsReadinessHelper({
     replacementStatePath,
     maxReplacementFailures,
     replacementFailureStore,
+    modelLaneStateDir,
+    modelLaneStore,
     ...defaults
 } = {}) {
     const maxFailures = resolveMaxReplacementFailures(maxReplacementFailures),
@@ -752,14 +757,17 @@ export function createLmsReadinessHelper({
                   ? aiConfig.orchestrator.recoveryActuator.lmsReplacementFailuresPath
                   : replacementStatePath,
               maxFailures
-          });
+          }),
+          laneStore   = lmsModelLaneGate.resolveReadinessHelperLaneStore(modelLaneStore, modelLaneStateDir);
 
     return {
         replacementFailureStore: store,
+        ...(laneStore ? {modelLaneStore: laneStore} : {}),
         ensureLmsModelsLoaded  : (options = {}) => ensureLmsModelsLoaded({
             ...defaults,
             replacementFailureStore: store,
             maxReplacementFailures : maxFailures,
+            ...(laneStore ? {modelLaneStore: laneStore} : modelLaneStateDir !== undefined ? {modelLaneStateDir} : {}),
             ...options
         })
     };
@@ -851,13 +859,17 @@ async function ensureLmsModelsLoadedOnce({
     modelDiscoveryCacheTtlMs,
     log               = logger,
     isAuthorityHeld   = null,
-    isEffectStillAdmitted = null
+    isEffectStillAdmitted = null,
+    modelLaneStore,
+    modelLaneStateDir
 } = {}) {
     providerDispatch.assertRequired(Array.isArray(models) && models.length > 0, 'ensureLmsModelsLoaded: models must contain at least one configured model');
     providerDispatch.assertCallTiming('ensureLmsModelsLoaded', {attempts, delayMs, timeoutMs});
 
-    const requiredModels = providerDispatch.uniqueDefined(models);
-    providerDispatch.assertRequired(requiredModels.length > 0, 'ensureLmsModelsLoaded: models must contain at least one configured model');
+    const lanePlan         = lmsModelLaneGate.resolveLmsModelLanePlan({models, roleByModel, modelLaneStore, modelLaneStateDir, aiConfig}),
+          configuredModels = lanePlan.configuredModels,
+          requiredModels   = lanePlan.activeModels;
+    providerDispatch.assertRequired(configuredModels.length > 0, 'ensureLmsModelsLoaded: models must contain at least one configured model');
 
     const mutationTimeoutMs         = Math.max(timeoutMs, attempts * timeoutMs + Math.max(0, attempts - 1) * delayMs),
           effectiveLoadFailureGuard = loadFailureGuard === undefined
@@ -891,19 +903,7 @@ async function ensureLmsModelsLoadedOnce({
               refusedModel,
               buildResidencyFields: () => providerDispatch.cloneResidencyLists({attemptedModels, loadedModels, unloadedModels, failedModels})
           }),
-          buildLoadOptions                = model => {
-              const contextLength = contextLengths?.[model],
-                    parallel      = parallels?.[model];
-
-              return {
-                  shape      : {model, contextLength, parallel},
-                  loadOptions: {
-                      identifier: model,
-                      ...(Neo.isNumber(contextLength) ? {contextLength} : {}),
-                      ...(Neo.isNumber(parallel) ? {parallel} : {})
-                  }
-              };
-          },
+          buildLoadOptions                = model => lmsModelLaneGate.buildLmsLoadOptions(model, contextLengths, parallels),
           createFailedEntry               = (shape, error, {cause, ...extra} = {}) => ({
               ...extra,
               ...shape,
@@ -956,8 +956,9 @@ async function ensureLmsModelsLoadedOnce({
               })
           });
 
-    let   availableModels    = (await probeCatalog('initial /v1/models probe')).value,
-          activeLoadedModels = [];
+    let   availableModels      = (await probeCatalog('initial /v1/models probe')).value,
+          activeLoadedModels   = [],
+          hasObservedResidency = false;
     const attemptedModels        = [],
           loadedModels           = [],
           unloadedModels         = [],
@@ -1004,6 +1005,19 @@ async function ensureLmsModelsLoadedOnce({
                     effectiveObsStatus        = terminalCircuit ? 'load-blocked' : (observationStatus || resolvedStatus || undefined),
                     replacementSnapshot       = effectiveReplacementStore.snapshot();
 
+              if (!observedLoadError && hasObservedResidency) {
+                  lmsModelLaneGate.publishLmsObservedResidency({
+                      store             : lanePlan.store,
+                      publishObservation: lanePlan.publishObservation,
+                      host,
+                      configuredModels,
+                      roleByModel,
+                      loadedModels      : activeLoadedModels,
+                      decisions         : lanePlan.decisions,
+                      log
+                  });
+              }
+
               return {
                   ready,
                   degraded: !ready,
@@ -1018,6 +1032,7 @@ async function ensureLmsModelsLoadedOnce({
                   ...(blockedModels.length ? {blockedModels} : {}),
                   ...(activeLoadFailureCircuits.length ? {loadFailureCircuits: activeLoadFailureCircuits} : {}),
                   ...(operatorDiagnostic ? {operatorDiagnostic} : {}),
+                  ...(lanePlan.disabledLanes.length ? {disabledLanes: lanePlan.disabledLanes, disabledModels: lanePlan.disabledModels.map(item => item.model)} : {}),
                   cleanupFailedModels: [],
                   unloadedModels,
                   missingModels,
@@ -1042,7 +1057,7 @@ async function ensureLmsModelsLoadedOnce({
               return buildResult({ready: false, observationStatus: 'metadata-unknown', ...rest});
           },
           completeReadyResult = async result => {
-              if (result.ready !== true || typeof embeddingServingProbe !== 'function') return result;
+              if (result.ready !== true || typeof embeddingServingProbe !== 'function' || !lanePlan.embeddingLaneEnabled) return result;
 
               let embeddingServing;
 
@@ -1086,7 +1101,8 @@ async function ensureLmsModelsLoadedOnce({
         const rows = await fetchResidency(options);
         if (!Array.isArray(rows)) return {refusal: rows};
 
-        activeLoadedModels = rows;
+        activeLoadedModels   = rows;
+        hasObservedResidency = true;
         const nextAssessment = assessResidency(rows);
 
         if (nextAssessment.unknown.length) {
@@ -1109,55 +1125,30 @@ async function ensureLmsModelsLoadedOnce({
 
     let assessment = initialObservation.assessment;
 
-    if (assessment.missing.length || (assessment.insufficient.length && modelDiscoveryFreshness !== providerDispatch.PROVIDER_DISCOVERY_FORCE)) {
+    if (assessment.missing.length || ((assessment.insufficient.length || lanePlan.disabledModels.length) && modelDiscoveryFreshness !== providerDispatch.PROVIDER_DISCOVERY_FORCE)) {
         const fresh = await observeVerifiedResidency(forceResidencyOptions, 'force-fresh loaded-model preflight');
         if (fresh.refusal) return fresh.refusal;
         assessment = fresh.assessment;
     }
 
-    // Build bounded per-role replacement plan (at most one replacement per role per pass):
-    // 1. Pinned identifier resident at the wrong contextLength or parallel shape, or hung in its prompt.
-    // 2. Diagnosed foreign resident proven to answer a missing role's requests.
-    const replacementPlans    = [],
-          seenRoles           = new Set(),
-          replacedMissing     = new Set(),
-          scheduledForeignIds = new Set(),
-          scheduleReplacement = (role, unloadId, loadModelId, observed, extra = {}) => {
-              if (seenRoles.has(role)) return;
-              seenRoles.add(role);
-              const {shape, loadOptions} = buildLoadOptions(loadModelId);
-              replacementPlans.push({
-                  role,
-                  unloadId,
-                  loadModelId,
-                  ...shape,
-                  targetShape          : shape,
-                  loadOptions,
-                  observedContextLength: observed.contextLength,
-                  observedParallel     : observed.parallel,
-                  ...extra
-              });
-          };
-
-    for (const mismatch of assessment.insufficient) {
-        scheduleReplacement(resolveRoleKey(mismatch.model), mismatch.model, mismatch.model, mismatch, {stalledMs: mismatch.stalledMs});
+    if (lanePlan.disabledModels.length) {
+        const disabledUnload = await lmsModelLaneGate.unloadDisabledLmsResidents({
+            rows          : activeLoadedModels,
+            disabledModels: lanePlan.disabledModels,
+            activeModels  : requiredModels,
+            assertMutationAdmitted, invokeUnloadModel, effectiveStallClock, clearLoadCircuit, unloadedModels, failedModels, log, allowPartial
+        });
+        if (disabledUnload.unloadedCount > 0) {
+            const afterUnload = await observeVerifiedResidency(forceResidencyOptions, 'post-disabled-lane-unload observation');
+            if (afterUnload.refusal) return afterUnload.refusal;
+            assessment = afterUnload.assessment;
+        }
     }
 
-    for (const missingModel of diagnosedForeignByModel.size ? assessment.missing : []) {
-        const role               = resolveRoleKey(missingModel),
-              diagnosedForeignId = !seenRoles.has(role) && diagnosedForeignByModel.get(missingModel),
-              foreignRow         = diagnosedForeignId && !scheduledForeignIds.has(diagnosedForeignId) &&
-                  activeLoadedModels.find(row => row?.id === diagnosedForeignId &&
-                      !requiredModels.some(required => row.id === required || row.id.startsWith(`${required}:`)));
-
-        if (!foreignRow) continue;
-        scheduledForeignIds.add(foreignRow.id);
-        replacedMissing.add(missingModel);
-        scheduleReplacement(role, foreignRow.id, missingModel, foreignRow, {foreignResident: true});
-    }
-
-    const additiveMissing          = assessment.missing.filter(model => !replacedMissing.has(model)),
-          recordReplacementFailure = (plan, error) => {
+    const {replacementPlans, additiveMissing} = lmsModelLaneGate.buildLmsReplacementPlans({
+        assessment, diagnosedForeignByModel, activeLoadedModels, requiredModels, resolveRoleKey, buildLoadOptions
+    });
+    const recordReplacementFailure = (plan, error) => {
               const entry = effectiveReplacementStore.recordFailure(plan.role, {
                   model        : plan.loadModelId,
                   unloadedModel: plan.unloadId,
@@ -1672,7 +1663,9 @@ export async function repairProviderRoleSetResidency({
     ollamaRepairFn = ensureOllamaModelsReady,
     isAuthorityHeld = null,
     isEffectStillAdmitted = null,
-    diagnosedWrongResidents = null
+    diagnosedWrongResidents = null,
+    modelLaneStore,
+    modelLaneStateDir
 } = {}) {
     /**
      * Re-asserted immediately before the repair dispatches, after the read-only config resolution
@@ -1726,7 +1719,9 @@ export async function repairProviderRoleSetResidency({
 
         const {models, contextLengths, parallels} = providerDispatch.buildLmsPreloadConfig(config),
               roleByModel                         = providerDispatch.buildLmsRoleByModelMap(config),
-              host                                = providerDispatch.getOpenAiCompatibleHost(config);
+              host                                = providerDispatch.getOpenAiCompatibleHost(config),
+              laneDir                             = modelLaneStateDir !== undefined ? modelLaneStateDir
+                  : (config.orchestrator && typeof config.orchestrator.dataDir === 'string' && config.orchestrator.dataDir.trim() ? config.orchestrator.dataDir.trim() : undefined);
 
         return models.length === 0
             ? skippedResult('no-active-openai-compatible-roles')
@@ -1736,6 +1731,7 @@ export async function repairProviderRoleSetResidency({
                 contextLengths,
                 parallels,
                 roleByModel,
+                ...(modelLaneStore ? {modelLaneStore} : laneDir !== undefined ? {modelLaneStateDir: laneDir} : {}),
                 ...(Array.isArray(diagnosedWrongResidents) && diagnosedWrongResidents.length > 0 ? {diagnosedWrongResidents} : {})
             }, {host});
     }
