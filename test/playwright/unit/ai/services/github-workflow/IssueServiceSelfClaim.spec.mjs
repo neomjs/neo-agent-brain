@@ -82,7 +82,7 @@ const fixtureDeps    = () => ({readMaintainerLogins: async () => FIXTURE_ROSTER}
 
 test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo selfClaimReason guard', () => {
     let IssueService, GraphqlService, RepositoryService;
-    let origQuery, origRest, origGetViewerPermission, origPermissions, origVisibilities, origPermission, origLogin, origGraphDb;
+    let origQuery, origRest, origGetViewerPermission, origPermissions, origVisibilities, origPermission, origLogin, origGraphDb, origGraphInitError;
 
     test.beforeAll(async () => {
         GraphqlService    = (await import('../../../../../../ai/services/github-workflow/GraphqlService.mjs')).default;
@@ -97,6 +97,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
         origVisibilities        = new Map(RepositoryService.repoVisibilities);
         origLogin               = RepositoryService.viewerLogin;
         origGraphDb             = GraphService.db;
+        origGraphInitError      = GraphService.graphInitError;
     });
 
     test.beforeEach(() => {
@@ -105,7 +106,8 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
         RepositoryService.repoVisibilities.clear();
         RepositoryService.viewerLogin = null;
         RepositoryService.getViewerPermission = origGetViewerPermission;
-        GraphService.db = origGraphDb;
+        GraphService.db             = origGraphDb;
+        GraphService.graphInitError = origGraphInitError;
     });
 
     test.afterAll(() => {
@@ -119,6 +121,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
         origVisibilities.forEach((v, k) => RepositoryService.repoVisibilities.set(k, v));
         RepositoryService.viewerLogin         = origLogin;
         GraphService.db                       = origGraphDb;
+        GraphService.graphInitError           = origGraphInitError;
     });
 
     test('GraphQL queries carry isPrivate (and labels/id on GET_ISSUE_ASSIGNEES) with zero extra queries', () => {
@@ -735,6 +738,270 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
         } finally {
             await preRestartClient.close();
             preRestartClient.destroy();
+        }
+    });
+
+    test('real verbose producer + IdentityTrustClient: unmounted graph fails closed on both issue paths, keeps mounted empty table distinct, retains reasoned/exempt paths, and observes restored roster on the next ordinary read without TTL wait', async () => {
+        const emptyDb     = createGraphDb();
+        const populatedDb = createGraphDb();
+
+        seedIdentity(populatedDb, '@acme-alpha', {
+            accountType : 'agent',
+            githubLogin : '@acme-alpha',
+            formerLogins: ['@acme-old'],
+            trustTier   : TRUST_TIERS.PEER_TRUSTED
+        });
+        seedIdentity(populatedDb, '@acme-owner', {
+            accountType: 'human',
+            githubLogin: 'acme-owner',
+            trustTier  : TRUST_TIERS.OWNER
+        });
+
+        let whoIsOnlineCalls = 0;
+        // Mirrors live MCP BaseServer.formatToolError envelope over planeMailboxClient.
+        const makeMcpProducerClient = () => createIdentityTrustClient({
+            baseUrl         : 'https://plane.example/mc/mcp',
+            credential      : 'fixture-token',
+            expectedIdentity: '@acme-alpha',
+            expectedTarget  : {planeId: 'foreign-plane', dataRoot: '/foreign/root'},
+            createSession   : () => ({
+                client: {
+                    async connect() {},
+                    async close() {},
+                    async callTool({name}) {
+                        if (name === 'list_permissions') {
+                            return {structuredContent: {identity: '@acme-alpha'}};
+                        }
+                        if (name === 'healthcheck') {
+                            return {structuredContent: {plane: {id: 'foreign-plane', dataRoot: '/foreign/root'}}};
+                        }
+                        if (name === 'who_is_online') {
+                            whoIsOnlineCalls++;
+                            try {
+                                return {structuredContent: await WakeSubscriptionService.whoIsOnline({verbose: true})};
+                            } catch (error) {
+                                return {
+                                    isError: true,
+                                    content: [{type: 'text', text: `Error executing who_is_online: ${error.message}`}]
+                                };
+                            }
+                        }
+                        throw new Error(`Unexpected tool ${name}`);
+                    }
+                },
+                transport: {async terminateSession() {}}
+            })
+        });
+
+        const emptyTableClient = makeMcpProducerClient();
+        const outageClient     = makeMcpProducerClient();
+
+        // Ordinary reads (default 15s TTL — never passing maxAgeMs: 0).
+        const emptyDeps  = {readMaintainerLogins: () => emptyTableClient.readMaintainerLogins()};
+        const outageDeps = {readMaintainerLogins: () => outageClient.readMaintainerLogins()};
+
+        try {
+            let   restWrites = 0;
+            const comments   = [];
+            let   lastBody   = null;
+
+            RepositoryService.getViewerPermission = async () => ({permission: 'WRITE'});
+            RepositoryService.repoVisibilities.set('acme/app', false);
+            RepositoryService.repoVisibilities.set('acme/private', true);
+
+            GraphqlService.rest = async (method, urlPath, body) => {
+                restWrites++;
+                lastBody = body;
+                return {number: 400 + restWrites, html_url: `https://github.com/acme/app/issues/${400 + restWrites}`};
+            };
+
+            const mockIssueRead = ({labels = [{name: 'bug'}], isPrivate = false, initialAssignees = [], finalAssignees = [{login: 'acme-alpha'}]} = {}) => {
+                let fetchCount = 0;
+                GraphqlService.query = async (query, vars) => {
+                    if (query === GET_ISSUE_ASSIGNEES) {
+                        fetchCount++;
+                        return {
+                            repository: {
+                                isPrivate,
+                                issue: {
+                                    id       : 'I_ra1_1',
+                                    labels   : {nodes: labels},
+                                    assignees: {nodes: fetchCount === 1 ? initialAssignees : finalAssignees}
+                                }
+                            }
+                        };
+                    }
+                    if (vars?.subjectId) {
+                        comments.push(vars);
+                        return {addComment: {commentEdge: {node: {id: 'IC_ra1_1'}}}};
+                    }
+                    throw new Error('Unexpected GraphQL query');
+                };
+            };
+
+            // 1. Paired control: a mounted, genuinely empty SQLite table yields Set(0), NOT MAINTAINER_ROSTER_UNAVAILABLE.
+            GraphService.db             = {storage: {db: emptyDb}, nodes: new Map()};
+            GraphService.graphInitError = null;
+
+            const emptyCreate = await IssueService.createIssue({
+                repo     : 'acme/app',
+                title    : 'Empty table create',
+                assignees: ['acme-alpha']
+            }, emptyDeps);
+            expect(emptyCreate.error).toBeUndefined();
+            expect(restWrites).toBe(1);
+
+            mockIssueRead();
+            const emptyAssign = await IssueService.manageIssueAssignees({
+                repo        : 'acme/app',
+                issue_number: 40,
+                action      : 'add',
+                assignees   : ['acme-alpha']
+            }, emptyDeps);
+            expect(emptyAssign.error).toBeUndefined();
+            expect(restWrites).toBe(2);
+            expect(comments).toHaveLength(0);
+
+            // 2. Unmounted graph (GraphService init failure): both paths report MAINTAINER_ROSTER_UNAVAILABLE
+            //    without a reason and perform ZERO remote writes.
+            GraphService.db             = null;
+            GraphService.graphInitError = {message: 'SQLite graph mount failed', name: 'Error'};
+            restWrites                  = 0;
+            comments.length             = 0;
+
+            const unmountedCreateRefused = await IssueService.createIssue({
+                repo     : 'acme/app',
+                title    : 'Unmounted unreasoned create',
+                assignees: ['acme-alpha']
+            }, outageDeps);
+            expect(unmountedCreateRefused).toMatchObject({
+                error: 'Maintainer Roster Unavailable',
+                code : 'MAINTAINER_ROSTER_UNAVAILABLE'
+            });
+            expect(restWrites).toBe(0);
+
+            mockIssueRead();
+            const unmountedAssignRefused = await IssueService.manageIssueAssignees({
+                repo        : 'acme/app',
+                issue_number: 41,
+                action      : 'add',
+                assignees   : ['acme-alpha']
+            }, outageDeps);
+            expect(unmountedAssignRefused).toMatchObject({
+                error: 'Maintainer Roster Unavailable',
+                code : 'MAINTAINER_ROSTER_UNAVAILABLE'
+            });
+            expect(restWrites).toBe(0);
+            expect(comments).toHaveLength(0);
+
+            // 3. Reasoned paths remain admitted during graph unavailability (footer + audit comment).
+            const unmountedCreateReasoned = await IssueService.createIssue({
+                repo           : 'acme/app',
+                title          : 'Unmounted reasoned create',
+                body           : 'Graph mount failed.',
+                assignees      : ['acme-alpha'],
+                selfClaimReason: {category: 'live-blocker', detail: 'SQLite graph unmounted during incident'}
+            }, outageDeps);
+            expect(unmountedCreateReasoned.error).toBeUndefined();
+            expect(unmountedCreateReasoned.selfClaimReason).toEqual({
+                category: 'live-blocker',
+                detail  : 'SQLite graph unmounted during incident'
+            });
+            expect(lastBody.body).toContain('Self-claim reason: `live-blocker` — SQLite graph unmounted during incident (assignees: `@acme-alpha`)');
+            expect(restWrites).toBe(1);
+
+            mockIssueRead();
+            const unmountedAssignReasoned = await IssueService.manageIssueAssignees({
+                repo           : 'acme/app',
+                issue_number   : 41,
+                action         : 'add',
+                assignees      : ['acme-alpha'],
+                selfClaimReason: {category: 'live-blocker', detail: 'SQLite graph unmounted during incident'}
+            }, outageDeps);
+            expect(unmountedAssignReasoned.error).toBeUndefined();
+            expect(unmountedAssignReasoned.selfClaimReason).toEqual({
+                category: 'live-blocker',
+                detail  : 'SQLite graph unmounted during incident'
+            });
+            expect(restWrites).toBe(2);
+            expect(comments).toHaveLength(1);
+            expect(comments[0].body).toContain('`@acme-alpha`');
+
+            // 4. Exempt paths short-circuit cleanly with ZERO who_is_online calls even while graph is unmounted.
+            const callsBeforeExempt = whoIsOnlineCalls;
+
+            const exemptEpic = await IssueService.createIssue({
+                repo     : 'acme/app',
+                title    : 'Exempt epic',
+                labels   : ['epic'],
+                assignees: ['acme-alpha']
+            }, outageDeps);
+            expect(exemptEpic.error).toBeUndefined();
+
+            const exemptPrivate = await IssueService.createIssue({
+                repo     : 'acme/private',
+                title    : 'Exempt private',
+                assignees: ['acme-alpha']
+            }, outageDeps);
+            expect(exemptPrivate.error).toBeUndefined();
+
+            const exemptUnassigned = await IssueService.createIssue({
+                repo : 'acme/app',
+                title: 'Exempt unassigned'
+            }, outageDeps);
+            expect(exemptUnassigned.error).toBeUndefined();
+
+            mockIssueRead({initialAssignees: [{login: 'acme-alpha'}], finalAssignees: [{login: 'acme-alpha'}]});
+            const exemptPreExisting = await IssueService.manageIssueAssignees({
+                repo             : 'acme/app',
+                issue_number     : 42,
+                action           : 'add',
+                requireUnassigned: false,
+                assignees        : ['acme-alpha']
+            }, outageDeps);
+            expect(exemptPreExisting.error).toBeUndefined();
+
+            expect(whoIsOnlineCalls).toBe(callsBeforeExempt);
+
+            // 5. Restore populated SQLite graph -> the VERY NEXT ORDINARY READ on the SAME client
+            //    observes the restored roster immediately with ZERO TTL wait (no maxAgeMs: 0).
+            GraphService.db             = {storage: {db: populatedDb}, nodes: new Map()};
+            GraphService.graphInitError = null;
+            restWrites                  = 0;
+
+            const restoredCreateRefused = await IssueService.createIssue({
+                repo     : 'acme/app',
+                title    : 'Post-restore agent create',
+                assignees: ['acme-alpha']
+            }, outageDeps);
+            expect(restoredCreateRefused.code).toBe('SELF_CLAIM_REASON_REQUIRED');
+            expect(restWrites).toBe(0);
+
+            mockIssueRead({finalAssignees: [{login: 'acme-old'}]});
+            const restoredAssignRefused = await IssueService.manageIssueAssignees({
+                repo        : 'acme/app',
+                issue_number: 43,
+                action      : 'add',
+                assignees   : ['acme-old']
+            }, outageDeps);
+            expect(restoredAssignRefused.code).toBe('SELF_CLAIM_REASON_REQUIRED');
+            expect(restWrites).toBe(0);
+
+            // Human owner and unseeded logins remain exempt under the restored roster.
+            const restoredOwnerAllowed = await IssueService.createIssue({
+                repo     : 'acme/app',
+                title    : 'Post-restore human owner',
+                assignees: ['acme-owner']
+            }, outageDeps);
+            expect(restoredOwnerAllowed.error).toBeUndefined();
+            expect(restWrites).toBe(1);
+        } finally {
+            await emptyTableClient.close();
+            emptyTableClient.destroy();
+            await outageClient.close();
+            outageClient.destroy();
+            emptyDb.close();
+            populatedDb.close();
         }
     });
 

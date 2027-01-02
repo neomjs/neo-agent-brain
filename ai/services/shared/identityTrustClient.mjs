@@ -94,8 +94,10 @@ class IdentityTrustClient extends Base {
 
     /**
      * @summary Reads and caches validated `who_is_online({verbose: true})` agent rows across client projections.
-     * When `requireAccountType` is true, pre-restart rows missing a non-empty string `accountType` return `null`
-     * without caching so callers fail closed until Memory Core serves the updated projection.
+     * Refuses uncached (`null`) when Memory Core is unreachable, returns a non-array `agents` field, reports a
+     * non-wired / zero-confidence `axes.presence.capability`, or (when `requireAccountType` is true) serves
+     * pre-restart rows missing a non-empty string `accountType`. A validly mounted empty table (`agents: []`
+     * with wired presence or omitted axes) remains distinct and caches as `[]`.
      * @param {Object}  [options]
      * @param {Number}  [options.maxAgeMs=15000]          Cache TTL in milliseconds (`<= 0` bypasses cache).
      * @param {Boolean} [options.requireAccountType=false] Require every returned row to carry a non-empty `accountType`.
@@ -120,8 +122,12 @@ class IdentityTrustClient extends Base {
         }
 
         try {
-            const result = await this.planeClient.callTool('who_is_online', {verbose: true});
-            if (this.closed || this.isDestroying || this.isDestroyed || !Array.isArray(result?.agents)) {
+            const result             = await this.planeClient.callTool('who_is_online', {verbose: true});
+            const presenceCapability = result?.axes?.presence?.capability;
+            if (this.closed || this.isDestroying || this.isDestroyed
+                || !Array.isArray(result?.agents)
+                || (presenceCapability && (presenceCapability.state !== 'wired' || presenceCapability.confidence === 'none'))
+            ) {
                 this.verboseAgentsCache = null;
                 return null;
             }

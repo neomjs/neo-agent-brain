@@ -109,14 +109,16 @@ function createVerboseClient({whoIsOnline, fail = false}) {
 }
 
 test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolution', () => {
-    let originalDb;
+    let originalDb, originalGraphInitError;
 
     test.beforeEach(() => {
-        originalDb = GraphService.db;
+        originalDb             = GraphService.db;
+        originalGraphInitError = GraphService.graphInitError;
     });
 
     test.afterEach(() => {
-        GraphService.db = originalDb;
+        GraphService.db             = originalDb;
+        GraphService.graphInitError = originalGraphInitError;
     });
 
     test('AC-1: the 3 target modules never import IDENTITIES, identityRoots.mjs, or resolveAgentIdentityAlias', () => {
@@ -692,9 +694,126 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
             // 5. Malformed response returns null without corrupting recovery
             payload = {agents: 'not-an-array'};
             expect(await client.readMaintainerLogins({maxAgeMs: 0})).toBeNull();
+
+            // 6. Degraded presence capability envelope returns null uncached even when agents is an array
+            payload = {
+                axes  : {presence: {capability: {state: 'degraded', confidence: 'none'}}},
+                agents: []
+            };
+            expect(await client.readMaintainerLogins({maxAgeMs: 15000})).toBeNull();
+            expect(await client.readIdentityTrustByLogin({maxAgeMs: 15000})).toBeNull();
+
+            // Restored wired response is observed on the very next ordinary read without TTL wait
+            payload = {
+                axes  : {presence: {capability: {state: 'wired', confidence: 'observed'}}},
+                agents: [
+                    {identity: '@acme-alpha', accountType: 'agent', githubLogin: '@acme-alpha', formerLogins: [], trustTier: TRUST_TIERS.PEER_TRUSTED}
+                ]
+            };
+            expect([...(await client.readMaintainerLogins())]).toEqual(['acme-alpha']);
         } finally {
             await client.close();
             client.destroy();
+        }
+    });
+
+    test('real verbose producer + IdentityTrustClient preserve unmounted-graph unavailability uncached, keep mounted empty tables distinct, and recover on the next ordinary read', async () => {
+        const emptyDb     = createGraphDb();
+        const populatedDb = createGraphDb();
+
+        seedIdentity(populatedDb, '@acme-alpha', {
+            accountType : 'agent',
+            githubLogin : '@acme-alpha',
+            formerLogins: ['@acme-old'],
+            trustTier   : TRUST_TIERS.PEER_TRUSTED
+        });
+        seedIdentity(populatedDb, '@acme-owner', {
+            accountType: 'human',
+            githubLogin: 'acme-owner',
+            trustTier  : TRUST_TIERS.OWNER
+        });
+
+        // Mirrors BaseServer.formatToolError for live MCP tool errors over planeMailboxClient.
+        const mcpStyleClient = createIdentityTrustClient({
+            baseUrl         : 'https://plane.example/mc/mcp',
+            credential      : 'fixture-token',
+            expectedIdentity: '@acme-alpha',
+            expectedTarget  : {planeId: 'foreign-plane', dataRoot: '/foreign/root'},
+            createSession   : () => ({
+                client: {
+                    async connect() {},
+                    async close() {},
+                    async callTool({name}) {
+                        if (name === 'list_permissions') {
+                            return {structuredContent: {identity: '@acme-alpha'}};
+                        }
+                        if (name === 'healthcheck') {
+                            return {structuredContent: {plane: {id: 'foreign-plane', dataRoot: '/foreign/root'}}};
+                        }
+                        if (name === 'who_is_online') {
+                            try {
+                                return {structuredContent: await WakeSubscriptionService.whoIsOnline({verbose: true})};
+                            } catch (error) {
+                                return {
+                                    isError: true,
+                                    content: [{type: 'text', text: `Error executing who_is_online: ${error.message}`}]
+                                };
+                            }
+                        }
+                        throw new Error(`Unexpected tool ${name}`);
+                    }
+                },
+                transport: {async terminateSession() {}}
+            })
+        });
+
+        const throwingClient = createVerboseClient({
+            whoIsOnline: () => WakeSubscriptionService.whoIsOnline({verbose: true})
+        });
+
+        try {
+            // 1. Mounted empty SQLite graph table -> valid empty Set(0) / Map(0) (NOT unavailable).
+            GraphService.db             = {storage: {db: emptyDb}, nodes: new Map()};
+            GraphService.graphInitError = null;
+
+            const emptyLogins = await mcpStyleClient.readMaintainerLogins();
+            const emptyTrust  = await mcpStyleClient.readIdentityTrustByLogin();
+            expect(emptyLogins).toBeInstanceOf(Set);
+            expect(emptyLogins.size).toBe(0);
+            expect(emptyTrust).toBeInstanceOf(Map);
+            expect(emptyTrust.size).toBe(0);
+
+            // 2. Unmounted graph (GraphService failed init) -> unavailable (null), NOT cached as empty Set.
+            GraphService.db             = null;
+            GraphService.graphInitError = {message: 'SQLite graph init failed', name: 'Error'};
+
+            // Bypass the earlier mounted-empty cache once, then prove ordinary reads never cache the outage.
+            expect(await mcpStyleClient.readMaintainerLogins({maxAgeMs: 0})).toBeNull();
+            expect(await mcpStyleClient.readMaintainerLogins()).toBeNull();
+            expect(await mcpStyleClient.readIdentityTrustByLogin()).toBeNull();
+            expect(await throwingClient.readMaintainerLogins()).toBeNull();
+
+            // 3. Restore populated graph -> next ORDINARY read (default TTL, no maxAgeMs: 0) observes it immediately.
+            GraphService.db             = {storage: {db: populatedDb}, nodes: new Map()};
+            GraphService.graphInitError = null;
+
+            const restoredMcpLogins   = await mcpStyleClient.readMaintainerLogins();
+            const restoredMcpTrust    = await mcpStyleClient.readIdentityTrustByLogin();
+            const restoredThrowLogins = await throwingClient.readMaintainerLogins();
+
+            expect([...restoredMcpLogins].sort()).toEqual(['acme-alpha', 'acme-old']);
+            expect(restoredMcpTrust).toEqual(new Map([
+                ['acme-alpha', TRUST_TIERS.PEER_TRUSTED],
+                ['acme-owner', TRUST_TIERS.OWNER]
+            ]));
+            expect([...restoredThrowLogins].sort()).toEqual(['acme-alpha', 'acme-old']);
+        } finally {
+            await mcpStyleClient.close();
+            mcpStyleClient.destroy();
+            await throwingClient.close();
+            throwingClient.destroy();
+            emptyDb.close();
+            populatedDb.close();
         }
     });
 });

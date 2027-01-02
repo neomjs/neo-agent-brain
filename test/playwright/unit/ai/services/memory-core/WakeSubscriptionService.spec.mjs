@@ -5232,5 +5232,34 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
                 GraphService.db = db;
             }
         });
+
+        test('whoIsOnline() distinguishes a mounted empty table from an unmounted graph in terse and verbose modes', async () => {
+            const db    = GraphService.db,
+                  error = GraphService.graphInitError;
+
+            try {
+                // Mounted SQLite table with zero member AgentIdentity rows succeeds with empty roster.
+                const emptyVerbose = await WakeSubscriptionService.whoIsOnline({verbose: true});
+                expect(emptyVerbose.agents).toEqual([]);
+                expect(emptyVerbose.axes.presence.capability.state).toBe('wired');
+
+                // Unmounted graph (failed init) fails closed instead of fabricating an empty roster.
+                GraphService.db             = null;
+                GraphService.graphInitError = {message: 'SQLite graph mount failed', name: 'Error'};
+
+                await expect(WakeSubscriptionService.whoIsOnline())
+                    .rejects.toThrow('[WakeSubscriptionService.whoIsOnline] GraphService unavailable: SQLite graph mount failed');
+                await expect(WakeSubscriptionService.whoIsOnline({verbose: true}))
+                    .rejects.toThrow('[WakeSubscriptionService.whoIsOnline] GraphService unavailable: SQLite graph mount failed');
+
+                // Missing SQLite handle on a graph wrapper also fails closed.
+                GraphService.db = {storage: null, nodes: new Map()};
+                await expect(WakeSubscriptionService.whoIsOnline({verbose: true}))
+                    .rejects.toThrow('[WakeSubscriptionService.whoIsOnline] GraphService unavailable: SQLite graph mount failed');
+            } finally {
+                GraphService.db             = db;
+                GraphService.graphInitError = error;
+            }
+        });
     });
 });

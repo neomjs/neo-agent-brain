@@ -710,11 +710,13 @@ class WakeSubscriptionService extends Base {
      *   otherwise `{observedAt, open, returned, loops[]}`. A row whose GitHub identity is
      *   currently admitted from the validation cache additionally carries
      *   `{validationState: 'stale-validated', since}`; both fields disappear on the first projection
-     *   after fresh provider validation.
+     *   after fresh provider validation. Fails closed with the canonical degraded-graph error when the
+     *   SQLite graph store is unmounted instead of fabricating an empty roster.
      */
     async whoIsOnline({family, verbose = false, now = new Date()} = {}) {
         const nowMs          = this._coerceDate(now).getTime(),
-              familyResolver = this._resolveFamilyResolver(family, nowMs);
+              familyResolver = this._resolveFamilyResolver(family, nowMs),
+              nodes          = this._listAgentIdentityNodes(family, familyResolver);
 
         const generatedAt                     = new Date(nowMs).toISOString(),
               operatorPresence                = OperatorPresenceService.getOperatorPresence(nowMs),
@@ -725,8 +727,7 @@ class WakeSubscriptionService extends Base {
                   [...getAuthValidationStaleness().values()].map(entry => [normalizeGithubLogin(entry?.user), entry]).filter(([login]) => login)
               );
 
-        const nodes              = this._listAgentIdentityNodes(family, familyResolver),
-              projected          = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver)),
+        const projected          = nodes.map(node => this._projectAgentLiveness(node, nowMs, validationByLogin, familyResolver)),
               load               = readReviewLoad(projected.map(row => row.identity), nowMs),
               capacityByIdentity = new Map(projected.map(row => [row.identity, TurnPresenceService.getCapacity(row.identity, nowMs)])),
               capacity           = projectCapacityRoster(capacityByIdentity, nowMs),
@@ -900,13 +901,14 @@ class WakeSubscriptionService extends Base {
      * and applies {@link isMemberIdentityNode} so nodes without a member `accountType` are excluded.
      * @param {String} [family] Optional model-family filter.
      * @param {Object} [familyResolver] Prebuilt {@link createTenantFamilyResolver}.
-     * @returns {Object[]} Parsed member AgentIdentity node objects.
+     * @returns {Object[]} Parsed member AgentIdentity node objects (`[]` when a mounted graph holds none).
+     * @throws {Error} Canonical degraded-graph error when the SQLite graph store is unmounted/unavailable.
      * @protected
      */
     _listAgentIdentityNodes(family, familyResolver = null) {
         const resolver = this._resolveFamilyResolver(family, Date.now(), familyResolver),
               sqlite   = GraphService.db?.storage?.db;
-        if (!sqlite) return [];
+        if (!sqlite) throw GraphService.createUnavailableError('WakeSubscriptionService.whoIsOnline');
 
         const rows = sqlite.prepare(`
             SELECT data FROM Nodes
