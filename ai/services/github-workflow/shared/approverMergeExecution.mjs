@@ -471,7 +471,7 @@ function buildSummary({mode, prNumber, merged, alreadyMerged = false, mergedBy =
               if (msg.includes('CHANGES_REQUESTED')) {
                   return 'Active CHANGES_REQUESTED review stands; the requesting reviewer must approve or dismiss after fixes.';
               }
-              if (codes.has('NON_REQUIRED_CHECK_FAILING') || codes.has('FAILING') || codes.has('PENDING') || msg.includes('CI checks') || msg.includes('non-required check')) {
+              if (codes.has('NON_REQUIRED_CHECK_FAILING') || codes.has('FAILING') || codes.has('PENDING') || codes.has('CHECKS_NOT_GREEN') || msg.includes('CI checks') || msg.includes('non-required check')) {
                   return `Waiting on CI checks (${msg}); the PR author can fix or wait for checks, then run merge_approved_pull_request.`;
               }
               if (msg.includes('mergeStateStatus')) {
@@ -728,6 +728,13 @@ function classifyNonPassingReadiness({mode, readiness, verifiedCommitOid, viewer
               reviewRequests.some(login => typeof login !== 'string' || login.toLowerCase() !== viewerLoginLower),
           viewerStillPending = Array.isArray(reviewRequests) &&
               reviewRequests.some(login => typeof login === 'string' && login.toLowerCase() === viewerLoginLower),
+          olderReviewLag     = Boolean(
+              mode === 'approval' &&
+              submittedReview?.submittedAt &&
+              approver?.review?.submittedAt &&
+              approver.review.submittedAt < submittedReview.submittedAt &&
+              approver.review?.login?.toLowerCase() !== viewerLoginLower
+          ),
           mergeStateBlocked  = readiness?.mergeStateStatus != null &&
               readiness.mergeStateStatus !== 'CLEAN' &&
               readiness.mergeStateStatus !== 'UNSTABLE' &&
@@ -747,44 +754,11 @@ function classifyNonPassingReadiness({mode, readiness, verifiedCommitOid, viewer
                   msg.includes('checksGreen');
           });
 
-    if (readiness?.state && readiness.state !== 'OPEN' ||
-        readiness?.mergedAt != null ||
-        readiness?.reviewDecision === 'CHANGES_REQUESTED' ||
-        reviewRequests === null ||
-        otherPendingReview ||
-        mergeStateBlocked ||
-        checksNotGreen ||
-        nonLagBlockerText) {
-        return {retry: false, lagKind: null, reasons: expandReadinessReasons(readiness)};
-    }
+    // When the PR is open, approverMerge passed, and no same-turn approval-lag applies, report viewer/commit
+    // mismatch explicitly before generic check-verdict checks so non-approvers never receive empty `reasons: []`.
+    const prClosedOrMerged = Boolean((readiness?.state && readiness.state !== 'OPEN') || readiness?.mergedAt != null);
 
-    // 7. Same-head read-after-write lag signals (own-approval lag or `CHANGED_DURING_READ` file-page movement).
-    if (mode === 'approval' && approverCodes.has('CHANGED_DURING_READ')) {
-        return {
-            retry  : true,
-            lagKind: 'source-changed',
-            reasons: expandReadinessReasons(readiness)
-        };
-    }
-
-    const olderReviewLag = Boolean(
-        submittedReview?.submittedAt &&
-        approver?.review?.submittedAt &&
-        approver.review.submittedAt < submittedReview.submittedAt &&
-        approver.review?.login?.toLowerCase() !== viewerLoginLower
-    );
-    const hasApprovalLag = approverCodes.has('APPROVAL_NOT_ON_HEAD') || viewerStillPending || olderReviewLag;
-
-    if (mode === 'approval' && hasApprovalLag) {
-        return {
-            retry  : true,
-            lagKind: 'approval-lag',
-            reasons: expandReadinessReasons(readiness)
-        };
-    }
-
-    // 8. Qualifying approver mismatch or commit mismatch when readiness itself passed.
-    if (approver?.allowed === true) {
+    if (!prClosedOrMerged && approver?.allowed === true && !olderReviewLag) {
         if (typeof approver.review?.login !== 'string' || approver.review.login.toLowerCase() !== viewerLoginLower) {
             return {
                 retry  : false,
@@ -807,6 +781,48 @@ function classifyNonPassingReadiness({mode, readiness, verifiedCommitOid, viewer
             };
         }
     }
+
+    if (readiness?.state && readiness.state !== 'OPEN' ||
+        readiness?.mergedAt != null ||
+        readiness?.reviewDecision === 'CHANGES_REQUESTED' ||
+        reviewRequests === null ||
+        otherPendingReview ||
+        mergeStateBlocked ||
+        checksNotGreen ||
+        nonLagBlockerText) {
+        const expanded = expandReadinessReasons(readiness);
+
+        return {
+            retry  : false,
+            lagKind: null,
+            reasons: expanded.length > 0
+                ? expanded
+                : [checksNotGreen
+                    ? {code: 'CHECKS_NOT_GREEN', message: `CI checks are not green (checksVerdict='${readiness?.checksVerdict ?? 'unknown'}', checksGreen=${String(readiness?.checksGreen)}).`}
+                    : {code: 'NOT_READY', message: 'Live readiness did not certify strict approver merge eligibility.'}]
+        };
+    }
+
+    // 7. Same-head read-after-write lag signals (own-approval lag or `CHANGED_DURING_READ` file-page movement).
+    if (mode === 'approval' && approverCodes.has('CHANGED_DURING_READ')) {
+        return {
+            retry  : true,
+            lagKind: 'source-changed',
+            reasons: expandReadinessReasons(readiness)
+        };
+    }
+
+    const hasApprovalLag = approverCodes.has('APPROVAL_NOT_ON_HEAD') || viewerStillPending || olderReviewLag;
+
+    if (mode === 'approval' && hasApprovalLag) {
+        return {
+            retry  : true,
+            lagKind: 'approval-lag',
+            reasons: expandReadinessReasons(readiness)
+        };
+    }
+
+    // 8. Fallback for remaining non-passing observations.
 
     const expanded = expandReadinessReasons(readiness);
 

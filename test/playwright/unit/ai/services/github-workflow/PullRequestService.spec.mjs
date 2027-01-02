@@ -1336,6 +1336,55 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         }
     });
 
+    test('#3102: skipped and neutral non-required checks keep checksVerdict green while required skipped/neutral and optional failing/pending stay not-green', async () => {
+        const runWith = contexts => project(dependencies({
+            snapshots: [pullRequest({contexts}), pullRequest({contexts})]
+        }));
+
+        // All required checks succeed + non-required skipped & neutral checks -> checksVerdict is 'green'
+        const withSkippedOptional = await runWith([
+            checkRun('success'),
+            checkRun('skipped', {name: 'automerge'}),
+            checkRun('skipped', {name: 'release'}),
+            checkRun('not-applicable', {name: 'optional-neutral'})
+        ]);
+
+        expect(withSkippedOptional).toMatchObject({
+            verdict      : 'merge-ready-observed',
+            checksGreen  : true,
+            checksVerdict: 'green',
+            blockers     : []
+        });
+
+        // Required check skipped -> checksGreen false, checksVerdict 'not-green', SKIPPED blocker
+        const skippedRequired = await runWith([checkRun('skipped')]);
+
+        expect(skippedRequired).toMatchObject({
+            verdict      : 'not-merge-ready',
+            checksGreen  : false,
+            checksVerdict: 'not-green'
+        });
+        expect(skippedRequired.blockers.map(item => item.code)).toContain('SKIPPED');
+
+        // Required check neutral -> checksGreen false, checksVerdict 'not-green', NOT_APPLICABLE blocker
+        const neutralRequired = await runWith([checkRun('not-applicable')]);
+
+        expect(neutralRequired).toMatchObject({
+            verdict      : 'not-merge-ready',
+            checksGreen  : false,
+            checksVerdict: 'not-green'
+        });
+        expect(neutralRequired.blockers.map(item => item.code)).toContain('NOT_APPLICABLE');
+
+        // Non-required check pending or failing -> checksVerdict stays 'not-green'
+        const pendingOptional = await runWith([checkRun('success'), checkRun('pending', {name: 'e2e-grid'})]);
+        expect(pendingOptional.checksVerdict).toBe('not-green');
+
+        const failingOptional = await runWith([checkRun('success'), checkRun('failing', {name: 'optional-lint'})]);
+        expect(failingOptional.checksVerdict).toBe('not-green');
+        expect(failingOptional.blockers.map(item => item.code)).toContain('NON_REQUIRED_CHECK_FAILING');
+    });
+
     test('#1972: the default reply grows by at most 100 characters per emitted check; the full one by more', async () => {
         const sizes = async count => {
             const
@@ -6942,13 +6991,17 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             baseRefName         = 'dev',
             mergeStateStatus    = 'CLEAN',
             comments            = [],
-            initialReviews      = []
+            initialReviews      = [],
+            checkRuns           = null,
+            requiredChecks      = [],
+            lagReadinessReads   = 0
         } = {}) => {
             const reviews      = [...initialReviews],
                   restCalls    = [],
                   graphqlCalls = [];
-            let   reviewWrites  = 0,
-                  commentWrites = 0;
+            let   reviewWrites   = 0,
+                  commentWrites  = 0,
+                  readinessReads = 0;
 
             const assertViewer = async viewer => ({
                 ok        : true,
@@ -7004,7 +7057,23 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                 }
 
                 if (document.includes('GetMergeReadiness')) {
-                    const toHtml = (text = '') => `<p>${text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replaceAll('\n\n', '</p>\n<p>')}</p>`;
+                    readinessReads++;
+                    const toHtml         = (text = '') => `<p>${text.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replaceAll('\n\n', '</p>\n<p>')}</p>`;
+                    // Each projection issues 2 snapshot reads; hiding the newest review for `lagReadinessReads` simulates GraphQL approval lag.
+                    const visibleReviews = readinessReads <= lagReadinessReads ? reviews.slice(0, -1) : reviews;
+                    const commitRollup   = checkRuns
+                        ? {
+                            oid              : HEAD,
+                            checkSuites      : {totalCount: checkRuns.length},
+                            statusCheckRollup: {
+                                contexts: {
+                                    totalCount: checkRuns.length,
+                                    pageInfo  : {hasNextPage: false, endCursor: null},
+                                    nodes     : checkRuns
+                                }
+                            }
+                        }
+                        : {oid: HEAD, checkSuites: {totalCount: 0}, statusCheckRollup: null};
 
                     return {
                         viewer    : fixtureActor(submittingLogin),
@@ -7018,7 +7087,7 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                                 baseRefOid       : 'd'.repeat(40),
                                 headRefOid       : HEAD,
                                 mergeStateStatus,
-                                reviewDecision   : reviews.some(r => r.state === 'APPROVED') ? 'APPROVED' : 'REVIEW_REQUIRED',
+                                reviewDecision   : visibleReviews.some(r => r.state === 'APPROVED') ? 'APPROVED' : 'REVIEW_REQUIRED',
                                 body             : 'Resolves #2784',
                                 bodyHTML         : '<p>Resolves #2784</p>',
                                 authorAssociation: 'MEMBER',
@@ -7028,9 +7097,9 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                                 author           : {login: 'neo-opus-ada'},
                                 commitMessages   : {nodes: [], pageInfo: {hasNextPage: false}},
                                 reviewRequests   : {nodes: [], pageInfo: {hasNextPage: false}},
-                                reviews          : {nodes: reviews.map(r => ({...r, bodyHTML: r.bodyHTML ?? toHtml(r.body)})), pageInfo: {hasPreviousPage: false}},
+                                reviews          : {nodes: visibleReviews.map(r => ({...r, bodyHTML: r.bodyHTML ?? toHtml(r.body)})), pageInfo: {hasPreviousPage: false}},
                                 comments         : {nodes: comments.map(c => ({...c, bodyHTML: c.bodyHTML ?? toHtml(c.body)})), pageInfo: {hasPreviousPage: false}},
-                                commits          : {nodes: [{commit: {oid: HEAD, checkSuites: {totalCount: 0}, statusCheckRollup: null}}]}
+                                commits          : {nodes: [{commit: commitRollup}]}
                             })
                         }
                     };
@@ -7065,7 +7134,14 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
                 }
 
                 if (method === 'GET' && requestPath.includes('/rules/branches/')) {
-                    return [];
+                    return requiredChecks.length > 0
+                        ? [{
+                            type      : 'required_status_checks',
+                            parameters: {
+                                required_status_checks: requiredChecks.map(context => ({context, integration_id: 15368}))
+                            }
+                        }]
+                        : [];
                 }
 
                 if (method === 'GET' && requestPath.includes(`/pulls/${PR_NUM}/files`)) {
@@ -7445,6 +7521,84 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             expect(recheckMerged.sha).toBe(MERGE_SHA);
             expect(fx.getCounts().mergePuts).toHaveLength(1);
             submittingLogin = SUBMITTING_LOGIN;
+        }
+
+        // 7. End-to-end managePrReview approval-lag retry with skipped optional checks merges on attempt 2,
+        // and non-approver mergeApprovedPullRequest reports VIEWER_NOT_QUALIFYING_APPROVER even when checksVerdict is not-green.
+        {
+            const makeCheckNode = (name, conclusion, status = 'COMPLETED') => ({
+                __typename: 'CheckRun',
+                name,
+                status,
+                conclusion,
+                detailsUrl: `https://example.test/checks/${name}`,
+                checkSuite: {
+                    app        : {databaseId: 15368, slug: 'github-actions'},
+                    workflowRun: {
+                        databaseId: 901,
+                        runNumber : 1,
+                        runAttempt: 1,
+                        workflow  : {databaseId: 801, name: 'CI', resourcePath: '/neomjs/neo/actions/workflows/ci.yml'}
+                    }
+                }
+            });
+
+            const fxSkippedLag = makeFixture({
+                requiredChecks   : ['unit-tests'],
+                checkRuns        : [
+                    makeCheckNode('unit-tests', 'SUCCESS'),
+                    makeCheckNode('automerge', 'SKIPPED'),
+                    makeCheckNode('release', 'SKIPPED'),
+                    makeCheckNode('optional-neutral', 'NEUTRAL')
+                ],
+                lagReadinessReads: 2
+            });
+
+            const approvedWithLag = await PullRequestService.managePrReview({
+                action   : 'create',
+                pr_number: PR_NUM,
+                head_sha : HEAD,
+                state    : 'APPROVED',
+                body     : VALID_REVIEW_BODY
+            }, fxSkippedLag.deps);
+
+            expect(approvedWithLag.autoMerge).toMatchObject({
+                attempted    : true,
+                merged       : true,
+                attempts     : 2,
+                checksVerdict: 'green',
+                sha          : MERGE_SHA
+            });
+            expect(fxSkippedLag.getCounts().mergePuts).toHaveLength(1);
+
+            const fxNonApproverSkipped = makeFixture({
+                requiredChecks: ['unit-tests'],
+                checkRuns     : [
+                    makeCheckNode('unit-tests', 'SUCCESS'),
+                    makeCheckNode('automerge', 'SKIPPED'),
+                    makeCheckNode('release', 'SKIPPED'),
+                    makeCheckNode('optional-neutral', 'NEUTRAL')
+                ],
+                initialReviews: [{
+                    id         : 'PRR_OTHER_3102',
+                    state      : 'APPROVED',
+                    submittedAt: '2026-07-29T10:00:00Z',
+                    databaseId : 1099,
+                    body       : VALID_REVIEW_BODY,
+                    author     : fixtureActor('neo-gpt-euclid'),
+                    commit     : {oid: HEAD}
+                }]
+            });
+
+            const nonApproverRes = await PullRequestService.mergeApprovedPullRequest(
+                {pr_number: PR_NUM, head_sha: HEAD},
+                fxNonApproverSkipped.deps
+            );
+
+            expect(nonApproverRes.merged).toBe(false);
+            expect(nonApproverRes.checksVerdict).toBe('green');
+            expect(nonApproverRes.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(fxNonApproverSkipped.getCounts().mergePuts).toHaveLength(0);
         }
     });
 });

@@ -971,7 +971,7 @@ async function buildMergeReadinessProjection({
         snapshot.checks.nodes.every(item => item.kind !== 'unknown') &&
         snapshot.checks.commitOid === snapshot.headRefOid;
     const checksGreen         = checkSourceReady && comparison.requiredStates.every(item => item.state === 'success');
-    const selectedChecksGreen = checkSourceReady && snapshot.checks.nodes.every(item => item.state === 'success');
+    const selectedChecksGreen = checksGreen && comparison.emittedOnly.every(item => item.state === 'success' || item.state === 'skipped' || item.state === 'not-applicable');
     const checksVerdict       = withoutChecks ? 'none' : checkSourceReady ? (selectedChecksGreen ? 'green' : 'not-green') : 'unknown';
     const nonRequiredFailures = checkSourceReady
         ? comparison.emittedOnly.filter(item => item.state === 'failing').map(context => {
