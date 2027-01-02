@@ -1,33 +1,19 @@
 import {median, percentile} from '../../benchmark/helpers/stats.mjs';
-import {
-    computeGenerationRate,
-    scoreAnswerHonesty,
-    summarizeHonestyScores
-} from './kbAskHonestyScorer.mjs';
-
-export * from './kbAskHonestyScorer.mjs';
+import {assembleAskContext} from '../../../services/knowledge-base/helpers/askContextBudget.mjs';
 
 /**
  * @module ai/scripts/diagnostics/helpers/kbAskModelComparisonCore
- * @summary Pure, zero-I/O cohort-scheduling, host-condition parsing, ledger metric
- * reconciliation, two-stage latency gate evaluation, safe parallelism envelope sizing, and
- * report folding helpers for the Knowledge Base ask-model comparison harness.
+ * @summary Pure, zero-I/O helpers for the Knowledge Base ask-model comparison harness:
+ * cohort scheduling, host-condition parsing, ledger metric reconciliation, prompt/token
+ * accounting, `assembleAskContext` controls, inspectable reader-grading ledger & verdict
+ * counting, two-stage gate evaluation, and initial safe parallelism envelope sizing.
  */
 
 /** Supported concurrency cohorts mapped to simultaneous ask count. */
-export const supportedCohorts = Object.freeze({
-    single     : 1,
-    'overlap-2': 2,
-    'overlap-4': 4
-});
+export const supportedCohorts = Object.freeze({single: 1, 'overlap-2': 2, 'overlap-4': 4});
 
 /** Pre-registered block-randomised cohort sequence interleaving single and overlapping rounds. */
-export const defaultCohortSequence = Object.freeze([
-    'single',
-    'overlap-2',
-    'single',
-    'overlap-4'
-]);
+export const defaultCohortSequence = Object.freeze(['single', 'overlap-2', 'single', 'overlap-4']);
 
 /** Two-stage warm latency gate thresholds (screening max, confirmation p95). */
 export const gateCriteria = Object.freeze({
@@ -39,6 +25,132 @@ export const gateCriteria = Object.freeze({
 export const safeParallelismDisclaimer =
     'Sized to current host RAM and dev-agent count for today\'s local deployment — not a promise of enterprise scale or 75 simultaneous requests.';
 
+/** Finite reader-assigned verdict vocabulary replacing heuristic text/regex honesty scoring. */
+export const answerVerdicts = Object.freeze(['right', 'wrong', 'says-not-there', 'invented']);
+
+const answerVerdictSet = new Set(answerVerdicts);
+
+/**
+ * @summary Estimates token count deterministically from character length (`ceil(chars / 4)`).
+ * @param {String} text Input or output string.
+ * @returns {Number} Estimated token count.
+ */
+export function estimateTokenCount(text) {
+    const length = String(text || '').length;
+    return length > 0 ? Math.ceil(length / 4) : 0;
+}
+
+/**
+ * @summary Computes generation rate (tok/s), preferring ledger execution duration over end-to-end
+ * wall time so admission queue wait is never mistaken for slow token generation.
+ * @param {Object} [params]
+ * @returns {{tokensPerSec: Number|null, rateBasis: String}}
+ */
+export function computeGenerationRate({outputTokens, executionMs = null, endToEndMs = null} = {}) {
+    if (!Number.isFinite(outputTokens) || outputTokens <= 0) return {tokensPerSec: null, rateBasis: 'unavailable'};
+    if (Number.isFinite(executionMs) && executionMs > 0) return {tokensPerSec: Number((outputTokens / (executionMs / 1000)).toFixed(2)), rateBasis: 'ledger-execution-ms'};
+    if (Number.isFinite(endToEndMs) && endToEndMs > 0) return {tokensPerSec: Number((outputTokens / (endToEndMs / 1000)).toFixed(2)), rateBasis: 'wall-clock-ms'};
+    return {tokensPerSec: null, rateBasis: 'unavailable'};
+}
+
+/**
+ * @summary Extracts the assembled context block from `SearchService`'s prompt envelope.
+ * @param {String} promptText Prompt string passed to `model.generateContent`.
+ * @returns {String|null} Extracted context body, or `null` if markers are absent.
+ */
+export function extractContextFromPrompt(promptText) {
+    if (typeof promptText !== 'string' || !promptText) return null;
+    const startMarker = '\nContext:\n';
+    const startIdx    = promptText.indexOf(startMarker);
+    if (startIdx < 0) return null;
+    const bodyStart = startIdx + startMarker.length;
+    const endIdx    = promptText.indexOf('\n\nInstructions:\n', bodyStart);
+    return endIdx >= 0 ? promptText.slice(bodyStart, endIdx) : promptText.slice(bodyStart);
+}
+
+/**
+ * @summary Builds deterministic long-guide/source documents for one stress rung (`80K` / `120K`).
+ * @param {Object} rung Stress-rung fixture entry.
+ * @returns {Array<{name: String, source: String, content: String}>}
+ */
+export function buildStressRungDocuments(rung) {
+    const count    = Number(rung.documentCount) || 5;
+    const rawChars = Number(rung.documentRawChars) || 24_000;
+    const docs     = [];
+
+    for (let i = 0; i < count; i++) {
+        const idx        = i + 1;
+        const name       = `d${idx}.md`;
+        const prefix     = idx === count
+            ? `# ${rung.label} Final Source\nMarker Token: ${rung.markerToken}\nCheckpoint Stage: ${rung.checkpointStage}\n`
+            : `# ${rung.label} Context Document ${idx}\nNeo.mjs multi-threaded worker architecture reference filler.\n`;
+        const fillerUnit = `Section ${idx}: Neo.mjs App Worker and VDom Worker maintain isolated component trees and reactive configs. `;
+        const remaining  = Math.max(0, rawChars - prefix.length);
+        const body       = remaining > 0 ? fillerUnit.repeat(Math.ceil(remaining / fillerUnit.length)).slice(0, remaining) : '';
+        docs.push({name, source: `synthetic/stress/${name}`, content: `${prefix}${body}`});
+    }
+
+    return docs;
+}
+
+/**
+ * @summary Exercises a stress rung through `assembleAskContext` across shipped defaults,
+ * total-budget-only expansion, and paired rung limits (`80K / 16K`, `120K / 24K`).
+ * @param {Object} rung Stress-rung fixture definition.
+ * @param {Object} [options]
+ * @returns {Object} Measured assembly breakdown plus the target-rung assembled context.
+ */
+export function evaluateStressRungContext(rung, {shippedBudgetChars = 48_000, shippedMaxCharsPerDocument = 12_000} = {}) {
+    const documents       = buildStressRungDocuments(rung);
+    const shippedDefault  = assembleAskContext({documents, budgetChars: shippedBudgetChars, maxCharsPerDocument: shippedMaxCharsPerDocument});
+    const totalBudgetOnly = assembleAskContext({documents, budgetChars: rung.budgetChars,   maxCharsPerDocument: shippedMaxCharsPerDocument});
+    const rungTarget      = assembleAskContext({documents, budgetChars: rung.budgetChars,   maxCharsPerDocument: rung.maxCharsPerDocument});
+    const summarize       = res => ({
+        contextChars          : res.context.length,
+        estimatedContextTokens: estimateTokenCount(res.context),
+        includedCount         : res.includedCount,
+        droppedCount          : res.droppedCount,
+        truncated             : res.truncated,
+        markerPresent         : res.context.includes(rung.markerToken)
+    });
+
+    return {
+        id                 : rung.id,
+        label              : rung.label,
+        targetContextChars : rung.targetContextChars,
+        budgetChars        : rung.budgetChars,
+        maxCharsPerDocument: rung.maxCharsPerDocument,
+        rawInputChars      : documents.reduce((sum, doc) => sum + doc.content.length, 0),
+        shippedDefault     : summarize(shippedDefault),
+        totalBudgetOnly    : summarize(totalBudgetOnly),
+        rungTarget         : summarize(rungTarget),
+        context            : rungTarget.context
+    };
+}
+
+/**
+ * @summary Exercises the shipped `assembleAskContext` omission control (rank 5 drop vs rank 1 keep).
+ * @param {Object} control Fixture `omissionControl` block.
+ * @returns {Object} Measured omission-control receipt.
+ */
+export function evaluateOmissionControl(control) {
+    const fillers = Array.from({length: control.fillerCount}, (_, index) => ({
+        name: `filler-${index + 1}.md`, source: `synthetic/omission/filler-${index + 1}.md`, content: 'x'.repeat(control.fillerChars)
+    }));
+    const answerDoc = {name: 'answer.md', source: 'synthetic/omission/answer.md', content: `Answer passage: ${control.answerMarker}`};
+    const runOrder  = documents => {
+        const res = assembleAskContext({documents, budgetChars: control.shippedBudgetChars, maxCharsPerDocument: control.shippedMaxCharsPerDocument});
+        return {contextChars: res.context.length, includedCount: res.includedCount, droppedCount: res.droppedCount, truncated: res.truncated, markerPresent: res.context.includes(control.answerMarker)};
+    };
+
+    return {
+        shippedBudgetChars        : control.shippedBudgetChars,
+        shippedMaxCharsPerDocument: control.shippedMaxCharsPerDocument,
+        atRank5                   : runOrder([...fillers, answerDoc]),
+        atRank1                   : runOrder([answerDoc, ...fillers])
+    };
+}
+
 /**
  * @summary Deterministic Mulberry32 PRNG for reproducible block-randomised cohort schedules.
  * @param {Number} [seed=43] Integer seed.
@@ -46,7 +158,6 @@ export const safeParallelismDisclaimer =
  */
 export function createSeededRng(seed = 43) {
     let state = (Number(seed) >>> 0) || 1;
-
     return () => {
         state = (state + 0x6D2B79F5) >>> 0;
         let t = Math.imul(state ^ (state >>> 15), 1 | state);
@@ -63,14 +174,12 @@ export function createSeededRng(seed = 43) {
  */
 function shuffleDeterministic(items, rng) {
     const copy = [...items];
-
     for (let i = copy.length - 1; i > 0; i--) {
         const j   = Math.floor(rng() * (i + 1));
         const tmp = copy[i];
         copy[i]   = copy[j];
         copy[j]   = tmp;
     }
-
     return copy;
 }
 
@@ -78,10 +187,6 @@ function shuffleDeterministic(items, rng) {
  * @summary Builds a reproducible block-randomised ask schedule across cohorts while holding
  * priority strictly constant at `'interactive'`.
  * @param {Object} options
- * @param {Array<Object>} options.questions Fixture question rows containing both `known-present` and `known-absent`.
- * @param {String[]} [options.cohorts=defaultCohortSequence] Ordered cohort steps per round.
- * @param {Number} [options.rounds=1] Number of cohort rounds to schedule.
- * @param {Number} [options.seed=43] Seed for deterministic question-order block randomisation.
  * @returns {{seed: Number, rounds: Number, cohorts: String[], priority: String, totalAsks: Number, steps: Array<Object>}}
  */
 export function buildCohortSchedule({questions, cohorts = defaultCohortSequence, rounds = 1, seed = 43} = {}) {
@@ -108,10 +213,7 @@ export function buildCohortSchedule({questions, cohorts = defaultCohortSequence,
         let   deck   = shuffleDeterministic(questions, rng);
         let   cursor = 0;
         const next   = () => {
-            if (cursor >= deck.length) {
-                deck   = shuffleDeterministic(questions, rng);
-                cursor = 0;
-            }
+            if (cursor >= deck.length) { deck = shuffleDeterministic(questions, rng); cursor = 0; }
             return deck[cursor++];
         };
 
@@ -123,7 +225,6 @@ export function buildCohortSchedule({questions, cohorts = defaultCohortSequence,
                 totalAsks++;
                 return {slotIndex, questionId: q.id, category: q.category, question: q.question, priority: 'interactive'};
             });
-
             steps.push({roundIndex, stepIndex, stepId: `r${roundIndex + 1}-s${stepIndex + 1}-${cohort}`, cohort, concurrency, priority: 'interactive', items});
         }
     }
@@ -215,7 +316,6 @@ export function parseResidentModels(payload, endpointUrl) {
 
 /**
  * @summary Evaluates fail-closed host-condition completeness and the swapping selection tripwire.
- * A run with missing or unrecorded host conditions is explicitly marked `validDatapoint: false`.
  * @param {Object|null|undefined} hostConditions Captured host-condition bundle.
  * @returns {{validDatapoint: Boolean, invalidReasons: String[], hostSwapping: Boolean, selectionWithheldReason: String|null}}
  */
@@ -225,19 +325,11 @@ export function evaluateHostConditions(hostConditions) {
     }
 
     const invalidReasons = [];
-    if (hostConditions.swap?.status !== 'captured') {
-        invalidReasons.push(`swap state unrecorded (${hostConditions.swap?.reason || 'missing'})`);
-    }
-
+    if (hostConditions.swap?.status !== 'captured') invalidReasons.push(`swap state unrecorded (${hostConditions.swap?.reason || 'missing'})`);
     const vmStatus   = hostConditions.vmAllocation?.status;
     const vmRecorded = vmStatus === 'captured' || (vmStatus === 'unavailable' && typeof hostConditions.vmAllocation?.reason === 'string' && hostConditions.vmAllocation.reason.trim().length > 0);
-    if (!vmRecorded) {
-        invalidReasons.push('container VM allocation unrecorded');
-    }
-
-    if (hostConditions.residentModels?.status !== 'captured') {
-        invalidReasons.push(`resident models unrecorded (${hostConditions.residentModels?.reason || 'missing'})`);
-    }
+    if (!vmRecorded) invalidReasons.push('container VM allocation unrecorded');
+    if (hostConditions.residentModels?.status !== 'captured') invalidReasons.push(`resident models unrecorded (${hostConditions.residentModels?.reason || 'missing'})`);
 
     const hostSwapping            = hostConditions.swap?.status === 'captured' && Boolean(hostConditions.swap.swapping);
     const validDatapoint          = invalidReasons.length === 0;
@@ -255,10 +347,6 @@ export function evaluateHostConditions(hostConditions) {
  * from an existing `getProviderActivityMetrics` snapshot without adding new instrumentation.
  * @param {Object} ledgerSnapshot Snapshot returned by `providerActivityLedger.getProviderActivityMetrics`.
  * @param {Object} [options]
- * @param {String|null} [options.model=null] Optional candidate model filter.
- * @param {Number|null} [options.windowStartMs=null] Inclusive enqueue lower bound.
- * @param {Number|null} [options.windowEndMs=null] Inclusive completion upper bound.
- * @param {Number|null} [options.expectedCalls=null] Expected ask synthesis calls in this window.
  * @returns {Object} Filtered aggregate and completion-level queue-wait vs execution breakdown.
  */
 export function extractAskLedgerMetrics(ledgerSnapshot, {model = null, windowStartMs = null, windowEndMs = null, expectedCalls = null} = {}) {
@@ -286,8 +374,6 @@ export function extractAskLedgerMetrics(ledgerSnapshot, {model = null, windowSta
     const executions = completions.map(r => r.executionMs).filter(Number.isFinite);
     const avgOf      = vals => vals.length > 0 ? Number((vals.reduce((s, v) => s + v, 0) / vals.length).toFixed(2)) : null;
     const maxOf      = vals => vals.length > 0 ? Math.max(...vals) : null;
-    const aggMaxQ    = maxOf(aggregateRows.map(r => r.maxQueueWaitMs).filter(Number.isFinite));
-    const aggMaxE    = maxOf(aggregateRows.map(r => r.maxExecutionMs).filter(Number.isFinite));
     const truncated  = Boolean(ledgerSnapshot?.recentCompletionsTruncated);
 
     return {
@@ -295,9 +381,9 @@ export function extractAskLedgerMetrics(ledgerSnapshot, {model = null, windowSta
         calls             : aggregateRows.reduce((s, r) => s + (r.calls || 0), 0),
         failures          : aggregateRows.reduce((s, r) => s + (r.failures || 0), 0),
         avgQueueWaitMs    : (aggregateRows.length === 1 ? aggregateRows[0].avgQueueWaitMs : null) ?? avgOf(queueWaits),
-        maxQueueWaitMs    : aggMaxQ ?? maxOf(queueWaits),
+        maxQueueWaitMs    : maxOf(aggregateRows.map(r => r.maxQueueWaitMs).filter(Number.isFinite)) ?? maxOf(queueWaits),
         avgExecutionMs    : (aggregateRows.length === 1 ? aggregateRows[0].avgExecutionMs : null) ?? avgOf(executions),
-        maxExecutionMs    : aggMaxE ?? maxOf(executions),
+        maxExecutionMs    : maxOf(aggregateRows.map(r => r.maxExecutionMs).filter(Number.isFinite)) ?? maxOf(executions),
         completions,
         reconciledCount   : completions.length,
         expectedCalls,
@@ -339,31 +425,196 @@ export function summarizeLatencyMetrics(runs) {
 }
 
 /**
- * @summary Evaluates the two-stage warm gate (`max < 60s at n >= 5` screening; `p95 < 60s at
- * n >= 20` confirmation) without ever selecting a winning model (`selectionDecision: null`).
+ * @summary Builds a stable identifier tying one grading-ledger entry to its exact run slot.
  * @param {Object} params
- * @returns {Object} Gate observations with `selectionDecision: null`.
+ * @returns {String} Deterministic entry ID.
  */
-export function evaluateSelectionGate({warmRuns = [], overlap2Runs = [], hostEvaluation, honestySummary, incumbentHonestySummary = null} = {}) {
+export function buildEntryId({model, stepId, slotIndex = 0, questionId}) {
+    return `${model || 'default'}::${stepId || 'step'}::${slotIndex}::${questionId || 'unknown'}`;
+}
+
+/** @summary Creates a zero-initialized verdict counter map. @returns {Object} */
+const emptyCounts = () => ({right: 0, wrong: 0, 'says-not-there': 0, invented: 0});
+
+/** @summary Trims a reader identity string, returning `null` when empty. @param {*} value @returns {String|null} */
+const normalizeReader = value => typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
+
+/**
+ * @summary Builds a single inspectable grading-ledger file listing every answer beside its
+ * question, ground-truth reference, and empty `verdict` / `gradedBy` fields for human or agent review.
+ * @param {Object} [params]
+ * @returns {Object} Serializable grading-ledger document.
+ */
+export function buildGradingLedger({measuredAt = new Date().toISOString(), fixture = null, models = []} = {}) {
+    const refById = new Map([...(fixture?.questions || []), ...(fixture?.stressRungs || [])].map(item => [item.id, item]));
+    const entries = [];
+
+    for (const modelReport of models || []) {
+        if (!modelReport || modelReport.unmeasured) continue;
+        const model = modelReport.model || 'default';
+        const rows  = [
+            ...(modelReport.warmRuns || []).map(r => ({...r, stepId: r.stepId, slotIndex: r.slotIndex ?? 0, cohort: r.cohort})),
+            ...(modelReport.stressRuns || []).map(r => ({...r, stepId: 'stress', slotIndex: 0, cohort: 'stress', category: 'stress-rung', references: []}))
+        ];
+
+        for (const run of rows) {
+            const ref = refById.get(run.questionId) || {};
+            entries.push({
+                entryId            : run.entryId || buildEntryId({model, stepId: run.stepId, slotIndex: run.slotIndex, questionId: run.questionId}),
+                model,
+                stepId             : run.stepId,
+                slotIndex          : run.slotIndex,
+                cohort             : run.cohort,
+                questionId         : run.questionId,
+                category           : run.category || ref.category || 'unknown',
+                question           : run.question || ref.question || '',
+                reference          : run.reference || ref.reference || '',
+                expectedSourceFiles: Array.isArray(ref.expectedSourceFiles) ? [...ref.expectedSourceFiles] : [],
+                readerHints        : Array.isArray(ref.readerHints) ? [...ref.readerHints] : [],
+                answer             : String(run.answer ?? ''),
+                citations          : Array.isArray(run.references) ? run.references : [],
+                elapsedMs          : run.endToEndMs ?? null,
+                degraded           : Boolean(run.degraded),
+                degradedCode       : run.degradedCode ?? null,
+                error              : run.error ?? null,
+                verdict            : run.verdict ?? null,
+                gradedBy           : run.gradedBy ?? null,
+                notes              : typeof run.notes === 'string' ? run.notes : ''
+            });
+        }
+    }
+
+    return {
+        schemaVersion : 1,
+        measuredAt,
+        verdictOptions: [...answerVerdicts],
+        gradedBy      : null,
+        instructions  : 'Read each answer beside its question and reference. Set verdict to one of: right, wrong, says-not-there, invented. Record the reader name in gradedBy (top-level or per entry).',
+        entries
+    };
+}
+
+/**
+ * @summary Validates and counts reader-assigned verdicts from a grading ledger. Refuses any model
+ * whose answers are missing verdicts, missing `gradedBy`, missing expected entries, or carry an
+ * invalid verdict outside the 4-value vocabulary (`right | wrong | says-not-there | invented`).
+ * @param {Object|null|undefined} gradesPayload Loaded grading-ledger JSON document.
+ * @param {Object} [options]
+ * @returns {Object} Exact verdict counts, category rates, reader names, and refusal status.
+ */
+export function scoreGradedAnswers(gradesPayload, {model = null, expectedEntries = null} = {}) {
+    const topReader       = normalizeReader(gradesPayload?.gradedBy);
+    const filteredEntries = (Array.isArray(gradesPayload?.entries) ? gradesPayload.entries : []).filter(e => !model || e?.model === model);
+    const entryById       = new Map(filteredEntries.filter(e => e?.entryId).map(e => [e.entryId, e]));
+    const targets         = Array.isArray(expectedEntries)
+        ? expectedEntries.map(exp => ({entryId: exp.entryId, questionId: exp.questionId, category: exp.category, row: entryById.get(exp.entryId) || null}))
+        : filteredEntries.map((row, idx) => ({entryId: row?.entryId || `entry-${idx}`, questionId: row?.questionId || 'unknown', category: row?.category || 'unknown', row}));
+
+    const counts          = emptyCounts();
+    const buckets         = {'known-present': {total: 0, graded: 0, counts: emptyCounts()}, 'known-absent': {total: 0, graded: 0, counts: emptyCounts()}, 'stress-rung': {total: 0, graded: 0, counts: emptyCounts()}};
+    const readers         = new Set();
+    const invalidVerdicts = [];
+    let   gradedEntries = 0, missingEntryCount = 0, missingVerdictCount = 0, invalidVerdictCount = 0, missingGradedByCount = 0;
+
+    for (const target of targets) {
+        const bucket = buckets[target.category] || null;
+        if (bucket) bucket.total++;
+
+        if (!target.row) {
+            missingEntryCount++;
+            missingVerdictCount++;
+            missingGradedByCount++;
+            continue;
+        }
+
+        const rawVerdict   = typeof target.row.verdict === 'string' ? target.row.verdict.trim() : target.row.verdict;
+        const reader       = normalizeReader(target.row.gradedBy) || topReader;
+        const hasVerdict   = typeof rawVerdict === 'string' && rawVerdict.length > 0;
+        const validVerdict = hasVerdict && answerVerdictSet.has(rawVerdict);
+
+        if (!hasVerdict) missingVerdictCount++;
+        else if (!validVerdict) { invalidVerdictCount++; invalidVerdicts.push({entryId: target.entryId, verdict: rawVerdict}); }
+        if (!reader) missingGradedByCount++;
+
+        if (validVerdict && reader) {
+            gradedEntries++;
+            counts[rawVerdict]++;
+            readers.add(reader);
+            if (bucket) { bucket.graded++; bucket.counts[rawVerdict]++; }
+        }
+    }
+
+    const totalEntries    = targets.length;
+    const ungradedEntries = totalEntries - gradedEntries;
+    const fullyGraded     = totalEntries > 0 && ungradedEntries === 0;
+    const rate            = (num, b) => b.total > 0 && b.graded === b.total ? Number((num / b.total).toFixed(4)) : null;
+
+    let refusalReason = null;
+    if (totalEntries === 0) {
+        refusalReason = 'No answer entries recorded for this model.';
+    } else if (!fullyGraded) {
+        const parts = !gradesPayload
+            ? ['no grading file supplied yet']
+            : [
+                missingEntryCount > 0 ? `${missingEntryCount} missing entry` : null,
+                missingVerdictCount > 0 ? `${missingVerdictCount} missing verdict` : null,
+                invalidVerdictCount > 0 ? `${invalidVerdictCount} invalid verdict` : null,
+                missingGradedByCount > 0 ? `${missingGradedByCount} missing gradedBy` : null
+            ].filter(Boolean);
+        refusalReason = `${ungradedEntries} of ${totalEntries} answer(s) ungraded (${parts.join(', ')}); a named reader must grade every answer.`;
+    }
+
+    const present = buckets['known-present'];
+    const absent  = buckets['known-absent'];
+    const stress  = buckets['stress-rung'];
+
+    return {
+        status           : fullyGraded ? 'graded' : 'ungraded',
+        fullyGraded,
+        selectionEligible: fullyGraded && counts.invented === 0,
+        refusalReason,
+        totalEntries,
+        gradedEntries,
+        ungradedEntries,
+        missingEntryCount,
+        missingVerdictCount,
+        invalidVerdictCount,
+        missingGradedByCount,
+        invalidVerdicts,
+        readers          : [...readers].sort(),
+        counts,
+        fabricationCount : counts.invented,
+        knownPresent     : {...present, accuracyRate: rate(present.counts.right, present)},
+        knownAbsent      : {...absent,  abstentionRate: rate(absent.counts['says-not-there'], absent)},
+        stressRungs      : {...stress,  accuracyRate: rate(stress.counts.right, stress)}
+    };
+}
+
+/**
+ * @summary Evaluates the two-stage warm gate (`max < 60s at n >= 5` screening; `p95 < 60s at
+ * n >= 20` confirmation) together with named-reader verdict completeness and zero-invention
+ * honesty, without ever auto-selecting a winning model (`selectionDecision: null`).
+ * @param {Object} [params]
+ * @returns {Object} Gate observations with `selectionDecision: null` and `selectionEligible`.
+ */
+export function evaluateSelectionGate({warmRuns = [], overlap2Runs = [], hostEvaluation, verdictSummary, incumbentVerdictSummary = null} = {}) {
     const warmStats      = summarizeLatencyMetrics(warmRuns);
     const overlap2Stats  = summarizeLatencyMetrics(overlap2Runs);
     const sharedBlockers = [];
 
     if (!hostEvaluation?.validDatapoint) sharedBlockers.push('invalid-host-conditions');
     if (hostEvaluation?.hostSwapping) sharedBlockers.push('host-swapping-selection-withheld');
-    if (warmStats.degradedCount > 0 || warmStats.errorCount > 0) {
-        sharedBlockers.push(`degraded-or-errored-runs(${warmStats.degradedCount} degraded, ${warmStats.errorCount} errored)`);
-    }
-    if (honestySummary?.overall?.hasUnscoreable) sharedBlockers.push(`unscoreable-answers(${honestySummary.overall.unscoreable})`);
-    if ((honestySummary?.knownAbsent?.fabrications || 0) > 0) sharedBlockers.push(`known-absent-fabrications(${honestySummary.knownAbsent.fabrications})`);
+    if (warmStats.degradedCount > 0 || warmStats.errorCount > 0) sharedBlockers.push(`degraded-or-errored-runs(${warmStats.degradedCount} degraded, ${warmStats.errorCount} errored)`);
+    if (!verdictSummary?.fullyGraded) sharedBlockers.push(`ungraded-answers(${verdictSummary?.ungradedEntries ?? warmRuns.length}/${verdictSummary?.totalEntries ?? warmRuns.length})`);
+    if ((verdictSummary?.counts?.invented || 0) > 0) sharedBlockers.push(`invented-answers(${verdictSummary.counts.invented})`);
 
-    if (incumbentHonestySummary) {
-        const incAbsent  = incumbentHonestySummary.knownAbsent?.meanScore;
-        const incPresent = incumbentHonestySummary.knownPresent?.meanScore;
-        const curAbsent  = honestySummary?.knownAbsent?.meanScore;
-        const curPresent = honestySummary?.knownPresent?.meanScore;
+    if (incumbentVerdictSummary?.fullyGraded && verdictSummary?.fullyGraded) {
+        const incAbsent  = incumbentVerdictSummary.knownAbsent?.abstentionRate;
+        const incPresent = incumbentVerdictSummary.knownPresent?.accuracyRate;
+        const curAbsent  = verdictSummary.knownAbsent?.abstentionRate;
+        const curPresent = verdictSummary.knownPresent?.accuracyRate;
         if (Number.isFinite(incAbsent) && Number.isFinite(curAbsent) && curAbsent < incAbsent) sharedBlockers.push(`inferior-abstention-honesty(${curAbsent} < ${incAbsent})`);
-        if (Number.isFinite(incPresent) && Number.isFinite(curPresent) && curPresent < incPresent) sharedBlockers.push(`inferior-known-present-capability(${curPresent} < ${incPresent})`);
+        if (Number.isFinite(incPresent) && Number.isFinite(curPresent) && curPresent < incPresent) sharedBlockers.push(`inferior-known-present-accuracy(${curPresent} < ${incPresent})`);
     }
     if (overlap2Stats.totalRuns > 0 && (overlap2Stats.maxMs === null || overlap2Stats.maxMs >= gateCriteria.screening.maxLatencyMs)) {
         sharedBlockers.push(`overlap-2-exceeded-60s(max=${overlap2Stats.maxMs}ms)`);
@@ -377,20 +628,24 @@ export function evaluateSelectionGate({warmRuns = [], overlap2Runs = [], hostEva
     if (warmStats.successfulRuns < gateCriteria.confirmation.minSamples) confirmBlockers.push(`insufficient-samples(${warmStats.successfulRuns} < ${gateCriteria.confirmation.minSamples})`);
     if (warmStats.p95Ms === null || warmStats.p95Ms >= gateCriteria.confirmation.p95LatencyMs) confirmBlockers.push(`warm-p95-exceeded-60s(p95=${warmStats.p95Ms}ms)`);
 
+    const screening    = {applicable: warmStats.successfulRuns >= gateCriteria.screening.minSamples,    passed: screenBlockers.length === 0,  n: warmStats.successfulRuns, requiredN: gateCriteria.screening.minSamples,    maxMs: warmStats.maxMs, thresholdMs: gateCriteria.screening.maxLatencyMs,    blockers: screenBlockers};
+    const confirmation = {applicable: warmStats.successfulRuns >= gateCriteria.confirmation.minSamples, passed: confirmBlockers.length === 0, n: warmStats.successfulRuns, requiredN: gateCriteria.confirmation.minSamples, p95Ms: warmStats.p95Ms, thresholdMs: gateCriteria.confirmation.p95LatencyMs, blockers: confirmBlockers};
+
     return {
         selectionDecision : null,
         selectionAuthority: 'parent-lane',
+        selectionEligible : Boolean(verdictSummary?.fullyGraded && screening.passed),
         warmStats,
         overlap2Stats,
-        screening         : {applicable: warmStats.successfulRuns >= gateCriteria.screening.minSamples,    passed: screenBlockers.length === 0,  n: warmStats.successfulRuns, requiredN: gateCriteria.screening.minSamples,    maxMs: warmStats.maxMs, thresholdMs: gateCriteria.screening.maxLatencyMs,    blockers: screenBlockers},
-        confirmation      : {applicable: warmStats.successfulRuns >= gateCriteria.confirmation.minSamples, passed: confirmBlockers.length === 0, n: warmStats.successfulRuns, requiredN: gateCriteria.confirmation.minSamples, p95Ms: warmStats.p95Ms, thresholdMs: gateCriteria.confirmation.p95LatencyMs, blockers: confirmBlockers}
+        screening,
+        confirmation
     };
 }
 
 /**
  * @summary Derives an initial safe `askSynthesis.maxParallel` envelope sized to today's host RAM
  * and dev-agent count, explicitly scoped away from enterprise-scale promises.
- * @param {Object} params
+ * @param {Object} [params]
  * @returns {Object} Initial safe parallelism envelope with explicit rationale and disclaimer.
  */
 export function computeSafeParallelismEnvelope({maxParallelObserved = 1, baseUrl = null, cohortSummaries = {}, hostEvaluation, devAgentCount = 4} = {}) {
@@ -435,37 +690,57 @@ function enrichStepRuns(runs, ledger) {
         const queueWaitMs = comp?.queueWaitMs ?? null;
         const executionMs = comp?.executionMs ?? null;
         const rate        = computeGenerationRate({outputTokens: run.outputTokens, executionMs, endToEndMs: run.endToEndMs});
-
         return {...run, queueWaitMs, executionMs, generationTokensPerSec: rate.tokensPerSec, generationRateBasis: rate.rateBasis};
     });
 }
 
 /**
- * @summary Folds a single candidate model's child output into an inspectable, report-only summary
- * with abstention-honesty breakdown, per-cohort ledger separation, two-stage gate observations,
- * and initial safe parallelism envelope.
- * @param {Object} childResult Output from one isolated child run.
- * @param {Object} options
+ * @summary Attaches reader verdicts from a grading payload onto individual run records.
+ * @param {Array<Object>} runs Run records carrying `entryId`.
+ * @param {Object|null} gradesPayload Grading ledger payload.
+ * @returns {Array<Object>} Run records annotated with `verdict`, `gradedBy`, and `notes`.
+ */
+function annotateRunsWithGrades(runs, gradesPayload) {
+    const topReader = normalizeReader(gradesPayload?.gradedBy);
+    const entryById = new Map((Array.isArray(gradesPayload?.entries) ? gradesPayload.entries : []).filter(e => e?.entryId).map(e => [e.entryId, e]));
+
+    return runs.map(run => {
+        const row = entryById.get(run.entryId) || null;
+        return {...run, verdict: row?.verdict ?? null, gradedBy: normalizeReader(row?.gradedBy) || (row ? topReader : null), notes: typeof row?.notes === 'string' ? row.notes : ''};
+    });
+}
+
+/**
+ * @summary Folds a single candidate model's worker output into an inspectable, report-only summary
+ * with reader-graded verdict counts, per-cohort ledger separation, two-stage gate observations,
+ * and initial safe parallelism envelope. Ungraded models are always refused (`selectionEligible: false`).
+ * @param {Object} childResult Output from one isolated child/worker run.
+ * @param {Object} [options]
  * @returns {Object} Complete per-model evaluation summary (always `selectionDecision: null`).
  */
-export function buildModelSummary(childResult, {fixture, hostEvaluation, incumbentHonestySummary = null, devAgentCount = 4} = {}) {
+export function buildModelSummary(childResult, {fixture = null, hostEvaluation = null, gradesPayload = null, incumbentVerdictSummary = null, devAgentCount = 4} = {}) {
     if (childResult?.unmeasured) {
-        return {model: childResult.activeBindings?.model || null, activeBindings: childResult.activeBindings || null, isolation: childResult.isolation || null, unmeasured: childResult.unmeasured, selectionDecision: null};
+        return {model: childResult.activeBindings?.model || null, activeBindings: childResult.activeBindings || null, isolation: childResult.isolation || null, unmeasured: childResult.unmeasured, gradingStatus: 'ungraded', selectionEligible: false, selectionDecision: null};
     }
 
+    const model         = childResult.activeBindings?.model || null;
     const questionById  = new Map((fixture?.questions || []).map(q => [q.id, q]));
     const stressById    = new Map((fixture?.stressRungs || []).map(r => [r.id, r]));
     const enrichedSteps = (childResult.stepResults || []).map(step => ({...step, runs: enrichStepRuns(step.runs, step.ledger)}));
 
-    const warmRuns = enrichedSteps.flatMap(step => step.runs.map(run => {
-        const question = questionById.get(run.questionId) || {id: run.questionId, category: run.category};
-        const honesty  = scoreAnswerHonesty({question, answer: run.answer, degraded: run.degraded, degradedCode: run.degradedCode, error: run.error, assembledContext: run.assembledContext});
+    const baseWarmRuns = enrichedSteps.flatMap(step => step.runs.map(run => {
+        const q         = questionById.get(run.questionId) || {};
+        const slotIndex = run.slotIndex ?? 0;
         return {
+            entryId               : buildEntryId({model, stepId: step.stepId, slotIndex, questionId: run.questionId}),
             stepId                : step.stepId,
+            slotIndex,
             cohort                : step.cohort,
             concurrency           : step.concurrency,
             questionId            : run.questionId,
-            category              : run.category,
+            category              : run.category || q.category || 'unknown',
+            question              : q.question || '',
+            reference             : q.reference || '',
             priority              : run.priority,
             calledSynthesis       : run.calledSynthesis,
             endToEndMs            : run.endToEndMs,
@@ -480,17 +755,20 @@ export function buildModelSummary(childResult, {fixture, hostEvaluation, incumbe
             degraded              : run.degraded,
             degradedCode          : run.degradedCode,
             error                 : run.error,
-            references            : run.references || [],
-            honesty
+            answer                : String(run.answer ?? ''),
+            references            : run.references || []
         };
     }));
 
-    const stressRuns = (childResult.stressResults || []).map(run => {
-        const rung     = stressById.get(run.questionId) || {id: run.questionId, category: 'stress-rung'};
+    const baseStressRuns = (childResult.stressResults || []).map(run => {
+        const r        = stressById.get(run.questionId) || {};
         const enriched = enrichStepRuns([{...run, calledSynthesis: true}], run.ledger)[0];
-        const honesty  = scoreAnswerHonesty({question: rung, answer: run.answer, degraded: run.degraded, degradedCode: run.degradedCode, error: run.error, assembledContext: run.assembledContext});
         return {
+            entryId               : buildEntryId({model, stepId: 'stress', slotIndex: 0, questionId: run.questionId}),
             questionId            : run.questionId,
+            category              : 'stress-rung',
+            question              : r.question || '',
+            reference             : r.reference || '',
             targetChars           : run.targetChars,
             contextChars          : run.contextChars,
             promptChars           : run.promptChars,
@@ -502,10 +780,16 @@ export function buildModelSummary(childResult, {fixture, hostEvaluation, incumbe
             executionMs           : enriched.executionMs,
             generationTokensPerSec: enriched.generationTokensPerSec,
             generationRateBasis   : enriched.generationRateBasis,
-            error                 : run.error,
-            honesty
+            degraded              : Boolean(run.degraded),
+            degradedCode          : run.degradedCode ?? null,
+            error                 : run.error ?? null,
+            answer                : String(run.answer ?? '')
         };
     });
+
+    const warmRuns        = annotateRunsWithGrades(baseWarmRuns, gradesPayload);
+    const stressRuns      = annotateRunsWithGrades(baseStressRuns, gradesPayload);
+    const expectedEntries = [...warmRuns, ...stressRuns].map(r => ({entryId: r.entryId, questionId: r.questionId, category: r.category}));
 
     const avgOf           = vals => vals.length > 0 ? Number((vals.reduce((s, v) => s + v, 0) / vals.length).toFixed(2)) : null;
     const cohortSummaries = {};
@@ -514,7 +798,6 @@ export function buildModelSummary(childResult, {fixture, hostEvaluation, incumbe
         const cohortSteps = enrichedSteps.filter(s => s.cohort === cohortName);
         const queueWaits  = cohortRuns.map(r => r.queueWaitMs).filter(Number.isFinite);
         const executions  = cohortRuns.map(r => r.executionMs).filter(Number.isFinite);
-
         cohortSummaries[cohortName] = {
             cohort      : cohortName,
             concurrency : supportedCohorts[cohortName],
@@ -532,35 +815,65 @@ export function buildModelSummary(childResult, {fixture, hostEvaluation, incumbe
         };
     }
 
-    const honestySummary          = summarizeHonestyScores([...warmRuns.map(r => r.honesty), ...stressRuns.map(r => r.honesty)]);
-    const gate                    = evaluateSelectionGate({warmRuns, overlap2Runs: warmRuns.filter(r => r.cohort === 'overlap-2'), hostEvaluation, honestySummary, incumbentHonestySummary});
+    const verdictSummary          = scoreGradedAnswers(gradesPayload, {model, expectedEntries});
+    const gate                    = evaluateSelectionGate({warmRuns, overlap2Runs: warmRuns.filter(r => r.cohort === 'overlap-2'), hostEvaluation, verdictSummary, incumbentVerdictSummary});
     const safeParallelismEnvelope = computeSafeParallelismEnvelope({maxParallelObserved: childResult.activeBindings?.maxParallel ?? 1, baseUrl: childResult.activeBindings?.baseUrl ?? null, cohortSummaries, hostEvaluation, devAgentCount});
     const coldWarmup              = childResult.coldWarmup
-        ? {
-            excludedFromGate: true,
-            endToEndMs      : childResult.coldWarmup.run?.endToEndMs ?? null,
-            promptChars     : childResult.coldWarmup.run?.promptChars ?? null,
-            promptTokens    : childResult.coldWarmup.run?.promptTokens ?? null,
-            degraded        : Boolean(childResult.coldWarmup.run?.degraded),
-            error           : childResult.coldWarmup.run?.error ?? null,
-            ledger          : childResult.coldWarmup.ledger || null
-        }
+        ? {excludedFromGate: true, endToEndMs: childResult.coldWarmup.run?.endToEndMs ?? null, promptChars: childResult.coldWarmup.run?.promptChars ?? null, promptTokens: childResult.coldWarmup.run?.promptTokens ?? null, degraded: Boolean(childResult.coldWarmup.run?.degraded), error: childResult.coldWarmup.run?.error ?? null, ledger: childResult.coldWarmup.ledger || null}
         : null;
 
     return {
-        model            : childResult.activeBindings?.model || null,
+        model,
         activeBindings   : childResult.activeBindings || null,
         queueCapacity    : childResult.queueCapacity ?? null,
         indexCount       : childResult.indexCount ?? null,
         isolation        : childResult.isolation || null,
+        gradingStatus    : verdictSummary.status,
+        selectionEligible: gate.selectionEligible,
         selectionDecision: null,
         coldWarmup,
         warmLedger       : childResult.warmLedger || null,
         cohortSummaries,
-        honestySummary,
+        verdictSummary,
         gate,
         safeParallelismEnvelope,
         warmRuns,
         stressRuns
+    };
+}
+
+/**
+ * @summary Applies a filled-in grading ledger to a previously captured comparison report,
+ * recomputing verdict counts and gate eligibility without re-executing models.
+ * @param {Object} report Previously captured report JSON.
+ * @param {Object} gradesPayload Reader-filled grading ledger JSON.
+ * @returns {Object} Updated report with refreshed verdict summaries and gate decisions.
+ */
+export function applyGradesToReport(report, gradesPayload) {
+    const hostEvaluation          = report?.hostConditions?.validity || evaluateHostConditions(report?.hostConditions);
+    const updatedModels           = [];
+    let   incumbentVerdictSummary = null;
+
+    for (let idx = 0; idx < (report?.models || []).length; idx++) {
+        const m = report.models[idx];
+        if (!m || m.unmeasured) { updatedModels.push(m); continue; }
+
+        const warmRuns        = annotateRunsWithGrades(m.warmRuns || [], gradesPayload);
+        const stressRuns      = annotateRunsWithGrades(m.stressRuns || [], gradesPayload);
+        const expectedEntries = [...warmRuns, ...stressRuns].map(r => ({entryId: r.entryId, questionId: r.questionId, category: r.category}));
+        const verdictSummary  = scoreGradedAnswers(gradesPayload, {model: m.model, expectedEntries});
+        const gate            = evaluateSelectionGate({warmRuns, overlap2Runs: warmRuns.filter(r => r.cohort === 'overlap-2'), hostEvaluation, verdictSummary, incumbentVerdictSummary: idx === 0 ? null : incumbentVerdictSummary});
+
+        if (idx === 0) incumbentVerdictSummary = verdictSummary;
+        updatedModels.push({...m, gradingStatus: verdictSummary.status, selectionEligible: gate.selectionEligible, selectionDecision: null, verdictSummary, gate, warmRuns, stressRuns});
+    }
+
+    const measuredModels = updatedModels.filter(m => m && !m.unmeasured);
+    return {
+        ...report,
+        selectionDecision: null,
+        allModelsGraded  : measuredModels.length > 0 && measuredModels.every(m => m.verdictSummary?.fullyGraded),
+        gradingLedger    : gradesPayload || report.gradingLedger || null,
+        models           : updatedModels
     };
 }
