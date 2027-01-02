@@ -3,8 +3,8 @@
  * @summary Pure projection of one viewer's graph rows into the columnar answer of `get_graph_scene`.
  *
  * A graph has hundreds of thousands of nodes and over a million relations, so everything here works on numbers.
- * A node is its place among the ids. A relation is one key made of the places of its source, its target and its
- * type's name: sorted keys are sorted relations, and doubles lie side by side.
+ * A node is its place among the ids. A relation is three numbers, the places of its source and its target and that of
+ * its type's name. They stay three: one number made of them would be rounded in a large graph, and relations lost.
  */
 
 const
@@ -24,7 +24,7 @@ const
     ]);
 
 /**
- * @summary Orders two texts by their code units, the order of every list in a scene.
+ * @summary Orders two texts by their code units, the order of the relations and of the nodes after a cut.
  * @param {String} a
  * @param {String} b
  * @returns {Number}
@@ -32,21 +32,48 @@ const
 export const compareCodeUnits = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 /**
- * @summary Picks the `max` items with the lowest score, the earlier one on a tie, and answers them in their own order.
- * @param {Number} length How many items there are. An item is its index.
- * @param {Number} max
- * @param {Function} scoreOf `(index) → Number`, a whole number.
- * @returns {Uint32Array} The picked indices, ascending.
+ * @summary Orders two texts by their bytes as SQLite does, the order of the nodes in a whole answer. It differs from
+ * {@link compareCodeUnits} only for characters beyond U+FFFF.
+ * @param {String} a
+ * @param {String} b
+ * @returns {Number}
  */
-function pickLowest(length, max, scoreOf) {
-    const scores = new Float64Array(length);
+const compareBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
-    for (let index = 0; index < length; index++) {
-        scores[index] = scoreOf(index) * length + index
+/**
+ * @summary Orders items by a whole number that each of them has, and keeps their order where it is the same.
+ *
+ * It counts and compares nothing, so a million items take a few milliseconds.
+ * @param {Uint32Array} items
+ * @param {Number} limit Every number is below it.
+ * @param {Function} numberOf `(item) → Number`
+ * @returns {Uint32Array}
+ */
+function orderBy(items, limit, numberOf) {
+    const
+        next    = new Uint32Array(limit + 1),
+        ordered = new Uint32Array(items.length);
+
+    items.forEach(item => {next[numberOf(item) + 1]++});
+
+    for (let number = 1; number < limit; number++) {
+        next[number] += next[number - 1]
     }
 
-    return Uint32Array.from(scores.sort().subarray(0, max), score => score % length).sort()
+    items.forEach(item => {ordered[next[numberOf(item)]++] = item});
+
+    return ordered
 }
+
+/**
+ * @summary Picks the `max` items with the lowest score, the earlier one on a tie, and answers them in their own order.
+ * @param {Uint32Array} items Ascending.
+ * @param {Number} max
+ * @param {Number} limit Every score is below it.
+ * @param {Function} scoreOf `(item) → Number`, a whole number.
+ * @returns {Uint32Array}
+ */
+const pickLowest = (items, max, limit, scoreOf) => orderBy(items, limit, scoreOf).subarray(0, max).sort();
 
 /**
  * @summary Cuts the rows to the budget and writes them as columns.
@@ -62,7 +89,7 @@ function pickLowest(length, max, scoreOf) {
  * Tier 2: mailbox routing, and everything between two ephemeral nodes.
  * @param {Object} options
  * @param {Object} options.budget `{maxNodes, maxEdges}`.
- * @param {Object[]} options.nodes Visible nodes, in the order of their ids.
+ * @param {Object[]} options.nodes Visible nodes, their ids in the order of {@link compareCodeUnits}.
  * @param {Number[]} options.relations Visible relations as `[source, target, type, …]`, indices into `nodes` and `types`, in any order.
  * @param {Object} options.sources The property each kind's `lastActivityAt` was read from.
  * @param {String[]} options.types The name of each relation type.
@@ -75,46 +102,44 @@ export async function toSceneColumns({budget, nodes, relations, sources, types, 
         nameOf    = types.map(type => names.indexOf(type)),
         isRouting = names.map(name => MESSAGE_ROUTING_TYPES.has(name)),
         ephemeral = Uint8Array.from(nodes, ({kind}) => EPHEMERAL_KINDS.has(kind) ? 1 : 0),
-        degree    = new Uint32Array(nodes.length);
+        degree    = new Uint32Array(nodes.length),
+        isSame    = (a, b) => relations[a] === relations[b] && relations[a + 1] === relations[b + 1] && relations[a + 2] === relations[b + 2];
 
-    let keys = new Float64Array(relations.length / 3);
+    // A relation is where its three numbers begin.
+    let rows = new Uint32Array(relations.length / 3).map((row, index) => index * 3);
 
-    for (let index = 0; index < keys.length; index++) {
-        keys[index] = (relations[index * 3] * nodes.length + relations[index * 3 + 1]) * names.length + nameOf[relations[index * 3 + 2]]
+    // By type, by target, by source: the last order counts most, so doubles end up side by side.
+    for (const [limit, numberOf] of [
+        [names.length, row => nameOf[relations[row + 2]]],
+        [nodes.length, row => relations[row + 1]],
+        [nodes.length, row => relations[row]]
+    ]) {
+        rows = orderBy(rows, limit, numberOf);
+        await yieldThread()
     }
 
-    keys.sort();
-    keys = keys.filter((key, index) => key !== keys[index - 1]);
-    await yieldThread();
+    rows = rows.filter((row, index) => index === 0 || !isSame(row, rows[index - 1]));
 
     const
-        source = new Uint32Array(keys.length),
-        target = new Uint32Array(keys.length),
-        type   = new Uint32Array(keys.length);
+        source = rows.map(row => relations[row]),
+        target = rows.map(row => relations[row + 1]),
+        type   = rows.map(row => nameOf[relations[row + 2]]);
 
-    keys.forEach((key, index) => {
-        const ends = Math.floor(key / names.length);
-
-        source[index] = Math.floor(ends / nodes.length);
-        target[index] = ends % nodes.length;
-        type[index]   = key % names.length;
-
-        degree[source[index]]++;
-        degree[target[index]]++
-    });
+    source.forEach(place => {degree[place]++});
+    target.forEach(place => {degree[place]++});
     await yieldThread();
 
     const
         most     = degree.reduce((a, b) => Math.max(a, b), 0),
         places   = Uint32Array.from(nodes, (node, place) => place),
         answered = nodes.length > budget.maxNodes
-            ? pickLowest(nodes.length, budget.maxNodes, place => ephemeral[place] * (most + 1) + most - degree[place])
-            : places,
+            ? pickLowest(places, budget.maxNodes, 2 * (most + 1), place => ephemeral[place] * (most + 1) + most - degree[place])
+            : [...places].sort((a, b) => compareBytes(nodes[a].id, nodes[b].id)),
         position = new Int32Array(nodes.length).fill(-1);
 
     answered.forEach((place, index) => {position[place] = index});
 
-    let edges = Uint32Array.from(keys, (key, index) => index).filter(edge => position[source[edge]] >= 0 && position[target[edge]] >= 0);
+    let edges = rows.map((row, index) => index).filter(edge => position[source[edge]] >= 0 && position[target[edge]] >= 0);
 
     await yieldThread();
 
@@ -125,11 +150,8 @@ export async function toSceneColumns({budget, nodes, relations, sources, types, 
             return ephemeralEnds === 0 ? 0 : ephemeralEnds === 1 && !isRouting[type[edge]] ? 1 : 2
         };
 
-        edges = pickLowest(edges.length, budget.maxEdges, index => {
-            const edge = edges[index];
-
-            return tierOf(edge) * (2 * most + 1) + 2 * most - degree[source[edge]] - degree[target[edge]]
-        }).map(index => edges[index]);
+        edges = pickLowest(edges, budget.maxEdges, 3 * (2 * most + 1), edge =>
+            tierOf(edge) * (2 * most + 1) + 2 * most - degree[source[edge]] - degree[target[edge]]);
         await yieldThread()
     }
 
@@ -178,6 +200,6 @@ export async function toSceneColumns({budget, nodes, relations, sources, types, 
         edges    : flat,
         counts   : {nodes: kept.length, edges: edges.length, unlinked: kept.length - linked.reduce((sum, value) => sum + value, 0)},
         budget,
-        truncated: {nodes: kept.length < nodes.length, edges: edges.length < keys.length}
+        truncated: {nodes: kept.length < nodes.length, edges: edges.length < rows.length}
     };
 }
