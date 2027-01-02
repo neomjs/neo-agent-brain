@@ -16,7 +16,7 @@ import {normalizeLoopbackPlaneBase} from '../../../../../../ai/services/fleet/lo
 const source = fs.readFileSync(new URL('../../../../../../ai/services/fleet/devFleetServer.mjs', import.meta.url), 'utf8');
 
 /** @summary Execute the actual post-admission boot statements with isolated transport/observer seams. */
-function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:3102', start, manifestPath = null, stateDir = manifestPath ? '/fixture/receiver/state' : null}) {
+function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:3102', start, manifestPath = null, seats = {}, stateDir = manifestPath ? '/fixture/receiver/state' : null}) {
     const begin = source.indexOf('        // Claim the transport before starting an observer'),
         end     = source.indexOf('        // AWAITED plane teardown', begin);
     if (begin < 0 || end < 0) throw new Error('Fleet boot statement anchors changed');
@@ -42,7 +42,7 @@ function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:
                 addMessage() { events.push('send') },
                 callTool: async (name, args) => { pulses.push([name, args]); return {messageId: 'MESSAGE:fixture-reply'} }
             } : null,
-            lifecycle                  : {harnessAcquisitionContext: family => ({family, optedIn: false})},
+            lifecycle                  : {getSeat: id => seats[id] ?? null, harnessAcquisitionContext: family => ({family, optedIn: false})},
             wireFleetHarnessAcquisition: options => {
                 acquireOptions = options;
                 events.push(['acquire', options.context('codex-desktop'), options.intervalMs]);
@@ -125,6 +125,13 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         release();
         await expect(running).rejects.toMatchObject({code: 'EADDRINUSE'});
         expect(h.events).toEqual(['listen'])
+    });
+
+    test('a seat runs here only while the lifecycle holds the agent process this server spawned', async () => {
+        let transport;
+        const h = bootSlice({seats: {ada: {child: {pid: 1}}, bob: {child: null}}, start: options => {transport = options; return {close() {}}}});
+        await h.run();
+        expect(['ada', 'bob', 'eve'].map(seatId => transport.runsHere(seatId))).toEqual([true, false, false])
     });
 
     test('only an enabled plane-mode owner connects the one observer to a wake round; any plane session publishes the copy', async () => {

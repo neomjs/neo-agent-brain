@@ -32,10 +32,10 @@ function isNonEmptyString(value) {
  *
  * Security and lifecycle invariants:
  * - **Server-stamped actor provenance:** caller-supplied identity fields (`actor`, `decidedBy`,
- *   `ownerPrincipal`, `principal`, etc.) are rejected; the admitted `admission.ownerPrincipal` is
+ *   `ownerPrincipal`, `principal`, etc.) are rejected; the admission's {@link #actorOf} is
  *   stamped as the change actor and recorded in the seat's transcript.
- * - **Operator authorization:** every read or write checks `FleetRegistryService#operatesSeat`
- *   before reaching the registered seat.
+ * - **Authorization:** every read or write asks {@link #decidesForSeat} before reaching the
+ *   registered seat.
  * - **Oversight protection:** oversight-removing modes are delegated to `seat.setOption`, which
  *   never auto-enables them without confirmation.
  * - **Mid-turn safety:** changes issued while a seat is `busy` or `asks` return immediately with

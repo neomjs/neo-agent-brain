@@ -1016,6 +1016,8 @@ async function boot() {
             eventFanout,
             seatStreamHub,
             viewerContext : viewer,
+            // Custody: this server answers for a seat only while it holds the agent process it spawned
+            runsHere      : seatId => Boolean(lifecycle.getSeat(seatId)?.child),
             allowedOrigins: origins,
             // The launcher's custody decision, resolved at the use site: Agent Institution arms
             // the browser bearer handshake in this process env; a standalone boot defaults off.

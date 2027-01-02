@@ -39,9 +39,9 @@ export const ADMISSION_BEARING_METHODS = Object.freeze([
  *                                   object for `defineAgent`, an id string for the lifecycle ops,
  *                                   omitted for `listAgents` / `fleetStatus`.
  * @param {Object} [bridge=FleetControlBridge] The control surface; inject a stub in tests.
- * @param {Object|null} [admission=null] `{ownerPrincipal}` from the admitted request context. Only a
- *     {@link ADMISSION_BEARING_METHODS} verb receives it, as its second argument, so operator
- *     authority comes from admission.
+ * @param {Object|null} [admission=null] The server's own stamp: `{ownerPrincipal}` from a plane login, or the
+ *     local server's custody `{local, viewer, runsHere}`. Only a {@link ADMISSION_BEARING_METHODS} verb receives
+ *     it, as its second argument, so operator authority comes from admission.
  * @returns {Promise<Object>} Versioned finite-state response envelope.
  */
 export async function dispatchFleetRequest(request = {}, bridge = FleetControlBridge, admission = null) {

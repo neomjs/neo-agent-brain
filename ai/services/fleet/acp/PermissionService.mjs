@@ -57,8 +57,8 @@ function hasForgedProvenanceKey(params) {
  *
  * Holds pending `session/request_permission` questions across seats, persists the waiting queue
  * atomically to `acp-permissions.json` in the Fleet data root, routes viewer answers strictly under
- * server-stamped seat operator authority (`FleetRegistryService#operatesSeat`), and enforces
- * first-answer-wins settlement so a second caller learns what was decided and by whom.
+ * a server-stamped admission ({@link #decidesForSeat}), and enforces first-answer-wins settlement
+ * so a second caller learns what was decided and by whom.
  *
  * An open permission lives only for its running turn: when a new host process loads
  * persisted waiting records whose agent pipes no longer exist, it reconciles them immediately as
@@ -138,14 +138,13 @@ class PermissionService extends SeatService {
     storeLoaded = false
 
     /**
-     * @summary Answers one waiting ACP permission request on behalf of an admitted seat operator.
-     * First answer wins synchronously; any later answer receives what was decided and by whom. A
-     * viewer without `operatesSeat` authority for the request's seat is refused without disclosing
-     * prior outcomes or mutating the queue.
+     * @summary Answers one waiting ACP permission request for whoever may decide for its seat.
+     * First answer wins synchronously; any later answer receives what was decided and by whom. Whom
+     * {@link #decidesForSeat} refuses learns no prior outcome and changes nothing in the queue.
      * @param {Object}      [params={}]
      * @param {String}       params.optionId  One of the offered option IDs on the waiting request.
      * @param {String}       params.requestId Identifier returned by {@link #listPermissionRequests}.
-     * @param {Object|null} [admission=null]  Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @param {Object|null} [admission=null]  Server-stamped, see {@link #actorOf}.
      * @returns {Object}
      */
     answerPermission(params={}, admission=null, {registry=null}={}) {
@@ -393,11 +392,11 @@ class PermissionService extends SeatService {
     }
 
     /**
-     * @summary Lists currently waiting permission requests across all seats that the admitted viewer
-     * operates, ordered oldest first.
+     * @summary Lists currently waiting permission requests across all seats the admitted viewer may
+     * decide for, ordered oldest first.
      * @param {Object}      [params={}]
-     * @param {String}      [params.seatId] Optional filter narrowing to one operated seat.
-     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @param {String}      [params.seatId] Optional filter narrowing to one of those seats.
+     * @param {Object|null} [admission=null] Server-stamped, see {@link #actorOf}.
      * @returns {{count: Number, ok: Boolean, reason?: String, requests: Object[], status?: String}}
      */
     listPermissionRequests(params={}, admission=null, {registry=null}={}) {
