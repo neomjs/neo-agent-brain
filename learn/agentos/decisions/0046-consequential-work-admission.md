@@ -2,7 +2,7 @@
 
 | Attribute | Value |
 |---|---|
-| **Status** | Accepted on operator merge of the approved, green [PR 3160](https://github.com/neomjs/neo-agent-brain/pull/3160) under [ADR 0005 §9](0005-adr-at-graduation-for-ideation-sandbox.md#9-status--lifecycle). Design ratified 2027-01-02. Draft until merge. Verify adoption separately. |
+| **Status** | Accepted — design ratified 2027-01-02, effective only on operator merge of the approved, green [PR 3160](https://github.com/neomjs/neo-agent-brain/pull/3160) under [ADR 0005 §9](0005-adr-at-graduation-for-ideation-sandbox.md#9-status--lifecycle). |
 | **Decision owner** | Neo maintainers, recorded by @neo-gpt-sophie |
 | **Authority** | [Engine discussion 25464](https://github.com/neomjs/neo/discussions/25464), points 2 and 3, [independent ratification](https://github.com/neomjs/neo/discussions/25464#discussioncomment-21017681) and [Brain issue 3159](https://github.com/neomjs/neo-agent-brain/issues/3159) |
 | **Decision Record relations** | aligned-with `adr:adr-at-graduation-for-ideation-sandbox` |
@@ -31,6 +31,14 @@ owner can decide whether the result is still wanted. `attemptId` distinguishes t
 commission, revision or trial. Use identities already available to the consumer. These names
 describe the information needed and introduce no required wire fields or separate registry.
 
+The owner of `outcomeRef` can withdraw one attempt while still requiring the result, or stop the
+entire outcome. Respect a direct stop immediately. If it exists only in chat, a file or a relay,
+the receiving maintainer records its scope, source and who can lift it on the owning issue, PR
+or task before handing work on. Share only information permitted there. A different consumer
+can rely on the stop once it is on that record. If the record and the instruction conflict, keep
+the affected work stopped while the owner resolves the conflict. Only the authority that owns
+the stop can release it.
+
 The consumer checks the current ruling before dispatch, on dequeue, after a wait or restart,
 and before the next independently stoppable unit. A batch can use a bounded local observation
 between units. If its freshness or scope is uncertain, refresh from the owner before spending on
@@ -52,14 +60,14 @@ These six operations define the coverage of this decision. The owner of each imp
 must show where a stale order would actually start work.
 
 <!-- binding-inventory: consequential-work-consumers -->
-| Operation | Consumer and distinguishing case |
-|---|---|
-| `commission` | Before sending a brief, the caller corrects the order against the current owner. An isolated helper returns unresolved authority to the caller. Exercise the same choice without a helper hook. |
-| `queued-task` | The recipient reads the [current message](../../../ai/services/memory-core/MailboxService.mjs) and claims the task against the expected state. A failed or stale claim starts no worker. Verify a replacement can proceed. |
-| `held-run` | Preserve [outside-contributor admission](https://github.com/neomjs/neo/blob/3483d71a22bbd598cd1a030aa5d14079ca2f62bf/buildScripts/util/releaseHeldRuns.mjs#L225-L290), including explicit releases and accepted PRs. Recheck a later withdrawal even when the head is unchanged. |
-| `engine-tests` | For [PR-bound tests](https://github.com/neomjs/neo/blob/3483d71a22bbd598cd1a030aa5d14079ca2f62bf/.github/workflows/test.yml#L81-L109), require an open PR and the current head. A linked issue closed as `NOT_PLANNED` withdraws commissioned implementation. `COMPLETED` still allows requested post-merge diagnostics. Preserve independent push and manual runs. |
-| `batch` | The consuming runner rechecks before each separately dispatchable operation. Withdraw after item one. A global stop ends that work while an individual item error leaves independent items runnable. |
-| `pickup` | On a fresh session, manual start, compaction or continuing goal, check the shared decision before the first expensive action. Repeat with a clean checkout lacking the sender’s files. A [rotation prompt](../../../ai/daemons/wake/sessionRotation.mjs) is one delivery path. |
+| Operation | Existing check at ratification | Required decision and control |
+|---|---|---|
+| `commission` | [The helper hook](https://github.com/neomjs/neo/blob/dbf3064455680bf01032dc249410bf3410edbc5a/.claude/hooks/helperCallGuardHook.mjs#L24-L43) checks the selected helper and model. | The caller corrects the order against the current owner. An isolated helper returns unresolved authority to the caller. Repeat without a hook. |
+| `queued-task` | [The mailbox](../../../ai/services/memory-core/MailboxService.mjs) rejects a claim whose expected state is stale. | Read the current task before dispatch. A failed claim starts no worker. Verify a replacement can proceed. |
+| `held-run` | [Outside-contributor admission](https://github.com/neomjs/neo/blob/dbf3064455680bf01032dc249410bf3410edbc5a/buildScripts/util/releaseHeldRuns.mjs#L225-L290) checks PR eligibility. [Each poll](https://github.com/neomjs/neo/blob/dbf3064455680bf01032dc249410bf3410edbc5a/buildScripts/util/releaseHeldRuns.mjs#L569-L580) rechecks open state and SHA. | Preserve explicit releases and accepted PRs. Recheck a later withdrawal even when the head is unchanged. |
+| `engine-tests` | [The shared PR step](https://github.com/neomjs/neo/blob/dbf3064455680bf01032dc249410bf3410edbc5a/.github/workflows/test.yml#L81-L109) compares head SHAs only. | Require an open PR and the current head for PR work. A linked issue closed as `NOT_PLANNED` withdraws commissioned implementation. `COMPLETED` still allows requested post-merge diagnostics. Preserve independent push and manual runs. |
+| `batch` | [The embedding service](../../../ai/services/memory-core/TextEmbeddingService.mjs) can check a maintenance lease’s `shouldYield` between chunks. | Each runner checks the work owner before independently dispatchable units. Withdraw after item one. A global stop ends that work while an individual item error leaves independent items runnable. |
+| `pickup` | [The rotation builder](../../../ai/daemons/orchestrator/scheduling/sessionRotation.mjs) can include the seat’s [next dated item](../../../ai/services/graph/datedItemsSection.mjs) in its prompt. | Recheck the shared decision before spending on return, including manual starts, compaction and continuing goals. Repeat on a clean checkout without the sender’s files. |
 <!-- /binding-inventory -->
 
 ### Mailbox boundary
@@ -86,8 +94,7 @@ for a settlement change. Revalidate on recurrence, a changed runner or a newly s
 Retire a redundant check when the owner already handles both the refusal and the useful control.
 
 Verify the deployed revision and the evidence available to the receiver. Compare the first
-consequential action on a stale order, valid successor and unrelated job. Count starts after the
-withdrawal and record any false stop, abandoned work, elapsed cost before refusal and unknown
-costs. Following a named step proves delivery. To show learning, identify the first action beyond
-or against that instruction and the evidence that changed it. Recheck it on an ordinary return
-without a reminder. A repeat reopens the correction.
+operation on a stale order, valid successor and unrelated job. Count starts after the withdrawal,
+false stops and costs before refusal, including abandoned work. Record unknown costs explicitly.
+On an ordinary return, identify the evidence that changed a choice beyond or against the prompt.
+Reopen the correction if the failure recurs.
