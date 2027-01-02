@@ -104,6 +104,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'LM Studio `/v1/models` diagnostic probe (`fetchModels`).'
         },
+        'scripts/diagnostics/measureKbAskModels.mjs': {
+            probeSurface     : true,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Host resident-model `/v1/models` diagnostic probe (`captureHostConditions`).'
+        },
         'scripts/diagnostics/mcpHealthcheck.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['new AbortController()'],
@@ -492,6 +497,14 @@ const
         {
             module           : 'scripts/diagnostics/lmStudioEmbeddingInstances.mjs',
             symbol           : 'fetchModels',
+            disposition      : 'intervention',
+            effects          : ['abort-in-flight'],
+            armsDeadlineAbort: true,
+            note             : 'Issues `GET /v1/models` with `new AbortController()` + `setTimeout` abort.'
+        },
+        {
+            module           : 'scripts/diagnostics/measureKbAskModels.mjs',
+            symbol           : 'captureHostConditions',
             disposition      : 'intervention',
             effects          : ['abort-in-flight'],
             armsDeadlineAbort: true,

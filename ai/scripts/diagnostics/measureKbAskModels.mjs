@@ -124,6 +124,7 @@ export function isolatedUnder(isolation, scratchRoot) {
 /**
  * @summary Captures mandatory host conditions (swap state, container VM allocation, resident models)
  * and evaluates fail-closed datapoint validity plus the swapping selection tripwire.
+ * @probeDisposition intervention (abort-in-flight)
  * @param {Object} [options]
  * @returns {Promise<Object>} Host conditions bundle with `validity` evaluation.
  */
