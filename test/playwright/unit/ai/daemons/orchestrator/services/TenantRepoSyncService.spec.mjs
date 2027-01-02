@@ -1590,18 +1590,20 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                 slug          = 'org/proof-witness',
                 episodeKeys   = await seedAwaitingRepo(slug),
                 options       = sweepOptions(slug, createTaskStateService()),
-                cadenceSize   = TenantRepoSyncService.resolveEmbeddingProbeIdentity({episodeKeys, fraction: 0.25}).probeSize,
-                fullBandSize  = TenantRepoSyncService.resolveEmbeddingProbeIdentity({episodeKeys, fraction: 1}).probeSize,
-                received      = [],
-                originalEmbed = TextEmbeddingService.embedText;
+                cadenceSize     = TenantRepoSyncService.resolveEmbeddingProbeIdentity({episodeKeys, fraction: 0.25}).probeSize,
+                fullBandSize    = TenantRepoSyncService.resolveEmbeddingProbeIdentity({episodeKeys, fraction: 1}).probeSize,
+                received        = [],
+                receivedOptions = [],
+                originalEmbed   = TextEmbeddingService.embedText;
 
             expect(fullBandSize.sized, 'the template config resolves a band to compare against').toBe(true);
             expect(fullBandSize.input.length).toBeGreaterThan(3 * cadenceSize.input.length);
 
             // The fake provider records the input it was HANDED. A fixture that declared its own
             // fraction would pass on a sweep that never sent the full band.
-            TextEmbeddingService.embedText = async text => {
+            TextEmbeddingService.embedText = async (text, _provider, embedOptions) => {
                 received.push(text.length);
+                receivedOptions.push(embedOptions);
                 return new Array(AiConfig.vectorDimension).fill(0.5)
             };
 
@@ -1617,7 +1619,18 @@ test.describe('TenantRepoSyncService (#11790)', () => {
                 const proof = await TenantRepoSyncService.proveEmbeddingRecoveryAuthorization({timeoutMs: 1_000});
 
                 expect(received.at(-1), 'the proof sent the full band').toBe(fullBandSize.input.length);
-                expect(proof).toMatchObject({status: 'healthy', probeBandFraction: 1, probeSized: true});
+                expect(proof).toMatchObject({
+                    status             : 'healthy',
+                    probeBandFraction  : 1,
+                    probeEstimateTokens: fullBandSize.estimateTokens,
+                    probeSized         : true
+                });
+                for (const opts of receivedOptions) {
+                    expect(opts).toMatchObject({
+                        operationStage: 'embedding-canary',
+                        service       : 'orchestrator'
+                    });
+                }
 
                 const recovered = await TenantRepoSyncService.runTask(options);
 

@@ -841,7 +841,11 @@ export class Orchestrator extends OrchestratorBase {
      */
     beforeSetDataRecoveryActuatorService(value) {
         const reEmbedMissing = createReEmbedMissingHeal({
-            embedFn          : documents => TextEmbeddingService.embedTexts(documents, AiConfig.embeddingProvider),
+            embedFn          : documents => TextEmbeddingService.embedTexts(documents, AiConfig.embeddingProvider, {
+                operationLabel: 'orchestrator recovery re-embed',
+                operationStage: 'orchestrator-recovery-embedding',
+                service       : 'orchestrator'
+            }),
             auditCoverage    : ({evidence}) => ({missingVectorIds: Array.isArray(evidence?.missingVectorIds) ? evidence.missingVectorIds : []}),
             expectedDimension: AiConfig.vectorDimension
         });
@@ -1068,15 +1072,18 @@ export class Orchestrator extends OrchestratorBase {
      * @returns {Promise<{embedderHealthy: Boolean, dimensionConsistent: Boolean}>}
      */
     async probeFrozenCollectionHealth(collectionName, options = {}) {
-        const embedTexts = options.embedTexts || ((texts, provider, embedOptions) => TextEmbeddingService.embedTexts(texts, provider, embedOptions)),
-              probe      = await buildEmbeddingProbeBlock({
-                  cfg           : AiConfig,
-                  embedText     : async (text, provider, {signal, operationLabel}) => (await embedTexts([text], provider, {signal, operationLabel}))?.[0],
+        const probe = await buildEmbeddingProbeBlock({
+                  cfg      : AiConfig,
+                  embedText: async (text, provider, embedOptions) => (await (options.embedTexts
+                      ? options.embedTexts([text], provider, embedOptions)
+                      : TextEmbeddingService.embedTexts([text], provider, embedOptions)))?.[0],
                   input         : '__freeze-reprobe-health-canary__',
                   operationLabel: 'Orchestrator freeze re-probe',
+                  operationStage: 'embedding-canary',
+                  service       : 'orchestrator',
                   timeoutMs     : options.timeoutMs ?? AiConfig.orchestrator.recoveryActuator.freezeReprobeTimeoutMs
               }),
-              ok         = probe.status === 'healthy';
+              ok    = probe.status === 'healthy';
 
         return {embedderHealthy: ok, dimensionConsistent: ok};
     }

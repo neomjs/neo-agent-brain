@@ -1184,4 +1184,34 @@ test.describe('providerActivityLedger', () => {
             expect(hb.touch()).toBe(false);
         });
     });
+
+    test('persists every embedding stage in the expanded PROVIDER_ACTIVITY_STAGES vocabulary (#2283)', () => {
+        const addedStages = [
+            'adr-migration-embedding',
+            'graph-ingestion-embedding',
+            'kb-stale-embedding-repair',
+            'mc-import-reembed',
+            'mc-message-backfill-embedding',
+            'mc-query-embedding',
+            'mc-summary-embedding',
+            'orchestrator-recovery-embedding',
+            'vector-maintenance-embedding'
+        ];
+
+        for (const stage of addedStages) {
+            const id = beginProviderActivity(db, {
+                service         : 'memory-core',
+                operationStage  : stage,
+                role            : 'embedding',
+                provider        : 'ollama',
+                model           : 'qwen3-embedding',
+                priority        : 'batch',
+                enqueuedAt      : 100,
+                queueDisposition: 'neo-queued'
+            });
+
+            const row = db.prepare('SELECT operation_stage FROM provider_activity_log WHERE activity_id = ?').get(id);
+            expect(row.operation_stage).toBe(stage);
+        }
+    });
 });

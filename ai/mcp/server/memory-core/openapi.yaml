@@ -5117,7 +5117,7 @@ components:
         - lastSeenAt
       properties:
         service:          {type: string, enum: [knowledge-base, memory-core, dream-pipeline, orchestrator, unknown]}
-        operationStage:   {type: string, enum: [kb-query-embedding, kb-ask-synthesis, kb-tenant-ingestion-embedding, mc-wal-drain-embedding, mc-mini-summary, mc-session-summary, rem-tri-vector, rem-topology, embedding-canary, unknown]}
+        operationStage:   {type: string, enum: [adr-migration-embedding, embedding-canary, graph-ingestion-embedding, kb-ask-synthesis, kb-query-embedding, kb-stale-embedding-repair, kb-tenant-ingestion-embedding, mc-import-reembed, mc-message-backfill-embedding, mc-mini-summary, mc-query-embedding, mc-session-summary, mc-summary-embedding, mc-wal-drain-embedding, orchestrator-recovery-embedding, rem-topology, rem-tri-vector, vector-maintenance-embedding, unknown]}
         role:             {type: string, enum: [chat, embedding, unknown]}
         provider:         {type: string, enum: [gemini, ollama, openAiCompatible, unknown]}
         model:            {type: string, maxLength: 160}
@@ -5150,7 +5150,7 @@ components:
       properties:
         activityId:       {type: string}
         service:          {type: string, enum: [knowledge-base, memory-core, dream-pipeline, orchestrator, unknown]}
-        operationStage:   {type: string, enum: [kb-query-embedding, kb-ask-synthesis, kb-tenant-ingestion-embedding, mc-wal-drain-embedding, mc-mini-summary, mc-session-summary, rem-tri-vector, rem-topology, embedding-canary, unknown]}
+        operationStage:   {type: string, enum: [adr-migration-embedding, embedding-canary, graph-ingestion-embedding, kb-ask-synthesis, kb-query-embedding, kb-stale-embedding-repair, kb-tenant-ingestion-embedding, mc-import-reembed, mc-message-backfill-embedding, mc-mini-summary, mc-query-embedding, mc-session-summary, mc-summary-embedding, mc-wal-drain-embedding, orchestrator-recovery-embedding, rem-topology, rem-tri-vector, vector-maintenance-embedding, unknown]}
         role:             {type: string, enum: [chat, embedding, unknown]}
         provider:         {type: string, enum: [gemini, ollama, openAiCompatible, unknown]}
         model:            {type: string, maxLength: 160}
@@ -5181,7 +5181,7 @@ components:
       properties:
         activityId:       {type: string}
         service:          {type: string, enum: [knowledge-base, memory-core, dream-pipeline, orchestrator, unknown]}
-        operationStage:   {type: string, enum: [kb-query-embedding, kb-ask-synthesis, kb-tenant-ingestion-embedding, mc-wal-drain-embedding, mc-mini-summary, mc-session-summary, rem-tri-vector, rem-topology, embedding-canary, unknown]}
+        operationStage:   {type: string, enum: [adr-migration-embedding, embedding-canary, graph-ingestion-embedding, kb-ask-synthesis, kb-query-embedding, kb-stale-embedding-repair, kb-tenant-ingestion-embedding, mc-import-reembed, mc-message-backfill-embedding, mc-mini-summary, mc-query-embedding, mc-session-summary, mc-summary-embedding, mc-wal-drain-embedding, orchestrator-recovery-embedding, rem-topology, rem-tri-vector, vector-maintenance-embedding, unknown]}
         role:             {type: string, enum: [chat, embedding, unknown]}
         provider:         {type: string, enum: [gemini, ollama, openAiCompatible, unknown]}
         model:            {type: string, maxLength: 160}
@@ -5220,7 +5220,7 @@ components:
       properties:
         activityId:       {type: string}
         service:          {type: string, enum: [knowledge-base, memory-core, dream-pipeline, orchestrator, unknown]}
-        operationStage:   {type: string, enum: [kb-query-embedding, kb-ask-synthesis, kb-tenant-ingestion-embedding, mc-wal-drain-embedding, mc-mini-summary, mc-session-summary, rem-tri-vector, rem-topology, embedding-canary, unknown]}
+        operationStage:   {type: string, enum: [adr-migration-embedding, embedding-canary, graph-ingestion-embedding, kb-ask-synthesis, kb-query-embedding, kb-stale-embedding-repair, kb-tenant-ingestion-embedding, mc-import-reembed, mc-message-backfill-embedding, mc-mini-summary, mc-query-embedding, mc-session-summary, mc-summary-embedding, mc-wal-drain-embedding, orchestrator-recovery-embedding, rem-topology, rem-tri-vector, vector-maintenance-embedding, unknown]}
         role:             {type: string, enum: [chat, embedding, unknown]}
         provider:         {type: string, enum: [gemini, ollama, openAiCompatible, unknown]}
         model:            {type: string, maxLength: 160}

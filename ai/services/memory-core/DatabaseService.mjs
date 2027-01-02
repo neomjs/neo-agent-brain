@@ -9,6 +9,7 @@ import {classifyExportCompleteness, EXPORT_COMPLETENESS, recordExportGrowth} fro
 import {toChromaRecordSets}                                                  from './helpers/turnDocumentText.mjs';
 import {partitionRowsByVectorValidity, summarizeVectorRejections}            from './helpers/vectorWriteInvariant.mjs';
 import {chromaReadRows}                                                      from '../shared/vector/chromaClientPrimitives.mjs';
+import {runWithProviderActivityContext}                                      from '../shared/providerActivityLedger.mjs';
 import {validateJsonlSourceFile}                                             from './helpers/vectorJsonlSourceValidation.mjs';
 import {importGraphJsonl}                                                    from './helpers/graphJsonlImport.mjs';
 import {
@@ -617,7 +618,10 @@ class DatabaseService extends Base {
                         try {
                             // A turn exported without its stored document is re-added without one.
                             for (const recordSet of toChromaRecordSets(chunk)) {
-                                await collection.add(recordSet);
+                                await runWithProviderActivityContext({
+                                    operationStage: 'mc-import-reembed',
+                                    service       : 'memory-core'
+                                }, () => collection.add(recordSet));
                             }
                             fileInserted += chunk.length;
                         } catch (e) {
@@ -643,7 +647,10 @@ class DatabaseService extends Base {
                             return;
                         }
                         for (const recordSet of toChromaRecordSets(chunk)) {
-                            await collection.upsert(recordSet);
+                            await runWithProviderActivityContext({
+                                operationStage: 'mc-import-reembed',
+                                service       : 'memory-core'
+                            }, () => collection.upsert(recordSet));
                         }
                         fileInserted += chunk.length;
                     }

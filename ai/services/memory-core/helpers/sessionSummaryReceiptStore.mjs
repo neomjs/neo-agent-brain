@@ -1,7 +1,8 @@
 import {isDeepStrictEqual}    from 'node:util';
 import {gunzipSync, gzipSync} from 'node:zlib';
 
-import {verifyPersistedVector} from './verifyPersistedVector.mjs';
+import {runWithProviderActivityContext} from '../../shared/providerActivityLedger.mjs';
+import {verifyPersistedVector}          from './verifyPersistedVector.mjs';
 
 /**
  * @module ai/services/memory-core/helpers/sessionSummaryReceiptStore
@@ -462,11 +463,14 @@ export async function recoverSessionSummaryReceipts({
             });
 
             if (toReplay.length > 0) {
-                await collection.upsert({
+                await runWithProviderActivityContext({
+                    operationStage: 'mc-summary-embedding',
+                    service       : 'memory-core'
+                }, () => collection.upsert({
                     ids      : toReplay.map(item => item.receipt.summaryId),
                     documents: toReplay.map(item => item.receipt.document),
                     metadatas: toReplay.map(item => item.receipt.metadata)
-                });
+                }));
 
                 const readBack = await collection.get({
                     ids    : toReplay.map(item => item.receipt.summaryId),

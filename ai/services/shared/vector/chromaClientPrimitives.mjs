@@ -70,8 +70,8 @@ export function createDynamicTextEmbeddingFunction({
         // (WAL drain / graph ingestion) short with spurious timeouts.
         return TextEmbeddingService.embedTexts(texts, provider, {
             operationLabel: 'Chroma dynamic text embedding',
-            operationStage: activity?.operationStage || operationStage,
-            service       : activity?.service || service
+            operationStage: (activity?.operationStage && activity.operationStage !== 'unknown' ? activity.operationStage : null) || operationStage,
+            service       : (activity?.service && activity.service !== 'unknown' ? activity.service : null) || service
         })
     };
 

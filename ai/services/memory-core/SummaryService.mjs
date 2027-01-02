@@ -9,6 +9,7 @@ import RequestContextService, {SHARED_USER_ID, normalizeUserId} from '../../mcp/
 import {TRUST_TIER_RANKS, isTrustTierAtLeast, resolveSummaryTrustTier} from '../../graph/trustTiers.mjs';
 import GraphService                                             from './GraphService.mjs';
 import {expandGraphAgentIdentityVariants}                       from '../graph/graphIdentityAliases.mjs';
+import {runWithProviderActivityContext}                         from '../shared/providerActivityLedger.mjs';
 
 /**
  * @summary Service for handling deleting, listing, and querying session summaries.
@@ -495,7 +496,10 @@ class SummaryService extends Base {
 
             while (true) {
                 queryArgs.nResults = windowSize;
-                const searchResult = await collection.query(queryArgs);
+                const searchResult = await runWithProviderActivityContext({
+                    operationStage: 'mc-query-embedding',
+                    service       : 'memory-core'
+                }, () => collection.query(queryArgs));
 
                 // The re-ranker stays non-throwing on a corrupt/unqueryable collection but stamps a
                 // `_degraded` marker. Surface it as an explicit degraded envelope so a failed query path

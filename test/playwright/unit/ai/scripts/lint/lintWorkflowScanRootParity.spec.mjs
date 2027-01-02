@@ -5,6 +5,7 @@ import path           from 'node:path';
 
 import {SCAN_SURFACE as ADR_STATUS_SURFACE}      from '../../../../../../ai/scripts/lint/lint-adr-status.mjs';
 import {SCAN_SURFACE as CONFIG_TEMPLATE_SURFACE} from '../../../../../../ai/scripts/lint/lint-config-template-ssot.mjs';
+import {SCAN_SURFACE as EMBEDDING_STAGE_SURFACE} from '../../../../../../ai/scripts/lint/lint-embedding-stage.mjs';
 import {SCAN_SURFACE as MCP_LOCATION_SURFACE}    from '../../../../../../ai/scripts/lint/lint-mcp-test-locations.mjs';
 import {SCAN_SURFACE as NPM_ENTRYPOINTS_SURFACE} from '../../../../../../ai/scripts/lint/lint-npm-script-entrypoints.mjs';
 import {SCAN_SURFACE as PUBLIC_DOCS_SURFACE}     from '../../../../../../ai/scripts/lint/lint-public-docs.mjs';
@@ -148,6 +149,12 @@ const REGISTRY = Object.freeze({
         scriptRel: 'ai/scripts/lint/lint-npm-script-entrypoints.mjs',
         source   : 'imported',
         surface  : NPM_ENTRYPOINTS_SURFACE
+    },
+    'Embedding Stage Lint': {
+        workflow : 'brain-lint.yml',
+        scriptRel: 'ai/scripts/lint/lint-embedding-stage.mjs',
+        source   : 'imported',
+        surface  : EMBEDDING_STAGE_SURFACE
     }
 });
 

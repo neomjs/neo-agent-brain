@@ -8,6 +8,7 @@ import {canonicalizeConceptId}                                                  
 import {isTenantQualifiedConceptId}                                                 from '../shared/conceptIdentity.mjs';
 import {CORPUS_GRAPH_ORIGIN, qualifyOriginId}                                       from '../graph/corpusProjectionContract.mjs';
 import {isAdrRedirect}                                                              from '../shared/adrRedirect.mjs';
+import {runWithProviderActivityContext}                                             from '../shared/providerActivityLedger.mjs';
 import {
     ADR_FILE_REGEX,
     ADR_NUMBER_REGEX,
@@ -938,11 +939,14 @@ class AdrIngestor extends Base {
                     });
 
                     if (nodesCollection && !embedCurrent) {
-                        await nodesCollection.upsert({
+                        await runWithProviderActivityContext({
+                            operationStage: 'graph-ingestion-embedding',
+                            service       : 'dream-pipeline'
+                        }, () => nodesCollection.upsert({
                             ids      : [adr.id],
                             documents: [docText],
                             metadatas: [{canonicalKey: adr.canonicalKey, hash: contentHash, title: adr.title, type: 'ADR'}]
-                        });
+                        }));
                     }
 
                     stats.adrsUpserted++;

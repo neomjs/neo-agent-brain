@@ -16,7 +16,8 @@ import {CORPUS_PROJECTION_OWNER}   from '../graph/corpusProjectionContract.mjs';
 import {
     normalizeDiscussionRoutingProjection as normalizeSourceDiscussionRoutingProjection
 } from '../github-workflow/shared/discussionRoutingDisposition.mjs';
-import {legacyIssueNumbers} from '../github-workflow/shared/pullRequestDeclarations.mjs';
+import {legacyIssueNumbers}             from '../github-workflow/shared/pullRequestDeclarations.mjs';
+import {runWithProviderActivityContext} from '../shared/providerActivityLedger.mjs';
 
 const PULL_GAP_LABELS              = Object.freeze(['KB_GAP', 'TOOLING_GAP', 'RETROSPECTIVE']);
 const ANCHORED_ISSUE_EDGE_TYPE_SET = new Set(ANCHORED_ISSUE_EDGE_TYPES);
@@ -544,11 +545,14 @@ class IssueIngestor extends Base {
 
                         if (needsEmbedding) {
                             logger.debug(`[IssueIngestor] Dynamically embedding OPEN issue: ${issueId}`);
-                            await nodesCollection.upsert({
+                            await runWithProviderActivityContext({
+                                operationStage: 'graph-ingestion-embedding',
+                                service       : 'dream-pipeline'
+                            }, () => nodesCollection.upsert({
                                 ids      : [issueId],
                                 documents: [titleAndBody],
                                 metadatas: [{hash: contentHash, title: meta.title, type: 'ISSUE', ...projectionMetadata}]
-                            });
+                            }));
                         }
                     }
 
@@ -727,7 +731,10 @@ class IssueIngestor extends Base {
 
             if (needsEmbedding) {
                 logger.debug(`[IssueIngestor] Dynamically embedding DISCUSSION: ${discussionId}`);
-                await nodesCollection.upsert({
+                await runWithProviderActivityContext({
+                    operationStage: 'graph-ingestion-embedding',
+                    service       : 'dream-pipeline'
+                }, () => nodesCollection.upsert({
                     ids      : [discussionId],
                     documents: [titleAndBody],
                     metadatas: [{
@@ -744,7 +751,7 @@ class IssueIngestor extends Base {
                         routingDispositionEvidence: JSON.stringify(routingDispositionEvidence),
                         ...projectionMetadata
                     }]
-                });
+                }));
             }
         }
 

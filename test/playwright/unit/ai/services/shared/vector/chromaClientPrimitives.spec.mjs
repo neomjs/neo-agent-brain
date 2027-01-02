@@ -12,14 +12,25 @@ setup({
 });
 
 import {test, expect}                       from '@playwright/test';
+import Database                             from 'better-sqlite3';
 import Neo                                  from 'neo.mjs/src/Neo.mjs';
 import * as core                            from 'neo.mjs/src/core/_export.mjs';
 import {
     chromaReadRows,
     createDynamicTextEmbeddingFunction
 } from '../../../../../../../ai/services/shared/vector/chromaClientPrimitives.mjs';
+import OllamaProvider                       from '../../../../../../../ai/provider/Ollama.mjs';
+import MemoryCoreRecorderService            from '../../../../../../../ai/services/memory-core/MemoryCoreRecorderService.mjs';
+import MemoryService                        from '../../../../../../../ai/services/memory-core/MemoryService.mjs';
+import StorageRouter                        from '../../../../../../../ai/services/memory-core/managers/StorageRouter.mjs';
 import TextEmbeddingService                 from '../../../../../../../ai/services/memory-core/TextEmbeddingService.mjs';
-import {runWithProviderActivityContext}     from '../../../../../../../ai/services/shared/providerActivityLedger.mjs';
+import {recoverSessionSummaryReceipts, stageSessionSummaryReceipt}
+                                            from '../../../../../../../ai/services/memory-core/helpers/sessionSummaryReceiptStore.mjs';
+import {ensureEmbeddingIdentitySchema}      from '../../../../../../../ai/services/shared/embeddingIdentityLedger.mjs';
+import {
+    ensureProviderActivitySchema,
+    runWithProviderActivityContext
+} from '../../../../../../../ai/services/shared/providerActivityLedger.mjs';
 import {snapshotAiConfig}                   from '../../memory-core/util.mjs';
 
 test.describe('Neo.ai.services.shared.vector.chromaClientPrimitives — dynamic embedding function (#13692)', () => {
@@ -117,6 +128,167 @@ test.describe('Neo.ai.services.shared.vector.chromaClientPrimitives — dynamic 
         } finally {
             TextEmbeddingService.embedTexts = origTexts;
             restoreConfig();
+        }
+    });
+
+    test('omitted or unknown activity service/stage never clobbers factory defaults, while explicit service wins (#2283)', async () => {
+        const calls     = [],
+              origTexts = TextEmbeddingService.embedTexts;
+
+        TextEmbeddingService.embedTexts = async (texts, provider, options) => {
+            calls.push({texts, provider, options});
+            return texts.map(() => [0.5]);
+        };
+
+        try {
+            const fn = createDynamicTextEmbeddingFunction({
+                providerResolver: () => 'openAiCompatible',
+                operationStage  : 'mc-query-embedding',
+                service         : 'memory-core'
+            });
+
+            // Omitting service in runWithProviderActivityContext stores 'unknown' in ALS; factory service must survive.
+            await runWithProviderActivityContext({operationStage: 'mc-summary-embedding'}, () => fn.generate(['doc']));
+            // Explicit non-unknown service overrides the factory default.
+            await runWithProviderActivityContext({operationStage: 'graph-ingestion-embedding', service: 'dream-pipeline'}, () => fn.generate(['adr']));
+            // Explicit 'unknown' in ALS falls back to factory defaults for both fields.
+            await runWithProviderActivityContext({operationStage: 'unknown', service: 'unknown'}, () => fn.generate(['fallback']));
+
+            expect(calls.map(c => c.options)).toEqual([
+                {operationLabel: 'Chroma dynamic text embedding', operationStage: 'mc-summary-embedding', service: 'memory-core'},
+                {operationLabel: 'Chroma dynamic text embedding', operationStage: 'graph-ingestion-embedding', service: 'dream-pipeline'},
+                {operationLabel: 'Chroma dynamic text embedding', operationStage: 'mc-query-embedding', service: 'memory-core'}
+            ]);
+        } finally {
+            TextEmbeddingService.embedTexts = origTexts;
+        }
+    });
+
+    test('AC-2: Memory Core query and upsert persist stage and service in SQLite provider_activity_log without leaking context (#2283)', async () => {
+        const db                = new Database(':memory:'),
+              origRecorderDb    = MemoryCoreRecorderService.db,
+              origHeartbeat     = MemoryCoreRecorderService.providerActivityHeartbeat,
+              origProducerEpoch = MemoryCoreRecorderService.producerEpoch,
+              origStatusWriter  = MemoryCoreRecorderService.providerActivityStatusWriter,
+              origOllamaEmbed   = OllamaProvider.prototype.embed,
+              origGetMemoryColl = StorageRouter.getMemoryCollection;
+
+        ensureProviderActivitySchema(db);
+        ensureEmbeddingIdentitySchema(db);
+        db.exec(`
+            CREATE TABLE SummarizationJobs (
+                session_id             TEXT PRIMARY KEY,
+                status                 TEXT NOT NULL CHECK(status IN ('pending', 'in_progress', 'completed', 'failed')),
+                lease_token            TEXT,
+                expires_at             INTEGER,
+                retry_count            INTEGER DEFAULT 0,
+                result_envelope        BLOB,
+                result_encoding        TEXT,
+                result_staged_at       INTEGER,
+                result_acknowledged_at INTEGER,
+                result_last_replayed_at INTEGER
+            );
+        `);
+
+        MemoryCoreRecorderService.db                         = db;
+        MemoryCoreRecorderService.providerActivityHeartbeat  = null;
+        MemoryCoreRecorderService.producerEpoch              = null;
+        MemoryCoreRecorderService.providerActivityStatusWriter = null;
+        OllamaProvider.prototype.embed                       = async inputs => ({
+            embeddings: (Array.isArray(inputs) ? inputs : [inputs]).map(() => [0.1, 0.2, 0.3])
+        });
+
+        try {
+            const dynamicEf = createDynamicTextEmbeddingFunction({
+                providerResolver: () => 'ollama',
+                service         : 'memory-core'
+            });
+
+            // 1. Memory Core query path (MemoryService.queryMemories -> collection.query({queryTexts}) -> dynamicEf).
+            StorageRouter.getMemoryCollection = async () => ({
+                async query(args) {
+                    await dynamicEf.generateForQueries(args.queryTexts);
+                    return {ids: [[]], distances: [[]], metadatas: [[]]};
+                }
+            });
+
+            await MemoryService.queryMemories({query: 'attribution proof query', nResults: 2});
+
+            // 2. Memory Core upsert path (recoverSessionSummaryReceipts -> collection.upsert({documents}) -> dynamicEf).
+            const sessionId = 'session_ac2_proof',
+                  summaryId = `summary_${sessionId}`,
+                  metadata  = {
+                      sessionId,
+                      timestamp              : 1_700_000_000_000,
+                      memoryCount            : 1,
+                      dreamInputRevision     : 'rev-1',
+                      title                  : 'AC-2 Proof',
+                      category               : 'feature',
+                      quality                : 5,
+                      productivity           : 5,
+                      impact                 : 5,
+                      complexity             : 2,
+                      technologies           : 'neo',
+                      participatingAgents    : '@neo-gemini-julia',
+                      models                 : 'gemini',
+                      totalToolCalls         : 1,
+                      toolsUsed              : 'query_raw_memories',
+                      sourceAgentIdentities  : '@neo-gemini-julia',
+                      sourceTrustTier        : 'trusted',
+                      provenancePolicy       : 'most-restrictive-source',
+                      sourceTier             : 'canonical',
+                      degraded               : false,
+                      rawCanonical           : true,
+                      unclassifiedSourceCount: 0
+                  };
+
+            stageSessionSummaryReceipt({db, sessionId, summaryId, document: 'Summary body for AC-2', metadata, now: 100});
+
+            const stored = new Map();
+            await recoverSessionSummaryReceipts({
+                db,
+                collection: {
+                    async get({ids, include}) {
+                        const found = ids.filter(id => stored.has(id));
+                        return {
+                            ids       : found,
+                            documents : include.includes('documents') ? found.map(id => stored.get(id).document) : undefined,
+                            metadatas : include.includes('metadatas') ? found.map(id => stored.get(id).metadata) : undefined,
+                            embeddings: include.includes('embeddings') ? found.map(id => stored.get(id).embedding) : undefined
+                        };
+                    },
+                    async upsert({ids, documents, metadatas}) {
+                        const vectors = await dynamicEf.generate(documents);
+                        ids.forEach((id, idx) => stored.set(id, {document: documents[idx], metadata: metadatas[idx], embedding: vectors[idx]}));
+                    }
+                },
+                expectedDimension: 3,
+                now              : 200
+            });
+
+            // 3. Subsequent call OUTSIDE any runWithProviderActivityContext must not leak prior stages.
+            await dynamicEf.generate(['outside context check']);
+
+            const rows = db.prepare(`
+                SELECT service, operation_stage, role, success
+                FROM provider_activity_log
+                ORDER BY rowid ASC
+            `).all();
+
+            expect(rows).toEqual([
+                {service: 'memory-core', operation_stage: 'mc-query-embedding',   role: 'embedding', success: 1},
+                {service: 'memory-core', operation_stage: 'mc-summary-embedding', role: 'embedding', success: 1},
+                {service: 'memory-core', operation_stage: 'unknown',              role: 'embedding', success: 1}
+            ]);
+        } finally {
+            MemoryCoreRecorderService.stopProviderActivityHeartbeat?.();
+            MemoryCoreRecorderService.db                           = origRecorderDb;
+            MemoryCoreRecorderService.providerActivityHeartbeat    = origHeartbeat;
+            MemoryCoreRecorderService.producerEpoch                = origProducerEpoch;
+            MemoryCoreRecorderService.providerActivityStatusWriter = origStatusWriter;
+            OllamaProvider.prototype.embed                         = origOllamaEmbed;
+            StorageRouter.getMemoryCollection                      = origGetMemoryColl;
+            db.close();
         }
     });
 });

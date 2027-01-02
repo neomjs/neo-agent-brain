@@ -15,10 +15,11 @@ import {
     resolvePartitionKeys,
     versionsToPrune
 } from '../../services/memory-core/helpers/temporalSummaryAggregationEngine.mjs';
-import {execSync}           from 'node:child_process';
-import {parse as parseYaml} from 'yaml';
-import fs                   from 'node:fs';
-import path                 from 'node:path';
+import {execSync}                       from 'node:child_process';
+import {parse as parseYaml}             from 'yaml';
+import fs                               from 'node:fs';
+import path                             from 'node:path';
+import {runWithProviderActivityContext} from '../../services/shared/providerActivityLedger.mjs';
 
 /**
  * @summary Default trailing daily-window batch per cycle — the bounded, most-recent-first cap the lane
@@ -492,11 +493,14 @@ class TemporalSummaryAggregationService extends Base {
 
         const collection = await StorageRouter.getTemporalSummaryCollection();
 
-        await collection.upsert({
+        await runWithProviderActivityContext({
+            operationStage: 'mc-summary-embedding',
+            service       : 'dream-pipeline'
+        }, () => collection.upsert({
             ids      : [record.id],
             documents: [JSON.stringify(record.velocityFields)],
             metadatas: [record.metadata]
-        });
+        }));
 
         GraphService.upsertNode({
             id              : record.id,

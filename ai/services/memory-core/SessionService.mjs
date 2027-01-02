@@ -37,7 +37,8 @@ import RequestContextService, {
     normalizeUserId,
     resolveSummaryVisibilityUserId
 } from '../../mcp/server/shared/services/RequestContextService.mjs';
-import MemoryCoreRecorderService from './MemoryCoreRecorderService.mjs';
+import MemoryCoreRecorderService        from './MemoryCoreRecorderService.mjs';
+import {runWithProviderActivityContext} from '../shared/providerActivityLedger.mjs';
 
 const CHROMA_SESSION_READ_TIMEOUT_MS = 10000;
 
@@ -861,7 +862,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                   unclassifiedSourceCount: sourceProvenance.unclassifiedSourceCount
               };
 
-        await this.sessionsCollection.upsert({ids: [summaryId], documents: [summary], metadatas: [summaryMetadata]});
+        await runWithProviderActivityContext({
+            operationStage: 'mc-summary-embedding',
+            service       : 'memory-core'
+        }, () => this.sessionsCollection.upsert({ids: [summaryId], documents: [summary], metadatas: [summaryMetadata]}));
 
         // Atomic-write Prevent floor: the upsert relies on Chroma auto-embed (no explicit vector), so confirm
         // a vector actually persisted. A metadata-only summary is logged loud for the recovery actuator; the
@@ -970,7 +974,10 @@ ${formatTurnDocumentForRead(sessionContent) ?? ''}
                               ...(planUserId ? {userId: planUserId} : {})
                           };
 
-                    await this.memoryCollection.upsert({ids: [artifactId], metadatas: [planMetadata], documents: [content]});
+                    await runWithProviderActivityContext({
+                        operationStage: 'mc-summary-embedding',
+                        service       : 'memory-core'
+                    }, () => this.memoryCollection.upsert({ids: [artifactId], metadatas: [planMetadata], documents: [content]}));
 
                     // Atomic-write Prevent floor: confirm the auto-embed actually persisted a vector;
                     // a metadata-only plan is logged for the recovery actuator (never deleted/thrown).

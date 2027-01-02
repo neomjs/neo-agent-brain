@@ -4,7 +4,8 @@ import {
     buildEmbeddingProbeInput,
     describeEmbeddingProbeFailure,
     EMBEDDING_PROBE_BAND_FRACTION,
-    projectProbeCoverage
+    projectProbeCoverage,
+    runAttributedEmbeddingProbe
 }                                       from '../../../../../../ai/services/shared/embeddingProbe.mjs';
 import {resolveEmbeddingAdmissionBand}  from '../../../../../../ai/embeddingSafeBand.mjs';
 
@@ -172,6 +173,66 @@ test.describe('buildEmbeddingProbeBlock — no verdict is unqualified about its 
         expect(Object.hasOwn(result, 'probeSized')).toBe(false);
         expect(Object.hasOwn(result, 'probeEstimateTokens')).toBe(false);
         expect(Object.hasOwn(result, 'probeBandFraction')).toBe(false);
+    });
+
+    test('forwards operationStage, service, and providerActivityRecorder while preserving probeSize coverage (#2283)', async () => {
+        const sized    = buildEmbeddingProbeInput({estimateBandTokens: 8000}),
+              recorder = {beginProviderActivity() {}},
+              captured = [];
+
+        const direct = await buildEmbeddingProbeBlock({
+            cfg,
+            embedText               : async (text, provider, options) => {
+                captured.push({text, provider, options});
+                return new Array(cfg.vectorDimension).fill(0.1);
+            },
+            input                   : sized.input,
+            operationLabel          : 'sized recovery probe',
+            operationStage          : 'embedding-canary',
+            probeSize               : sized,
+            providerActivityRecorder: recorder,
+            service                 : 'orchestrator',
+            timeoutMs               : 5_000
+        });
+
+        const viaAttributed = await runAttributedEmbeddingProbe({
+            cfg,
+            embedText               : async (text, provider, options) => {
+                captured.push({text, provider, options});
+                return new Array(cfg.vectorDimension).fill(0.1);
+            },
+            input                   : sized.input,
+            operationLabel          : 'attributed canary',
+            probeSize               : sized,
+            providerActivityRecorder: recorder,
+            service                 : 'memory-core',
+            timeoutMs               : 5_000
+        });
+
+        expect(direct).toMatchObject({
+            status             : 'healthy',
+            probeEstimateTokens: 2000,
+            probeBandFraction  : 0.25,
+            probeSized         : true
+        });
+        expect(viaAttributed).toMatchObject({
+            status             : 'healthy',
+            probeEstimateTokens: 2000,
+            probeBandFraction  : 0.25,
+            probeSized         : true
+        });
+        expect(captured[0].options).toMatchObject({
+            operationLabel          : 'sized recovery probe',
+            operationStage          : 'embedding-canary',
+            providerActivityRecorder: recorder,
+            service                 : 'orchestrator'
+        });
+        expect(captured[1].options).toMatchObject({
+            operationLabel          : 'attributed canary',
+            operationStage          : 'embedding-canary',
+            providerActivityRecorder: recorder,
+            service                 : 'memory-core'
+        });
     });
 });
 
