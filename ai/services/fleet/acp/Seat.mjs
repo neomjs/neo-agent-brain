@@ -1,5 +1,4 @@
 import {spawn}                      from 'node:child_process';
-import {randomUUID}                 from 'node:crypto';
 import {once}                       from 'node:events';
 import {createRequire}              from 'node:module';
 import AiConfig                     from '../../../config.mjs';
@@ -18,7 +17,6 @@ import {
     scrubPermissionRequest
 }                                                      from './permissionFormatting.mjs';
 import {
-    buildWorkingRulesBlocks,
     collectSecretValues,
     createSecretStreamRedactor,
     describeHandedOverServers,
@@ -42,14 +40,19 @@ import {
     setSeatOption
 }                                                      from './seatOptions.mjs';
 import {
+    createQueuedPrompt,
+    drainLoginPrompts,
+    drainUndeliveredPrompts,
+    runSeatTurn
+}                                                      from './seatPrompts.mjs';
+import {
     acceptSeatWakeBatch,
     buildWakeStateSnapshot,
     cancelQueuedWakes,
     dispatchSeatWakeQueue,
     evaluateWakeDelivery,
     isWakeProgressEvent,
-    recordDeliveredWakeReceipt,
-    requeueAuthRequiredWakeBatch
+    recordDeliveredWakeReceipt
 }                                                      from './seatWake.mjs';
 import {pickAmbientEnv}                                from '../deriveHarnessLaunchSpec.mjs';
 import {normalizeSecureMcpEndpoint, planeMcpResources} from '../mcpWireParsing.mjs';
@@ -77,8 +80,12 @@ const DEFAULT_PROTOCOL_VERSION = 1;
  * Events: `update` `{replay, seat, seq, sessionId, update}` for each `session/update` as it arrived, `replay` being
  * `true` while the agent repeats an old conversation; `log` `{seat, text}` for what it writes to its error output;
  * `permission` `{decision, options, seat, sessionId, toolCall}` when a permission request settles; `turnStart`
- * `{content, seat, sessionId}` and `turnEnd` `{answer, error, seat, sessionId, stopReason, usage}` around each prompt;
- * `wake` `{coalescedCount, deliveryIds, promptId, seat, sessionId}` once the agent accepts a coalesced wake prompt.
+ * `{author?, content, promptSource?, seat, sessionId, startedAt, turnId}` and `turnEnd`
+ * `{answer, cancelledBy?, endedAt, error, seat, sessionId, startedAt, stopReason, turnId, usage}` around each prompt;
+ * `promptUndelivered` `{author?, content, promptSource?, reason, seat, sessionId}` when queued prompts are returned
+ * without running (`stopped`, `crashed`, or `login`); `exit` `{reason, state}` once `onExit` finishes tearing down a
+ * child process; `wake` `{coalescedCount, deliveryIds, promptId, seat, sessionId}` once the agent accepts a coalesced
+ * wake prompt.
  * @class Neo.ai.services.fleet.acp.Seat
  * @extends Neo.core.Base
  */
@@ -349,6 +356,12 @@ class Seat extends Base {
      */
     exit = null
     /**
+     * True while {@link #onExit} is finishing state transition and undelivered-prompt teardown.
+     * @member {Boolean} exiting=false
+     * @protected
+     */
+    exiting = false
+    /**
      * Why there is no process any more, `null` while there is one.
      * @member {String|null} exitReason=null
      */
@@ -445,6 +458,12 @@ class Seat extends Base {
      * @protected
      */
     turn = null
+    /**
+     * Verified actor who first requested cancellation of the active turn, or `null`.
+     * @member {String|null} turnCancelledBy=null
+     * @protected
+     */
+    turnCancelledBy = null
     /**
      * Deferred completion resolver for protocols whose `session/prompt` resolves on acceptance and
      * completes asynchronously via a canonical `turn_end` event.
@@ -599,12 +618,18 @@ class Seat extends Base {
     /**
      * @summary Ends the running turn. Its {@link #prompt} resolves with the stop reason `cancelled` as soon as the
      * agent has stopped, and the next one in the queue follows.
+     * @param {Object}      [options={}]
+     * @param {String|null} [options.actor=null] Verified actor who requested turn cancellation.
      * @returns {Boolean} `false` if no turn was running.
      */
-    cancel() {
+    cancel({actor=null}={}) {
         let me = this;
 
         if (!me.connection || !me.turn || (me.state !== 'busy' && me.state !== 'asks')) return false;
+
+        if (typeof actor === 'string' && actor.trim() && !me.turnCancelledBy) {
+            me.turnCancelledBy = actor.trim()
+        }
 
         const {method, params} = me.connection.encodeCancel({sessionId: me.sessionId});
 
@@ -952,6 +977,7 @@ class Seat extends Base {
         me.lastAuthError       = 'Logged out; sign in again.';
         me.loginStatusOverride = null;
         me.state               = 'login';
+        drainLoginPrompts(me, protocolError('session/prompt', {code: ERROR_CODES.authRequired, message: me.lastAuthError}));
 
         return result
     }
@@ -1033,37 +1059,45 @@ class Seat extends Base {
      */
     onExit(message) {
         let me                                                                         = this,
-            {connection, exit, pendingReload, preservingForReconnect, queue, turnDone} = me;
+            {connection, exit, pendingReload, preservingForReconnect, queue, turnDone} = me,
+            dropped                                                                    = preservingForReconnect ? [] : queue;
 
         me.flushStderrStream();
         me.flushUpdateStream();
+        me.exiting = true;
 
-        Object.assign(me, {
-            child           : null,
-            connection      : null,
-            exitReason      : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
-            lastForeignLines: connection?.foreignLines ?? 0,
-            pendingReload   : null,
-            queue           : preservingForReconnect ? queue : [],
-            stderrRedactor  : null,
-            turn            : null,
-            turnDone        : null,
-            updateStream    : null,
-            wakeQueue       : preservingForReconnect ? me.wakeQueue : []
-        });
+        try {
+            Object.assign(me, {
+                child           : null,
+                connection      : null,
+                exitReason      : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
+                lastForeignLines: connection?.foreignLines ?? 0,
+                pendingReload   : null,
+                queue           : preservingForReconnect ? queue : [],
+                stderrRedactor  : null,
+                turn            : null,
+                turnCancelledBy : null,
+                turnDone        : null,
+                updateStream    : null,
+                wakeQueue       : preservingForReconnect ? me.wakeQueue : []
+            });
 
-        me.pendingPermissions = 0;
-        me.state              = me.endState;
-        me.updateWakeState();
+            me.pendingPermissions = 0;
+            me.state              = me.endState;
+            me.updateWakeState();
 
-        // The pipes can outlive the process, so a turn that still waits hears of the end here
-        connection.close(new Error(me.exitReason));
-        connection.destroy();
-        exit.resolve(true);
-        turnDone?.reject(protocolError('session/prompt', {message: me.exitReason}));
-        rejectPendingSeatOptionChanges(me, protocolError('session/set_config_option', {message: me.exitReason}));
-        preservingForReconnect || queue.forEach(({reject}) => reject(protocolError('session/prompt', {message: me.exitReason})));
-        pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
+            // The pipes can outlive the process, so a turn that still waits hears of the end here
+            connection.close(new Error(me.exitReason));
+            connection.destroy();
+            exit.resolve(true);
+            turnDone?.reject(protocolError('session/prompt', {message: me.exitReason}));
+            rejectPendingSeatOptionChanges(me, protocolError('session/set_config_option', {message: me.exitReason}));
+            dropped.length && drainUndeliveredPrompts(me, dropped, me.endState === 'stopped' ? 'stopped' : 'crashed', protocolError('session/prompt', {message: me.exitReason}));
+            pendingReload?.waiters.forEach(({reject}) => reject(protocolError('session/load', {message: me.exitReason})))
+        } finally {
+            me.exiting = false;
+            me.isDestroyed || me.fire('exit', {reason: me.exitReason, state: me.state})
+        }
     }
 
     /**
@@ -1384,6 +1418,7 @@ class Seat extends Base {
 
         me.state = state;
         me.updateLoginState();
+        state === 'login' && drainLoginPrompts(me, protocolError('session/prompt', {code: ERROR_CODES.authRequired, message: me.lastAuthError ?? 'Authentication required'}));
 
         return state
     }
@@ -1392,24 +1427,19 @@ class Seat extends Base {
      * @summary Gives the agent something to do. Prompts run one after another.
      * @param {String|Object[]} content Plain text, or content blocks of the protocol.
      * @param {Object}          [options={}]
-     * @param {String|null}     [options.author=null] Verified actor who authored a person-sent prompt.
-     * @param {String|null}     [options.source=null] Origin of the turn (`'cockpit'`, `'wake'`, etc.).
+     * @param {String|null}     [options.author=null]      Verified actor who authored a person-sent prompt.
+     * @param {Boolean|null}    [options.dropOnLogin=null] Return as undelivered if the seat enters `login` (defaults to `source === 'cockpit'`).
+     * @param {String|null}     [options.source=null]      Origin of the turn (`'cockpit'`, `'wake'`, etc.).
      * @returns {Promise<Object>} The agent's answer once the turn is over, with its `stopReason`. Rejects if the
      * process ends first; the prompt is then lost, unless its sender keeps it.
      */
-    prompt(content, {author=null, source=null}={}) {
+    prompt(content, {author=null, dropOnLogin=null, source=null}={}) {
         let me = this;
 
         if (!me.child || me.ending) return Promise.reject(protocolError('session/prompt', {message: `the seat is ${me.child ? 'ending' : me.state}`}));
 
         return me.trap(new Promise((resolve, reject) => {
-            const turn = {
-                author : typeof author === 'string' && author.trim() ? author.trim() : null,
-                content: typeof content === 'string' ? [{type: 'text', text: content}] : content,
-                reject,
-                resolve,
-                source : typeof source === 'string' && source.trim() ? source.trim() : null
-            };
+            const turn = createQueuedPrompt(content, {author, dropOnLogin, reject, resolve, source});
 
             if (me.state === 'idle' && !me.reloading && !me.pendingReload && !hasPendingOptionWork(me)) {
                 me.runTurn(turn)
@@ -1612,6 +1642,7 @@ class Seat extends Base {
     }
 
     /**
+     * @summary Executes one prompt turn via {@link runSeatTurn}.
      * @param {Object}      turn
      * @param {String|null} [turn.author=null]
      * @param {Object[]}    turn.content
@@ -1622,147 +1653,7 @@ class Seat extends Base {
      * @returns {Promise<void>}
      * @protected
      */
-    async runTurn({author=null, content, reject, resolve, source=null, wakeBatch=null}) {
-        let me           = this,
-            promptBlocks = content,
-            deliverRules = Boolean(me.workingRules && me.rulesDeliveredSessionId !== me.sessionId),
-            answer;
-
-        if (deliverRules) {
-            const ruleBlocks = buildWorkingRulesBlocks(me.workingRules, me.agent?.capabilities ?? null);
-
-            if (ruleBlocks.length) {
-                promptBlocks = [...ruleBlocks, ...content]
-            }
-        }
-
-        const
-            turnId         = `${me.sessionId ?? 'session'}:${randomUUID()}`,
-            nowFn          = typeof me.usageNow === 'function' ? me.usageNow : () => new Date(),
-            startedAt      = new Date(nowFn()).toISOString(),
-            resolvedSource = source ?? (wakeBatch ? 'wake' : null);
-
-        me.turn  = new AbortController();
-        me.state = 'busy';
-        // Observable#fire overwrites top-level `source` with `me.id`, so turn origin rides as `promptSource`.
-        me.fire('turnStart', {...(author ? {author} : {}), content: me.redact(content), ...(resolvedSource ? {promptSource: resolvedSource} : {}), seat: me, sessionId: me.sessionId, startedAt, turnId});
-
-        try {
-            const {completesOnResponse, method, params} = me.connection.encodePrompt({content: promptBlocks, sessionId: me.sessionId});
-
-            if (completesOnResponse) {
-                answer = await me.connection.request({method, params})
-            } else {
-                const
-                    deferred = Promise.withResolvers(),
-                    pending  = me.turnDone = {
-                        ...deferred,
-                        active   : false,
-                        sessionId: me.sessionId
-                    };
-
-                pending.promise.catch(Neo.emptyFn);
-                const accepted = await me.connection.request({method, params});
-
-                if (accepted?.messageId && !me.isDestroyed) {
-                    me.fire('promptAccepted', {
-                        messageId: accepted.messageId,
-                        seat     : me,
-                        sessionId: me.sessionId
-                    })
-                }
-
-                answer = await pending.promise;
-
-                if (accepted?.messageId && answer && typeof answer === 'object' && answer.messageId == null) {
-                    answer = {...answer, messageId: accepted.messageId}
-                }
-            }
-
-            me.flushUpdateStream();
-
-            if (deliverRules) {
-                me.rulesDeliveredSessionId = me.sessionId
-            }
-
-            if (wakeBatch && !wakeBatch.settled) {
-                me.markActiveWakeAccepted(wakeBatch)
-            }
-
-            me.isDestroyed || me.fire('turnEnd', {
-                answer    : me.redact(answer),
-                background: Boolean(answer?.background),
-                endedAt   : new Date(nowFn()).toISOString(),
-                error     : null,
-                errorData : null,
-                seat      : me,
-                sessionId : me.sessionId,
-                startedAt,
-                stopReason: answer?.stopReason ?? null,
-                turnId,
-                usage     : answer?.usage ?? null
-            });
-
-            resolve(answer)
-        } catch (error) {
-            me.turnDone = null;
-            me.flushUpdateStream();
-
-            if (me.connection?.closeReason) {
-                // The process ends with its connection. The sender hears of it once the state says so too
-                await me.exit.promise;
-                error = protocolError('session/prompt', {message: me.exitReason})
-            }
-
-            const
-                scrubbed     = me.redactError(error),
-                authRequired = scrubbed?.code === ERROR_CODES.authRequired;
-
-            if (authRequired) {
-                requeueAuthRequiredWakeBatch(me.wakeQueue, wakeBatch);
-                me.lastAuthError       = scrubbed.message;
-                me.loginStatusOverride = null;
-
-                if (!me.isDestroyed && !me.ending && me.child) {
-                    me.turn  = null;
-                    me.state = 'login'
-                }
-            } else if (wakeBatch && !wakeBatch.settled) {
-                wakeBatch.settled = true
-            }
-
-            me.isDestroyed || me.fire('turnEnd', {
-                answer    : null,
-                endedAt   : new Date(nowFn()).toISOString(),
-                error     : scrubbed?.message ?? me.redact(String(error)),
-                errorData : error?.data ? me.redact(error.data) : null,
-                seat      : me,
-                sessionId : me.sessionId,
-                startedAt,
-                stopReason: 'error',
-                turnId,
-                usage     : null
-            });
-
-            reject(scrubbed)
-        } finally {
-            if (wakeBatch && me.activeWakeTurn === wakeBatch) {
-                me.activeWakeTurn = null
-            }
-        }
-
-        // A seat that is ending has no next turn, its agent no longer listens
-        if (!me.isDestroyed && (me.state === 'busy' || me.state === 'asks') && !me.ending) {
-            me.turn = null;
-            me.optionBag?.pendingChanges.length && await flushPendingSeatOptionChanges(me);
-
-            if (me.pendingReload) {
-                await me.flushPendingReload()
-            } else if (!me.isDestroyed && (me.state === 'busy' || me.state === 'asks') && !me.ending) {
-                me.state = 'idle'
-            }
-        }
-    }
+    runTurn(turn) { return runSeatTurn(this, turn) }
 
     /**
      * @summary Ends the running process once, however many ask for it.

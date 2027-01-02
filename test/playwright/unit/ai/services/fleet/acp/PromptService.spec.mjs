@@ -16,9 +16,11 @@ import * as core                  from 'neo.mjs/src/core/_export.mjs';
 import FleetControlBridge         from '../../../../../../../ai/services/fleet/FleetControlBridge.mjs';
 import {startFleetBridgeServer}   from '../../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
 import {generateLocalBearerToken} from '../../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
+import LoginService               from '../../../../../../../ai/services/fleet/acp/LoginService.mjs';
 import PermissionService          from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
 import PromptService, {
-    MAX_PROMPT_BYTES
+    MAX_PROMPT_BYTES,
+    MAX_QUEUED_PROMPTS
 }                                 from '../../../../../../../ai/services/fleet/acp/PromptService.mjs';
 import Seat             from '../../../../../../../ai/services/fleet/acp/Seat.mjs';
 import SeatStreamHub    from '../../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
@@ -57,6 +59,15 @@ class IsolatedPermissionService extends PermissionService.constructor {
 }
 
 Neo.setupClass(IsolatedPermissionService);
+
+class IsolatedLoginService extends LoginService.constructor {
+    static config = {
+        className: 'Test.Unit.Acp.IsolatedPromptLoginService',
+        singleton: false
+    }
+}
+
+Neo.setupClass(IsolatedLoginService);
 
 /**
  * @summary Incremental SSE parser returning complete parsed frames and trailing partial buffer.
@@ -194,6 +205,14 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
         createPermissionService = (ownership={'seat-a': OWNER_A, 'seat-b': OWNER_B}) => {
             const service = Neo.create(IsolatedPermissionService, {
                 dataDir : mkDir(`perm-${services.length + 1}`),
+                registry: createRegistry(ownership)
+            });
+
+            services.push(service);
+            return service
+        },
+        createLoginService = (ownership={'seat-a': OWNER_A, 'seat-b': OWNER_B}) => {
+            const service = Neo.create(IsolatedLoginService, {
                 registry: createRegistry(ownership)
             });
 
@@ -699,8 +718,9 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             expect(Date.now() - cancelStartedAt).toBeLessThan(2000);
 
             expect(sse.entries.find(e => e.kind === 'turn_end' && e.turn === 1)).toMatchObject({
-                kind      : 'turn_end',
-                stopReason: 'cancelled'
+                cancelledBy: 'local:@operator-cancel',
+                kind       : 'turn_end',
+                stopReason : 'cancelled'
             });
             expect(closedPerms).toMatchObject([{
                 decidedBy: 'system:cancelled',
@@ -728,11 +748,12 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
                 role: 'agent',
                 text: 'after-cancel'
             });
-            expect(sse.entries.find(e => e.kind === 'turn_end' && e.turn === 2)).toMatchObject({
-                stopReason: 'end_turn'
-            });
+            const turn2End = sse.entries.find(e => e.kind === 'turn_end' && e.turn === 2);
 
-            // 5. Also verify cancelling a plain busy turn (`wait`) completes within 2 seconds.
+            expect(turn2End).toMatchObject({stopReason: 'end_turn'});
+            expect(turn2End.cancelledBy).toBeUndefined();
+
+            // 5. Also verify cancelling a plain busy turn (`wait`) completes within 2 seconds and stamps cancelledBy.
             expect(await send('promptSeat', {agentId: 'seat-a', text: 'wait'})).toEqual({
                 agentId: 'seat-a',
                 ok     : true,
@@ -750,8 +771,18 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             await until(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 3) && seat.state === 'idle');
             expect(Date.now() - busyCancelAt).toBeLessThan(2000);
             expect(sse.entries.find(e => e.kind === 'turn_end' && e.turn === 3)).toMatchObject({
-                stopReason: 'cancelled'
-            })
+                cancelledBy: 'local:@operator-cancel',
+                stopReason : 'cancelled'
+            });
+
+            const persistedEnds = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: seat.sessionId})
+                .entries.filter(e => e.kind === 'turn_end');
+
+            expect(persistedEnds.map(e => ({cancelledBy: e.cancelledBy ?? null, stopReason: e.stopReason, turn: e.turn}))).toEqual([
+                {cancelledBy: 'local:@operator-cancel', stopReason: 'cancelled', turn: 1},
+                {cancelledBy: null,                     stopReason: 'end_turn',  turn: 2},
+                {cancelledBy: 'local:@operator-cancel', stopReason: 'cancelled', turn: 3}
+            ])
         } finally {
             FleetControlBridge.permissionService = prevBridge.permissionService;
             FleetControlBridge.promptService     = prevBridge.promptService;
@@ -897,55 +928,488 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
         }
     });
 
-    test('AC-6 (protocol v2 + oversized spill): preserves author and source across v2 user_message adoption and large-prompt spilling', async () => {
+    test('AC-6 (protocol v2 + live SSE chunk + oversized spill): live stream chunk frames and persisted transcript carry author and source (cockpit vs wake)', async () => {
         const
+            bearerToken   = generateLocalBearerToken(),
             transcriptDir = mkDir('ac6-v2-transcripts'),
             workDir       = mkDir('ac6-v2-work'),
-            service       = createPromptService({'seat-a': OWNER_A}),
-            seat          = createSeat(['--protocol', '2'], {
+            service       = createPromptService({}),
+            hub           = Neo.create(SeatStreamHub, {coalesceMs: 10}),
+            seat          = createSeat(['--protocol', '2', '--user-chunks'], {
                 agentId        : 'seat-a',
                 allowProtocolV2: true,
                 cwd            : workDir,
                 transcriptDir
-            });
+            }),
+            prevBridge    = {promptService: FleetControlBridge.promptService, registry: FleetControlBridge.registry};
 
+        hubs.push(hub);
         // Lower spill threshold to prove author/source stay intact even when prompt text spills beside the JSONL.
         seat.transcript.resultMaxBytes = 128;
         service.registerSeat('seat-a', seat);
         expect(await seat.start()).toBe('idle');
         expect(seat.protocolVersion).toBe(2);
+        hub.attachSeat('seat-a', {seat, transcript: seat.transcript, transcriptDir});
 
-        const largePrompt = `say ${'p'.repeat(300)}`;
+        FleetControlBridge.promptService = service;
+        FleetControlBridge.registry      = service.registry;
 
-        expect(service.promptSeat({agentId: 'seat-a', text: largePrompt}, ADMIT_A)).toEqual({
+        try {
+            const server = await startFleetBridgeServer({
+                bearerToken,
+                port         : 0,
+                runInContext : (context, fn) => fn(),
+                runsHere     : seatId => seatId === 'seat-a' && Boolean(seat.child),
+                seatStreamHub: hub,
+                viewerContext: {agentIdentityNodeId: '@operator-v2', userId: 'operator-v2'}
+            });
+
+            servers.push(server);
+
+            const
+                baseUrl = `http://127.0.0.1:${server.address().port}`,
+                sse     = await openSseClient(`${baseUrl}/fleet/seats/seat-a/stream`, {
+                    Authorization: `Bearer ${bearerToken}`
+                });
+
+            sseClients.push(sse);
+            expect(sse.status).toBe(200);
+
+            const largePrompt = `say ${'p'.repeat(300)}`;
+            const wireRes     = await (await fetch(`${baseUrl}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest('promptSeat', {agentId: 'seat-a', text: largePrompt})),
+                headers: {Authorization: `Bearer ${bearerToken}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            })).json();
+
+            expect(wireRes.result).toEqual({agentId: 'seat-a', ok: true, status: 'started'});
+            await until(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 1) && seat.state === 'idle');
+
+            // Read author and source directly from live SSE `event: chunk` frames.
+            const liveUserChunks = sse.chunks.filter(c => c.role === 'user' && c.turn === 1);
+
+            expect(liveUserChunks.length).toBeGreaterThan(0);
+            for (const chunk of liveUserChunks) {
+                expect(chunk).toMatchObject({
+                    author: 'local:@operator-v2',
+                    kind  : 'message',
+                    role  : 'user',
+                    source: 'cockpit'
+                })
+            }
+            expect(liveUserChunks.map(c => c.text).join('')).toBe(largePrompt);
+
+            // Deliver a wake turn too and verify live SSE `chunk` frames distinguish wake from cockpit.
+            await seat.deliverWake({deliveryId: 'v2-wake', digest: '[WAKE] v2 mail'});
+            await until(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 2) && seat.state === 'idle' && seat.deliveredWakes.has('v2-wake'));
+
+            const liveWakeChunks = sse.chunks.filter(c => c.role === 'user' && c.turn === 2);
+
+            expect(liveWakeChunks.length).toBeGreaterThan(0);
+            for (const chunk of liveWakeChunks) {
+                expect(chunk).toMatchObject({
+                    kind  : 'message',
+                    role  : 'user',
+                    source: 'wake'
+                });
+                expect(chunk.author).toBeUndefined()
+            }
+
+            const
+                recorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: seat.sessionId}),
+                users    = recorded.entries.filter(e => e.kind === 'message' && e.role === 'user');
+
+            expect(users).toHaveLength(2);
+            expect(users[0]).toMatchObject({
+                author: 'local:@operator-v2',
+                kind  : 'message',
+                role  : 'user',
+                source: 'cockpit',
+                text  : {truncated: true}
+            });
+            expect(users[1]).toMatchObject({
+                kind  : 'message',
+                role  : 'user',
+                source: 'wake',
+                text  : '[WAKE] v2 mail'
+            });
+            expect(users[1].author).toBeUndefined()
+        } finally {
+            FleetControlBridge.promptService = prevBridge.promptService;
+            FleetControlBridge.registry      = prevBridge.registry
+        }
+    });
+
+    test('stopping or crashing a seat while prompts are queued returns them as undelivered in both transcript and live SSE stream', async () => {
+        const
+            bearerToken   = generateLocalBearerToken(),
+            transcriptDir = mkDir('ra1-transcripts'),
+            workDir       = mkDir('ra1-work'),
+            gateFile      = path.join(workDir, 'hold-stop.flag'),
+            service       = createPromptService({}),
+            hub           = Neo.create(SeatStreamHub, {coalesceMs: 10}),
+            unhandled     = [],
+            onUnhandled   = reason => unhandled.push(reason),
+            prevBridge    = {promptService: FleetControlBridge.promptService, registry: FleetControlBridge.registry};
+
+        hubs.push(hub);
+        process.on('unhandledRejection', onUnhandled);
+        FleetControlBridge.promptService = service;
+        FleetControlBridge.registry      = service.registry;
+
+        let activeSeat = null;
+
+        try {
+            const server = await startFleetBridgeServer({
+                bearerToken,
+                port         : 0,
+                runInContext : (context, fn) => fn(),
+                runsHere     : seatId => seatId === 'seat-a' && Boolean(activeSeat?.child),
+                seatStreamHub: hub,
+                viewerContext: {agentIdentityNodeId: '@operator-ra1', userId: 'operator-ra1'}
+            });
+
+            servers.push(server);
+
+            const
+                baseUrl = `http://127.0.0.1:${server.address().port}`,
+                send    = async (method, params) => (await (await fetch(`${baseUrl}/fleet`, {
+                    body   : JSON.stringify(createFleetWireRequest(method, params)),
+                    headers: {Authorization: `Bearer ${bearerToken}`, 'Content-Type': 'application/json'},
+                    method : 'POST'
+                })).json()).result;
+
+            // 1. Stop while two follow-up texts are queued behind `hold <file>`.
+            const stopSeat = createSeat([], {agentId: 'seat-a', cwd: workDir, transcriptDir});
+
+            activeSeat = stopSeat;
+            service.registerSeat('seat-a', stopSeat);
+            expect(await stopSeat.start()).toBe('idle');
+            const stopSessionId = stopSeat.sessionId;
+            hub.attachSeat('seat-a', {seat: stopSeat, transcript: stopSeat.transcript, transcriptDir});
+
+            const sseStop = await openSseClient(`${baseUrl}/fleet/seats/seat-a/stream`, {
+                Authorization: `Bearer ${bearerToken}`
+            });
+
+            sseClients.push(sseStop);
+            expect(await send('promptSeat', {agentId: 'seat-a', text: `hold ${gateFile}`})).toEqual({
+                agentId: 'seat-a',
+                ok     : true,
+                status : 'started'
+            });
+            await until(() => sseStop.chunks.some(c => c.role === 'agent' && c.text.includes('working')));
+
+            expect(await send('promptSeat', {agentId: 'seat-a', text: 'say lost-first'})).toEqual({
+                agentId: 'seat-a',
+                ahead  : 1,
+                ok     : true,
+                status : 'queued'
+            });
+            expect(await send('promptSeat', {agentId: 'seat-a', text: 'say lost-second'})).toEqual({
+                agentId: 'seat-a',
+                ahead  : 2,
+                ok     : true,
+                status : 'queued'
+            });
+
+            await stopSeat.stop();
+            expect(stopSeat.queue).toEqual([]);
+
+            await until(() => sseStop.entries.filter(e => e.kind === 'undelivered').length === 2);
+
+            const expectedStopped = [
+                {author: 'local:@operator-ra1', kind: 'undelivered', reason: 'stopped', role: 'user', source: 'cockpit', text: 'say lost-first'},
+                {author: 'local:@operator-ra1', kind: 'undelivered', reason: 'stopped', role: 'user', source: 'cockpit', text: 'say lost-second'}
+            ];
+
+            expect(sseStop.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedStopped);
+            const stopRecorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: stopSessionId});
+
+            expect(stopRecorded.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedStopped);
+            // Turn 1 ran and is recorded as a user message, never as undelivered.
+            expect(stopRecorded.entries.filter(e => e.kind === 'message' && e.role === 'user')).toMatchObject([
+                {author: 'local:@operator-ra1', role: 'user', source: 'cockpit', text: `hold ${gateFile}`}
+            ]);
+            sseStop.close();
+
+            // Reopening the same session after trailing `undelivered` must not emit a spurious `turn_end`.
+            const entryCountBeforeReopen = stopRecorded.entries.length;
+            const reopenedSeat           = createSeat([], {agentId: 'seat-a', cwd: workDir, sessionId: stopSessionId, transcriptDir});
+
+            expect(await reopenedSeat.start()).toBe('idle');
+            const afterReopen = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: stopSessionId});
+
+            expect(afterReopen.entries).toHaveLength(entryCountBeforeReopen);
+            await reopenedSeat.stop();
+
+            // 2. Crash (`die` and `SIGKILL`) while a follow-up text is queued returns `reason: 'crashed'`.
+            const crashTranscriptDir = mkDir('ra1-crash-transcripts');
+            const crashWorkDir       = mkDir('ra1-crash-work');
+            const crashGateFile      = path.join(crashWorkDir, 'hold-crash.flag');
+            const crashSeat          = createSeat([], {agentId: 'seat-a', cwd: crashWorkDir, transcriptDir: crashTranscriptDir});
+
+            activeSeat = crashSeat;
+            service.registerSeat('seat-a', crashSeat);
+            expect(await crashSeat.start()).toBe('idle');
+            const crashSessionId = crashSeat.sessionId;
+            hub.attachSeat('seat-a', {seat: crashSeat, transcript: crashSeat.transcript, transcriptDir: crashTranscriptDir});
+
+            const sseCrash = await openSseClient(`${baseUrl}/fleet/seats/seat-a/stream`, {
+                Authorization: `Bearer ${bearerToken}`
+            });
+
+            sseClients.push(sseCrash);
+            expect(await send('promptSeat', {agentId: 'seat-a', text: `hold ${crashGateFile}`})).toEqual({
+                agentId: 'seat-a',
+                ok     : true,
+                status : 'started'
+            });
+            await until(() => sseCrash.chunks.some(c => c.role === 'agent' && c.text.includes('working')));
+            expect(await send('promptSeat', {agentId: 'seat-a', text: 'say lost-on-crash'})).toEqual({
+                agentId: 'seat-a',
+                ahead  : 1,
+                ok     : true,
+                status : 'queued'
+            });
+
+            process.kill(crashSeat.child.pid, 'SIGKILL');
+            await until(() => crashSeat.state === 'failed');
+            await until(() => sseCrash.entries.filter(e => e.kind === 'undelivered').length === 1);
+
+            const expectedCrashed = [
+                {author: 'local:@operator-ra1', kind: 'undelivered', reason: 'crashed', role: 'user', source: 'cockpit', text: 'say lost-on-crash'}
+            ];
+
+            expect(sseCrash.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedCrashed);
+            expect(readTranscript({agentId: 'seat-a', dir: crashTranscriptDir, sessionId: crashSessionId})
+                .entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedCrashed);
+
+            await new Promise(resolve => setTimeout(resolve, 40));
+            expect(unhandled).toEqual([])
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+            FleetControlBridge.promptService = prevBridge.promptService;
+            FleetControlBridge.registry      = prevBridge.registry
+        }
+    });
+
+    test('login expiry mid-turn drains queued cockpit texts as undelivered (reason: login) so nothing runs after a later login', async () => {
+        const
+            bearerToken   = generateLocalBearerToken(),
+            seatHome      = mkDir('ra2-home'),
+            transcriptDir = mkDir('ra2-transcripts'),
+            workDir       = mkDir('ra2-work'),
+            promptSvc     = createPromptService({'seat-a': OWNER_A}),
+            loginSvc      = createLoginService({'seat-a': OWNER_A}),
+            hub           = Neo.create(SeatStreamHub, {coalesceMs: 10}),
+            unhandled     = [],
+            onUnhandled   = reason => unhandled.push(reason),
+            prevBridge    = {promptService: FleetControlBridge.promptService, registry: FleetControlBridge.registry};
+
+        fs.writeFileSync(path.join(seatHome, 'login'), '');
+
+        const seat = createSeat(['--login-mode', 'agent', '--login-home', '--resume'], {
+            agentId: 'seat-a',
+            cwd    : workDir,
+            env    : {HOME: seatHome},
+            transcriptDir
+        });
+
+        hubs.push(hub);
+        process.on('unhandledRejection', onUnhandled);
+        promptSvc.registerSeat('seat-a', seat);
+        loginSvc.registerSeat('seat-a', seat);
+        expect(await seat.start()).toBe('idle');
+        const sessionId = seat.sessionId;
+        hub.attachSeat('seat-a', {seat, transcript: seat.transcript, transcriptDir});
+
+        FleetControlBridge.promptService = promptSvc;
+        FleetControlBridge.registry      = promptSvc.registry;
+
+        try {
+            const server = await startFleetBridgeServer({
+                bearerToken,
+                port         : 0,
+                runInContext : (context, fn) => fn(),
+                runsHere     : seatId => seatId === 'seat-a' && Boolean(seat.child),
+                seatStreamHub: hub,
+                viewerContext: {agentIdentityNodeId: '@operator-ra2', userId: 'operator-ra2'}
+            });
+
+            servers.push(server);
+
+            const
+                baseUrl = `http://127.0.0.1:${server.address().port}`,
+                sse     = await openSseClient(`${baseUrl}/fleet/seats/seat-a/stream`, {
+                    Authorization: `Bearer ${bearerToken}`
+                });
+
+            sseClients.push(sse);
+
+            // Start a turn that expires auth (-32000), queue two cockpit texts and one wake behind it.
+            expect(promptSvc.promptSeat({agentId: 'seat-a', text: 'expire'}, ADMIT_A)).toEqual({
+                agentId: 'seat-a',
+                ok     : true,
+                status : 'started'
+            });
+            expect(promptSvc.promptSeat({agentId: 'seat-a', text: 'say never-after-login-1'}, ADMIT_A)).toEqual({
+                agentId: 'seat-a',
+                ahead  : 1,
+                ok     : true,
+                status : 'queued'
+            });
+            expect(promptSvc.promptSeat({agentId: 'seat-a', text: 'say never-after-login-2'}, ADMIT_A)).toEqual({
+                agentId: 'seat-a',
+                ahead  : 2,
+                ok     : true,
+                status : 'queued'
+            });
+            await seat.deliverWake({deliveryId: 'ra2-wake', digest: '[WAKE] mail survives login'});
+
+            await until(() => seat.state === 'login');
+            await until(() => sse.entries.filter(e => e.kind === 'undelivered').length === 2);
+
+            // Cockpit queue is empty; cancelSeatTurn reports idle and promptSeat refuses with login.
+            expect(seat.queue).toEqual([]);
+            expect(seat.loginState.waitingPrompts).toBe(0);
+            expect(seat.loginState.waitingWakes).toBe(1);
+            expect(promptSvc.cancelSeatTurn({agentId: 'seat-a'}, ADMIT_A)).toMatchObject({
+                agentId  : 'seat-a',
+                ok       : false,
+                reason   : 'idle',
+                seatState: 'login'
+            });
+            expect(promptSvc.promptSeat({agentId: 'seat-a', text: 'say blocked-login'}, ADMIT_A)).toEqual({
+                agentId  : 'seat-a',
+                ok       : false,
+                reason   : 'login',
+                seatState: 'login',
+                status   : 'refused'
+            });
+
+            const expectedUndelivered = [
+                {author: OWNER_A, kind: 'undelivered', reason: 'login', role: 'user', source: 'cockpit', text: 'say never-after-login-1'},
+                {author: OWNER_A, kind: 'undelivered', reason: 'login', role: 'user', source: 'cockpit', text: 'say never-after-login-2'}
+            ];
+
+            expect(sse.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedUndelivered);
+
+            // Sign in hours later: waiting mail drains, but the two returned cockpit texts MUST NOT execute.
+            const loginResult = await loginSvc.startSeatLogin({agentId: 'seat-a', methodId: 'oauth'}, ADMIT_A);
+
+            expect(loginResult).toMatchObject({ok: true, status: 'authenticated'});
+            await until(() => seat.deliveredWakes.has('ra2-wake') && seat.state === 'idle');
+
+            const recorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId});
+
+            expect(recorded.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedUndelivered);
+            expect(recorded.entries.filter(e => e.kind === 'message' && e.role === 'user').map(e => e.text)).toEqual([
+                'expire',
+                '[WAKE] mail survives login'
+            ]);
+            expect(recorded.entries.filter(e => e.kind === 'message' && e.role === 'agent').map(e => e.text).join(''))
+                .not.toContain('never-after-login');
+            expect(unhandled).toEqual([])
+        } finally {
+            process.off('unhandledRejection', onUnhandled);
+            FleetControlBridge.promptService = prevBridge.promptService;
+            FleetControlBridge.registry      = prevBridge.registry
+        }
+    });
+
+    test('queue cap refuses overflow with too-many (default and tight ceiling) and cancelSeatTurn records principal actor on turn_end', async () => {
+        const
+            transcriptDir = mkDir('ra3-transcripts'),
+            workDir       = mkDir('ra3-work'),
+            gateFile      = path.join(workDir, 'cap.flag'),
+            tightService  = createPromptService({'seat-a': OWNER_A}, {maxQueuedPrompts: 2}),
+            defaultSvc    = createPromptService({'seat-a': OWNER_A}),
+            seat          = createSeat([], {agentId: 'seat-a', cwd: workDir, transcriptDir});
+
+        expect(MAX_QUEUED_PROMPTS).toBe(16);
+        tightService.registerSeat('seat-a', seat);
+        defaultSvc.registerSeat('seat-a', seat);
+        expect(await seat.start()).toBe('idle');
+
+        // Start a held turn, fill the tight queue (2), and verify the 3rd queued prompt refuses with `too-many`.
+        expect(tightService.promptSeat({agentId: 'seat-a', text: `hold ${gateFile}`}, ADMIT_A)).toEqual({
             agentId: 'seat-a',
             ok     : true,
             status : 'started'
         });
+        expect(tightService.promptSeat({agentId: 'seat-a', text: 'say q1'}, ADMIT_A)).toEqual({
+            agentId: 'seat-a',
+            ahead  : 1,
+            ok     : true,
+            status : 'queued'
+        });
+        expect(tightService.promptSeat({agentId: 'seat-a', text: 'say q2'}, ADMIT_A)).toEqual({
+            agentId: 'seat-a',
+            ahead  : 2,
+            ok     : true,
+            status : 'queued'
+        });
+        expect(tightService.promptSeat({agentId: 'seat-a', text: 'say q3-overflow'}, ADMIT_A)).toEqual({
+            agentId: 'seat-a',
+            ok     : false,
+            reason : 'too-many',
+            status : 'refused'
+        });
+        expect(seat.queue).toHaveLength(2);
+
+        // Unauthorized viewer still gets `other-operator` (never `too-many` oracle).
+        expect(tightService.promptSeat({agentId: 'seat-a', text: 'say probe'}, ADMIT_B)).toEqual({
+            agentId: 'seat-a',
+            ok     : false,
+            reason : 'other-operator',
+            status : 'refused'
+        });
+
+        // Fill up to default MAX_QUEUED_PROMPTS (16 total waiting) via defaultSvc; 17th refuses with `too-many`.
+        for (let i = 3; i <= MAX_QUEUED_PROMPTS; i++) {
+            expect(defaultSvc.promptSeat({agentId: 'seat-a', text: `say q${i}`}, ADMIT_A)).toEqual({
+                agentId: 'seat-a',
+                ahead  : i,
+                ok     : true,
+                status : 'queued'
+            })
+        }
+
+        expect(seat.queue).toHaveLength(MAX_QUEUED_PROMPTS);
+        expect(defaultSvc.promptSeat({agentId: 'seat-a', text: 'say q-default-overflow'}, ADMIT_A)).toEqual({
+            agentId: 'seat-a',
+            ok     : false,
+            reason : 'too-many',
+            status : 'refused'
+        });
+
+        // Release held turn and let all 16 queued prompts drain cleanly; then verify principal cancelSeatTurn attribution.
+        fs.writeFileSync(gateFile, 'go');
+        await until(() => seat.state === 'idle' && seat.queue.length === 0, 10_000);
+
+        expect(defaultSvc.promptSeat({agentId: 'seat-a', text: 'wait'}, ADMIT_A)).toEqual({
+            agentId: 'seat-a',
+            ok     : true,
+            status : 'started'
+        });
+        await until(() => seat.state === 'busy');
+
+        expect(defaultSvc.cancelSeatTurn({agentId: 'seat-a'}, ADMIT_A)).toEqual({
+            agentId: 'seat-a',
+            ok     : true,
+            status : 'cancelling'
+        });
         await until(() => seat.state === 'idle');
 
-        // Deliver a wake turn too so we verify operator vs wake separation under v2.
-        await seat.deliverWake({deliveryId: 'v2-wake', digest: '[WAKE] v2 mail'});
-        await until(() => seat.state === 'idle' && seat.deliveredWakes.has('v2-wake'));
+        const recorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: seat.sessionId});
 
-        const
-            recorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: seat.sessionId}),
-            users    = recorded.entries.filter(e => e.kind === 'message' && e.role === 'user');
-
-        expect(users).toHaveLength(2);
-        expect(users[0]).toMatchObject({
-            author: OWNER_A,
-            kind  : 'message',
-            role  : 'user',
-            source: 'cockpit',
-            text  : {truncated: true}
+        expect(recorded.entries.filter(e => e.kind === 'turn_end').at(-1)).toMatchObject({
+            cancelledBy: OWNER_A,
+            interrupted: true,
+            kind       : 'turn_end',
+            stopReason : 'cancelled'
         });
-        expect(users[1]).toMatchObject({
-            kind  : 'message',
-            role  : 'user',
-            source: 'wake',
-            text  : '[WAKE] v2 mail'
-        });
-        expect(users[1].author).toBeUndefined()
+        expect(recorded.entries.some(e => e.text === 'say q3-overflow' || e.text === 'say q-default-overflow')).toBe(false)
     })
 });

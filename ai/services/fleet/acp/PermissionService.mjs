@@ -3,7 +3,10 @@ import fs                    from 'node:fs';
 import path                  from 'node:path';
 import AiConfig              from '../../../config.mjs';
 import {writeFileAtomicSync} from '../../shared/atomicFileWrite.mjs';
-import SeatService           from './SeatService.mjs';
+import SeatService, {
+    isNonEmptyString,
+    isPlainObject
+}                                 from './SeatService.mjs';
 import {
     formatPermissionPrompt,
     normalizePermissionOptions,
@@ -20,26 +23,6 @@ const
         'operatorPrincipal', 'ownerPrincipal', 'principal', 'provenance',
         'subject', 'viewer', 'viewerIdentity', 'who'
     ]);
-
-/**
- * @summary Checks whether `value` is a plain JSON object.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-/**
- * @summary Checks whether `value` is a non-empty string.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isNonEmptyString(value) {
-    return typeof value === 'string' && value.trim().length > 0
-}
 
 /**
  * @summary Checks whether `params` carries any caller-supplied provenance or identity field that
