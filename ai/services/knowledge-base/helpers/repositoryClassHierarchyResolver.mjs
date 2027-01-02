@@ -104,17 +104,21 @@ async function describeRepositoryClasses({
         }
 
         if (rejectDuplicateClassNames) {
-            for (const cls of moduleClasses) {
-                const existingOwner = classOwners.get(cls.className);
+            const legacyClass = descriptor?.classes
+                ? descriptor.classes.find(cls => cls.isLegacyPrimary && cls.className)
+                : (descriptor?.className ? descriptor : null);
+
+            if (legacyClass) {
+                const existingOwner = classOwners.get(legacyClass.className);
 
                 if (existingOwner) {
                     throw createResolverError(
                         'KB_REPOSITORY_HIERARCHY_DUPLICATE_CLASS',
-                        `Repository class '${cls.className}' is declared by both '${existingOwner}' and '${entry.sourcePath}'`
+                        `Repository class '${legacyClass.className}' is declared by both '${existingOwner}' and '${entry.sourcePath}'`
                     )
                 }
 
-                classOwners.set(cls.className, entry.sourcePath);
+                classOwners.set(legacyClass.className, entry.sourcePath);
             }
         }
 
@@ -126,7 +130,9 @@ async function describeRepositoryClasses({
 
 /**
  * @summary Derives the original flat class hierarchy from one exact, scoped repository revision.
- * Duplicate class names remain a refusal for this resolver's existing consumers and identity.
+ * Preserves the exact legacy duplicate-class refusal set (bare/default primary classes) while
+ * tolerating shared named-export or secondary class names across tenant files without borrowing
+ * a conflicting superclass when duplicate non-legacy declarations disagree.
  * @param {Object} options Bound revision reader and optional identity assertions.
  * @returns {Promise<Object>} Frozen `className -> superClassName|null` map.
  */
@@ -135,7 +141,10 @@ async function resolve(options = {}) {
         ...options,
         rejectDuplicateClassNames: true
     });
-    const entries = [];
+    const
+        resolvedByName = new Map(),
+        authoritative  = new Set(),
+        ambiguous      = new Set();
 
     for (const [sourcePath, descriptor] of descriptorsByPath.entries()) {
         const moduleClasses = descriptor.classes?.length ? descriptor.classes : [descriptor];
@@ -145,22 +154,40 @@ async function resolve(options = {}) {
                 continue
             }
 
-            entries.push([
-                cls.className,
-                resolveSuperClass({
-                    sourcePath,
-                    descriptor: {
-                        ...cls,
-                        imports: descriptor.imports
-                    },
-                    descriptorsByPath
-                })
-            ]);
+            const superClass = resolveSuperClass({
+                sourcePath,
+                descriptor: {
+                    ...cls,
+                    imports: descriptor.imports
+                },
+                descriptorsByPath
+            });
+            const isLegacyOwner = descriptor.classes ? Boolean(cls.isLegacyPrimary) : true;
+
+            if (isLegacyOwner) {
+                authoritative.add(cls.className);
+                ambiguous.delete(cls.className);
+                resolvedByName.set(cls.className, superClass);
+                continue
+            }
+
+            if (authoritative.has(cls.className) || ambiguous.has(cls.className)) {
+                continue
+            }
+
+            if (resolvedByName.has(cls.className)) {
+                if (resolvedByName.get(cls.className) !== superClass) {
+                    resolvedByName.delete(cls.className);
+                    ambiguous.add(cls.className);
+                }
+            } else {
+                resolvedByName.set(cls.className, superClass);
+            }
         }
     }
 
     return Object.freeze(Object.fromEntries(
-        entries.sort(([left], [right]) => left === right ? 0 : left < right ? -1 : 1)
+        [...resolvedByName.entries()].sort(([left], [right]) => left === right ? 0 : left < right ? -1 : 1)
     ))
 }
 

@@ -237,13 +237,53 @@ export default Neo.setupClass(PolicyService);
             });
     });
 
-    test('fails closed on duplicate class identities even when colliding inside a multi-class module', async () => {
-        const reader = createReader({
-            'ai/First.mjs' : 'export class SharedError extends Error {}\nexport class PrimaryA {}\n',
-            'ai/Second.mjs': 'export class SharedError extends Error {}\n'
+    test('tolerates duplicate named-export and secondary class names across tenant files without refusing, while refusing only legacy primary duplicates', async () => {
+        const sameParentReader = createReader({
+            'src/a.mjs': 'export class RetryError extends Error {}\n',
+            'src/b.mjs': 'export class RetryError extends Error {}\n'
         });
 
-        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: reader}))
+        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: sameParentReader}))
+            .resolves.toEqual({RetryError: 'Error'});
+        await expect(RepositorySourcePathClassHierarchyResolver.resolve({repositoryReader: sameParentReader}))
+            .resolves.toEqual({
+                'src/a.mjs': {RetryError: 'Error'},
+                'src/b.mjs': {RetryError: 'Error'}
+            });
+
+        const conflictingParentReader = createReader({
+            'src/a.mjs': 'export class RetryError extends Error {}\n',
+            'src/b.mjs': 'export class RetryError extends CustomError {}\n'
+        });
+
+        // Flat resolver tolerates the duplicate named export without throwing and omits the
+        // conflicting parent rather than borrowing one file's superclass for the other.
+        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: conflictingParentReader}))
+            .resolves.toEqual({});
+        await expect(RepositorySourcePathClassHierarchyResolver.resolve({repositoryReader: conflictingParentReader}))
+            .resolves.toEqual({
+                'src/a.mjs': {RetryError: 'Error'},
+                'src/b.mjs': {RetryError: 'CustomError'}
+            });
+
+        const secondaryReader = createReader({
+            'ai/First.mjs' : `class SharedHelper extends Error {}\n${neoClass({name: 'PrimaryA', className: 'Neo.ai.PrimaryA'})}`,
+            'ai/Second.mjs': `class SharedHelper extends Error {}\n${neoClass({name: 'PrimaryB', className: 'Neo.ai.PrimaryB'})}`
+        });
+
+        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: secondaryReader}))
+            .resolves.toEqual({
+                'Neo.ai.PrimaryA': null,
+                'Neo.ai.PrimaryB': null,
+                SharedHelper     : 'Error'
+            });
+
+        const bareDuplicateReader = createReader({
+            'ai/First.mjs' : 'class BareDup extends Error {}\n',
+            'ai/Second.mjs': 'class BareDup extends Error {}\n'
+        });
+
+        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: bareDuplicateReader}))
             .rejects.toMatchObject({code: 'KB_REPOSITORY_HIERARCHY_DUPLICATE_CLASS'});
     });
 

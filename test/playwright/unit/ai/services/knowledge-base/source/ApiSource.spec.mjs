@@ -215,7 +215,9 @@ export default Foo;
                 revision        : 'f'.repeat(40),
                 repositoryReader: {
                     async readText() {
-                        return 'export default 42;\n'
+                        // Subtraction-based module-context retains value-export statements, so
+                        // an empty module is the valid zero-chunk repository source.
+                        return '\n'
                     }
                 },
                 territory: {

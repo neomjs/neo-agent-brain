@@ -1,7 +1,8 @@
 import * as acorn from 'acorn';
 
-const HOOK_METHOD_PATTERN = /^(afterSet|beforeSet|beforeGet)([A-Z][\w$]*)$/u;
-const CONFIG_META_KEYS    = new Set(['className', 'ntype', 'mixins']);
+const HOOK_METHOD_PATTERN          = /^(afterSet|beforeSet|beforeGet)([A-Z][\w$]*)$/u;
+const CONFIG_META_KEYS             = new Set(['className', 'ntype', 'mixins']);
+const FILE_LEVEL_JSDOC_TAG_PATTERN = /(?:^|\r?\n)\s*\*?\s*@(?:module|file|fileoverview)\b/u;
 
 /**
  * @summary Collects identifier names bound by a destructuring or parameter pattern.
@@ -563,7 +564,8 @@ function collectUnindexedClasses(rootAst, indexedClassNode, topLevelClassNodes, 
 
 /**
  * @summary Finds the nearest preceding leading JSDoc block comment separated from `nodeStart`
- * only by whitespace.
+ * only by whitespace and intervening `//` line comments, excluding file-level `@module`, `@file`,
+ * and `@fileoverview` headers.
  * @param {String} content Raw module source.
  * @param {Array<Object>} comments Acorn comment records in ascending source order.
  * @param {Number} nodeStart Character offset of the target AST node.
@@ -593,26 +595,38 @@ export function findLeadingJsDoc(content, comments, nodeStart) {
         return null
     }
 
-    const comment = comments[best];
+    let cursor = nodeStart;
 
-    if (
-        comment.type !== 'Block'
-        || !comment.value.startsWith('*')
-        || /^\*+$/u.test(comment.value.trim())
-    ) {
-        return null
+    for (let index = best; index >= 0; index--) {
+        const comment = comments[index];
+
+        if (!/^\s*$/u.test(content.slice(comment.end, cursor))) {
+            return null
+        }
+
+        if (comment.type === 'Line') {
+            cursor = comment.start;
+            continue
+        }
+
+        if (
+            comment.type !== 'Block'
+            || !comment.value.startsWith('*')
+            || /^\*+$/u.test(comment.value.trim())
+            || FILE_LEVEL_JSDOC_TAG_PATTERN.test(comment.value)
+        ) {
+            return null
+        }
+
+        return Object.freeze({
+            start  : comment.start,
+            end    : comment.end,
+            line   : comment.loc.start.line,
+            endLine: comment.loc.end.line
+        })
     }
 
-    if (!/^\s*$/u.test(content.slice(comment.end, nodeStart))) {
-        return null
-    }
-
-    return Object.freeze({
-        start  : comment.start,
-        end    : comment.end,
-        line   : comment.loc.start.line,
-        endLine: comment.loc.end.line
-    })
+    return null
 }
 
 /**
@@ -805,12 +819,14 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
             }
         } else if (node.type === 'FunctionDeclaration') {
             functionNodes.push(Object.freeze({
-                name      : node.id?.name || 'anonymous',
+                name                   : node.id?.name || 'anonymous',
                 node,
-                declNode  : node,
-                isExported: false,
-                isDefault : false,
-                jsdoc     : findLeadingJsDoc(content, comments, node.start)
+                stmtNode               : node,
+                declNode               : node,
+                isExported             : false,
+                isDefault              : false,
+                wholeStatementExtracted: true,
+                jsdoc                  : findLeadingJsDoc(content, comments, node.start)
             }));
         } else if (node.type === 'ClassDeclaration') {
             topLevelClassNodes.add(node);
@@ -827,12 +843,14 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
                 || decl?.type === 'ArrowFunctionExpression'
             ) {
                 functionNodes.push(Object.freeze({
-                    name      : decl.id?.name || 'default',
+                    name                   : decl.id?.name || 'default',
                     node,
-                    declNode  : decl,
-                    isExported: true,
-                    isDefault : true,
-                    jsdoc     : resolveLeadingJsDoc(content, comments, node, decl)
+                    stmtNode               : node,
+                    declNode               : decl,
+                    isExported             : true,
+                    isDefault              : true,
+                    wholeStatementExtracted: true,
+                    jsdoc                  : resolveLeadingJsDoc(content, comments, node, decl)
                 }));
             }
         } else if (node.type === 'ExportNamedDeclaration') {
@@ -843,12 +861,14 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
                 classes.push(extractClassDescriptor(node, decl, content, comments));
             } else if (decl?.type === 'FunctionDeclaration') {
                 functionNodes.push(Object.freeze({
-                    name      : decl.id?.name || 'anonymous',
+                    name                   : decl.id?.name || 'anonymous',
                     node,
-                    declNode  : decl,
-                    isExported: true,
-                    isDefault : false,
-                    jsdoc     : resolveLeadingJsDoc(content, comments, node, decl)
+                    stmtNode               : node,
+                    declNode               : decl,
+                    isExported             : true,
+                    isDefault              : false,
+                    wholeStatementExtracted: true,
+                    jsdoc                  : resolveLeadingJsDoc(content, comments, node, decl)
                 }));
             } else if (decl?.type === 'VariableDeclaration') {
                 const
@@ -863,24 +883,31 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
                         );
 
                     if (isFunctionInit) {
-                        const spanNode = decl.declarations.length === 1 ? node : declarator;
-                        const jsdoc    = index === 0
-                            ? resolveLeadingJsDoc(content, comments, node, declarator)
-                            : findLeadingJsDoc(content, comments, declarator.start);
-
-                        fnDeclarators.push(declarator);
-                        functionNodes.push(Object.freeze({
-                            name      : declarator.id.name,
-                            node      : spanNode,
-                            declNode  : declarator,
-                            isExported: true,
-                            isDefault : false,
-                            jsdoc
-                        }));
+                        fnDeclarators.push({declarator, index});
                     } else {
                         nonFnDeclarators.push(declarator);
                     }
                 });
+
+                const wholeStatementExtracted = nonFnDeclarators.length === 0;
+
+                for (const {declarator, index} of fnDeclarators) {
+                    const spanNode = decl.declarations.length === 1 ? node : declarator;
+                    const jsdoc    = index === 0
+                        ? resolveLeadingJsDoc(content, comments, node, declarator)
+                        : findLeadingJsDoc(content, comments, declarator.start);
+
+                    functionNodes.push(Object.freeze({
+                        name      : declarator.id.name,
+                        node      : spanNode,
+                        stmtNode  : node,
+                        declNode  : declarator,
+                        isExported: true,
+                        isDefault : false,
+                        wholeStatementExtracted,
+                        jsdoc
+                    }));
+                }
 
                 if (nonFnDeclarators.length > 0) {
                     if (fnDeclarators.length === 0) {
@@ -893,11 +920,16 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
         }
     });
 
-    let primaryClass = null;
+    let
+        primaryClass       = null,
+        legacyPrimaryClass = null;
 
     for (const entry of classes) {
         if (!primaryClass || entry.hasConfigClassName || !primaryClass.hasConfigClassName) {
             primaryClass = entry;
+        }
+        if (entry.stmtNode.type !== 'ExportNamedDeclaration') {
+            legacyPrimaryClass = entry;
         }
     }
 
@@ -922,6 +954,7 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
         contextNodes,
         classes      : Object.freeze(classes),
         primaryClass,
+        legacyPrimaryClass,
         functionNodes: Object.freeze(functionNodes),
         propertyNodes,
         configNode,

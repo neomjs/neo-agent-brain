@@ -84,94 +84,146 @@ function resolveClassSuper(cls, hierarchy, coverage) {
 }
 
 /**
- * @summary Builds a compact `module-context` slice from imports, non-function top-level variable
- * declarations, and the primary class header without duplicating free-function or secondary-class
- * bodies that emit their own dedicated chunks.
+ * @summary Computes the 1-based line number for a character offset in `content`.
  * @param {String} content Raw module source.
- * @param {Array<Object>} comments Acorn comment records.
- * @param {Object} ast Module AST.
- * @param {Array<Object>} contextNodes Top-level import and non-function variable nodes.
+ * @param {Number} offset Character offset.
+ * @returns {Number}
+ * @private
+ */
+function lineNumberAt(content, offset) {
+    let line = 1;
+
+    for (let i = 0; i < offset; i++) {
+        const ch = content.charCodeAt(i);
+        if (ch === 10 || (ch === 13 && content.charCodeAt(i + 1) !== 10)) line++;
+    }
+
+    return line
+}
+
+/**
+ * @summary Expands an excised `VariableDeclarator` span inside a mixed multi-declarator
+ * `export const` statement to also consume its adjacent comma separator.
+ * @param {String} content Raw module source.
+ * @param {Number} start Declarator (or leading JSDoc) start offset.
+ * @param {Number} end Declarator end offset.
+ * @returns {{start: Number, end: Number, inline: Boolean}}
+ * @private
+ */
+function expandDeclaratorCut(content, start, end) {
+    const afterMatch = /^\s*,[ \t]*/u.exec(content.slice(end));
+
+    if (afterMatch) {
+        return {start, end: end + afterMatch[0].length, inline: true}
+    }
+
+    const beforeMatch = /,\s*$/u.exec(content.slice(0, start));
+
+    if (beforeMatch) {
+        return {start: start - beforeMatch[0].length, end, inline: true}
+    }
+
+    return {start, end, inline: true}
+}
+
+/**
+ * @summary Builds the `module-context` slice by taking the source file and cutting out only the
+ * spans emitted as standalone chunks (the primary class body, secondary class declarations, and
+ * extracted top-level functions), keeping every remaining statement, doc block, and the primary
+ * class header in original file order with strictly monotone line bounds.
+ * @param {String} content Raw module source.
+ * @param {Array<Object>} classes Top-level class descriptors from `inspectSourceModule`.
  * @param {Object|null} primaryClass Primary class descriptor, if any.
+ * @param {Array<Object>} functionNodes Extracted top-level function descriptors.
  * @returns {{text: String, lineStart: Number, lineEnd: Number}|null}
  * @private
  */
-function buildModuleContext(content, comments, ast, contextNodes, primaryClass) {
-    const
-        bodySet       = new Set(ast.body),
-        firstBodyStmt = ast.body[0] || null,
-        contextRanges = [],
-        parts         = [];
-    let
-        lineStart = null,
-        lineEnd   = 0;
+function buildModuleContext(content, classes, primaryClass, functionNodes) {
+    const cuts = [];
 
-    for (const node of contextNodes) {
-        const
-            isBodyStmt = bodySet.has(node),
-            jsdoc      = findLeadingJsDoc(content, comments, node.start),
-            start      = (isBodyStmt && node === firstBodyStmt) ? 0 : (jsdoc ? jsdoc.start : node.start),
-            startLine  = (isBodyStmt && node === firstBodyStmt) ? 1 : (jsdoc ? jsdoc.line : node.loc.start.line),
-            end        = node.end,
-            endLine    = node.loc.end.line,
-            previous   = contextRanges[contextRanges.length - 1],
-            canMerge   = Boolean(
-                previous
-                && previous.isBodyStmt
-                && isBodyStmt
-                && !ast.body.some(stmt => stmt.start >= previous.end && stmt.end <= node.start)
-            );
+    for (const cls of classes) {
+        cuts.push(cls === primaryClass && Boolean(cls.classDefinition)
+            ? {start: cls.classNode.body.start + 1, end: cls.stmtNode.end, inline: false}
+            : {start: cls.jsdoc ? cls.jsdoc.start : cls.stmtStart, end: cls.stmtNode.end, inline: false});
+    }
 
-        if (canMerge) {
-            previous.end     = end;
-            previous.endLine = Math.max(previous.endLine, endLine);
+    for (const fn of functionNodes) {
+        const start = fn.jsdoc ? fn.jsdoc.start : fn.node.start;
+
+        if (fn.wholeStatementExtracted && fn.stmtNode) {
+            cuts.push({start: Math.min(start, fn.stmtNode.start), end: fn.stmtNode.end, inline: false});
+        } else if (fn.node.type === 'VariableDeclarator') {
+            if (fn.jsdoc && fn.stmtNode && fn.jsdoc.start < fn.stmtNode.start) {
+                cuts.push({start: fn.jsdoc.start, end: fn.jsdoc.end, inline: false});
+                cuts.push(expandDeclaratorCut(content, fn.node.start, fn.node.end));
+            } else {
+                cuts.push(expandDeclaratorCut(content, start, fn.node.end));
+            }
         } else {
-            contextRanges.push({start, end, startLine, endLine, isBodyStmt});
+            cuts.push({start, end: fn.node.end, inline: false});
         }
     }
 
-    for (const range of contextRanges) {
-        const text = content.substring(range.start, range.end).trim();
+    cuts.sort((left, right) => left.start - right.start || left.end - right.end);
 
-        if (text) {
-            parts.push(text);
-            if (lineStart === null) {
-                lineStart = range.startLine;
+    const merged = [];
+
+    for (const cut of cuts) {
+        const previous = merged[merged.length - 1];
+
+        if (previous && cut.start <= previous.end) {
+            previous.end    = Math.max(previous.end, cut.end);
+            previous.inline = previous.inline && cut.inline;
+        } else {
+            merged.push({...cut});
+        }
+    }
+
+    const keptParts = [];
+    let
+        cursor       = 0,
+        currentGroup = '',
+        firstPos     = null,
+        lastPos      = null;
+
+    const addSlice = (segStart, segEnd, flush) => {
+        if (segEnd > segStart) {
+            const piece = content.slice(segStart, segEnd);
+
+            currentGroup += piece;
+
+            if (piece.trim()) {
+                if (firstPos === null) {
+                    firstPos = segStart + (piece.length - piece.trimStart().length);
+                }
+                lastPos = segEnd - (piece.length - piece.trimEnd().length);
             }
-            lineEnd = Math.max(lineEnd, range.endLine);
         }
-    }
 
-    if (primaryClass && Boolean(primaryClass.classDefinition)) {
-        const
-            useFileStart = contextRanges.length === 0 && primaryClass.stmtNode === firstBodyStmt,
-            headerStart  = useFileStart
-                ? 0
-                : (primaryClass.jsdoc ? primaryClass.jsdoc.start : primaryClass.stmtStart),
-            headerLine   = useFileStart
-                ? 1
-                : (primaryClass.jsdoc ? primaryClass.jsdoc.line : primaryClass.stmtNode.loc.start.line),
-            headerEnd    = primaryClass.classNode.body.start + 1,
-            headerText   = content.substring(headerStart, headerEnd).trim();
+        if (flush) {
+            const trimmed = currentGroup.trim();
 
-        if (headerText) {
-            parts.push(headerText);
-            if (lineStart === null) {
-                lineStart = headerLine;
+            if (trimmed) {
+                keptParts.push(trimmed);
             }
-            lineEnd = Math.max(lineEnd, primaryClass.classNode.body.loc.start.line);
+            currentGroup = '';
         }
+    };
+
+    for (const cut of merged) {
+        addSlice(cursor, cut.start, !cut.inline);
+        cursor = Math.max(cursor, cut.end);
     }
+    addSlice(cursor, content.length, true);
 
-    const text = parts.join('\n\n').trim();
-
-    if (!text) {
+    if (keptParts.length === 0) {
         return null
     }
 
     return {
-        text,
-        lineStart: Math.max(1, lineStart ?? 1),
-        lineEnd  : Math.max(lineStart ?? 1, lineEnd || ast.loc.end.line)
+        text     : keptParts.join('\n\n'),
+        lineStart: lineNumberAt(content, firstPos),
+        lineEnd  : lineNumberAt(content, Math.max(firstPos, lastPos - 1))
     }
 }
 
@@ -183,7 +235,8 @@ function buildModuleContext(content, comments, ast, contextNodes, primaryClass) 
  * API signatures.
  *
  * It identifies and extracts:
- * 1.  **Module Context:** Imports, top-level non-function variables, and the class definition header.
+ * 1.  **Module Context:** Everything in the file outside standalone chunks (imports, top-level
+ *     statements, module/class doc blocks, and the primary class definition header) in file order.
  * 2.  **Class Properties:** Static and instance fields (excluding `config`) with leading JSDoc.
  * 3.  **Config Block:** The entire `static config` object as a single, cohesive unit with leading JSDoc.
  * 4.  **Methods:** Individual class methods including their bodies and leading JSDoc.
@@ -233,7 +286,8 @@ class SourceParser extends Base {
             classes            : Object.freeze(inspected.classes.map(cls => Object.freeze({
                 className          : cls.className,
                 declaresSuper      : cls.declaresSuper,
-                superClassReference: cls.superClassReference
+                superClassReference: cls.superClassReference,
+                isLegacyPrimary    : cls === inspected.legacyPrimaryClass
             })))
         })
     }
@@ -264,9 +318,7 @@ class SourceParser extends Base {
         ({content} = inspected);
 
         const {
-            ast,
             comments,
-            contextNodes,
             classes,
             primaryClass,
             functionNodes
@@ -286,7 +338,7 @@ class SourceParser extends Base {
         };
 
         // 1. Extract Module Context Chunk
-        const moduleContext = buildModuleContext(content, comments, ast, contextNodes, primaryClass);
+        const moduleContext = buildModuleContext(content, classes, primaryClass, functionNodes);
 
         if (moduleContext) {
             chunks.push({

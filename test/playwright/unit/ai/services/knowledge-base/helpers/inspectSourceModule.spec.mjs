@@ -322,4 +322,42 @@ test.describe('inspectSourceModule — pure acorn module inspector', () => {
         expect(findLeadingJsDoc(source, result.comments, result.functionNodes[1].node.start)?.line).toBe(6);
         expect(findLeadingJsDoc(source, result.comments, result.functionNodes[5].node.start)).toBeNull();
     });
+
+    test('preserves leading JSDoc across intervening // line comments and keeps @module/@file headers off declarations', () => {
+        const source = [
+            '/**',
+            ' * @module ai/helpers/example',
+            ' * @summary Module overview header.',
+            ' */',
+            'export function firstHelper() { return 1 }',
+            '',
+            '/**',
+            ' * @fileoverview File overview header.',
+            ' */',
+            '// section banner',
+            'function secondHelper() { return 2 }',
+            '',
+            '/**',
+            ' * @summary Resolves a cloud toggle.',
+            ' * @param {String} key',
+            ' * @returns {Boolean}',
+            ' */',
+            '// eslint-disable-next-line no-unused-vars',
+            '// Exported so a cross-module controller can consult the leaf.',
+            'export function resolveToggle(key) { return Boolean(key) }',
+            '',
+            '/** @summary Preceding const doc */',
+            'const GAP = 1;',
+            '// comment on undocumented function',
+            'function afterGap() { return GAP }'
+        ].join('\n');
+
+        const result = inspectSourceModule(source, 'ai/helpers/example.mjs');
+        const byName = Object.fromEntries(result.functionNodes.map(fn => [fn.name, fn]));
+
+        expect(byName.firstHelper.jsdoc).toBeNull();
+        expect(byName.secondHelper.jsdoc).toBeNull();
+        expect(byName.resolveToggle.jsdoc).toMatchObject({line: 13, endLine: 17});
+        expect(byName.afterGap.jsdoc).toBeNull();
+    });
 });

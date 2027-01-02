@@ -13,9 +13,32 @@ setup({
     }
 });
 
-import {test, expect} from '@playwright/test';
-import Neo            from 'neo.mjs/src/Neo.mjs';
-import * as core      from 'neo.mjs/src/core/_export.mjs';
+import {test, expect}        from '@playwright/test';
+import fs                    from 'node:fs';
+import path                  from 'node:path';
+import Neo                   from 'neo.mjs/src/Neo.mjs';
+import * as core             from 'neo.mjs/src/core/_export.mjs';
+import {inspectSourceModule} from '../../../../../../../ai/services/knowledge-base/helpers/inspectSourceModule.mjs';
+
+const repoRoot = path.resolve(import.meta.dirname, '../../../../../../..');
+
+function collectMjsFiles(dir, out = []) {
+    for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+        if (entry.name === 'node_modules') {
+            continue
+        }
+
+        const fullPath = path.join(dir, entry.name);
+
+        if (entry.isDirectory()) {
+            collectMjsFiles(fullPath, out);
+        } else if (entry.name.endsWith('.mjs')) {
+            out.push(fullPath);
+        }
+    }
+
+    return out
+}
 
 /**
  * @summary Verifies SourceParser handles modern ES syntax that acorn's older
@@ -323,5 +346,190 @@ export class PolicyService extends Base {
         ]);
         expect(new Set(methods.map(m => m.name)).size).toBe(6);
         expect(methods.every(m => m.content.startsWith('/** @summary'))).toBe(true);
+    });
+
+    test('preserves JSDoc across intervening // line comments and keeps @module headers in module-context', () => {
+        const fixture = `import fs from 'node:fs';
+
+/**
+ * @module ai/helpers/guarded
+ * @summary Module overview that belongs to module-context, not the first function.
+ */
+function firstHelper() {
+    return fs.existsSync('x');
+}
+
+/**
+ * @summary Resolves a cloud-only toggle.
+ * @param {String} key
+ * @returns {Boolean}
+ */
+// eslint-disable-next-line no-unused-vars
+// Note between JSDoc and export declaration.
+export function resolveCloudOnly(key) {
+    return Boolean(key);
+}
+
+export const A = 1, inlineFn = x => x + 1;
+/**
+ * @summary Leading documented arrow export mixed with a value declarator.
+ */
+export const leadingFn = x => x - 1, B = 2;
+export const onlyFnA = () => 1, onlyFnB = () => 2;
+`;
+        const chunks    = SourceParser.parse(fixture, 'ai/helpers/guarded.mjs', 'ai-infrastructure');
+        const ctx       = chunks.find(c => c.kind === 'module-context');
+        const firstFn   = chunks.find(c => c.name === 'ai/helpers/guarded.mjs - firstHelper()');
+        const resolveFn = chunks.find(c => c.name === 'ai/helpers/guarded.mjs - resolveCloudOnly()');
+        const inlineFn  = chunks.find(c => c.name === 'ai/helpers/guarded.mjs - inlineFn()');
+        const leadingFn = chunks.find(c => c.name === 'ai/helpers/guarded.mjs - leadingFn()');
+
+        expect(ctx).toBeTruthy();
+        expect(ctx.content).toContain('@module ai/helpers/guarded');
+        expect(ctx.content).toContain('export const A = 1;');
+        expect(ctx.content).toContain('export const B = 2;');
+        expect(ctx.content).not.toContain('Leading documented arrow export');
+        expect(ctx.content).not.toContain('function firstHelper');
+        expect(ctx.content).not.toContain('resolveCloudOnly');
+        expect(ctx.content).not.toContain('onlyFnA');
+        expect(ctx.content).not.toContain('onlyFnB');
+
+        expect(firstFn.content.startsWith('function firstHelper')).toBe(true);
+        expect(firstFn.content).not.toContain('@module');
+
+        expect(resolveFn.line_start).toBe(11);
+        expect(resolveFn.content).toContain('@summary Resolves a cloud-only toggle.');
+        expect(resolveFn.content).toContain('// eslint-disable-next-line no-unused-vars');
+        expect(resolveFn.content).toContain('export function resolveCloudOnly(key)');
+
+        expect(inlineFn).toBeTruthy();
+        expect(inlineFn.content).toBe('inlineFn = x => x + 1');
+        expect(leadingFn).toBeTruthy();
+        expect(leadingFn.content).toContain('@summary Leading documented arrow export mixed with a value declarator.');
+        expect(leadingFn.content).toContain('leadingFn = x => x - 1');
+    });
+
+    test('real-corpus invariant: every top-level statement across Engine src/ and Brain ai/ stands in at least one chunk with ordered context bounds', () => {
+        const roots = [
+            {dir: path.join(repoRoot, 'node_modules/neo.mjs/src'), type: 'src'},
+            {dir: path.join(repoRoot, 'ai'),                       type: 'ai-infrastructure'}
+        ];
+
+        for (const {dir, type} of roots) {
+            const
+                files      = collectMjsFiles(dir),
+                violations = [];
+
+            expect(files.length).toBeGreaterThan(0);
+
+            for (const filePath of files) {
+                const
+                    relPath   = path.relative(dir, filePath).replaceAll(path.sep, '/'),
+                    raw       = fs.readFileSync(filePath, 'utf8'),
+                    chunks    = SourceParser.parse(raw, relPath, type, {}, null, {strict: true}),
+                    inspected = inspectSourceModule(raw, relPath, {strict: true}),
+                    allText   = chunks.map(c => c.content).join('\n\n');
+
+                for (const stmt of inspected.ast.body) {
+                    if (stmt.type === 'EmptyStatement') {
+                        continue
+                    }
+
+                    const cls = inspected.classes.find(entry => entry.stmtNode === stmt);
+
+                    if (cls) {
+                        const header = inspected.content.slice(cls.classNode.start, cls.classNode.body.start + 1).trim();
+
+                        if (!allText.includes(header)) {
+                            violations.push(`${relPath}:${stmt.loc.start.line} missing class header`);
+                        }
+
+                        for (const member of cls.classNode.body.body) {
+                            const memberText = inspected.content.slice(member.start, member.end).trim();
+
+                            if (!allText.includes(memberText)) {
+                                violations.push(`${relPath}:${member.loc.start.line} missing class member`);
+                            }
+                        }
+                        continue
+                    }
+
+                    if (
+                        stmt.type === 'ExportNamedDeclaration'
+                        && stmt.declaration?.type === 'VariableDeclaration'
+                        && stmt.declaration.declarations.length > 1
+                    ) {
+                        for (const declarator of stmt.declaration.declarations) {
+                            const declText = inspected.content.slice(declarator.start, declarator.end).trim();
+
+                            if (!allText.includes(declText)) {
+                                violations.push(`${relPath}:${declarator.loc.start.line} missing declarator`);
+                            }
+                        }
+                        continue
+                    }
+
+                    const stmtText = inspected.content.slice(stmt.start, stmt.end).trim();
+
+                    if (!allText.includes(stmtText)) {
+                        violations.push(`${relPath}:${stmt.loc.start.line} missing ${stmt.type}`);
+                    }
+                }
+
+                for (const chunk of chunks) {
+                    if (chunk.kind === 'module-context') {
+                        if (chunk.line_start < 1 || chunk.line_end < chunk.line_start) {
+                            violations.push(`${relPath} invalid context lines ${chunk.line_start}..${chunk.line_end}`);
+                        }
+
+                        let cursor = 0;
+
+                        for (const part of chunk.content.split('\n\n')) {
+                            const idx = inspected.content.indexOf(part, cursor);
+
+                            if (idx < 0) {
+                                violations.push(`${relPath} context segment out of file order`);
+                                break
+                            }
+                            cursor = idx + part.length;
+                        }
+                    }
+
+                    if (chunk.kind === 'function') {
+                        const leadingBlock = chunk.content.match(/^\/\*\*([\s\S]*?)\*\//u);
+
+                        if (leadingBlock && /(?:^|\r?\n)\s*\*?\s*@(?:module|file|fileoverview)\b/u.test(leadingBlock[1])) {
+                            violations.push(`${relPath} function ${chunk.name} stole file-level header`);
+                        }
+                    }
+                }
+            }
+
+            expect(violations).toEqual([]);
+        }
+
+        // Targeted regression anchors on real files
+        const neoSrc = fs.readFileSync(path.join(repoRoot, 'node_modules/neo.mjs/src/Neo.mjs'), 'utf8');
+        const neoCtx = SourceParser.parse(neoSrc, 'src/Neo.mjs', 'src').find(c => c.kind === 'module-context');
+        expect(neoCtx.content).toContain('Neo = globalThis.Neo = Object.assign({');
+        expect(neoCtx.content).toContain('setupClass(');
+        expect(neoCtx.content).toContain('create(');
+        expect(neoCtx.content).toContain('ns(');
+
+        for (const [relPath, expectedClassTag] of [
+            ['ai/mcp/server/shared/services/AuthService.mjs',            '@class Neo.ai.mcp.server.shared.services.AuthService'],
+            ['ai/daemons/orchestrator/services/TenantRepoSyncService.mjs', '@class Neo.ai.daemons.services.TenantRepoSyncService'],
+            ['ai/services/memory-core/CoalescingEngineService.mjs',      '@class Neo.ai.services.memory-core.CoalescingEngineService']
+        ]) {
+            const raw = fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+            const ctx = SourceParser.parse(raw, relPath, 'ai-infrastructure').find(c => c.kind === 'module-context');
+            expect(ctx?.content, `${relPath} class JSDoc retained`).toContain(expectedClassTag);
+        }
+
+        const orchSrc = fs.readFileSync(path.join(repoRoot, 'ai/daemons/orchestrator/Orchestrator.mjs'), 'utf8');
+        const cloudFn = SourceParser.parse(orchSrc, 'ai/daemons/orchestrator/Orchestrator.mjs', 'ai-infrastructure')
+            .find(c => c.kind === 'function' && c.name.endsWith('resolveCloudOnlyEnabled()'));
+        expect(cloudFn).toBeTruthy();
+        expect(cloudFn.content).toContain('Resolves a cloud-deployment-aware boolean toggle');
     });
 });
