@@ -90,7 +90,7 @@ Corpus emission is intentionally not an agent MCP tool, because a clean-slate em
 
 ### 4.2 Issue Management
 
-*   **`create_issue`**: **Authoritative** tool for creating tickets. Routes through `GraphqlService`'s cached-token REST path (`POST /issues`); the `@me` assignee alias is normalized to the authenticated login before the call.
+*   **`create_issue`**: **Authoritative** tool for creating tickets. Routes through `GraphqlService`'s cached-token REST path (`POST /issues`); the `@me` assignee alias is normalized to the authenticated login before the call. A repository whose look back is overdue gets no new ticket: the tool reads the owner's dated register, refuses with `LOOK_BACK_OVERDUE` and names the first step. An urgent ticket passes with an `admissionException`, and a register that can't be read refuses nothing. `gh issue create` and the browser aren't covered.
 *   **`list_issues`**: Lists issues with filtering. Uses client-side filtering for labels/assignees to reduce API complexity.
 *   **`get_local_issue_by_id`**: Fast, offline retrieval of an issue's full Markdown content from the local file system.
 *   **`add_labels` / `remove_labels`**: Manages labels via GraphQL mutations.

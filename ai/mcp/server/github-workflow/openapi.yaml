@@ -1565,6 +1565,8 @@ paths:
 
         **Queue-stock admission (governed repos only, initially `neomjs/neo`):** Checks live open PRs including drafts (refuses >25; no open-issue cap on `neomjs/neo`), failing closed on unavailable telemetry (`QUEUE_PRESSURE_DEFERRED` / `QUEUE_STOCK_UNKNOWN`). Ungoverned repositories bypass this check directly. Pass structured `admissionException` (`category`, `reason`, `owner`) only for narrow critical items on governed repos. Enforces shared MCP `create_issue` only (not direct `gh` CLI or browser UI writes).
 
+        **Look back:** refuses with `LOOK_BACK_OVERDUE` in a repository whose look back is overdue, and names the first step. An `admissionException` lets an urgent ticket through.
+
         **ProjectV2 membership:** Use `projects` to attach the issue to org-level ProjectV2 boards atomically instead of deprecated `release:v*` proxy labels.
       tags: [Issues]
       requestBody:
@@ -1617,7 +1619,7 @@ paths:
                     - category
                     - reason
                     - owner
-                  description: Structured critical exception admitting issue creation under red or unknown stock on governed repositories (such as `neomjs/neo`); never a boolean bypass.
+                  description: Structured critical exception admitting issue creation under red or unknown stock on governed repositories (such as `neomjs/neo`), or while a look back is overdue; never a boolean bypass.
                   properties:
                     category:
                       type: string
@@ -1642,6 +1644,12 @@ paths:
                 $ref: '#/components/schemas/CreateIssueResponse'
         '400':
           description: Invalid repository target or malformed `admissionException` (`INVALID_ADMISSION_EXCEPTION`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Refused because the repository's look back is overdue (`LOOK_BACK_OVERDUE`).
           content:
             application/json:
               schema:
@@ -3110,6 +3118,43 @@ components:
           description: The URL of the newly created issue.
         admission:
           $ref: '#/components/schemas/IssueStockAdmission'
+        lookBack:
+          $ref: '#/components/schemas/LookBackAdmission'
+
+    LookBackAdmission:
+      type: object
+      description: What the owner's dated register says about the look back on this repository. Absent while none is overdue.
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [overdue, admitted-exception, unread]
+          description: "`unread`: the register could not be read, so nothing was refused."
+        row:
+          type: string
+          description: The register row that is owed.
+        owner:
+          type: string
+          description: The seat that owes it.
+        due:
+          type: string
+          format: date
+          description: The UTC day on which it was owed.
+        exception:
+          type: object
+          description: The validated exception that let the ticket through.
+          properties:
+            category:
+              type: string
+              enum: [urgent-release-blocker, capacity-repair, outside-defect-report, existing-correction]
+              description: Critical exception category.
+            reason:
+              type: string
+              description: Trimmed factual justification.
+            owner:
+              type: string
+              description: Trimmed accountable owner handle or login.
 
     SignalStateTransitionResponse:
       type: object

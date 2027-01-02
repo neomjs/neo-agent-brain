@@ -28,6 +28,7 @@ import {
     DATED_ITEMS_NEXT_LIMIT,
     DATED_ITEMS_SCHEMA,
     computeDaysOverdue,
+    findOverdueLookBack,
     readDatedItems,
     readNextPromise,
     toUtcDateString
@@ -259,6 +260,38 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         // a register nobody set, and one that can't be read, name nothing and throw nothing
         expect(readNextPromise({identity: '@neo-opus-ada'})).toBeNull();
         expect(readNextPromise({identity: '@neo-opus-ada', sourcePath: path.join(tmpDir, 'nonexistent.json')})).toBeNull()
+    });
+
+    test('a repository owes its look back from the day after it was due, and a moved date or a round nobody opened doesn\'t free it', () => {
+        const
+            row  = (id, due, more = {}) => ({id, kind: 'look-back', repositories: ['neo', 'pages'], state: 'open', firstNamed: '2026-11-08', due, ...more}),
+            owed = (rows, now = '2026-11-10T12:00:00.000Z', repository = 'neo') => {
+                const found = findOverdueLookBack({now, repository, rows});
+                return found && [found.row.id, found.due, found.opened]
+            };
+
+        expect(owed([row('a', '2026-11-09')])).toEqual(['a', '2026-11-09', true]);
+        expect(owed([row('a', '2026-11-09')], '2026-11-09T23:59:59.999Z')).toBeNull();
+        expect(owed([row('a', '2026-11-09')], undefined, 'Pages')).toEqual(['a', '2026-11-09', true]);
+
+        // two days after it was opened it counts, whatever its date says by then
+        expect(owed([row('moved', '2026-11-20')])).toBeNull();
+        expect(owed([row('moved', '2026-11-20')], '2026-11-11')).toEqual(['moved', '2026-11-10', true]);
+        expect(owed([row('no-date', null)], '2026-11-11')).toEqual(['no-date', '2026-11-10', true]);
+        expect(owed([row('only-a-date', '2026-11-09', {firstNamed: undefined})])).toEqual(['only-a-date', '2026-11-09', true]);
+
+        // the next round is owed two days after the newest one, until somebody opens it
+        const done = [row('newest', '2026-11-08', {state: 'receipted'}), row('older', '2026-11-06', {state: 'receipted'})];
+
+        expect(owed(done)).toBeNull();
+        expect(owed(done, '2026-11-11')).toEqual(['newest', '2026-11-10', false]);
+        expect(owed([...done, row('next', '2026-11-12', {firstNamed: '2026-11-10'})], '2026-11-11')).toBeNull();
+
+        expect(owed([row('later', '2026-11-09'), row('sooner', '2026-11-07')])).toEqual(['sooner', '2026-11-07', true]);
+
+        for (const other of [{kind: 'missing'}, {repositories: ['neo-pro']}, {repositories: 'neo'}, {repositories: undefined}, {due: '2026-13-45', firstNamed: 'soon'}]) {
+            expect(owed([row('other', '2026-11-01', other), null]), JSON.stringify(other)).toBeNull()
+        }
     });
 
     test('AC-2: with an empty leaf the lane reads nothing, sends nothing, and logs no error; default datedItemsSourcePath is empty', async () => {

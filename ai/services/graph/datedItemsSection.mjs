@@ -44,6 +44,12 @@ export const LOOK_BACK_KIND = 'look-back';
  */
 export const NEXT_PROMISE_DAYS = 7;
 
+/**
+ * How many days lie between two look backs on one repository at the most.
+ * @type {Number}
+ */
+export const LOOK_BACK_DAYS = 2;
+
 const
     DAY_MS          = 86_400_000,
     ISO_DATE_REGEXP = /^\d{4}-\d{2}-\d{2}$/;
@@ -86,6 +92,31 @@ export function computeDaysOverdue(due, today) {
 }
 
 /**
+ * @summary Parses the text of a `dated-items.v1` register, or says why it is none.
+ * @param {String} text
+ * @returns {{rows: Object[]}|{reason: String}}
+ */
+export function parseDatedItems(text) {
+    let register;
+
+    try {
+        register = JSON.parse(text);
+    } catch (error) {
+        return {reason: error?.message || 'invalid JSON'};
+    }
+
+    if (!register || typeof register !== 'object' || Array.isArray(register)) {
+        return {reason: 'register root must be a JSON object'};
+    }
+
+    if (register.schema !== DATED_ITEMS_SCHEMA) {
+        return {reason: `unexpected schema: ${String(register.schema ?? 'missing')} (expected ${DATED_ITEMS_SCHEMA})`};
+    }
+
+    return Array.isArray(register.rows) ? {rows: register.rows} : {reason: 'missing rows array'};
+}
+
+/**
  * @summary Reads and partitions the `dated-items.v1` register into `overdue`, `next`, and `missing` buckets.
  *
  * Pure function over its scalar `sourcePath` and `now` inputs; reads no environment variables.
@@ -125,68 +156,20 @@ export function readDatedItems({
     }
 
     const trimmedPath = sourcePath.trim();
-    let   rawText;
+    let   register;
 
     try {
-        rawText = readFile(trimmedPath, 'utf8');
+        register = parseDatedItems(readFile(trimmedPath, 'utf8'));
     } catch (error) {
-        return {
-            status    : 'unreadable',
-            sourcePath: trimmedPath,
-            today,
-            reason    : error?.code || error?.message || 'unreadable',
-            overdue   : [],
-            next      : [],
-            missing   : []
-        };
+        register = {reason: error?.code || error?.message || 'unreadable'};
     }
 
-    let parsed;
-
-    try {
-        parsed = JSON.parse(rawText);
-    } catch (error) {
+    if (!register.rows) {
         return {
             status    : 'unreadable',
             sourcePath: trimmedPath,
             today,
-            reason    : error?.message || 'invalid JSON',
-            overdue   : [],
-            next      : [],
-            missing   : []
-        };
-    }
-
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return {
-            status    : 'unreadable',
-            sourcePath: trimmedPath,
-            today,
-            reason    : 'register root must be a JSON object',
-            overdue   : [],
-            next      : [],
-            missing   : []
-        };
-    }
-
-    if (parsed.schema !== DATED_ITEMS_SCHEMA) {
-        return {
-            status    : 'unreadable',
-            sourcePath: trimmedPath,
-            today,
-            reason    : `unexpected schema: ${String(parsed.schema ?? 'missing')} (expected ${DATED_ITEMS_SCHEMA})`,
-            overdue   : [],
-            next      : [],
-            missing   : []
-        };
-    }
-
-    if (!Array.isArray(parsed.rows)) {
-        return {
-            status    : 'unreadable',
-            sourcePath: trimmedPath,
-            today,
-            reason    : 'missing rows array',
+            reason    : register.reason,
             overdue   : [],
             next      : [],
             missing   : []
@@ -197,7 +180,7 @@ export function readDatedItems({
           nextCandidates = [],
           missing        = [];
 
-    parsed.rows.forEach((row, index) => {
+    register.rows.forEach((row, index) => {
         if (!row || typeof row !== 'object' || (owner && row.owner !== owner)) {
             return;
         }
@@ -257,4 +240,32 @@ export function readNextPromise({identity, now = new Date(), readFile, sourcePat
     return [...overdue, ...next]
         .filter(row => row.due <= lastDay)
         .sort((a, b) => isLookBackDue(b) - isLookBackDue(a) || a.due.localeCompare(b.due))[0] ?? null;
+}
+
+/**
+ * @summary Returns the look back that a repository owes on this UTC day, or `null`.
+ *
+ * A row counts from its `due`, and at the latest {@link LOOK_BACK_DAYS} after the day it was opened, so a moved date gains
+ * nothing. Where every round is receipted, the next one is owed {@link LOOK_BACK_DAYS} after the newest: without that, a
+ * round that nobody opens would free its repository for good.
+ * @param {Object} options
+ * @param {Date|String|Number} [options.now=new Date()]
+ * @param {String} options.repository Its name without the owner.
+ * @param {Object[]} options.rows The register's rows, see {@link parseDatedItems}.
+ * @returns {{row: Object, due: String, opened: Boolean}|null} The row owed longest and the day it was owed. Where nobody
+ *     `opened` the owed round, `row` is the one before it.
+ */
+export function findOverdueLookBack({now = new Date(), repository, rows}) {
+    const today  = toUtcDateString(now),
+          name   = repository.toLowerCase(),
+          isDay  = day => typeof day === 'string' && ISO_DATE_REGEXP.test(day) && Number.isFinite(Date.parse(day)),
+          later  = day => toUtcDateString(Date.parse(day) + LOOK_BACK_DAYS * DAY_MS),
+          byDue  = (a, b) => a.due.localeCompare(b.due),
+          rounds = rows.filter(row => row?.kind === LOOK_BACK_KIND && Array.isArray(row.repositories) && row.repositories.includes(name)),
+          newest = rounds.filter(row => isDay(row.due)).sort(byDue).at(-1),
+          open   = rounds.filter(row => row.state !== 'receipted')
+              .map(row => ({row, due: [row.due, isDay(row.firstNamed) && later(row.firstNamed)].filter(isDay).sort()[0], opened: true})),
+          owed   = open.length || !newest ? open : [{row: newest, due: later(newest.due), opened: false}];
+
+    return owed.filter(({due}) => due < today).sort(byDue)[0] ?? null;
 }

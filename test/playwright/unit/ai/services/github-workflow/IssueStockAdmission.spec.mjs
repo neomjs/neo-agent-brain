@@ -319,11 +319,11 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
     });
 
     test('ungoverned repositories skip admissionException validation and GET_REPO_OPEN_STOCK completely', async () => {
-        const restCalls = [];
-        let   queries   = 0;
+        const queries   = [],
+              restCalls = [];
 
-        GraphqlService.query = async () => {
-            queries++;
+        GraphqlService.query = async query => {
+            queries.push(query);
             throw new Error('GET_REPO_OPEN_STOCK must not run for ungoverned repositories')
         };
         GraphqlService.rest = async (method, urlPath, payload) => {
@@ -343,7 +343,7 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
             expect(result.admission, repo).toBeUndefined()
         }
 
-        expect(queries).toBe(0);
+        expect(queries).not.toContain(GET_REPO_OPEN_STOCK);
         expect(restCalls.map(call => call.urlPath)).toEqual([
             '/repos/neomjs/devindex/issues',
             '/repos/neomjs/neo-agent-brain/issues',
@@ -372,7 +372,7 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
         const result = await IssueService.createIssue({
             repo : 'neomjs/neo',
             title: 'Eligible at exact boundary'
-        });
+        }, {registers: {}});
 
         expect(queries).toHaveLength(1);
         expect(queries[0].query).toBe(GET_REPO_OPEN_STOCK);

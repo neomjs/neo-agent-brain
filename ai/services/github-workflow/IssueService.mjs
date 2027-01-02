@@ -8,9 +8,11 @@ import {applyCommentSelector}                                                   
 import {projectConversationTrust}                                                                                                                                                                                                  from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}                                                                                                                                                                                                   from './shared/repositoryTarget.mjs';
 import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                           from './shared/issueStockAdmission.mjs';
+import {checkLookBackAdmission, resolveLookBackRegister}                                                                                                                                                                           from './shared/lookBackAdmission.mjs';
 import {appendSelfClaimReasonFooter, evaluatePublicSelfClaim, persistSelfClaimAuditComment, validateSelfClaimReason}                                                                                                               from './shared/selfClaimGuard.mjs';
 import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, GET_REPO_OPEN_STOCK, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
 import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                       from './queries/pullRequestQueries.mjs';
+import {GET_FILE_TEXT}                                                                                                                                                                                                             from './queries/repositoryQueries.mjs';
 import {
     ADD_LABELS, REMOVE_LABELS, ADD_SUB_ISSUE, REMOVE_SUB_ISSUE, ADD_BLOCKED_BY, REMOVE_BLOCKED_BY,
     GET_ISSUE_ID, GET_ISSUE_BODY_TARGET, GET_PULL_REQUEST_BODY_TARGET, UPDATE_ISSUE_BODY, UPDATE_PULL_REQUEST_BODY,
@@ -605,6 +607,9 @@ class IssueService extends Base {
      * unless a valid structured `admissionException` is provided and leaving zero partially-created
      * issues on refusal.
      *
+     * **Look back:** in a repository whose look back is overdue in its owner's dated register the ticket
+     * is refused before the `POST`, see `shared/lookBackAdmission.mjs`.
+     *
      * **ProjectV2 membership atomicity:** When `projects` is non-empty, ProjectV2 attach chains
      * after creation via `addProjectV2ItemById`. Partial-attach warnings are surfaced in
      * `projectAttachWarnings` without rolling back the created issue.
@@ -618,13 +623,13 @@ class IssueService extends Base {
      * @param {Array<{projectNumber: number}>} [options.projects=[]] An array of ProjectV2 memberships
      *     to attach atomically after issue creation. Each entry specifies the org-level project number.
      * @param {String} [options.repo] Optional bare name or owner/name repository target.
-     * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}` for governed repositories.
+     * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}` for governed repositories and overdue look backs.
      * @param {Object} [options.selfClaimReason] Optional structured `E.1` maintainer self-claim reason `{category, detail}` for public-repo non-epic seat assignments.
-     * @param {Object} [dependencies] Optional test/seam overrides (`ceilings`).
+     * @param {Object} [dependencies] Optional test/seam overrides (`ceilings`, `now`, `registers`).
      * @returns {Promise<object>} A promise that resolves to the new issue's data or a structured error.
-     *     On success: `{ issueNumber, url, admission?, selfClaimReason?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
+     *     On success: `{ issueNumber, url, admission?, lookBack?, selfClaimReason?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
      */
-    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException, selfClaimReason}, {ceilings} = {}) {
+    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException, selfClaimReason}, {ceilings, now, registers} = {}) {
         const target = this.resolveTarget(repo);
 
         if (target.error) return target;
@@ -632,8 +637,9 @@ class IssueService extends Base {
         logger.info(`Attempting to create GitHub issue in ${target.fullName}: "${title}"`);
 
         const ceiling             = resolveIssueStockCeiling(target.owner, target.repo, ceilings),
+              register            = resolveLookBackRegister(target.owner, registers),
               selfClaimValidation = validateSelfClaimReason(selfClaimReason);
-        let   admission, persistedSelfClaimReason, stockRepoIsPrivate = null;
+        let   admission, lookBack, persistedSelfClaimReason, stockRepoIsPrivate = null;
 
         if (ceiling && !validateAdmissionException(admissionException).valid) {
             const {error, message, code, admission: record} = evaluateIssueStockAdmission({admissionException, repo: target.fullName, ceiling});
@@ -667,6 +673,20 @@ class IssueService extends Base {
             admission = evaluation.admission;
         }
 
+        if (register) {
+            const verdict = await checkLookBackAdmission({
+                admissionException, now, owner: target.owner, register, repo: target.repo,
+                readText: async ({path, repo}) => (await GraphqlService.query(GET_FILE_TEXT, {owner: target.owner, repo, expression: `HEAD:${path}`})).repository.object.text
+            });
+
+            if (!verdict.admitted) {
+                logger.warn(verdict.message);
+                return this.buildErrorResult(verdict.error, verdict.code, verdict.message, {lookBack: verdict.lookBack});
+            }
+
+            lookBack = verdict.lookBack;
+        }
+
         const payload = {title, body: body || 'No additional details provided.', ...(labels?.length ? {labels} : {})};
         let   created;
 
@@ -693,7 +713,7 @@ class IssueService extends Base {
             if (!issueNumber) throw new Error('Could not resolve the new issue number from the GitHub REST response.');
 
             logger.info(`Successfully created GitHub issue ${target.fullName}#${issueNumber}: ${issueUrl}`);
-            created = {issueNumber, url: issueUrl, ...(admission ? {admission} : {}), ...(persistedSelfClaimReason ? {selfClaimReason: persistedSelfClaimReason} : {})};
+            created = {issueNumber, url: issueUrl, ...(admission ? {admission} : {}), ...(lookBack ? {lookBack} : {}), ...(persistedSelfClaimReason ? {selfClaimReason: persistedSelfClaimReason} : {})};
         } catch (error) {
             return this.handleGithubApiError(`Error creating GitHub issue in ${target.fullName}:`, error);
         }

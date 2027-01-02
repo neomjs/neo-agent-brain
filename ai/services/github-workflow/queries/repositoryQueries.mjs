@@ -28,3 +28,23 @@ export const GET_VIEWER_PERMISSION = `
     }
   }
 `;
+
+/**
+ * Query to read one text file of a repository.
+ *
+ * Variables required:
+ * - $owner: String!
+ * - $repo: String!
+ * - $expression: String! - `<ref>:<path>`, `HEAD` is the default branch
+ */
+export const GET_FILE_TEXT = `
+  query GetFileText($owner: String!, $repo: String!, $expression: String!) {
+    repository(owner: $owner, name: $repo) {
+      object(expression: $expression) {
+        ... on Blob {
+          text
+        }
+      }
+    }
+  }
+`;
