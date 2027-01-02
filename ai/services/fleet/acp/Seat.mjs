@@ -1393,7 +1393,7 @@ class Seat extends Base {
      * @param {String|Object[]} content Plain text, or content blocks of the protocol.
      * @param {Object}          [options={}]
      * @param {String|null}     [options.author=null] Verified actor who authored a person-sent prompt.
-     * @param {String|null}     [options.source=null] Origin of the turn (`'operator'`, `'wake'`, etc.).
+     * @param {String|null}     [options.source=null] Origin of the turn (`'cockpit'`, `'wake'`, etc.).
      * @returns {Promise<Object>} The agent's answer once the turn is over, with its `stopReason`. Rejects if the
      * process ends first; the prompt is then lost, unless its sender keeps it.
      */

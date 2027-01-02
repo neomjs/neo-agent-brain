@@ -360,7 +360,7 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
                 author: 'local:@operator-view',
                 kind  : 'message',
                 role  : 'user',
-                source: 'operator',
+                source: 'cockpit',
                 text  : `hold ${gateFile}`
             });
             expect(sse.entries.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 1)).toMatchObject({
@@ -381,8 +381,8 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
                 agents   = recorded.entries.filter(e => e.kind === 'message' && e.role === 'agent');
 
             expect(users.map(e => ({author: e.author, source: e.source, text: e.text}))).toEqual([
-                {author: 'local:@operator-view', source: 'operator', text: `hold ${gateFile}`},
-                {author: 'local:@operator-view', source: 'operator', text: 'say hello cockpit'}
+                {author: 'local:@operator-view', source: 'cockpit', text: `hold ${gateFile}`},
+                {author: 'local:@operator-view', source: 'cockpit', text: 'say hello cockpit'}
             ]);
             expect(agents.map(e => e.text)).toEqual(['workingdone', 'hello cockpit'])
         } finally {
@@ -459,9 +459,9 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
                 agents   = recorded.entries.filter(e => e.kind === 'message' && e.role === 'agent');
 
             expect(users.map(e => ({author: e.author ?? null, source: e.source ?? null, text: e.text}))).toEqual([
-                {author: OWNER_A, source: 'operator', text: `hold ${gateFile}`},
-                {author: OWNER_A, source: 'operator', text: 'say second-person-text'},
-                {author: OWNER_A, source: 'operator', text: 'say third-person-text'},
+                {author: OWNER_A, source: 'cockpit', text: `hold ${gateFile}`},
+                {author: OWNER_A, source: 'cockpit', text: 'say second-person-text'},
+                {author: OWNER_A, source: 'cockpit', text: 'say third-person-text'},
                 {author: null,    source: 'wake',     text: '[WAKE] mail arrived earlier'}
             ]);
             expect(agents.map(e => e.text)).toEqual([
@@ -721,7 +721,7 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             expect(sse.entries.find(e => e.kind === 'message' && e.role === 'user' && e.turn === 2)).toMatchObject({
                 author: 'local:@operator-cancel',
                 role  : 'user',
-                source: 'operator',
+                source: 'cockpit',
                 text  : 'say after-cancel'
             });
             expect(sse.entries.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 2)).toMatchObject({
@@ -890,7 +890,7 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             const recorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: seatA.sessionId});
 
             expect(recorded.entries.filter(e => e.kind === 'message' && e.role === 'user')).toMatchObject([
-                {author: OWNER_A, role: 'user', source: 'operator', text: `hold ${gateFile}`}
+                {author: OWNER_A, role: 'user', source: 'cockpit', text: `hold ${gateFile}`}
             ])
         } finally {
             bridge.destroy()
@@ -937,7 +937,7 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             author: OWNER_A,
             kind  : 'message',
             role  : 'user',
-            source: 'operator',
+            source: 'cockpit',
             text  : {truncated: true}
         });
         expect(users[1]).toMatchObject({

@@ -40,8 +40,8 @@ function isNonEmptyString(value) {
  * - **Server-stamped actor provenance:** strict parameter allowlists reject any caller-supplied
  *   identity or provenance field (`viewer`, `operator`, `author`, `ownerPrincipal`, `source`,
  *   `local`, `runsHere`, etc.); the authenticated actor from {@link #decidesForSeat} is passed
- *   to `Seat#prompt` as `{author, source: 'operator'}` so the transcript records who wrote each
- *   message.
+ *   to `Seat#prompt` as `{author, source: 'cockpit'}` so the transcript records both who held
+ *   cockpit admission and that the text arrived through the cockpit wire.
  * - **Authorization before state inspection:** every call asks {@link #decidesForSeat} before
  *   reading seat state, so unauthorized viewers cannot probe whether a seat is stopped, waiting
  *   for login, idle, or mid-turn.
@@ -227,7 +227,7 @@ class PromptService extends SeatService {
             queued     = seat.state !== 'idle' || Boolean(seat.reloading) || Boolean(seat.pendingReload) || hasPendingOptionWork(seat),
             ahead      = queued ? (turnActive ? 1 : 0) + (Array.isArray(seat.queue) ? seat.queue.length : 0) : 0;
 
-        seat.prompt(text, {author: auth.actor, source: 'operator'}).catch(Neo.emptyFn);
+        seat.prompt(text, {author: auth.actor, source: 'cockpit'}).catch(Neo.emptyFn);
 
         if (queued) {
             return {
