@@ -1324,8 +1324,9 @@ export class Orchestrator extends OrchestratorBase {
     get corpusProjectionEnabled()        { return AiConfig.orchestrator.corpusProjection.enabled;             }
     get tenantRepoSyncEnabled()          { return resolveCloudOnlyEnabled('tenantRepoSyncEnabled');           }
     get composeServiceRecoveryEnabled()  { return resolveCloudOnlyEnabled('composeServiceRecoveryEnabled');   }
-    get embedDrainLivenessWatchdogWalDir()      { return memoryCoreConfig.memoryWal.dir; }
-    get embedDrainLivenessWatchdogThresholdMs() { return memoryCoreConfig.memoryWal.embedDrainStallThresholdMs; }
+    get embedDrainLivenessWatchdogWalDir()         { return memoryCoreConfig.memoryWal.dir; }
+    get embedDrainLivenessWatchdogThresholdMs()    { return memoryCoreConfig.memoryWal.embedDrainStallThresholdMs; }
+    get embedDrainLivenessWatchdogLaneRecordPath() { return AiConfig.orchestrator.lms.laneRecordPath; }
     get remConsolidationWatchdogRunStateDir()   { return memoryCoreConfig.remRunStateDir; }
     get remConsolidationWatchdogThresholdMs()   { return memoryCoreConfig.remConsolidationStallThresholdMs; }
     get datedItemsSourcePath()                  { return memoryCoreConfig.datedItemsSourcePath; }

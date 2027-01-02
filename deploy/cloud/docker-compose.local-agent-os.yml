@@ -99,6 +99,7 @@ services:
       # `orchestrator` bind that host-edge state directory read-only and read the admitted
       # projection file without holding GitHub credentials inside Docker.
       NEO_FOCUS_V1_PROJECTION_PATH: &host-edge-focus-v1-projection-path /app/host-edge/focus-v1-projection.json
+      NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH: &host-edge-lms-lane-record-path /app/host-edge/lms-model-lanes.json
       NEO_TENANT_FAMILY_ROSTER_PATH: *tenant-family-roster-path
     secrets:
       - mcp-auth-token
@@ -149,6 +150,7 @@ services:
       # bundle, which opens a failure streak the health surface reports as an incident.
       NEO_ORCHESTRATOR_OFF_HOST_BACKUP_REQUIRED: "false"
       NEO_FOCUS_V1_PROJECTION_PATH: *host-edge-focus-v1-projection-path
+      NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH: *host-edge-lms-lane-record-path
       # The session-rotation lane reads the receiver's record of a delivered request, so a rotation that
       # failed on the host closes its receipt instead of holding the seat's wakes to the window's end.
       NEO_WAKE_RECEIVER_RECORDS_DIR: *wake-receiver-records-dir

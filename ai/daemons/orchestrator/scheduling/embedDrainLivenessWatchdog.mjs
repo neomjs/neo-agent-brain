@@ -1,4 +1,72 @@
+import path                                                                      from 'node:path';
 import {classifyMemoryWalDrain, findOldestWalTimestampMs, readPendingWalRecords} from '../../../services/memory-core/helpers/memoryWalStore.mjs';
+import {readModelLaneRecordSync}                                                 from '../../../services/graph/lmsModelLaneStore.mjs';
+
+const lastValidLanesByPath = new Map();
+
+/**
+ * @summary Clears the per-path last-valid lane fallback cache (used by tests to isolate runs).
+ * @returns {void}
+ */
+export function clearEmbeddingLaneWatchdogFallbackCache() {
+    lastValidLanesByPath.clear();
+}
+
+/**
+ * @summary Reads the LM Studio `'embedding'` lane state from the single operator lane record.
+ *
+ * Read-only and never-fail: missing path or missing file resolves to `{paused: false, sinceMs: null}`;
+ * corrupt records keep the last valid state in place and never throw into the scheduling loop.
+ *
+ * @param {Object} [options={}]
+ * @param {String|null} [options.laneRecordPath=null] Absolute path from `orchestrator.lms.laneRecordPath`.
+ * @param {Function|null} [options.readLaneRecord=null] Optional test seam returning a lane record read envelope.
+ * @returns {{paused: Boolean, since: (String|null), sinceMs: (Number|null), by: (String|null), reason: (String|null), brokenRecord: Boolean}}
+ */
+export function readEmbeddingLaneState({
+    laneRecordPath = null,
+    readLaneRecord = null
+} = {}) {
+    try {
+        let record = null;
+
+        if (typeof readLaneRecord === 'function') {
+            record = readLaneRecord();
+        } else if (typeof laneRecordPath === 'string' && laneRecordPath.trim()) {
+            const key = path.resolve(laneRecordPath.trim());
+
+            record = readModelLaneRecordSync(key, {fallback: lastValidLanesByPath.get(key) ?? null});
+
+            if (record.ok) {
+                lastValidLanesByPath.set(key, structuredClone(record.lanes));
+            }
+        }
+
+        const
+            entry   = record?.lanes?.embedding,
+            since   = typeof entry?.since === 'string' ? entry.since : null,
+            parsed  = since ? Date.parse(since) : NaN,
+            sinceMs = Number.isFinite(parsed) ? parsed : null;
+
+        return {
+            paused      : entry?.enabled === false,
+            since,
+            sinceMs,
+            by          : entry?.by ?? null,
+            reason      : entry?.reason ?? null,
+            brokenRecord: Boolean(record?.brokenRecord)
+        };
+    } catch {
+        return {
+            paused      : false,
+            since       : null,
+            sinceMs     : null,
+            by          : null,
+            reason      : null,
+            brokenRecord: false
+        };
+    }
+}
 
 /**
  * @summary Read-only liveness watchdog for the embed-drain WAL backlog.
@@ -88,29 +156,74 @@ export async function getEmbedDrainPendingAge({walDir, now, readPending = readPe
  *
  * @param {Object} options
  * @param {Number} options.oldestAgeMs Age of the oldest pending record (from {@link getEmbedDrainPendingAge}).
+ * @param {Number|null} [options.oldestTimestamp=null] Epoch ms of the oldest pending record.
+ * @param {Number|null} [options.now=null] Current epoch ms used with `embeddingLaneSinceMs`.
  * @param {Number} options.pendingCount Pending record count.
  * @param {Number} options.thresholdMs Stall threshold; `<= 0` disables alarming (never stalled).
  * @param {Object} [options.alarmState] Prior latch state `{alarmed, stalledSince}` from task state.
- * @returns {{stalled: Boolean, shouldAlarm: Boolean, nextAlarmState: {alarmed: Boolean, stalledSince: (Number|null)}}}
+ * @param {Boolean} [options.embeddingLanePaused=false] True when the operator switched the embedding lane off.
+ * @param {Number|null} [options.embeddingLaneSinceMs=null] Epoch ms when the embedding lane last resumed, anchoring the stall clock at `max(oldestTimestamp, embeddingLaneSinceMs)`.
+ * @returns {{stalled: Boolean, shouldAlarm: Boolean, intentionallyPaused: Boolean, effectiveAgeMs: Number, nextAlarmState: {alarmed: Boolean, stalledSince: (Number|null)}}}
  */
-export function evaluateStallAlarm({oldestAgeMs, pendingCount, thresholdMs, alarmState} = {}) {
+export function evaluateStallAlarm({
+    oldestAgeMs,
+    oldestTimestamp      = null,
+    now                  = null,
+    pendingCount,
+    thresholdMs,
+    alarmState,
+    embeddingLanePaused  = false,
+    embeddingLaneSinceMs = null
+} = {}) {
+    if (embeddingLanePaused === true) {
+        return {
+            stalled            : false,
+            shouldAlarm        : false,
+            intentionallyPaused: true,
+            effectiveAgeMs     : 0,
+            nextAlarmState     : {alarmed: false, stalledSince: null}
+        };
+    }
+
+    let effectiveAgeMs = oldestAgeMs;
+
+    if (Number.isFinite(embeddingLaneSinceMs) && Number.isFinite(now)) {
+        if (Number.isFinite(oldestTimestamp)) {
+            effectiveAgeMs = Math.max(0, now - Math.max(oldestTimestamp, embeddingLaneSinceMs));
+        } else if (Number.isFinite(oldestAgeMs)) {
+            effectiveAgeMs = Math.min(oldestAgeMs, Math.max(0, now - embeddingLaneSinceMs));
+        }
+    }
+
     const alreadyAlarmed = !!alarmState?.alarmed;
     const stalled        = classifyMemoryWalDrain({
         observable        : true,
         pendingDrainDepth : pendingCount,
-        oldestPendingAgeMs: oldestAgeMs,
+        oldestPendingAgeMs: effectiveAgeMs,
         stallThresholdMs  : thresholdMs
     }) === 'stalled';
 
     if (!stalled) {
         // Healthy check: clear the latch so a future stall re-alarms.
-        return {stalled: false, shouldAlarm: false, nextAlarmState: {alarmed: false, stalledSince: null}};
+        return {
+            stalled            : false,
+            shouldAlarm        : false,
+            intentionallyPaused: false,
+            effectiveAgeMs,
+            nextAlarmState     : {alarmed: false, stalledSince: null}
+        };
     }
 
     const shouldAlarm  = !alreadyAlarmed;
     const stalledSince = alreadyAlarmed ? (alarmState?.stalledSince ?? null) : null;
 
-    return {stalled: true, shouldAlarm, nextAlarmState: {alarmed: true, stalledSince}};
+    return {
+        stalled            : true,
+        shouldAlarm,
+        intentionallyPaused: false,
+        effectiveAgeMs,
+        nextAlarmState     : {alarmed: true, stalledSince}
+    };
 }
 
 /**

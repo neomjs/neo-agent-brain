@@ -477,6 +477,7 @@
         "orchestrator.intervals.tenantRepoSyncMs",
         "orchestrator.lms",
         "orchestrator.lms.enabled",
+        "orchestrator.lms.laneRecordPath",
         "orchestrator.lms.loadFailureCircuit",
         "orchestrator.lms.loadFailureCircuit.halfOpenAfterMs",
         "orchestrator.lms.loadFailureCircuit.maxEquivalentFailures",

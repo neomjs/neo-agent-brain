@@ -1,7 +1,11 @@
-import {collectDueCandidates}                                  from './collector.mjs';
-import {pickNextCandidate}                                     from './picker.mjs';
-import {runDatedItemsOverdue}                                  from './datedItemsOverdue.mjs';
-import {evaluateStallAlarm, getEmbedDrainPendingAge}           from './embedDrainLivenessWatchdog.mjs';
+import {collectDueCandidates} from './collector.mjs';
+import {pickNextCandidate}    from './picker.mjs';
+import {runDatedItemsOverdue} from './datedItemsOverdue.mjs';
+import {
+    evaluateStallAlarm,
+    getEmbedDrainPendingAge,
+    readEmbeddingLaneState
+}                                                              from './embedDrainLivenessWatchdog.mjs';
 import {evaluateConsolidationStallAlarm, getRemCycleStaleness} from './remConsolidationLivenessWatchdog.mjs';
 import {classifyBootFreshness}                                 from '../services/bootIdentityFreshness.mjs';
 import {listActiveWaitersSync}                                 from '../services/heavyMaintenanceWaiterLedger.mjs';
@@ -223,6 +227,7 @@ export function buildOrchestratorSchedulingOptions({orchestrator, config, now, r
             embedDrainLivenessWatchdogWalDir        : orchestrator.embedDrainLivenessWatchdogWalDir,
             embedDrainLivenessWatchdogThresholdMs   : orchestrator.embedDrainLivenessWatchdogThresholdMs,
             embedDrainLivenessWatchdogAlarmEnabled  : orchestrator.embedDaemonEnabled,
+            embedDrainLivenessWatchdogLaneRecordPath: orchestrator.embedDrainLivenessWatchdogLaneRecordPath,
             remConsolidationWatchdogRunStateDir     : orchestrator.remConsolidationWatchdogRunStateDir,
             remConsolidationWatchdogThresholdMs     : orchestrator.remConsolidationWatchdogThresholdMs,
             remConsolidationWatchdogAlarmEnabled    : config.orchestrator.intervals.dreamMs > 0,
@@ -1085,12 +1090,23 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
         now
     });
 
-    const state       = services.taskStateService.getTaskState(taskName);
-    const alarmState  = state?.embedDrainAlarm ?? null;
-    const thresholdMs = runtime.embedDrainLivenessWatchdogThresholdMs;
+    const state         = services.taskStateService.getTaskState(taskName);
+    const alarmState    = state?.embedDrainAlarm ?? null;
+    const thresholdMs   = runtime.embedDrainLivenessWatchdogThresholdMs;
+    const embeddingLane = readEmbeddingLaneState({
+        laneRecordPath: runtime.embedDrainLivenessWatchdogLaneRecordPath,
+        readLaneRecord: runtime.embedDrainLivenessWatchdogReadLaneRecord
+    });
 
-    const {stalled, shouldAlarm, nextAlarmState} = evaluateStallAlarm({
-        oldestAgeMs, pendingCount, thresholdMs, alarmState
+    const {stalled, shouldAlarm, intentionallyPaused, effectiveAgeMs, nextAlarmState} = evaluateStallAlarm({
+        oldestAgeMs,
+        oldestTimestamp     : oldestTimestamp,
+        now,
+        pendingCount,
+        thresholdMs,
+        alarmState,
+        embeddingLanePaused : embeddingLane.paused,
+        embeddingLaneSinceMs: embeddingLane.sinceMs
     });
 
     // Stamp the stall-onset timestamp (the clock-free evaluator leaves it null on the latching
@@ -1098,7 +1114,19 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
     const stalledSince = resolveStallOnset({stalled, shouldAlarm, alarmState, now});
     if (state) state.embedDrainAlarm = {alarmed: nextAlarmState.alarmed, stalledSince};
 
-    const details = {reason, ageMs: oldestAgeMs, pendingCount, thresholdMs, checkedAt: new Date(now).toISOString()};
+    const details = {
+        reason,
+        ageMs    : effectiveAgeMs,
+        pendingCount,
+        thresholdMs,
+        checkedAt: new Date(now).toISOString(),
+        ...(intentionallyPaused ? {
+            intentionallyPaused: true,
+            pausedBy           : embeddingLane.by,
+            pausedSince        : embeddingLane.since,
+            pauseReason        : embeddingLane.reason
+        } : {})
+    };
 
     if (stalled) {
         services.healthService?.recordTaskOutcome?.(taskName, 'failed', {
@@ -1112,7 +1140,7 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
                 dispatcher: services.embedDrainLivenessAlarmDispatcher,
                 label     : 'embed-drain',
                 writeLog  : runtime.writeLog,
-                payload   : {ageMs: oldestAgeMs, pendingCount, thresholdMs, stalledSince}
+                payload   : {ageMs: effectiveAgeMs, pendingCount, thresholdMs, stalledSince}
             });
         }
     } else {

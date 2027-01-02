@@ -23,7 +23,8 @@ export const FLEET_WIRE_METHODS = Object.freeze([
     'listPermissionRequests', 'answerPermission',
     'startSeatLogin', 'setSeatOption',
     'promptSeat', 'cancelSeatTurn',
-    'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon'
+    'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon',
+    'getModelLaneState', 'setModelLaneState'
 ]);
 
 /**

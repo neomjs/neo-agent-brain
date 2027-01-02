@@ -27,6 +27,7 @@ import {sameOperatorPresence, writeOperatorPresenceRecord}                      
 import {invokeSeatSleep}                                                                                                                       from './seatSleepControl.mjs';
 import {createAdmittedPublishFamilyResolver, createPublishExecutor, createPublishSwitchStore}                                                  from './publishExecutor.mjs';
 import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery, relayManualFamilyAct, seatFamilyDetailUnavailable, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
+import {createNotApplicableModelLaneState, refuseUnwiredModelLaneSet}                                                                          from './modelLaneService.mjs';
 import {FLEET_COCKPIT_SOURCES}                                                                                                                 from '../../../src/fleet/contract/cockpit.mjs';
 import {parseRestartAgentWireRequest, parseStartAgentWireRequest}                                                                              from '../../../src/fleet/contract/wire.mjs';
 
@@ -921,6 +922,13 @@ class FleetControlBridge extends Base {
      * @member {Object|null} manualFamilyActHandler=null
      */
     manualFamilyActHandler = null
+    /**
+     * Host-edge LM Studio model-lane service (`createModelLaneService`), wired on host Fleet
+     * servers to serve `getModelLaneState` and `setModelLaneState`. Null answers `not-applicable`
+     * on reads and enforces operator admission before answering `not-applicable` on writes.
+     * @member {Object|null} modelLaneService=null
+     */
+    modelLaneService = null
 
     /**
      * @returns {Object} the registry collaborator (injected stub or the default singleton).
@@ -2495,6 +2503,24 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     getAcpRegistryIcon(params = {}) { return (this.galleryService ?? GalleryService).getCleanedIcon(params) }
+
+    /**
+     * @summary READ-OBSERVE: returns lane decisions from `orchestrator.lms.laneRecordPath`, live
+     * LM Studio residency (`lms ps --json`: loaded flag, held memory, unload/against-decision
+     * status), record health, and host applicability for the embedding and chat lanes.
+     * @returns {Promise<Object>|Object}
+     */
+    getModelLaneState() { return this.modelLaneService ? this.modelLaneService.getModelLaneState() : createNotApplicableModelLaneState() }
+
+    /**
+     * @summary LIFECYCLE-WRITE: updates one LM Studio model lane (`'embedding'` or `'chat'`) under
+     * server-stamped Fleet admission, refusing seats, unstamped callers, and forged provenance
+     * (does not enforce interactive human confirmation yet).
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped admission from Fleet transport.
+     * @returns {Promise<Object>|Object}
+     */
+    setModelLaneState(params = {}, admission = null) { return this.modelLaneService ? this.modelLaneService.setModelLaneState(params, admission) : refuseUnwiredModelLaneSet(params, admission, {listRegisteredSeatIds: () => this.getRegistry().listAgents().map(entry => entry.id)}) }
 }
 
 export default Neo.setupClass(FleetControlBridge);

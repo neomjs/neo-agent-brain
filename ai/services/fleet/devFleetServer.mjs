@@ -95,6 +95,7 @@ import {readActiveWakeSubscriptionIdentities,
         readActiveWakeSubscriptionObservations}                          from '../memory-core/readActiveWakeSubscriptionIdentities.mjs';
 import {wireBootIdentityReadSource}                      from './wireBootIdentityReadSource.mjs';
 import {wireDeploymentStateReadSource}                   from './wireDeploymentStateReadSource.mjs';
+import {wireModelLaneService}                            from './modelLaneService.mjs';
 import {wireFleetActivityReadSource}                     from './wireFleetActivityReadSource.mjs';
 import {wireFleetCatchUpSource}                          from './wireFleetCatchUpSource.mjs';
 import {wireFleetTasksSource}                            from './wireFleetTasksSource.mjs';
@@ -195,6 +196,7 @@ const MAILBOX_MUTATION_METHODS = new Set([
 export function topicsForFleetMethod(method) {
     if (ROSTER_MUTATION_METHODS.has(method))  return ['roster'];
     if (MAILBOX_MUTATION_METHODS.has(method)) return ['questions', 'activity'];
+    if (method === 'setModelLaneState')       return ['health'];
     return []
 }
 
@@ -582,6 +584,13 @@ async function boot() {
     // orchestrator's advisory fact from the shared runtime-state dir (read at this use site), instead of
     // the advisory-unknown fallback. Fail-soft — an absent dir leaves the seam honestly unwired.
     wireBootIdentityReadSource({dir: AiConfig.orchestrator.dataDir});
+
+    // Wire the LM Studio model-lane control surface BEFORE serving: reads the single decision
+    // record at `AiConfig.orchestrator.lms.laneRecordPath` and asks LM Studio live on reads.
+    wireModelLaneService({
+        bridge               : FleetControlBridge,
+        listRegisteredSeatIds: () => FleetRegistryService.listAgents().map(entry => entry.id)
+    });
 
     // Wire the cross-process deployment-state reader the same way: fleetDeploymentState() then serves the
     // bounded projection of the orchestrator's snapshot instead of the honest unavailable fallback. The

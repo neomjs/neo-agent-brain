@@ -1047,7 +1047,8 @@ test.describe('Fleet S1 wire policy', () => {
             'listPermissionRequests', 'answerPermission',
             'startSeatLogin', 'setSeatOption',
             'promptSeat', 'cancelSeatTurn',
-            'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon'
+            'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon',
+            'getModelLaneState', 'setModelLaneState'
         ]);
 
         for (const scopeClass of Object.values(FLEET_METHOD_SCOPE_CLASSES)) {
