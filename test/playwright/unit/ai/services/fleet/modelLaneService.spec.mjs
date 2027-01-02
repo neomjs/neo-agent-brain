@@ -362,10 +362,13 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             kind               : 'model_lane',
             paths              : []
         });
-        expect(unconfirmed.result.asked.summary).toMatch(/^Chat model(?: \([^)]+\))?: On -> Off$/);
+        expect(unconfirmed.result.asked.summary).toMatch(
+            /^Chat model(?: \([^)]+\))?: On -> Off — When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again\.$/
+        );
+        expect(unconfirmed.result.asked.summary).not.toContain('Local cockpit click');
         expect(unconfirmed.result.asked.details).toBe([
-            unconfirmed.result.asked.summary,
-            'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+            unconfirmed.result.asked.summary.split(' — ')[0],
+            'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.',
             '',
             'Reason:',
             'Local cockpit click'
@@ -522,13 +525,13 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             command   : null,
             details   : [
                 `Chat model (${CHAT_MODEL}): On -> Off`,
-                'When off: Knowledge Base questions fail and session summaries wait until it is on again.'
+                'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.'
             ].join('\n'),
             hasHiddenCharacters: false,
             hiddenCodePoints   : [],
             kind               : 'model_lane',
             paths              : [],
-            summary            : `Chat model (${CHAT_MODEL}): On -> Off`
+            summary            : `Chat model (${CHAT_MODEL}): On -> Off — When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.`
         });
         expect(Object.isFrozen(chatOffNoReason.asked)).toBe(true);
         expect(Object.isFrozen(chatOffNoReason.asked.paths)).toBe(true);
@@ -544,7 +547,7 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             command   : null,
             details   : [
                 `Chat model (${CHAT_MODEL}): On -> Off`,
-                'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+                'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.',
                 '',
                 'Reason:',
                 'Pause digest[U+202E]for render'
@@ -553,8 +556,9 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             hiddenCodePoints   : ['U+202E'],
             kind               : 'model_lane',
             paths              : [],
-            summary            : `Chat model (${CHAT_MODEL}): On -> Off`
+            summary            : `Chat model (${CHAT_MODEL}): On -> Off — When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.`
         });
+        expect(chatOffWithReason.asked.summary).not.toContain('Pause digest');
 
         // 3. Flip chat off, then check Chat Off -> On prompt.
         expect((await service.setModelLaneState({lane: 'chat', enabled: false, confirmed: true}, admission)).ok).toBe(true);
@@ -564,7 +568,7 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             command   : null,
             details   : [
                 `Chat model (${CHAT_MODEL}): Off -> On`,
-                'When on: LM Studio can load the chat model again for Knowledge Base questions and session summaries.',
+                'When on: LM Studio can load this chat model again for Knowledge Base answers and session summaries configured to use it.',
                 '',
                 'Reason:',
                 'Render complete'
@@ -573,8 +577,9 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             hiddenCodePoints   : [],
             kind               : 'model_lane',
             paths              : [],
-            summary            : `Chat model (${CHAT_MODEL}): Off -> On`
+            summary            : `Chat model (${CHAT_MODEL}): Off -> On — When on: LM Studio can load this chat model again for Knowledge Base answers and session summaries configured to use it.`
         });
+        expect(chatOn.asked.summary).not.toContain('Render complete');
 
         // 4. Embedding On -> Off and Off -> On prompts.
         const embedOff = await service.setModelLaneState({lane: 'embedding', enabled: false}, admission);
@@ -583,13 +588,13 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             command   : null,
             details   : [
                 `Embedding model (${EMBED_MODEL}): On -> Off`,
-                'When off: semantic memory search waits until it is on again.'
+                'When off: semantic memory search using this LM Studio model waits until it is on again.'
             ].join('\n'),
             hasHiddenCharacters: false,
             hiddenCodePoints   : [],
             kind               : 'model_lane',
             paths              : [],
-            summary            : `Embedding model (${EMBED_MODEL}): On -> Off`
+            summary            : `Embedding model (${EMBED_MODEL}): On -> Off — When off: semantic memory search using this LM Studio model waits until it is on again.`
         });
 
         expect((await service.setModelLaneState({lane: 'embedding', enabled: false, confirmed: true}, admission)).ok).toBe(true);
@@ -599,7 +604,7 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             command   : null,
             details   : [
                 `Embedding model (${EMBED_MODEL}): Off -> On`,
-                'When on: LM Studio can load the embedding model again for semantic memory search.',
+                'When on: LM Studio can load this embedding model again for semantic memory search configured to use it.',
                 '',
                 'Reason:',
                 'Back to normal'
@@ -608,8 +613,9 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             hiddenCodePoints   : [],
             kind               : 'model_lane',
             paths              : [],
-            summary            : `Embedding model (${EMBED_MODEL}): Off -> On`
+            summary            : `Embedding model (${EMBED_MODEL}): Off -> On — When on: LM Studio can load this embedding model again for semantic memory search configured to use it.`
         });
+        expect(embedOn.asked.summary).not.toContain('Back to normal');
 
         // 5. Unset configured models omit parenthesized model id cleanly.
         const unsetModelService = createModelLaneService({
@@ -619,17 +625,21 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
         });
 
         const unsetChatOff = await unsetModelService.setModelLaneState({lane: 'chat', enabled: false}, admission);
-        expect(unsetChatOff.asked.summary).toBe('Chat model: On -> Off');
+        expect(unsetChatOff.asked.summary).toBe(
+            'Chat model: On -> Off — When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.'
+        );
         expect(unsetChatOff.asked.details).toBe([
             'Chat model: On -> Off',
-            'When off: Knowledge Base questions fail and session summaries wait until it is on again.'
+            'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.'
         ].join('\n'));
 
         const unsetEmbedOff = await unsetModelService.setModelLaneState({lane: 'embedding', enabled: false}, admission);
-        expect(unsetEmbedOff.asked.summary).toBe('Embedding model: On -> Off');
+        expect(unsetEmbedOff.asked.summary).toBe(
+            'Embedding model: On -> Off — When off: semantic memory search using this LM Studio model waits until it is on again.'
+        );
         expect(unsetEmbedOff.asked.details).toBe([
             'Embedding model: On -> Off',
-            'When off: semantic memory search waits until it is on again.'
+            'When off: semantic memory search using this LM Studio model waits until it is on again.'
         ].join('\n'));
     });
 });
@@ -843,10 +853,13 @@ test.describe('devFleetServer real wiring — model-lane verbs over live HTTP /f
             expect(Object.keys(confirmRes.result.asked).sort()).toEqual([
                 'agentTitle', 'command', 'details', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
             ]);
-            expect(confirmRes.result.asked.summary).toBe(`Chat model (${CHAT_MODEL}): On -> Off`);
+            expect(confirmRes.result.asked.summary).toBe(
+                `Chat model (${CHAT_MODEL}): On -> Off — When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.`
+            );
+            expect(confirmRes.result.asked.summary).not.toContain('Real devFleetServer HTTP switch');
             expect(confirmRes.result.asked.details).toBe([
                 `Chat model (${CHAT_MODEL}): On -> Off`,
-                'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
+                'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.',
                 '',
                 'Reason:',
                 'Real devFleetServer HTTP switch'

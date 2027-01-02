@@ -49,12 +49,12 @@ const
     }),
     laneImpactLines                 = Object.freeze({
         chat: Object.freeze({
-            off: 'When off: Knowledge Base questions fail and session summaries wait until it is on again.',
-            on : 'When on: LM Studio can load the chat model again for Knowledge Base questions and session summaries.'
+            off: 'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.',
+            on : 'When on: LM Studio can load this chat model again for Knowledge Base answers and session summaries configured to use it.'
         }),
         embedding: Object.freeze({
-            off: 'When off: semantic memory search waits until it is on again.',
-            on : 'When on: LM Studio can load the embedding model again for semantic memory search.'
+            off: 'When off: semantic memory search using this LM Studio model waits until it is on again.',
+            on : 'When on: LM Studio can load this embedding model again for semantic memory search configured to use it.'
         })
     }),
     isPlainObject                   = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v) &&
@@ -90,7 +90,7 @@ const buildModelLaneConfirmationPrompt = ({lane, model = null, enabled, currentE
         hiddenCodePoints   : Object.freeze(hidden),
         kind               : 'model_lane',
         paths              : Object.freeze([]),
-        summary            : cleanHeadline.text
+        summary            : `${cleanHeadline.text} — ${cleanImpact.text}`
     });
 };
 
