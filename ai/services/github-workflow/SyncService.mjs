@@ -269,19 +269,18 @@ class SyncService extends Base {
             return stats
         });
 
-        // 7.5 Ordinal-100 enforcement: re-rank the full active corpus into exact-100 folders. Position-
-        //     dependent chunking drifts whenever the delta sync re-places only the items it touched; this
-        //     idempotent pass belongs HERE, with the corpus writer — the emitter leaves the corpus
-        //     canonical, so no reader has to repair layout it never wrote. Final active placements
-        //     (including unchanged files) feed back into MetadataManager for facets that advanced before
-        //     the verdict, so persisted paths stay aligned without advancing failed facets.
+        // 7.5 Ordinal-100 enforcement: re-rank each advanced active corpus into exact-100 folders.
+        //     Position-dependent chunking drifts whenever the delta sync re-places only the items it
+        //     touched; this idempotent pass belongs HERE, with the corpus writer — the emitter leaves
+        //     the corpus canonical, so no reader has to repair layout it never wrote. Gating each
+        //     re-chunk on `advanced(type)` prevents a failed facet from relocating files or rewriting
+        //     `_index.json` while its metadata slice stays rolled back.
         const
-            pullRechunk       = await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'pulls',       filePrefix: 'pr-'}),
-            issueRechunk      = await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'issues',      filePrefix: 'issue-'}),
-            discussionRechunk = await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: 'discussion-'});
+            pullRechunk       = advanced('pulls')       ? await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'pulls',       filePrefix: 'pr-'})       : null,
+            issueRechunk      = advanced('issues')      ? await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'issues',      filePrefix: 'issue-'})    : null,
+            discussionRechunk = advanced('discussions') ? await reconcileActiveChunks(aiConfig.issueSync, {repoSlug: aiConfig.repo, type: 'discussions', filePrefix: 'discussion-'}) : null;
 
-        const advancedPlacements = [pullRechunk, issueRechunk, discussionRechunk]
-            .filter(({type}) => advanced(type));
+        const advancedPlacements = [pullRechunk, issueRechunk, discussionRechunk].filter(Boolean);
 
         if (advancedPlacements.length > 0) {
             const

@@ -333,14 +333,14 @@ test.describe('SyncService — active chunk metadata path alignment', () => {
 
     test('moves an untouched survivor across a chunk boundary and aligns file, index, and reopened metadata without touching peer origins or sealed archives', async () => {
         const
-            neoOrigin       = path.join(tempRoot, 'neo'),
-            peerOrigin      = path.join(tempRoot, 'neo-agent-brain'),
-            archivedTarget  = path.join(neoOrigin, 'archive', 'issues', 'v14.3.0', 'chunk-1', 'issue-1.md'),
-            sealedArchive   = path.join(neoOrigin, 'archive', 'issues', 'v14.2.0', 'chunk-1', 'issue-7000.md'),
-            peerSurvivor    = path.join(peerOrigin, 'issues', 'chunk-2', 'issue-25004.md'),
-            peerMetaFile    = path.join(peerOrigin, '.sync-metadata.json'),
-            neoMetaFile     = path.join(neoOrigin, '.sync-metadata.json'),
-            indexFile       = path.join(tempRoot, '_index.json');
+            neoOrigin      = path.join(tempRoot, 'neo'),
+            peerOrigin     = path.join(tempRoot, 'neo-agent-brain'),
+            archivedTarget = path.join(neoOrigin, 'archive', 'issues', 'v14.3.0', 'chunk-1', 'issue-1.md'),
+            sealedArchive  = path.join(neoOrigin, 'archive', 'issues', 'v14.2.0', 'chunk-1', 'issue-7000.md'),
+            peerSurvivor   = path.join(peerOrigin, 'issues', 'chunk-2', 'issue-25004.md'),
+            peerMetaFile   = path.join(peerOrigin, '.sync-metadata.json'),
+            neoMetaFile    = path.join(neoOrigin, '.sync-metadata.json'),
+            indexFile      = path.join(tempRoot, '_index.json');
 
         // 100 active issues in chunk-1 (1..100) + untouched survivor 25004 in chunk-2.
         await Promise.all(Array.from({length: 100}, (_, index) => {
@@ -617,13 +617,14 @@ test.describe('SyncService — active chunk metadata path alignment', () => {
         expect(await fsp.readFile(indexFile, 'utf8')).toBe(beforeIndexBytes);
     });
 
-    test('a failed facet does not advance or get partially repaired, and the publication verdict still rejects', async () => {
+    test('a failed facet does not advance, re-chunk, or rewrite _index.json, while an advanced sibling still aligns', async () => {
         const
             neoOrigin   = path.join(tempRoot, 'neo'),
-            neoMetaFile = path.join(neoOrigin, '.sync-metadata.json');
+            neoMetaFile = path.join(neoOrigin, '.sync-metadata.json'),
+            indexFile   = path.join(tempRoot, '_index.json');
 
-        await writeFile(path.join(neoOrigin, 'issues', 'chunk-1', 'issue-25004.md'), "---\nid: 25004\n---\nissue\n");
-        await writeFile(path.join(neoOrigin, 'pulls', 'chunk-1', 'pr-901.md'), "---\nid: 901\n---\npull 901\n");
+        await writeFile(path.join(neoOrigin, 'issues', 'chunk-7', 'issue-25004.md'), "---\nid: 25004\n---\nissue\n");
+        await writeFile(path.join(neoOrigin, 'pulls', 'chunk-3', 'pr-901.md'), "---\nid: 901\n---\npull 901\n");
         await writeFile(path.join(neoOrigin, 'pulls', 'chunk-1', 'pr-902.md'), "---\nid: 902\n---\npull 902\n");
 
         await writeFile(neoMetaFile, JSON.stringify({
@@ -681,10 +682,21 @@ test.describe('SyncService — active chunk metadata path alignment', () => {
         await expect(SyncService.emitConversationCorpus())
             .rejects.toThrow(/1 of 5 sync facets did not advance: pulls \(/);
 
-        const persisted = await readJson(neoMetaFile);
+        const
+            persisted = await readJson(neoMetaFile),
+            index     = await readJson(indexFile);
 
-        // Advanced issues facet was aligned; failed pulls facet kept its exact rolled-back snapshot.
+        // Advanced issues facet re-chunked on disk, indexed in _index.json, and aligned in metadata.
+        expect(fs.existsSync(path.join(neoOrigin, 'issues', 'chunk-1', 'issue-25004.md'))).toBe(true);
+        expect(fs.existsSync(path.join(neoOrigin, 'issues', 'chunk-7', 'issue-25004.md'))).toBe(false);
         expect(persisted.issues['25004'].path).toBe('neo/issues/chunk-1/issue-25004.md');
+        expect(index.filter(row => row.repoSlug === 'neo' && row.type === 'issues' && row.id === 25004)
+            .map(row => row.path)).toEqual(['neo/issues/chunk-1/issue-25004.md']);
+
+        // Failed pulls facet kept its rolled-back metadata AND did not relocate files or rewrite _index.json.
+        expect(fs.existsSync(path.join(neoOrigin, 'pulls', 'chunk-3', 'pr-901.md'))).toBe(true);
+        expect(fs.existsSync(path.join(neoOrigin, 'pulls', 'chunk-1', 'pr-901.md'))).toBe(false);
+        expect(index.filter(row => row.repoSlug === 'neo' && row.type === 'pulls')).toEqual([]);
         expect(persisted.pulls['902']).toBeUndefined();
         expect(persisted.pulls['901']).toEqual({
             state      : 'OPEN',
