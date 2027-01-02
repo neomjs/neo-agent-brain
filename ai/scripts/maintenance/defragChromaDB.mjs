@@ -429,7 +429,7 @@ export function resolveLiveSegmentIds({dbPath, execFn = execFileSync} = {}) {
         return new Set();
     }
 
-    const raw = execFn('sqlite3', ['-readonly', sqlitePath, 'SELECT id FROM segments;'], {
+    const raw = execFn('sqlite3', ['-readonly', '-cmd', '.timeout 5000', sqlitePath, 'SELECT id FROM segments;'], {
         encoding : 'utf8',
         maxBuffer: 64 * 1024 * 1024
     });
@@ -1579,7 +1579,7 @@ async function defragChromaDB(options = createDefragCommand().parse().opts()) {
         const DB_PATH = config.path,
               client  = new ChromaClient({host: config.host, port: config.port}),
               dummyEf = AiConfig.dummyEmbeddingFunction,
-              store   = {client, dbPath: DB_PATH, collectionNames: config.collections, embeddingFunction: dummyEf};
+              store   = {client, dbPath: DB_PATH, collectionNames: config.collections, embeddingFunction: dummyEf, endpoint: `${config.host}:${config.port}`};
 
         log(`   📂 Database Path: ${DB_PATH}`);
         log(`   🔌 Host: ${config.host}:${config.port}`);
