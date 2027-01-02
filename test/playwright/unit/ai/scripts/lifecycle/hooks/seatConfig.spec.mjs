@@ -20,6 +20,7 @@ const
     // every seat hook that reaches the plane, one per harness that has one
     PLANE_HOOKS = [
         'claude/turnPresenceHook.mjs',
+        'claude/urgentMailHook.mjs',
         'claude/wakeArmingHook.mjs',
         'claude/wakeListenerHook.mjs',
         'codex/codex-context.mjs'
@@ -111,10 +112,12 @@ test.describe('seatConfig — a seat hook reaches the plane as the seat', () => 
     });
 
     test('every plane-reaching hook reads through this module from the runtime, and names no transport leaf', () => {
+        const imports = [`from '${SEAT_CONFIG}'`, `import('${SEAT_CONFIG}')`];
+
         for (const hook of PLANE_HOOKS) {
             const {contents} = renderProjection(path.join(REPO_ROOT, 'ai/scripts/lifecycle/hooks', hook), REPO_ROOT);
 
-            expect(contents, hook).toContain(`from '${SEAT_CONFIG}'`);
+            expect(imports.some(specifier => contents.includes(specifier)), hook).toBe(true);
             expect(contents, hook).not.toMatch(/AiConfig\.fleet\.plane/)
         }
     })

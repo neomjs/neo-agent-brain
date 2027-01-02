@@ -18,7 +18,8 @@ import {isEntryModule}                              from '../../../../services/s
  * - Before each model request (`PostToolBatch`) the hook hands over each urgent message in the record once,
  *   and starts the watcher when none runs. It reaches no plane: the harness holds the request for it.
  * - The watcher, a process of its own, reads the seat's direct mail every {@link READ_INTERVAL_MS} into the
- *   record, so the record is current when a long tool call returns.
+ *   record, so the record is current when a long tool call returns. When the plane refuses the seat, the
+ *   watcher ends, and no batch starts another for {@link LEASE_MS}.
  * - At the end of a turn (`Stop`, `StopFailure`) the hook ends the watcher. From there the listener polls.
  */
 
@@ -128,6 +129,11 @@ export function isWatcherLive({watch, now, isAlive = isProcessAlive}) {
     return Number.isInteger(watch.pid) && now - watch.beatAt <= WATCHER_STALE_MS && isAlive(watch.pid)
 }
 
+/** @summary Whether the record holds a refusal by the plane that is at most {@link LEASE_MS} old. Pure. */
+export function isRefused({watch, now}) {
+    return now - watch.refused?.at <= LEASE_MS
+}
+
 /**
  * @summary Starts a session's watcher as a process of its own, which outlives the hook run that started it.
  * @param {String} sessionId
@@ -166,7 +172,7 @@ export async function runBatch({payload, homeDir = os.homedir(), now = Date.now(
     try {
         await writeFileAtomic(files.batch, JSON.stringify({batchAt: now, handed: [...handed, ...urgent.map(row => row.messageId)]}), {fsModule: fs});
 
-        if (!isWatcherLive({watch, now, isAlive})) start(sessionId)
+        if (!isWatcherLive({watch, now, isAlive}) && !isRefused({watch, now})) start(sessionId)
     } catch {
         // The next batch tries again
     }
@@ -203,13 +209,14 @@ export async function runStop({payload, homeDir = os.homedir(), fs = fsPromises}
  * @param {Number} [options.now=Date.now()]
  * @param {Object} [options.config] Injected `{planeBase, planeBearer, identity}`; read from the seat leaves when absent.
  * @param {Function} [options.connect] Replaces `connectSeatPlane`.
- * @returns {Promise<Object>} `{identity, rows}`
- * @throws {Error} When the plane gives the seat no session, or answers without rows.
+ * @returns {Promise<Object>} `{identity, rows}`, or `{refused}` with the reason when the plane refused the seat.
+ * @throws {Error} When the plane gives no session and did not refuse the seat, or answers without rows.
  */
 export async function readDirectMail({now = Date.now(), config, connect} = {}) {
     const seat    = config ?? await (await import('../seatConfig.mjs')).readSeatConfig(),
           session = await (connect ?? (await import('../../../../daemons/wake/armSeatWakePull.mjs')).connectSeatPlane)(seat);
 
+    if (session.refused) return {refused: session.reason};
     if (!session.client) throw new Error(session.reason);
 
     try {
@@ -253,7 +260,8 @@ async function pruneStates(dir, now, fs) {
  *
  * Taking the record ends an older watcher at its next write, and keeps the rows that one read. A read that
  * fails or comes too late keeps the last rows. It ends when the lease ran out ({@link runStop}, or
- * {@link LEASE_MS} without a batch) and when another watcher took the record.
+ * {@link LEASE_MS} without a batch), when another watcher took the record, and when the plane refused the
+ * seat, which leaves the refusal in the record in place of the rows.
  * @param {Object} options
  * @param {String} options.sessionId
  * @param {String} [options.homeDir=os.homedir()]
@@ -278,7 +286,8 @@ export async function runWatcher({
     const files = statePaths(homeDir, sessionId),
           write = record => writeFileAtomic(files.watch, JSON.stringify(record), {fsModule: fs});
 
-    let watch = {...await readJson(files.watch, fs), beatAt: now(), pid};
+    // This watcher asks the plane itself, so an older refusal does not outlive the takeover
+    let watch = {...await readJson(files.watch, fs), beatAt: now(), pid, refused: undefined};
 
     await write(watch);
     await pruneStates(files.dir, now(), fs).catch(() => {});
@@ -289,6 +298,11 @@ export async function runWatcher({
         const answer = await withinDeadline(read({now: now()}), deadlineMs);
 
         if ((await readJson(files.watch, fs)).pid !== pid) return 'another watcher took the record';
+
+        if (answer?.refused) {
+            await write({...watch, beatAt: now(), rows: [], refused: {reason: answer.refused, at: now()}});
+            return 'the plane refused the seat'
+        }
 
         watch = {...watch, ...answer, beatAt: now()};
         await write(watch);
