@@ -11,9 +11,9 @@ import {posix as pathPosix} from 'node:path';
  * different hierarchy.
  */
 export const REPOSITORY_CLASS_HIERARCHY_RESOLVER_ID                  = 'repository-class-hierarchy';
-export const REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION             = '1.0.0';
+export const REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION             = '1.1.0';
 export const REPOSITORY_SOURCE_PATH_CLASS_HIERARCHY_RESOLVER_ID      = 'repository-source-path-class-hierarchy';
-export const REPOSITORY_SOURCE_PATH_CLASS_HIERARCHY_RESOLVER_VERSION = '1.0.0';
+export const REPOSITORY_SOURCE_PATH_CLASS_HIERARCHY_RESOLVER_VERSION = '1.1.0';
 
 /**
  * @summary Infers Neo's conventional class identity from a repository/package module path.

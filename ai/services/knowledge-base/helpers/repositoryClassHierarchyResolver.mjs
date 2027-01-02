@@ -95,25 +95,34 @@ async function describeRepositoryClasses({
             throw error
         }
 
-        const descriptor = SourceParser.describeClass(content, entry.sourcePath, {strict: true});
+        const descriptor    = SourceParser.describeClass(content, entry.sourcePath, {strict: true});
+        const moduleClasses = descriptor?.classes?.filter(cls => cls.className)
+            || (descriptor?.className ? [descriptor] : []);
 
-        if (!descriptor?.className) {
+        if (moduleClasses.length === 0) {
             continue
         }
 
-        const existingOwner = rejectDuplicateClassNames && classOwners.get(descriptor.className);
+        if (rejectDuplicateClassNames) {
+            const legacyClass = descriptor?.classes
+                ? descriptor.classes.find(cls => cls.isLegacyPrimary && cls.className)
+                : (descriptor?.className ? descriptor : null);
 
-        if (existingOwner) {
-            throw createResolverError(
-                'KB_REPOSITORY_HIERARCHY_DUPLICATE_CLASS',
-                `Repository class '${descriptor.className}' is declared by both '${existingOwner}' and '${entry.sourcePath}'`
-            )
+            if (legacyClass) {
+                const existingOwner = classOwners.get(legacyClass.className);
+
+                if (existingOwner) {
+                    throw createResolverError(
+                        'KB_REPOSITORY_HIERARCHY_DUPLICATE_CLASS',
+                        `Repository class '${legacyClass.className}' is declared by both '${existingOwner}' and '${entry.sourcePath}'`
+                    )
+                }
+
+                classOwners.set(legacyClass.className, entry.sourcePath);
+            }
         }
 
         descriptorsByPath.set(entry.sourcePath, descriptor);
-        if (rejectDuplicateClassNames) {
-            classOwners.set(descriptor.className, entry.sourcePath);
-        }
     }
 
     return descriptorsByPath
@@ -121,7 +130,9 @@ async function describeRepositoryClasses({
 
 /**
  * @summary Derives the original flat class hierarchy from one exact, scoped repository revision.
- * Duplicate class names remain a refusal for this resolver's existing consumers and identity.
+ * Preserves the exact legacy duplicate-class refusal set (bare/default primary classes) while
+ * tolerating shared named-export or secondary class names across tenant files without borrowing
+ * a conflicting superclass when duplicate non-legacy declarations disagree.
  * @param {Object} options Bound revision reader and optional identity assertions.
  * @returns {Promise<Object>} Frozen `className -> superClassName|null` map.
  */
@@ -130,18 +141,60 @@ async function resolve(options = {}) {
         ...options,
         rejectDuplicateClassNames: true
     });
+    const
+        resolvedByName = new Map(),
+        authoritative  = new Set(),
+        ambiguous      = new Set();
 
-    return Object.freeze(Object.fromEntries([...descriptorsByPath.entries()]
-        .map(([sourcePath, descriptor]) => [
-            descriptor.className,
-            resolveSuperClass({sourcePath, descriptor, descriptorsByPath})
-        ])
-        .sort(([left], [right]) => left === right ? 0 : left < right ? -1 : 1)))
+    for (const [sourcePath, descriptor] of descriptorsByPath.entries()) {
+        const moduleClasses = descriptor.classes?.length ? descriptor.classes : [descriptor];
+
+        for (const cls of moduleClasses) {
+            if (!cls.className) {
+                continue
+            }
+
+            const superClass = resolveSuperClass({
+                sourcePath,
+                descriptor: {
+                    ...cls,
+                    imports: descriptor.imports
+                },
+                descriptorsByPath
+            });
+            const isLegacyOwner = descriptor.classes ? Boolean(cls.isLegacyPrimary) : true;
+
+            if (isLegacyOwner) {
+                authoritative.add(cls.className);
+                ambiguous.delete(cls.className);
+                resolvedByName.set(cls.className, superClass);
+                continue
+            }
+
+            if (authoritative.has(cls.className) || ambiguous.has(cls.className)) {
+                continue
+            }
+
+            if (resolvedByName.has(cls.className)) {
+                if (resolvedByName.get(cls.className) !== superClass) {
+                    resolvedByName.delete(cls.className);
+                    ambiguous.add(cls.className);
+                }
+            } else {
+                resolvedByName.set(cls.className, superClass);
+            }
+        }
+    }
+
+    return Object.freeze(Object.fromEntries(
+        [...resolvedByName.entries()].sort(([left], [right]) => left === right ? 0 : left < right ? -1 : 1)
+    ))
 }
 
 /**
  * @summary Resolves each class in its source file's own namespace, so separate application trees
  * may declare the same className with different superclasses without borrowing each other's parent.
+ * Multi-class files resolve every top-level class under that file's entry.
  * The result has a separate identity from the original flat resolver because hierarchy values
  * participate in chunk materialization.
  * @param {Object} options Bound revision reader and optional identity assertions.
@@ -151,12 +204,27 @@ async function resolveBySourcePath(options = {}) {
     const descriptorsByPath = await describeRepositoryClasses(options);
 
     return Object.freeze(Object.fromEntries([...descriptorsByPath.entries()]
-        .map(([sourcePath, descriptor]) => [
-            sourcePath,
-            Object.freeze({
-                [descriptor.className]: resolveSuperClass({sourcePath, descriptor, descriptorsByPath})
-            })
-        ])));
+        .map(([sourcePath, descriptor]) => {
+            const moduleClasses = descriptor.classes?.length ? descriptor.classes : [descriptor];
+            const perFile       = {};
+
+            for (const cls of moduleClasses) {
+                if (!cls.className) {
+                    continue
+                }
+
+                perFile[cls.className] = resolveSuperClass({
+                    sourcePath,
+                    descriptor: {
+                        ...cls,
+                        imports: descriptor.imports
+                    },
+                    descriptorsByPath
+                });
+            }
+
+            return [sourcePath, Object.freeze(perFile)]
+        })));
 }
 
 const RepositoryClassHierarchyResolver = Object.freeze({

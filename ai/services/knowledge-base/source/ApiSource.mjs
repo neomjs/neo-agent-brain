@@ -154,25 +154,27 @@ class ApiSource extends Base {
             let fileHierarchy = hierarchy;
 
             if (pathScoped) {
-                const className = SourceParser.describeClass(content, sourcePath, {strict: true})?.className;
+                const
+                    described  = SourceParser.describeClass(content, sourcePath, {strict: true}),
+                    classNames = described?.classes?.map(cls => cls.className).filter(Boolean)
+                        || (described?.className ? [described.className] : []);
 
                 fileHierarchy = Object.hasOwn(hierarchy, sourcePath) ? hierarchy[sourcePath] : null;
 
-                if (
-                    className
-                    && (
+                for (const className of classNames) {
+                    if (
                         !fileHierarchy
                         || typeof fileHierarchy !== 'object'
                         || Array.isArray(fileHierarchy)
                         || !Object.hasOwn(fileHierarchy, className)
-                    )
-                ) {
-                    const error = new Error(
-                        `Repository hierarchy has no source-path entry for class '${className}' in '${sourcePath}'`
-                    );
+                    ) {
+                        const error = new Error(
+                            `Repository hierarchy has no source-path entry for class '${className}' in '${sourcePath}'`
+                        );
 
-                    error.code = 'KB_REPOSITORY_HIERARCHY_SOURCE_PATH_MISSING';
-                    throw error
+                        error.code = 'KB_REPOSITORY_HIERARCHY_SOURCE_PATH_MISSING';
+                        throw error
+                    }
                 }
 
                 fileHierarchy ||= {};
