@@ -11,14 +11,15 @@ setup({
     }
 });
 
-import {test, expect}                             from '@playwright/test';
-import Neo                                        from 'neo.mjs/src/Neo.mjs';
-import * as core                                  from 'neo.mjs/src/core/_export.mjs';
-import SQLite, {isCompositeMessageSentAtIndexSql} from '../../../../../ai/graph/storage/SQLite.mjs';
-import BetterSqlite                               from 'better-sqlite3';
-import fs                                         from 'fs-extra';
-import os                                         from 'node:os';
-import path                                       from 'path';
+import {test, expect}                                            from '@playwright/test';
+import Neo                                                       from 'neo.mjs/src/Neo.mjs';
+import * as core                                                 from 'neo.mjs/src/core/_export.mjs';
+import SQLite, {GRAPH_INDEXES, isCompositeMessageSentAtIndexSql} from '../../../../../ai/graph/storage/SQLite.mjs';
+import {ensureIndexes}                                           from '../../../../../ai/graph/storage/ensureIndexes.mjs';
+import BetterSqlite                                              from 'better-sqlite3';
+import fs                                                        from 'fs-extra';
+import os                                                        from 'node:os';
+import path                                                      from 'path';
 
 const WAL_LIMIT = 64 * 1024 * 1024;
 
@@ -153,18 +154,111 @@ test.describe('Neo.ai.graph.storage.SQLite — expression indexes and schema mig
         storage = Neo.create(SQLite, {dbPath});
         await storage.initAsync();
 
-        const readIndex = name => storage.db.prepare(`SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = ?`).get(name),
-              plan      = sql => storage.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all('a', 'b', 'c').map(row => row.detail).join(' | '),
-              rebuilt   = readIndex('idx_edges_source'),
-              presence  = readIndex('idx_nodes_turn_presence_expiry');
+        const readIndex     = name => storage.db.prepare(`SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = ?`).get(name),
+              plan          = (sql, ...args) => storage.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args).map(row => row.detail).join(' | '),
+              rebuilt       = readIndex('idx_edges_source'),
+              rebuiltTarget = readIndex('idx_edges_target'),
+              presence      = readIndex('idx_nodes_turn_presence_expiry');
 
         expect(rebuilt.sql).toBe('CREATE INDEX idx_edges_source ON Edges(source, type, target)');
-        expect(plan('SELECT count(*) AS count FROM Edges WHERE source = ? AND target = ? AND type = ?'))
-            .toBe('SEARCH Edges USING COVERING INDEX idx_edges_source (source=? AND type=? AND target=?)');
+        expect(rebuiltTarget.sql).toBe('CREATE INDEX idx_edges_target ON Edges(target, type, source)');
+        expect(plan('SELECT count(*) AS count FROM Edges WHERE source = ? AND type = ?', 'a', 'b'))
+            .toBe('SEARCH Edges USING COVERING INDEX idx_edges_source (source=? AND type=?)');
+        expect(plan('SELECT count(*) AS count FROM Edges WHERE target = ? AND type = ?', 'a', 'b'))
+            .toBe('SEARCH Edges USING COVERING INDEX idx_edges_target (target=? AND type=?)');
+        expect(plan('SELECT count(*) AS count FROM Edges WHERE source = ? AND target = ? AND type = ?', 'a', 'b', 'c'))
+            .toMatch(/^SEARCH Edges USING COVERING INDEX idx_edges_(?:source \(source=\? AND type=\? AND target=\?\)|target \(target=\? AND type=\? AND source=\?\))$/);
 
         storage.initSchema();
         expect(readIndex('idx_edges_source'), 'an up-to-date index is left alone').toEqual(rebuilt);
+        expect(readIndex('idx_edges_target'), 'an up-to-date target index is left alone').toEqual(rebuiltTarget);
         expect(readIndex('idx_nodes_turn_presence_expiry')).toEqual(presence)
+    });
+
+    test('creates 3-column idx_edges_target on fresh in-memory SQLite and upgrades legacy 1-column idx_edges_target idempotently', async () => {
+        const expectedTargetSql = 'CREATE INDEX idx_edges_target ON Edges(target, type, source)';
+
+        // 1. Fresh in-memory SQLite creation builds the 3-column covering target index and stays idempotent.
+        const freshStorage = Neo.create(SQLite, {dbPath: ':memory:'});
+
+        try {
+            await freshStorage.ready();
+
+            const readFreshIndex = () => freshStorage.db.prepare(
+                "SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_target'"
+            ).get();
+
+            const created = readFreshIndex();
+
+            expect(created?.sql).toBe(expectedTargetSql);
+            expect(
+                freshStorage.db.prepare('EXPLAIN QUERY PLAN SELECT source FROM Edges WHERE target = ? AND type = ?')
+                    .all('node-a', 'SENT_BY')
+                    .map(row => row.detail)
+                    .join(' | ')
+            ).toBe('SEARCH Edges USING COVERING INDEX idx_edges_target (target=? AND type=?)');
+
+            expect(ensureIndexes(freshStorage.db, GRAPH_INDEXES)).toEqual({rebuilt: []});
+            freshStorage.initSchema();
+            expect(readFreshIndex()).toEqual(created);
+        } finally {
+            freshStorage.db?.close();
+            freshStorage.destroy?.()
+        }
+
+        // 2. Direct in-memory legacy 1-column index upgrades once via ensureIndexes and rebuilds nothing on re-run.
+        const legacyMemoryDb = new BetterSqlite(':memory:');
+
+        try {
+            legacyMemoryDb.exec(`
+                CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT NOT NULL);
+                CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT NOT NULL, target TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL);
+                CREATE INDEX idx_edges_target ON Edges(target);
+            `);
+
+            const firstPass = ensureIndexes(legacyMemoryDb, GRAPH_INDEXES);
+
+            expect(firstPass.rebuilt).toContain('idx_edges_target');
+
+            const upgraded = legacyMemoryDb.prepare(
+                "SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_target'"
+            ).get();
+
+            expect(upgraded?.sql).toBe(expectedTargetSql);
+            expect(ensureIndexes(legacyMemoryDb, GRAPH_INDEXES)).toEqual({rebuilt: []});
+            expect(legacyMemoryDb.prepare(
+                "SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_target'"
+            ).get()).toEqual(upgraded);
+        } finally {
+            legacyMemoryDb.close()
+        }
+
+        // 3. Full SQLite.initSchema() upgrades an existing legacy 1-column idx_edges_target cleanly once.
+        const legacyStorage = Neo.create(SQLite, {dbPath: ':memory:'});
+
+        try {
+            await legacyStorage.ready();
+            legacyStorage.db.exec('DROP INDEX idx_edges_target; CREATE INDEX idx_edges_target ON Edges(target);');
+            expect(legacyStorage.db.prepare(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_target'"
+            ).get()?.sql).toBe('CREATE INDEX idx_edges_target ON Edges(target)');
+
+            legacyStorage.initSchema();
+
+            const afterFirstInit = legacyStorage.db.prepare(
+                "SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_target'"
+            ).get();
+
+            expect(afterFirstInit?.sql).toBe(expectedTargetSql);
+
+            legacyStorage.initSchema();
+            expect(legacyStorage.db.prepare(
+                "SELECT sql, rootpage FROM sqlite_master WHERE type = 'index' AND name = 'idx_edges_target'"
+            ).get()).toEqual(afterFirstInit);
+        } finally {
+            legacyStorage.db?.close();
+            legacyStorage.destroy?.()
+        }
     });
 
     test('tolerates concurrent two-opener migration and missing-index drop races without throwing', async () => {

@@ -1,4 +1,21 @@
+import {setup} from '../../../../setup.mjs';
+
+setup({
+    neoConfig: {
+        unitTestMode: true
+    },
+    appConfig: {
+        name             : 'KBSearchServiceAskContextBudgetTest',
+        isMounted        : () => true,
+        vnodeInitialising: false
+    }
+});
+
 import {expect, test}                from '@playwright/test';
+import Neo                           from 'neo.mjs/src/Neo.mjs';
+import * as core                     from 'neo.mjs/src/core/_export.mjs';
+import CoreDatabase                  from '../../../../../../ai/graph/Database.mjs';
+import SQLite                        from '../../../../../../ai/graph/storage/SQLite.mjs';
 import {assembleAskContext}          from '../../../../../../ai/services/knowledge-base/helpers/askContextBudget.mjs';
 import {prioritizeOversizedDocument} from '../../../../../../ai/services/knowledge-base/helpers/prioritizeOversizedDocument.mjs';
 
@@ -272,5 +289,371 @@ test.describe('prioritizeOversizedDocument — code and guide windowing', () => 
         expect(result.content).toContain(`// ... [lines 4-${firstKeptLine - 1} omitted] ...`);
         expect(result.content).toContain(`// ... [lines ${targetLineNumber - 1}-${targetLineNumber - 1} omitted] ...`);
         expect(elapsedMs).toBeLessThan(250);
+    });
+});
+
+test.describe('SearchService.ask — canonical source + section deduplication under the 48k synthesis budget', () => {
+    let SearchService, QueryService, GraphService, ChromaManager;
+    let originalModel, originalQueryDocuments, originalFindDocBySource, originalDb, originalGetCollection, originalTimestamps;
+
+    test.beforeAll(async () => {
+        SearchService           = (await import('../../../../../../ai/services/knowledge-base/SearchService.mjs')).default;
+        QueryService            = (await import('../../../../../../ai/services/knowledge-base/QueryService.mjs')).default;
+        GraphService            = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+        ChromaManager           = (await import('../../../../../../ai/services/knowledge-base/ChromaManager.mjs')).default;
+        originalModel           = SearchService.model;
+        originalQueryDocuments  = QueryService.queryDocuments;
+        originalFindDocBySource = QueryService.findDocBySource;
+        originalGetCollection   = ChromaManager.getKnowledgeBaseCollection;
+    });
+
+    test.beforeEach(async () => {
+        await GraphService.ready();
+        originalDb                      = GraphService.db;
+        originalTimestamps              = SearchService.askCallTimestamps;
+        SearchService.askCallTimestamps = [];
+        ChromaManager.getKnowledgeBaseCollection = async () => ({count: async () => 10});
+    });
+
+    test.afterEach(() => {
+        SearchService.model                      = originalModel;
+        QueryService.queryDocuments              = originalQueryDocuments;
+        QueryService.findDocBySource             = originalFindDocBySource;
+        GraphService.db                          = originalDb;
+        SearchService.askCallTimestamps          = originalTimestamps;
+        ChromaManager.getKnowledgeBaseCollection = originalGetCollection;
+    });
+
+    test('deduplicates bare and workspace-prefixed twins of the same section so the deciding Server.mjs passage survives the 48,000-char synthesis prompt budget', async () => {
+        const storage = Neo.create(SQLite, {dbPath: ':memory:'});
+        await storage.ready();
+        const db = Neo.create(CoreDatabase, {storage});
+
+        let capturedPrompt = '';
+
+        try {
+            GraphService.db = db;
+
+            const
+                neuralLinkBare     = 'learn/agentos/NeuralLink.md',
+                neuralLinkPrefixed = `node_modules/neo.mjs/${neuralLinkBare}`,
+                serverSource       = 'ai/mcp/server/neural-link/Server.mjs',
+                introPassage       = '# Neural Link\n\n## Introduction\n' + 'Neural Link overview narrative. '.repeat(380),
+                decidingPassage    = 'DECIDING_SERVER_PASSAGE: the stdio MCP transport is connected EARLY before ConnectionService is awaited.',
+                serverBody         = `// Neural Link Server\nexport function bootstrap() {\n    return '${decidingPassage}';\n}\n`;
+
+            db.addNode({id: 'CONCEPT:neural-link', label: 'CONCEPT', properties: {validated: true}});
+            db.addNode({id: `file-${neuralLinkBare}`, label: 'FILE'});
+            db.addNode({id: `file-${serverSource}`,   label: 'FILE'});
+            db.addEdge({
+                id        : 'edge-01-duplicate-guide',
+                source    : 'CONCEPT:neural-link',
+                target    : `file-${neuralLinkBare}`,
+                type      : 'EXPLAINED_BY',
+                properties: {targetRoot: 'neo.mjs', projectionSource: 'concept-ontology-jsonl'}
+            });
+            db.addEdge({
+                id        : 'edge-02-deciding-server',
+                source    : 'CONCEPT:neural-link',
+                target    : `file-${serverSource}`,
+                type      : 'IMPLEMENTED_BY',
+                properties: {targetRoot: 'neo-agent-brain', projectionSource: 'concept-ontology-jsonl'}
+            });
+
+            // Flat results occupy ~36,000 chars (3 x 12k): bare NeuralLink Introduction + 2 large guides.
+            // Without deduplicating the workspace-prefixed NeuralLink Introduction surfaced first by the
+            // concept walk, that duplicate fills slot 4 (~48,000 chars) and Server.mjs is omitted entirely.
+            QueryService.queryDocuments = async () => ({
+                results: [
+                    {
+                        source  : neuralLinkBare,
+                        score   : '1200',
+                        metadata: {
+                            tenantId          : 'neo-shared',
+                            repoSlug          : 'neo',
+                            rootKind          : 'neo-workspace',
+                            extractionIdentity: 'a'.repeat(64),
+                            type              : 'guide',
+                            name              : 'NeuralLink - Introduction',
+                            source            : neuralLinkBare,
+                            content           : introPassage
+                        }
+                    },
+                    {
+                        source  : 'learn/agentos/FillerAlpha.md',
+                        score   : '1100',
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'guide',
+                            name    : 'FillerAlpha',
+                            content : 'ALPHA_FILLER_'.repeat(1000)
+                        }
+                    },
+                    {
+                        source  : 'learn/agentos/FillerBeta.md',
+                        score   : '1000',
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'guide',
+                            name    : 'FillerBeta',
+                            content : 'BETA_FILLER_'.repeat(1000)
+                        }
+                    }
+                ]
+            });
+
+            QueryService.findDocBySource = async source => {
+                if (source === neuralLinkBare) {
+                    return {
+                        name    : 'NeuralLink.md',
+                        source  : neuralLinkPrefixed,
+                        score   : null,
+                        metadata: {
+                            tenantId          : 'neo-shared',
+                            repoSlug          : 'neo',
+                            rootKind          : 'neo-workspace',
+                            extractionIdentity: 'b'.repeat(64),
+                            type              : 'guide',
+                            name              : 'NeuralLink - Introduction',
+                            source            : neuralLinkPrefixed,
+                            sourcePath        : neuralLinkBare,
+                            content           : introPassage
+                        }
+                    }
+                }
+
+                if (source === serverSource) {
+                    return {
+                        name    : 'Server.mjs',
+                        source  : serverSource,
+                        score   : null,
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'ai-infrastructure',
+                            name    : 'Server.mjs',
+                            source  : serverSource,
+                            content : serverBody
+                        }
+                    }
+                }
+
+                return null
+            };
+
+            SearchService.model = {
+                generateContent: async prompt => {
+                    capturedPrompt = prompt;
+                    return {response: {text: () => 'synthesized-answer'}}
+                }
+            };
+
+            const result = await SearchService.ask({
+                query      : 'How does neural link bootstrap its MCP server?',
+                conceptWalk: true
+            });
+
+            expect(result.references.map(ref => ref.source)).toEqual([
+                neuralLinkBare,
+                'learn/agentos/FillerAlpha.md',
+                'learn/agentos/FillerBeta.md',
+                serverSource
+            ]);
+            expect(result.references.some(ref => ref.source === neuralLinkPrefixed)).toBe(false);
+            expect(result.conceptWalk.candidatesAdded).toBe(1);
+            expect(capturedPrompt).toContain(`--- DOCUMENT 4 (Server.mjs from ${serverSource}) ---`);
+            expect(capturedPrompt).toContain(decidingPassage);
+            expect(capturedPrompt).not.toContain('omitted entirely');
+        } finally {
+            db.destroy();
+            storage.db?.close();
+            storage.destroy?.()
+        }
+    });
+
+    test('retains two distinct sections of the same file instead of collapsing by file path alone', async () => {
+        const storage = Neo.create(SQLite, {dbPath: ':memory:'});
+        await storage.ready();
+        const db = Neo.create(CoreDatabase, {storage});
+
+        let capturedPrompt = '';
+
+        try {
+            GraphService.db = db;
+
+            const
+                neuralLinkBare     = 'learn/agentos/NeuralLink.md',
+                neuralLinkPrefixed = `node_modules/neo.mjs/${neuralLinkBare}`,
+                sectionAPassage    = 'SECTION_A_UNIQUE_CONTENT: Neural Link introduction handshake.',
+                sectionBPassage    = 'SECTION_B_UNIQUE_CONTENT: Neural Link transport bridge lifecycle.';
+
+            db.addNode({id: 'CONCEPT:neural-link', label: 'CONCEPT', properties: {validated: true}});
+            db.addNode({id: `file-${neuralLinkBare}`, label: 'FILE'});
+            db.addEdge({
+                id        : 'edge-01-section-b',
+                source    : 'CONCEPT:neural-link',
+                target    : `file-${neuralLinkBare}`,
+                type      : 'EXPLAINED_BY',
+                properties: {targetRoot: 'neo.mjs', projectionSource: 'concept-ontology-jsonl'}
+            });
+
+            QueryService.queryDocuments = async () => ({
+                results: [{
+                    source  : neuralLinkBare,
+                    score   : '1200',
+                    metadata: {
+                        tenantId          : 'neo-shared',
+                        repoSlug          : 'neo',
+                        rootKind          : 'neo-workspace',
+                        extractionIdentity: 'a'.repeat(64),
+                        type              : 'guide',
+                        name              : 'NeuralLink - Introduction',
+                        source            : neuralLinkBare,
+                        content           : `## Introduction\n${sectionAPassage}`
+                    }
+                }]
+            });
+
+            QueryService.findDocBySource = async source => {
+                if (source !== neuralLinkBare) return null;
+
+                return {
+                    name    : 'NeuralLink.md',
+                    source  : neuralLinkPrefixed,
+                    score   : null,
+                    metadata: {
+                        tenantId          : 'neo-shared',
+                        repoSlug          : 'neo',
+                        rootKind          : 'neo-workspace',
+                        extractionIdentity: 'b'.repeat(64),
+                        type              : 'guide',
+                        name              : 'NeuralLink - Transport Architecture',
+                        source            : neuralLinkPrefixed,
+                        sourcePath        : neuralLinkBare,
+                        content           : `## Transport Architecture\n${sectionBPassage}`
+                    }
+                }
+            };
+
+            SearchService.model = {
+                generateContent: async prompt => {
+                    capturedPrompt = prompt;
+                    return {response: {text: () => 'synthesized-sections'}}
+                }
+            };
+
+            const result = await SearchService.ask({
+                query      : 'Explain neural link introduction and transport architecture',
+                conceptWalk: true
+            });
+
+            // Original stored paths stay intact (prefix is never stripped) and both distinct sections survive.
+            expect(result.references.map(ref => ref.source)).toEqual([neuralLinkBare, neuralLinkPrefixed]);
+            expect(result.conceptWalk.candidatesAdded).toBe(1);
+            expect(capturedPrompt).toContain(sectionAPassage);
+            expect(capturedPrompt).toContain(sectionBPassage);
+        } finally {
+            db.destroy();
+            storage.db?.close();
+            storage.destroy?.()
+        }
+    });
+
+    test('deduplicates bare and workspace-prefixed twins within flat results while keeping stored prefix of the winning hit', async () => {
+        let capturedPrompt = '';
+
+        const
+            neuralLinkBare     = 'learn/agentos/NeuralLink.md',
+            neuralLinkPrefixed = `node_modules/neo.mjs/${neuralLinkBare}`,
+            serverSource       = 'ai/mcp/server/neural-link/Server.mjs',
+            introPassage       = '# Neural Link\n\n## Introduction\n' + 'Neural Link overview narrative. '.repeat(380),
+            decidingPassage    = 'FLAT_DEDUP_DECIDING_PASSAGE: Server.mjs bridges AI agents via WebSocket.';
+
+        QueryService.queryDocuments = async () => ({
+            results: [
+                {
+                    source  : neuralLinkPrefixed,
+                    score   : '1300',
+                    metadata: {
+                        tenantId          : 'neo-shared',
+                        repoSlug          : 'neo',
+                        rootKind          : 'neo-workspace',
+                        extractionIdentity: 'c'.repeat(64),
+                        type              : 'guide',
+                        name              : 'NeuralLink - Introduction',
+                        source            : neuralLinkPrefixed,
+                        sourcePath        : neuralLinkBare,
+                        content           : introPassage
+                    }
+                },
+                {
+                    source  : neuralLinkBare,
+                    score   : '1250',
+                    metadata: {
+                        tenantId          : 'neo-shared',
+                        repoSlug          : 'neo',
+                        rootKind          : 'neo-workspace',
+                        extractionIdentity: 'd'.repeat(64),
+                        type              : 'guide',
+                        name              : 'NeuralLink - Introduction',
+                        source            : neuralLinkBare,
+                        content           : introPassage
+                    }
+                },
+                {
+                    source  : 'learn/agentos/FillerGamma.md',
+                    score   : '1100',
+                    metadata: {
+                        tenantId: 'fixture-budget',
+                        type    : 'guide',
+                        name    : 'FillerGamma',
+                        content : 'GAMMA_FILLER_'.repeat(1000)
+                    }
+                },
+                {
+                    source  : 'learn/agentos/FillerDelta.md',
+                    score   : '1000',
+                    metadata: {
+                        tenantId: 'fixture-budget',
+                        type    : 'guide',
+                        name    : 'FillerDelta',
+                        content : 'DELTA_FILLER_'.repeat(1000)
+                    }
+                },
+                {
+                    source  : serverSource,
+                    score   : '900',
+                    metadata: {
+                        tenantId: 'fixture-budget',
+                        type    : 'ai-infrastructure',
+                        name    : 'Server.mjs',
+                        source  : serverSource,
+                        content : `export const note = '${decidingPassage}';`
+                    }
+                }
+            ]
+        });
+
+        SearchService.model = {
+            generateContent: async prompt => {
+                capturedPrompt = prompt;
+                return {response: {text: () => 'synthesized-flat'}}
+            }
+        };
+
+        const result = await SearchService.ask({
+            query      : 'How does neural link bridge AI agents?',
+            conceptWalk: false
+        });
+
+        // Winning prefixed path keeps its `node_modules/neo.mjs/` prefix untouched; bare duplicate collapses;
+        // slot 4 stays free for Server.mjs so its deciding passage survives inside the 48k prompt budget.
+        expect(result.references.map(ref => ref.source)).toEqual([
+            neuralLinkPrefixed,
+            'learn/agentos/FillerGamma.md',
+            'learn/agentos/FillerDelta.md',
+            serverSource
+        ]);
+        expect(capturedPrompt).toContain(decidingPassage);
+        expect(capturedPrompt).not.toContain('omitted entirely');
     });
 });

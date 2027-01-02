@@ -13,6 +13,8 @@ const COMPOSITE_MESSAGE_SENT_AT_INDEX_SQL_RE = /ON\s+Nodes\s*\(\s*json_extract\(
  *
  * - `idx_edges_source` finds one exact edge, and a node's edges of one type, on its own. An identity is the target of
  *   every message it ever got, so a lookup that starts at the target walks all of them.
+ * - `idx_edges_target` mirrors `idx_edges_source` on `(target, type, source)` so reverse edge-type lookups and
+ *   covering mailbox `SENT_BY` queries seek directly on `(target, type)` instead of scanning every incident edge.
  * - `idx_nodes_turn_presence_expiry` finds a seat's open turns among all the turns it ever had. A turn without an
  *   expiry sorts behind every date, so one range holds all open ones: `expiresAt IS NULL OR …` would walk the seat's turns.
  * - `idx_edges_direct_message`, `idx_edges_unread_receipt`, `idx_edges_legacy_broadcast` and `idx_nodes_unread_message`
@@ -20,9 +22,12 @@ const COMPOSITE_MESSAGE_SENT_AT_INDEX_SQL_RE = /ON\s+Nodes\s*\(\s*json_extract\(
  *   handful of unread messages among tens of thousands.
  * @type {Object[]}
  */
-const GRAPH_INDEXES = [{
+export const GRAPH_INDEXES = [{
     name: 'idx_edges_source',
     sql : 'CREATE INDEX idx_edges_source ON Edges(source, type, target)'
+}, {
+    name: 'idx_edges_target',
+    sql : 'CREATE INDEX idx_edges_target ON Edges(target, type, source)'
 }, {
     name: 'idx_edges_direct_message',
     sql : `CREATE INDEX idx_edges_direct_message ON Edges(target, source) WHERE type = 'SENT_TO'`
@@ -198,7 +203,6 @@ class SQLite extends Base {
                 FOREIGN KEY (source) REFERENCES Nodes(id) ON DELETE CASCADE,
                 FOREIGN KEY (target) REFERENCES Nodes(id) ON DELETE CASCADE
             );
-            CREATE INDEX IF NOT EXISTS idx_edges_target ON Edges(target);
         `);
 
         this.migrateLegacyGraphColumns();

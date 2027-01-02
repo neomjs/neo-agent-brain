@@ -21,6 +21,8 @@ import {
     MEMORY_TERMINAL_EDGE_TYPES,
     RETRIEVAL_EVENT_SCHEMA,
     WALK_BUDGET,
+    buildCanonicalCandidateKey,
+    dedupeCandidatesByCanonicalKey,
     describeHopProvenance,
     enrichWithConceptWalk,
     resolveConcepts,
@@ -124,10 +126,22 @@ test.describe('Neo.ai.services.graph.conceptAnchoredRetrieval (#14504)', () => {
         expect(a.length).toBeLessThanOrEqual(2);
     });
 
-    test('the retrieval-event schema names the #14506 feed contract', () => {
-        expect(Object.keys(RETRIEVAL_EVENT_SCHEMA)).toEqual(
-            ['event', 'query', 'resolvedConcepts', 'walkContributed', 'candidatesAdded', 'filteredOut', 'walkDurationMs', 'truncated']
-        );
+    test('the retrieval-event schema names the feed contract including split truncation telemetry', () => {
+        expect(Object.keys(RETRIEVAL_EVENT_SCHEMA)).toEqual([
+            'event',
+            'query',
+            'resolvedConcepts',
+            'walkContributed',
+            'candidatesAdded',
+            'filteredOut',
+            'edgesExamined',
+            'eligibleHops',
+            'hydrationAttempts',
+            'hopTruncated',
+            'hydrationTruncated',
+            'walkDurationMs',
+            'truncated'
+        ]);
     });
 });
 
@@ -795,7 +809,155 @@ test.describe('Neo.ai.services.graph.conceptAnchoredRetrieval — enrichWithConc
         // MEM:2 would be appended — the overflow the cycle-2 probe caught.
         expect(candidates.map(c => c.id)).toEqual(['MEM:1']); // MEM:2 never hydrated — the reject spent the budget
         expect(event.filteredOut).toBe(1);                    // FILE:x
+        expect(event.hydrationAttempts).toBe(2);
+        expect(event.hopTruncated).toBe(false);
+        expect(event.hydrationTruncated).toBe(true);
         expect(event.truncated).toBe(true);                   // ceiling hit at 2 attempts
+    });
+
+    test('split truncation telemetry separates hopTruncated and hydrationTruncated and honors exact-fit invariants', async () => {
+        const graph = fixtureGraph({
+            concepts: [{type: 'CONCEPT', id: 'alpha'}, {type: 'CONCEPT', id: 'beta'}],
+            nodes   : {
+                alpha   : {label: 'CONCEPT'},
+                beta    : {label: 'CONCEPT'},
+                'MEM:1' : {label: 'AGENT_MEMORY'},
+                'MEM:2' : {label: 'AGENT_MEMORY'},
+                'FILE:x': {label: 'FILE'}
+            },
+            edges: [
+                {id: 'e1', source: 'alpha', target: 'MEM:1',  type: 'TAGGED_CONCEPT', properties: {}},
+                {id: 'e2', source: 'alpha', target: 'MEM:2',  type: 'TAGGED_CONCEPT', properties: {}},
+                {id: 'e3', source: 'alpha', target: 'FILE:x', type: 'IMPLEMENTED_BY', properties: {}}
+            ]
+        });
+        const gate = async nodeId => nodeId.startsWith('MEM:') ? {id: nodeId} : null;
+
+        // 1. Hop-only truncation: hopBudget cuts off e2 while hydration ceiling has room.
+        const hopCut = await enrichWithConceptWalk({
+            graphService         : graph,
+            query                : 'alpha beta',
+            candidates           : [],
+            conceptWalk          : true,
+            resolveCandidate     : gate,
+            traversableNodeLabels: ['AGENT_MEMORY'],
+            terminalEdgeTypes    : MEMORY_TERMINAL_EDGE_TYPES,
+            maxHops              : 1,
+            hopBudget            : 1,
+            maxCandidates        : 10
+        });
+
+        expect(hopCut.event.edgesExamined).toBe(2);
+        expect(hopCut.event.eligibleHops).toBe(1);
+        expect(hopCut.event.hydrationAttempts).toBe(1);
+        expect(hopCut.event.hopTruncated).toBe(true);
+        expect(hopCut.event.hydrationTruncated).toBe(false);
+        expect(hopCut.event.truncated).toBe(true);
+
+        // 2. Hydration-only truncation: both eligible edges fit hopBudget, but maxCandidates=1 drops MEM:2.
+        const hydrationCut = await enrichWithConceptWalk({
+            graphService         : graph,
+            query                : 'alpha beta',
+            candidates           : [],
+            conceptWalk          : true,
+            resolveCandidate     : gate,
+            traversableNodeLabels: ['AGENT_MEMORY'],
+            terminalEdgeTypes    : MEMORY_TERMINAL_EDGE_TYPES,
+            maxHops              : 1,
+            hopBudget            : 10,
+            maxCandidates        : 1
+        });
+
+        expect(hydrationCut.event.edgesExamined).toBe(2);
+        expect(hydrationCut.event.eligibleHops).toBe(2);
+        expect(hydrationCut.event.hydrationAttempts).toBe(1);
+        expect(hydrationCut.event.hopTruncated).toBe(false);
+        expect(hydrationCut.event.hydrationTruncated).toBe(true);
+        expect(hydrationCut.event.truncated).toBe(true);
+
+        // 3. Exact fit on BOTH hopBudget (=2) AND maxCandidates (=2), even with an edgeless second member (`beta`):
+        // neither budget dropped any additional eligible work, so both flags and `truncated` stay strictly false.
+        const exactBoth = await enrichWithConceptWalk({
+            graphService         : graph,
+            query                : 'alpha beta',
+            candidates           : [],
+            conceptWalk          : true,
+            resolveCandidate     : gate,
+            traversableNodeLabels: ['AGENT_MEMORY'],
+            terminalEdgeTypes    : MEMORY_TERMINAL_EDGE_TYPES,
+            maxHops              : 1,
+            hopBudget            : 2,
+            maxCandidates        : 2
+        });
+
+        expect(exactBoth.event.edgesExamined).toBe(2);
+        expect(exactBoth.event.eligibleHops).toBe(2);
+        expect(exactBoth.event.hydrationAttempts).toBe(2);
+        expect(exactBoth.event.hopTruncated).toBe(false);
+        expect(exactBoth.event.hydrationTruncated).toBe(false);
+        expect(exactBoth.event.truncated).toBe(false);
+
+        // 4. Exact fit on maxCandidates (=1) when a trailing hop is already in the flat `seen` set:
+        // no extra unhydrated candidate was dropped, so hydrationTruncated stays false.
+        const exactWithSeenTrailing = await enrichWithConceptWalk({
+            graphService         : graph,
+            query                : 'alpha',
+            candidates           : [{id: 'MEM:2'}],
+            conceptWalk          : true,
+            resolveCandidate     : gate,
+            traversableNodeLabels: ['AGENT_MEMORY'],
+            terminalEdgeTypes    : MEMORY_TERMINAL_EDGE_TYPES,
+            maxHops              : 1,
+            hopBudget            : 2,
+            maxCandidates        : 1
+        });
+
+        expect(exactWithSeenTrailing.event.candidatesAdded).toBe(1);
+        expect(exactWithSeenTrailing.event.hydrationAttempts).toBe(1);
+        expect(exactWithSeenTrailing.event.hopTruncated).toBe(false);
+        expect(exactWithSeenTrailing.event.hydrationTruncated).toBe(false);
+        expect(exactWithSeenTrailing.event.truncated).toBe(false);
+    });
+
+    test('canonical (canonicalSource, sectionKey) deduplication collapses workspace-prefixed twins while keeping distinct sections and original source paths', () => {
+        const bareIntro = {
+            source  : 'learn/agentos/NeuralLink.md',
+            metadata: {name: 'NeuralLink - Introduction', repoSlug: 'neo'}
+        };
+        const prefixedIntro = {
+            source  : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
+            metadata: {
+                source    : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
+                sourcePath: 'learn/agentos/NeuralLink.md',
+                rootKind  : 'neo-workspace',
+                repoSlug  : 'neo',
+                name      : 'NeuralLink - Introduction'
+            }
+        };
+        const prefixedArchitecture = {
+            source  : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
+            metadata: {
+                source    : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
+                sourcePath: 'learn/agentos/NeuralLink.md',
+                rootKind  : 'neo-workspace',
+                repoSlug  : 'neo',
+                name      : 'NeuralLink - Architecture'
+            }
+        };
+
+        expect(buildCanonicalCandidateKey(bareIntro, {defaultRepoSlug: 'neo'}))
+            .toBe(buildCanonicalCandidateKey(prefixedIntro, {defaultRepoSlug: 'neo'}));
+        expect(buildCanonicalCandidateKey(bareIntro, {defaultRepoSlug: 'neo'}))
+            .not.toBe(buildCanonicalCandidateKey(prefixedArchitecture, {defaultRepoSlug: 'neo'}));
+
+        const deduped = dedupeCandidatesByCanonicalKey(
+            [prefixedIntro, bareIntro, prefixedArchitecture],
+            {defaultRepoSlug: 'neo'}
+        );
+
+        expect(deduped).toHaveLength(2);
+        expect(deduped[0].source).toBe('node_modules/neo.mjs/learn/agentos/NeuralLink.md');
+        expect(deduped[1].metadata.name).toBe('NeuralLink - Architecture');
     });
 });
 
