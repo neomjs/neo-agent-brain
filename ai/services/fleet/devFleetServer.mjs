@@ -8,10 +8,10 @@
  * clean-stop, and delegates all HTTP + routing to {@link startFleetBridgeServer}.
  *
  * **The launch contract (trust boundary, entry half).** Before serving, this entry:
- * 1. resolves the process bearer — `NEO_FLEET_BEARER` when canonically set (the coordinated-launch
- *    mode: the launcher holds the value in memory and hands the browser its half in-process; env is
- *    the in-memory channel, and a malformed value REFUSES startup rather than silently regenerating),
- *    else generates a fresh one. The bearer is never logged, persisted, or echoed by this process.
+ * 1. resolves the process bearer — from the launcher's one-shot pipe (`fleet.bearerFd`) when set
+ *    (sole home: combining with `fleet.bearer` or any read/parse defect refuses startup without
+ *    fallback), else `NEO_FLEET_BEARER` when canonically set, else generates a fresh one. The
+ *    bearer is never logged, persisted, or echoed by this process.
  * 2. resolves and BINDS the viewer — the stdio identity chain (`NEO_AGENT_IDENTITY` → gh CLI)
  *    produces the claim; its VERIFICATION authority depends on the mailbox-seam plane (step 5):
  *    in-process mode verifies against a seeded host `AgentIdentity` graph node, while plane mode
@@ -68,7 +68,7 @@ import {dispatchFleetRequest}                                          from './d
 import {startFleetBridgeServer}                                        from './fleetBridgeServer.mjs';
 import {createFleetWakeFanout}                                         from './fleetWakeFanout.mjs';
 import SeatStreamHub                                                   from './acp/SeatStreamHub.mjs';
-import {probeExistingFleetServer, resolveFleetBearer, resolveFleetViewer,
+import {probeExistingFleetServer, resolveFleetBearerFromLaunch, resolveFleetViewer,
         resolveFleetViewerClaim}                                          from './fleetLaunchContract.mjs';
 import {FORGE_PAT_BEARER_CLASSES,
         assertFleetPlaneAdmissionBearerClass,
@@ -322,7 +322,10 @@ async function boot() {
     // import must still be honoured. `cockpitOrigins` is csv-typed, so the split/trim the caller
     // used to do belongs to the leaf machinery instead.
     const port        = AiConfig.fleet.port,
-          bearerToken = resolveFleetBearer({suppliedToken: AiConfig.fleet.bearer}),
+          bearerToken = await resolveFleetBearerFromLaunch({
+              suppliedToken: AiConfig.fleet.bearer,
+              bearerFd     : AiConfig.fleet.bearerFd
+          }),
           origins     = AiConfig.fleet.cockpitOrigins;
 
     // This entrypoint owns config resolution; FleetManager only consumes the resolved roots.
@@ -1210,7 +1213,7 @@ async function boot() {
 
         // Identity facts only — the bearer is deliberately absent from every log line this
         // process emits; the launcher that supplied (or will inject) it owns the hand-off.
-        console.log(`[fleet] authenticated app<->fleet transport listening on http://127.0.0.1:${server.address().port}/fleet (viewer: ${viewer.agentIdentityNodeId}, bearer: ${AiConfig.fleet.bearer ? 'supplied' : 'generated'})`);
+        console.log(`[fleet] authenticated app<->fleet transport listening on http://127.0.0.1:${server.address().port}/fleet (viewer: ${viewer.agentIdentityNodeId}, bearer: ${AiConfig.fleet.bearerFd != null ? 'piped' : AiConfig.fleet.bearer ? 'supplied' : 'generated'})`);
         console.log(formatFleetBootPhaseLine('transport', Date.now() - transportStartedAt, `port: ${server.address().port}`));
 
         // Every later frame on the credential pipe is a rotation, adopted one at a time

@@ -233,6 +233,7 @@
         "fleet.admissionTokenFile",
         "fleet.agentsRoot",
         "fleet.bearer",
+        "fleet.bearerFd",
         "fleet.bearerHandshake",
         "fleet.cockpitOrigins",
         "fleet.contentRoot",

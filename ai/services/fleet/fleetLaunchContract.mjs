@@ -1,6 +1,16 @@
 import {generateLocalBearerToken, isLocalBearerToken} from '../../mcp/server/shared/helpers/localBearer.mjs';
 import {normalizeAgentIdentityNodeId}                 from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {FLEET_WIRE_METHODS}                           from '../../../src/fleet/contract/wire.mjs';
+import {readPipeFd}                                   from './runtimeGeneration.mjs';
+
+/**
+ * @summary Upper bound on one-shot process-bearer pipe frames (`fleet.bearerFd`).
+ * @type {Number}
+ */
+export const MAX_FLEET_BEARER_FRAME_BYTES = 16 * 1024;
+
+const BEARER_PIPE_REFUSAL =
+    '[fleet] startup refused: the launcher\'s pipe (fleet.bearerFd) did not deliver one canonical bearer — refusing startup without fallback.';
 
 /**
  * @summary Credential-bearing verbs handled by the trusted launcher, never exposed to client code.
@@ -135,6 +145,65 @@ export function resolveFleetBearer({suppliedToken = null} = {}) {
     }
 
     return generateLocalBearerToken()
+}
+
+/**
+ * @summary Resolves the process-lifetime bearer from either the launcher's private pipe (`bearerFd`)
+ * or the configured env/ephemeral path ({@link resolveFleetBearer}).
+ * When `bearerFd` is set, the pipe is the bearer's sole home: combining it with a non-empty
+ * `suppliedToken`, passing an invalid descriptor (`< 3`), or failing to read one canonical bearer
+ * refuses boot with a static error and no fallback, never echoing frame bytes.
+ * @param {Object} [options]
+ * @param {String|null} [options.suppliedToken=null] Candidate from `AiConfig.fleet.bearer`.
+ * @param {Number|null} [options.bearerFd=null] Inherited pipe fd from `AiConfig.fleet.bearerFd`.
+ * @param {Function} [options.readFd=readPipeFd] Injectable fd reader seam for tests.
+ * @param {Number} [options.maxBytes=MAX_FLEET_BEARER_FRAME_BYTES] Maximum accepted frame bytes.
+ * @returns {Promise<String>} Canonical 32-byte unpadded-base64url bearer token.
+ */
+export async function resolveFleetBearerFromLaunch({
+    suppliedToken = null,
+    bearerFd      = null,
+    readFd        = readPipeFd,
+    maxBytes      = MAX_FLEET_BEARER_FRAME_BYTES
+} = {}) {
+    if (bearerFd === null || bearerFd === undefined) {
+        return resolveFleetBearer({suppliedToken})
+    }
+
+    if (typeof suppliedToken === 'string' && suppliedToken.trim().length > 0) {
+        throw new Error(
+            '[fleet] startup refused: both fleet.bearerFd (NEO_FLEET_BEARER_FD) and ' +
+            'fleet.bearer (NEO_FLEET_BEARER) are set — with the bearer pipe set, it is the ' +
+            'process bearer\'s sole home.'
+        )
+    }
+
+    if (!Number.isInteger(bearerFd) || bearerFd < 3) {
+        throw new Error(
+            '[fleet] startup refused: fleet.bearerFd must be an inherited file descriptor >= 3 — ' +
+            'refusing startup without fallback.'
+        )
+    }
+
+    const raw = await Promise.resolve().then(() => readFd(bearerFd, maxBytes)).catch(() => null);
+
+    if (typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > maxBytes) {
+        throw new Error(BEARER_PIPE_REFUSAL)
+    }
+
+    let parsed;
+
+    try {
+        parsed = JSON.parse(raw)
+    } catch {
+        throw new Error(BEARER_PIPE_REFUSAL)
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !isLocalBearerToken(parsed.bearer)) {
+        throw new Error(BEARER_PIPE_REFUSAL)
+    }
+
+    return parsed.bearer
 }
 
 /**

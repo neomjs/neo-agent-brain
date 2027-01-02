@@ -507,6 +507,14 @@ class ConfigBase extends ConfigProvider {
                  */
                 runtimeVerificationFd: leaf(null, 'NEO_FLEET_RUNTIME_VERIFICATION_FD', 'nonNegativeInt'),
                 /**
+                 * @summary Inherited fd of the launcher's one-shot process-bearer pipe.
+                 * When set, `devFleetServer.mjs` reads one closed JSON frame (`{"bearer":"<token>"}`)
+                 * from this private pipe instead of `fleet.bearer`; combining both or failing the
+                 * read refuses boot without fallback. `null` keeps `fleet.bearer` / ephemeral mint.
+                 * @type {Number|null}
+                 */
+                bearerFd: leaf(null, 'NEO_FLEET_BEARER_FD', 'nonNegativeInt'),
+                /**
                  * Bearer credential for the PLANE'S FLEET SURFACE (`/fleet`, `/fleet/probe`,
                  * `/fleet/events`) when this process consumes a containerized plane as a fleet
                  * client — a DIFFERENT MINT from `planeBearer`, which serves the plane's MCP

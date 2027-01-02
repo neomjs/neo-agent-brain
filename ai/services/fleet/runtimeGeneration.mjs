@@ -330,8 +330,13 @@ export function formatRuntimeVerificationProof(generation) {
     return Object.freeze({version: 1, ...pin, compatibility: Object.freeze({...generation.compatibility})})
 }
 
-/** @summary Reads and closes an inherited pipe fd up to `MAX_PROOF_BYTES`, returning UTF-8 text or null on failure. */
-async function readPipeFd(fd) {
+/**
+ * @summary Reads and closes an inherited pipe fd up to `maxBytes`, returning UTF-8 text or `null` on failure.
+ * @param {Number} fd Inherited readable pipe fd.
+ * @param {Number} [maxBytes=MAX_PROOF_BYTES] Maximum byte length accepted before aborting with `null`.
+ * @returns {Promise<String|null>}
+ */
+export async function readPipeFd(fd, maxBytes = MAX_PROOF_BYTES) {
     return new Promise(resolve => {
         const chunks = [];
         let   total  = 0, settled = false;
@@ -340,7 +345,7 @@ async function readPipeFd(fd) {
         try { stream = createReadStream(null, {fd, autoClose: true}) } catch { return finish(null) }
         stream.on('data', chunk => {
             total += chunk.length;
-            if (total > MAX_PROOF_BYTES) { stream.destroy(); return finish(null) }
+            if (total > maxBytes) { stream.destroy(); return finish(null) }
             chunks.push(chunk);
         });
         stream.on('end', () => finish(Buffer.concat(chunks).toString('utf8')));
