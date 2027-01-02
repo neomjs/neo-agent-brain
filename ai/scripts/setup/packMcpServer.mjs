@@ -150,10 +150,11 @@ MIT licensed. Source: https://github.com/neomjs/neo-agent-brain/tree/dev/ai/mcp/
  * - `serverDir` — checkout-relative directory holding `<serverDir>/server.json`; published `bin` resolves to `<serverDir>/standalone.mjs`.
  * - `entrypoints` — checkout-relative `.mjs` entrypoints whose static import closure defines shipped code.
  * - `assets` — runtime files read by path (`openapi.yaml`, `server.json`) that static import walks cannot reach.
+ * - `keywords` — curated, unique lowercase kebab-case npm discovery keywords emitted into the packaged `package.json`.
  * - `scripts` — optional npm `scripts` map copied into the packaged `package.json`, or `null`.
  * - `readme` — function receiving the generated manifest and returning the package `README.md`.
  *
- * @type {Object<String, {serverDir: String, entrypoints: ReadonlyArray<String>, assets: ReadonlyArray<String>, scripts: Object|null, readme: Function}>}
+ * @type {Object<String, {serverDir: String, entrypoints: ReadonlyArray<String>, assets: ReadonlyArray<String>, keywords: ReadonlyArray<String>, scripts: Object|null, readme: Function}>}
  */
 export const PACK_TARGETS = Object.freeze({
     'neural-link': Object.freeze({
@@ -166,6 +167,23 @@ export const PACK_TARGETS = Object.freeze({
         assets: Object.freeze([
             'ai/mcp/server/neural-link/openapi.yaml',
             'ai/mcp/server/neural-link/server.json'
+        ]),
+        keywords: Object.freeze([
+            'mcp',
+            'model-context-protocol',
+            'ai-agent',
+            'claude-code',
+            'codex',
+            'gemini-cli',
+            'neomjs',
+            'browser-automation',
+            'vdom',
+            'devtools',
+            'frontend-debugging',
+            'playwright',
+            'web-workers',
+            'dom-inspection',
+            'live-debugging'
         ]),
         scripts: Object.freeze({
             'ai:server-neural-link': 'node ./ai/mcp/server/neural-link/run-bridge.mjs'
@@ -181,6 +199,23 @@ export const PACK_TARGETS = Object.freeze({
             'ai/mcp/server/memory-core/openapi.yaml',
             'ai/mcp/server/memory-core/server.json',
             'ai/mcp/server/memory-core/ui'
+        ]),
+        keywords: Object.freeze([
+            'mcp',
+            'model-context-protocol',
+            'ai-agent',
+            'claude-code',
+            'codex',
+            'gemini-cli',
+            'neomjs',
+            'agent-memory',
+            'persistent-memory',
+            'sqlite',
+            'fts5',
+            'knowledge-graph',
+            'rag',
+            'session-memory',
+            'llm-memory'
         ]),
         scripts: null,
         readme : memoryCoreReadme
@@ -319,6 +354,33 @@ export function assertNoForbiddenDeps(target, packages, forbidden = FORBIDDEN_RU
 }
 
 /**
+ * @summary Throws before emitting artifacts if a standalone target lacks valid lowercase kebab-case npm keywords.
+ * @param {String} target Target identifier.
+ * @param {ReadonlyArray<String>} keywords Declared npm `package.json` discovery keywords.
+ */
+export function assertValidKeywords(target, keywords) {
+    if (!Array.isArray(keywords) || keywords.length === 0) {
+        throw new Error(`packMcpServer (${target}): target must declare a non-empty keywords array`);
+    }
+
+    const seen = new Set();
+
+    for (const keyword of keywords) {
+        if (typeof keyword !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(keyword)) {
+            throw new Error(
+                `packMcpServer (${target}): invalid npm keyword ${JSON.stringify(keyword)} (expected lowercase kebab-case)`
+            );
+        }
+
+        if (seen.has(keyword)) {
+            throw new Error(`packMcpServer (${target}): duplicate npm keyword "${keyword}"`);
+        }
+
+        seen.add(keyword);
+    }
+}
+
+/**
  * @summary Resolves the single standalone MCP server target for a CI publish run and fails closed on ambiguity.
  *
  * - On `workflow_dispatch`, requires `inputServer` to match a declared key in {@link PACK_TARGETS}.
@@ -451,6 +513,7 @@ export async function packMcpServer({
         quiet             = {log() {}, warn() {}, error: console.error};
 
     assertNoForbiddenDeps(target, packages, forbiddenDeps);
+    assertValidKeywords(target, spec.keywords);
 
     const expandedAssets = expandTargetAssets(root, spec.assets);
 
@@ -473,6 +536,7 @@ export async function packMcpServer({
         license    : 'MIT',
         homepage   : server.websiteUrl,
         repository : {type: 'git', url: `git+${server.repository.url}.git`, directory: server.repository.subfolder},
+        keywords   : [...spec.keywords],
         engines    : brain.engines,
         bin        : {[npm.identifier]: `${spec.serverDir}/standalone.mjs`},
         ...(spec.scripts ? {scripts: {...spec.scripts}} : {}),

@@ -1,9 +1,9 @@
-import {test, expect}                                    from '@playwright/test';
-import fs                                                from 'fs';
-import os                                                from 'os';
-import path                                              from 'path';
-import {fileURLToPath}                                   from 'url';
-import {collectClosure, moduleSpecifiers, packMcpServer} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
+import {test, expect}                                                  from '@playwright/test';
+import fs                                                              from 'fs';
+import os                                                              from 'os';
+import path                                                            from 'path';
+import {fileURLToPath}                                                 from 'url';
+import {PACK_TARGETS, collectClosure, moduleSpecifiers, packMcpServer} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
 
 const
     brainRoot  = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
@@ -74,6 +74,10 @@ test.describe('ai/scripts/setup/packMcpServer (neural-link)', () => {
             expect(manifest.version).toBe(npm.version);
             expect(manifest.mcpName).toBe(serverJson.name);
             expect(npm.transport).toEqual({type: 'stdio'});
+
+            const diskManifest = JSON.parse(fs.readFileSync(path.join(out, 'package.json'), 'utf8'));
+            expect(manifest.keywords).toEqual(PACK_TARGETS['neural-link'].keywords);
+            expect(diskManifest.keywords).toEqual(PACK_TARGETS['neural-link'].keywords);
 
             // The launcher is the bin, and the Bridge script is what ConnectionService#spawnBridge runs.
             expect(manifest.bin[manifest.name]).toBe(`${serverDir}/standalone.mjs`);

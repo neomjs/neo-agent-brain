@@ -1,10 +1,10 @@
-import {test, expect}                        from '@playwright/test';
-import {execFileSync}                        from 'node:child_process';
-import fs                                    from 'fs-extra';
-import os                                    from 'node:os';
-import path                                  from 'path';
-import {load}                                from 'js-yaml';
-import {packMcpServer, resolvePublishTarget} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
+import {test, expect}                                      from '@playwright/test';
+import {execFileSync}                                      from 'node:child_process';
+import fs                                                  from 'fs-extra';
+import os                                                  from 'node:os';
+import path                                                from 'path';
+import {load}                                              from 'js-yaml';
+import {PACK_TARGETS, packMcpServer, resolvePublishTarget} from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
 
 const MCP_SERVERS = [
     'file-system',
@@ -108,6 +108,7 @@ test.describe('MCP Registry server.json manifests', () => {
                     expect(packed.manifest.name).toBe(expectedNpmPackage);
                     expect(packed.manifest.version).toBe(manifest.version);
                     expect(packed.manifest.mcpName).toBe(manifest.name);
+                    expect(packed.manifest.keywords).toEqual(PACK_TARGETS[serverDir].keywords);
                 } finally {
                     await fs.remove(out);
                 }
@@ -222,5 +223,24 @@ test.describe('MCP Registry server.json manifests', () => {
             'ai/mcp/server/neural-link/server.json',
             'ai/mcp/server/memory-core/server.json'
         ], {encoding: 'utf8', stdio: 'pipe'})).toThrow();
+    });
+
+    test('every standalone PACK_TARGETS entry declares >= 8 unique lowercase kebab-case npm keywords including core MCP terms', () => {
+        const kebabCase = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+        expect(Object.keys(PACK_TARGETS).sort()).toEqual([...STANDALONE_NPM_SERVERS.keys()].sort());
+
+        for (const [target, spec] of Object.entries(PACK_TARGETS)) {
+            expect(Array.isArray(spec.keywords), `${target}: keywords must be an array`).toBe(true);
+            expect(spec.keywords.length, `${target}: expected >= 8 keywords`).toBeGreaterThanOrEqual(8);
+            expect(new Set(spec.keywords).size, `${target}: keywords must be unique`).toBe(spec.keywords.length);
+
+            for (const keyword of spec.keywords) {
+                expect(keyword, `${target}: "${keyword}" must be lowercase kebab-case`).toMatch(kebabCase);
+            }
+
+            expect(spec.keywords, `${target}: must include "mcp"`).toContain('mcp');
+            expect(spec.keywords, `${target}: must include "model-context-protocol"`).toContain('model-context-protocol');
+        }
     });
 });

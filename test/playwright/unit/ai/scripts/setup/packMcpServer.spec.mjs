@@ -10,6 +10,7 @@ import {fileURLToPath}        from 'node:url';
 import {
     FORBIDDEN_RUNTIME_DEPS,
     PACK_TARGETS,
+    assertValidKeywords,
     collectClosure,
     packMcpServer
 } from '../../../../../../ai/scripts/setup/packMcpServer.mjs';
@@ -158,6 +159,21 @@ test.describe('ai/scripts/setup/packMcpServer', () => {
         }
     });
 
+    test('assertValidKeywords fails closed on missing, empty, non-kebab-case, or duplicate keywords', () => {
+        expect(() => assertValidKeywords('memory-core', undefined)).toThrow(/non-empty keywords array/i);
+        expect(() => assertValidKeywords('memory-core', null)).toThrow(/non-empty keywords array/i);
+        expect(() => assertValidKeywords('memory-core', [])).toThrow(/non-empty keywords array/i);
+        expect(() => assertValidKeywords('memory-core', ['mcp', 'InvalidCase'])).toThrow(/lowercase kebab-case/i);
+        expect(() => assertValidKeywords('memory-core', ['mcp', 'two words'])).toThrow(/lowercase kebab-case/i);
+        expect(() => assertValidKeywords('memory-core', ['mcp', ''])).toThrow(/lowercase kebab-case/i);
+        expect(() => assertValidKeywords('memory-core', ['mcp', 'mcp'])).toThrow(/duplicate npm keyword/i);
+
+        for (const [target, spec] of Object.entries(PACK_TARGETS)) {
+            expect(Object.isFrozen(spec.keywords), target).toBe(true);
+            expect(() => assertValidKeywords(target, spec.keywords)).not.toThrow();
+        }
+    });
+
     test('assembles neo-memory-core package with self-contained closure, clean-HOME tarball unpack, and <2s cross-harness recall', async () => {
         const packOut    = fs.mkdtempSync(path.join(os.tmpdir(), 'pack-mc-tar-'));
         const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pack-mc-walk-'));
@@ -169,8 +185,11 @@ test.describe('ai/scripts/setup/packMcpServer', () => {
                 packTarball: true
             });
 
+            const diskManifest = JSON.parse(fs.readFileSync(path.join(packOut, 'package.json'), 'utf8'));
             expect(manifest.name).toBe('neo-memory-core');
             expect(manifest.mcpName).toBe('io.github.neomjs/memory-core');
+            expect(manifest.keywords).toEqual(PACK_TARGETS['memory-core'].keywords);
+            expect(diskManifest.keywords).toEqual(PACK_TARGETS['memory-core'].keywords);
             expect(manifest.engines).toEqual({node: '>=24.0.0'});
             expect(manifest.bin['neo-memory-core']).toBe('ai/mcp/server/memory-core/standalone.mjs');
             expect(manifest.scripts).toBeUndefined();
@@ -211,6 +230,8 @@ test.describe('ai/scripts/setup/packMcpServer', () => {
             fs.mkdirSync(cleanHome, {recursive: true});
 
             execFileSync('tar', ['-xzf', tarballPath, '-C', pkgDir, '--strip-components=1']);
+            const unpackedManifest = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            expect(unpackedManifest.keywords).toEqual(PACK_TARGETS['memory-core'].keywords);
             linkDeclaredDeps(path.join(sandboxDir, 'node_modules'), Object.keys(manifest.dependencies));
 
             execFileSync('git', ['init', '-q'], {cwd: repoDir});
