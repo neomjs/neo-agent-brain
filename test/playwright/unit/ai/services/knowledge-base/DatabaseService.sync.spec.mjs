@@ -83,8 +83,12 @@ test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (
             DatabaseService    = (await import('../../../../../../ai/services.mjs')).KB_DatabaseService,
             VectorService      = (await import('../../../../../../ai/services/knowledge-base/VectorService.mjs')).default,
             SourceRegistry     = (await import('../../../../../../ai/services/knowledge-base/source/SourceRegistry.mjs')).default,
+            AdrSource          = (await import('../../../../../../ai/services/knowledge-base/source/AdrSource.mjs')).default,
+            kbLogger           = (await import('../../../../../../ai/mcp/server/knowledge-base/logger.mjs')).default,
             originalGetSources = SourceRegistry.getSources,
+            originalWarn       = kbLogger.warn,
             originalGithubSha  = process.env.GITHUB_SHA,
+            warnMessages       = [],
             directory          = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-core-sync-')),
             dataPath           = path.join(directory, 'core.jsonl');
 
@@ -97,6 +101,11 @@ test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (
             // Named mutant: reconnecting the old registry to the core scan makes this arm red.
             SourceRegistry.getSources = () => { throw new Error('legacy SourceRegistry consulted') };
 
+            // Named mutant: omitting `logger` from DatabaseService.createKnowledgeBase drops
+            // unavailable-ADR warnings onto console.warn instead of routing through kbLogger.warn.
+            AdrSource.resetCatalog();
+            kbLogger.warn = (...args) => { warnMessages.push(args.map(String).join(' ')); };
+
             const result = await DatabaseService.createKnowledgeBase({
                 brainRevision, dataPath, listConfiguredTenantRepos: async () => ({tenantRepos: []})
             });
@@ -105,6 +114,10 @@ test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (
                 .dependencies['neo.mjs'].match(/\/archive\/([a-f0-9]{40})\.tar\.gz$/u)?.[1];
 
             expect(result.count).toBeGreaterThan(0);
+            expect(result.admissionAvailable).toBe(false);
+            expect(manifest.admissionAvailable).toBe(false);
+            expect(warnMessages.some(msg => msg.includes("ADR admission unavailable for 'neo'"))).toBe(true);
+            expect(warnMessages.some(msg => msg.includes("ADR admission unavailable for 'neo-agent-brain'"))).toBe(true);
             expect(manifest.artifacts.map(item => item.repoSlug)).toEqual(['neo', 'neo-agent-brain']);
             expect(manifest.artifacts[0].revision).toBe(enginePin);
             expect(manifest.artifacts[1].revision).toBe(brainRevision);
@@ -145,6 +158,7 @@ test.describe('Neo.ai.services.knowledge-base.DatabaseService shared core sync (
                 process.env.GITHUB_SHA = originalGithubSha;
             }
             SourceRegistry.getSources = originalGetSources;
+            kbLogger.warn             = originalWarn;
             await fs.rm(directory, {recursive: true, force: true});
         }
     });

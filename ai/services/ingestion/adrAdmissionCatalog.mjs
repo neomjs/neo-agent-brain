@@ -561,7 +561,8 @@ function resolvedRefResult(record) {
 /**
  * @summary Resolves a human or machine ADR citation against the shared admitted catalog using
  * evidenced citation context, forge-adapter repository identity lookup, rename/reuse conflict rules,
- * and reader authorization.
+ * and reader authorization. Unmigrated legacy records without a stamped `repositoryId` never answer
+ * a repository-qualified or repository-scoped reference.
  * @param {String} reference
  * @param {Object} [context={}]
  * @returns {Object}
@@ -629,7 +630,9 @@ export function resolveSharedAdrReference(reference, context = {}) {
         repoIdBindings    = [];
 
     for (const record of catalog.values()) {
+        if (!record.sourceTuple?.repositoryId && !record.assignmentEvidence?.repositoryId) continue;
         for (const binding of record.aliasBindings || []) {
+            if (!binding.repositoryId) continue;
             if (binding.forge !== effectiveForge || binding.kind !== targetKind || binding.value !== targetValue) continue;
             if (lowerTargetNs && binding.namespace.toLowerCase() === lowerTargetNs) namespaceBindings.push({binding, record});
             if (currentOccupantId && binding.repositoryId === currentOccupantId) repoIdBindings.push({binding, record});
@@ -637,9 +640,7 @@ export function resolveSharedAdrReference(reference, context = {}) {
     }
 
     if (lowerTargetNs && currentOccupantId) {
-        const conflictingHistorical = namespaceBindings.filter(
-            entry => Boolean(entry.binding.repositoryId) && entry.binding.repositoryId !== currentOccupantId
-        );
+        const conflictingHistorical = namespaceBindings.filter(entry => entry.binding.repositoryId !== currentOccupantId);
         if (conflictingHistorical.length > 0) {
             const candidateSet = new Set();
             for (const entry of [...conflictingHistorical, ...namespaceBindings.filter(e => e.binding.repositoryId === currentOccupantId)]) {
@@ -663,8 +664,7 @@ export function resolveSharedAdrReference(reference, context = {}) {
 
     let matchedEntries = [];
     if (lowerTargetNs) {
-        const boundNamespaceBindings = namespaceBindings.filter(entry => Boolean(entry.binding.repositoryId));
-        matchedEntries = boundNamespaceBindings.length > 0 ? boundNamespaceBindings : namespaceBindings;
+        matchedEntries = namespaceBindings;
         if (matchedEntries.length === 0 && currentOccupantId && adapterResolution) {
             matchedEntries = repoIdBindings.filter(entry =>
                 entry.record.provenance?.repositoryRenames?.some(

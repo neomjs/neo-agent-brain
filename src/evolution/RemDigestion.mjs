@@ -17,7 +17,7 @@ import {
     CORPUS_PROJECTION_CONSUMER,
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
-import {buildCoreAdrSyncSources}                  from '../../ai/services/ingestion/helpers/adrSyncSources.mjs';
+import {buildCoreAdrSyncSources, summarizeAdrIngestPhaseOutcome} from '../../ai/services/ingestion/helpers/adrSyncSources.mjs';
 import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
 import {isLmsChatLaneOperatorPaused}              from '../../ai/services/graph/lmsModelLaneGate.mjs';
 
@@ -518,11 +518,13 @@ class RemDigestion extends Base {
                 // extraction while keeping ADRs out of the Tri-Vector VALID_TYPES enum.
                 const adrIngestStart = this.nowFn();
                 try {
-                    const adrSources = buildCoreAdrSyncSources({brainRoot: AiConfig.neoRootDir});
-                    if (adrSources.length > 0) {
-                        await this.adrIngestor.syncAdrsToGraph({sources: adrSources});
-                    }
-                    perPhaseStates.push(this.finishPhase('adrIngest', adrIngestStart, 'completed'));
+                    const adrSources   = buildCoreAdrSyncSources({brainRoot: AiConfig.neoRootDir});
+                    const adrSyncStats = adrSources.length > 0
+                        ? await this.adrIngestor.syncAdrsToGraph({sources: adrSources})
+                        : null;
+                    const {phaseStatus, warningMessage, details} = summarizeAdrIngestPhaseOutcome(adrSyncStats, adrSources);
+                    if (warningMessage) this.logger.warn(warningMessage);
+                    perPhaseStates.push(this.finishPhase('adrIngest', adrIngestStart, phaseStatus, details));
                 } catch (e) {
                     perPhaseStates.push(this.finishPhase('adrIngest', adrIngestStart, 'failed', {
                         error: toErrorMessage(e)

@@ -483,10 +483,13 @@ class AdrIngestor extends Base {
         if (this.admissionCatalog.has(id)) return true;
 
         for (const record of this.admissionCatalog.values()) {
+            if (!record.sourceTuple?.repositoryId && !record.assignmentEvidence?.repositoryId) continue;
             if (record.aliasBindings?.some(b =>
-                `${b.namespace}#adr:${b.value}` === id ||
-                `${b.forge}/${b.namespace}#adr:${b.value}` === id ||
-                (b.kind === 'legacy-number' && (`${b.namespace}#adr-${b.value}` === id || `${b.forge}/${b.namespace}#adr-${b.value}` === id))
+                Boolean(b.repositoryId) && (
+                    `${b.namespace}#adr:${b.value}` === id ||
+                    `${b.forge}/${b.namespace}#adr:${b.value}` === id ||
+                    (b.kind === 'legacy-number' && (`${b.namespace}#adr-${b.value}` === id || `${b.forge}/${b.namespace}#adr-${b.value}` === id))
+                )
             )) {
                 return true;
             }
@@ -728,7 +731,25 @@ class AdrIngestor extends Base {
             refused               : [],
             preservedSharedVectors: [],
             staleRecords          : [],
-            errors                : []
+            errors                : [],
+            perRepository         : {}
+        };
+
+        const ensureRepoStats = specRepo => {
+            const key = specRepo?.namespace || 'legacy';
+            if (!stats.perRepository[key]) {
+                stats.perRepository[key] = {
+                    namespace   : specRepo?.namespace || null,
+                    repositoryId: specRepo?.repositoryId || null,
+                    processed   : 0,
+                    admitted    : 0,
+                    upserted    : 0,
+                    skipped     : 0,
+                    refused     : 0,
+                    failed      : 0
+                };
+            }
+            return stats.perRepository[key];
         };
 
         try {
@@ -742,7 +763,8 @@ class AdrIngestor extends Base {
                 const
                     specRootDir      = path.resolve(spec.sourceRoot || sourceRoot),
                     specDecisionsDir = path.resolve(specRootDir, spec.decisionsDir || 'learn/agentos/decisions'),
-                    specRepo         = spec.repository || null;
+                    specRepo         = spec.repository || null,
+                    repoStats        = ensureRepoStats(specRepo);
 
                 if (specRepo) {
                     try {
@@ -754,7 +776,13 @@ class AdrIngestor extends Base {
                         });
                     } catch (e) {
                         stats.errors.push(`[repository] ${e.message}`);
-                        stats.refused.push({code: e.code || 'ADR_INVALID_IDENTITY_FIELD', message: e.message});
+                        stats.refused.push({
+                            code   : e.code || 'ADR_INVALID_IDENTITY_FIELD',
+                            message: e.message,
+                            ...(specRepo.namespace ? {namespace: specRepo.namespace} : {}),
+                            ...(specRepo.repositoryId ? {repositoryId: specRepo.repositoryId} : {})
+                        });
+                        repoStats.refused++;
                         continue;
                     }
 
@@ -765,6 +793,7 @@ class AdrIngestor extends Base {
 
                 if (!fs.existsSync(specDecisionsDir)) {
                     stats.errors.push(`[input] ADR directory not found: ${specDecisionsDir}`);
+                    repoStats.failed++;
                     continue;
                 }
 
@@ -777,6 +806,7 @@ class AdrIngestor extends Base {
 
                     if (isAdrRedirect(content)) continue;
                     stats.adrsProcessed++;
+                    repoStats.processed++;
 
                     try {
                         const
@@ -802,7 +832,13 @@ class AdrIngestor extends Base {
                         candidates.push({file, filePath, content, relSource, specRepo, adr, identityInfo});
                     } catch (e) {
                         stats.errors.push(`[${file}] ${e.message}`);
-                        stats.refused.push({file, code: e.code || 'ADR_PARSE_ERROR', message: e.message});
+                        stats.refused.push({
+                            file,
+                            code   : e.code || 'ADR_PARSE_ERROR',
+                            message: e.message,
+                            ...(specRepo ? {namespace: specRepo.namespace, repositoryId: specRepo.repositoryId} : {})
+                        });
+                        repoStats.refused++;
                         logger.warn(`[AdrIngestor] Failed to parse ADR '${file}': ${e.message}`);
                     }
                 }
@@ -814,7 +850,14 @@ class AdrIngestor extends Base {
                     if (refusedCandidates.has(cand)) return;
                     refusedCandidates.add(cand);
                     stats.errors.push(`[${cand.file}] ${message}`);
-                    stats.refused.push({file: cand.file, canonicalKey: cand.adr.canonicalKey, code, message});
+                    stats.refused.push({
+                        file        : cand.file,
+                        canonicalKey: cand.adr.canonicalKey,
+                        code,
+                        message,
+                        ...(cand.specRepo ? {namespace: cand.specRepo.namespace, repositoryId: cand.specRepo.repositoryId} : {})
+                    });
+                    ensureRepoStats(cand.specRepo).refused++;
                     logger.warn(`[AdrIngestor] Refused ADR '${cand.file}' (${code}): ${message}`);
                 };
 
@@ -889,6 +932,9 @@ class AdrIngestor extends Base {
 
                     if (sourceUnchanged && (embedCurrent || !nodesCollection)) {
                         stats.adrsSkipped++;
+                        const repoStats = ensureRepoStats(specRepo);
+                        repoStats.skipped++;
+                        repoStats.admitted++;
                         continue;
                     }
 
@@ -946,9 +992,13 @@ class AdrIngestor extends Base {
                     }
 
                     stats.adrsUpserted++;
+                    const repoStats = ensureRepoStats(specRepo);
+                    repoStats.upserted++;
+                    repoStats.admitted++;
                     stats.edgesReplaced += this.replaceAdrEdges(adr.id, adr.edges);
                 } catch (e) {
                     stats.errors.push(`[${cand.file}] ${e.message}`);
+                    ensureRepoStats(cand.specRepo).failed++;
                     logger.warn(`[AdrIngestor] Failed to ingest ADR '${cand.file}': ${e.message}`);
                 }
             }
