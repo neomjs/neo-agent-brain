@@ -140,15 +140,16 @@ class PermissionService extends SeatService {
     /**
      * @summary Answers one waiting ACP permission request for whoever may decide for its seat.
      * Checks caller validity, admission/seat authority, prior settlement, and offered option lookup
-     * first (in that order). A one-time refusal (`option.kind === 'reject_once'`) settles immediately;
-     * every other offered option (`allow_once`, `allow_always`, `reject_always`, or any unknown kind)
-     * requires `confirmed: true`, otherwise leaves the request pending and returns
+     * first (in that order). A one-time refusal settles immediately only when `optionId` matches a
+     * single unambiguous option of kind `'reject_once'`; duplicate `optionId`s and every other
+     * offered option (`allow_once`, `allow_always`, `reject_always`, or any unknown kind) require
+     * `confirmed: true`, otherwise leaving the request pending and returning
      * `status: 'confirmation-required'` with the formatted `asked` payload and resolved `option`.
      * First confirmed answer wins synchronously; any later answer receives what was decided and by
      * whom. Whom {@link #decidesForSeat} refuses learns no prior outcome or question text and changes
      * nothing in the queue.
      * @param {Object}      [params={}]
-     * @param {Boolean}     [params.confirmed=false] Explicit person confirmation required for any option other than `reject_once`.
+     * @param {Boolean}     [params.confirmed=false] Explicit person confirmation required for any option other than an unambiguous `reject_once`.
      * @param {String}       params.optionId         One of the offered option IDs on the waiting request.
      * @param {String}       params.requestId        Identifier returned by {@link #listPermissionRequests}.
      * @param {Object|null} [admission=null]         Server-stamped, see {@link #actorOf}.
@@ -213,13 +214,19 @@ class PermissionService extends SeatService {
             }
         }
 
-        const option = pendingEntry.request.options.find(item => item.optionId === choiceId);
+        const matchingOptions = pendingEntry.request.options.filter(item => item.optionId === choiceId);
 
-        if (!option) {
+        if (!matchingOptions.length) {
             return {ok: false, reason: 'invalid-option', requestId: id, seatId, status: 'rejected'}
         }
 
-        if (option.kind !== 'reject_once' && confirmed !== true) {
+        const
+            isDuplicateOptionId = matchingOptions.length > 1,
+            option              = isDuplicateOptionId
+                ? (matchingOptions.find(item => item.kind !== 'reject_once') ?? matchingOptions[0])
+                : matchingOptions[0];
+
+        if ((isDuplicateOptionId || option.kind !== 'reject_once') && confirmed !== true) {
             return {
                 asked               : pendingEntry.request.asked,
                 ok                  : false,
@@ -540,8 +547,8 @@ class PermissionService extends SeatService {
         me.ensureLoaded();
 
         const
-            scrubbedToolCall  = redactValue(toolCall),
-            scrubbedOptions   = Array.isArray(options)
+            scrubbedToolCall = redactValue(toolCall),
+            scrubbedOptions  = Array.isArray(options)
                 ? options.map(item => (
                     item && typeof item === 'object'
                         ? {...item, ...(typeof item.name === 'string' ? {name: redactValue(item.name)} : {})}
@@ -589,12 +596,14 @@ class PermissionService extends SeatService {
             }
 
             if (ruleDecision && isNonEmptyString(ruleDecision.optionId)) {
-                const matched = normalizedOptions.find(item => item.optionId === ruleDecision.optionId.trim());
+                const
+                    targetId = ruleDecision.optionId.trim(),
+                    matches  = normalizedOptions.filter(item => item.optionId === targetId);
 
-                if (matched) {
+                if (matches.length === 1) {
                     return me.recordImmediateClose(request, {
                         decidedBy: isNonEmptyString(ruleDecision.decidedBy) ? ruleDecision.decidedBy.trim() : 'rule',
-                        option   : matched,
+                        option   : matches[0],
                         reason   : isNonEmptyString(ruleDecision.reason) ? ruleDecision.reason.trim() : 'rule-matched',
                         status   : 'answered'
                     })

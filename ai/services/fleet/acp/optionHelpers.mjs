@@ -1,9 +1,10 @@
 /**
  * @module ai/services/fleet/acp/optionHelpers
- * @summary Pure ACP session config-option normalization, validation, diffing, and oversight-mode
- * classification helpers. Supports both `select` (flat and grouped `SessionConfigSelectGroup`) and
- * `boolean` config options, preserves unknown categories and fields verbatim, and identifies any
- * mode or toggle that removes human oversight. Zero I/O or Neo/AiConfig imports.
+ * @summary Pure ACP session config-option normalization, validation, diffing, runtime harmless-change
+ * gating, and startup-restore oversight classification helpers. Supports both `select` (flat and
+ * grouped `SessionConfigSelectGroup`) and `boolean` config options, preserves unknown categories
+ * and fields verbatim, gates runtime changes via a tight harmless allowlist, and guards startup
+ * restoration against explicitly unsafe bypass modes. Zero I/O or Neo/AiConfig imports.
  */
 
 /**
@@ -19,9 +20,9 @@ export const FORGED_OPTION_PROVENANCE_KEYS = Object.freeze(new Set([
 
 /**
  * Canonical normalized mode identifiers known to keep asking for approval on mutating actions
- * (or stay read-only). Within `mode` and other oversight categories, only values in this allowlist
- * (with no oversight-removing signals in their name or description) pass without explicit
- * confirmation; any unknown mode name fails closed and requires confirmation.
+ * (or stay read-only). On runtime option changes, only `model`, `thought_level` / reasoning-effort,
+ * and `mode` targets in this allowlist (without bypass signals in their choice label or description)
+ * apply without explicit confirmation; everything else requires confirmation.
  * @type {ReadonlySet<String>}
  */
 export const KNOWN_ASKING_MODES = Object.freeze(new Set([
@@ -30,15 +31,16 @@ export const KNOWN_ASKING_MODES = Object.freeze(new Set([
 ]));
 
 const
-    OVERSIGHT_CATEGORY_RE    = /^(?:mode|approval|permission|permissions|oversight|safety|security)$/i,
-    OVERSIGHT_OPTION_ID_RE   = /^(?:mode|session[_-]?mode|approval(?:[_-]?mode)?|permission(?:s|[_-]?mode)?|oversight(?:[_-]?mode)?|safety(?:[_-]?mode)?|auto[_-]?approve|bypass[_-]?permissions?|skip[_-]?permissions?|yolo(?:[_-]?mode)?|brave(?:[_-]?mode)?|danger(?:ous)?(?:[_-]?mode)?|unrestricted|full[_-]?auto)$/i,
-    OVERSIGHT_OPTION_NAME_RE = /\b(?:session\s+mode|approval\s+mode|permission\s+mode|oversight\s+mode|safety\s+mode|auto[- ]?approve|bypass\s+permissions?|skip\s+permissions?|yolo|brave\s+mode)\b/i,
-    OVERSIGHT_VALUE_RE       = /(?:^|[_:\-/.\s])(?:yolo|brave(?:[_-]?mode)?|danger(?:ous(?:ly)?)?(?:[_-]?mode)?|unsafe|bypass(?:[_-]?(?:permissions?|safety|confirm\w*|approval\w*))?|dont[_-]?ask|don't\s+ask|never[_-]?ask|no[_-]?(?:ask|approval|confirm\w*|prompt\w*|oversight|guard|sandbox)|skip[_-]?(?:permissions?|confirm\w*|approval\w*|checks?)|auto[_-]?(?:approv\w*|edit\w*|accept\w*|run|exec\w*|confirm\w*)|accept[_-]?(?:edits?|all)|allow[_-]?all|always[_-]?(?:allow|approv\w*|accept)|trust[_-]?all|full[_-]?auto|unrestricted|autonomous|unattended|permissionless|god[_-]?mode)(?:$|[_:\-/.\s])|(?:braveMode|dangerMode|bypassPermissions|bypassSafety|dontAsk|neverAsk|noAsk|noApproval|noConfirm|noOversight|noSandbox|skipPermissions|skipConfirm|autoApprove|autoAccept|autoEdit|autoRun|autoExec|acceptEdits|acceptAll|allowAll|alwaysAllow|alwaysApprove|trustAll|fullAuto|godMode)/i,
-    OVERSIGHT_EXACT_AUTO_RE  = /^auto$/i,
-    OVERSIGHT_DESC_RE        = /\b(?:auto[- ]?(?:approv\w*|accept\w*|confirm\w*|run|exec\w*)|automatically\s+(?:approv\w*|accept\w*|confirm\w*|run\w*|execut\w*)|without\s+(?:asking|confirmation|confirming|prompting|approval|user\s+(?:input|confirmation|approval|oversight)|human\s+(?:review|oversight|approval))|(?:skip|bypass|disable|remove|omit|suppress|turn\s+off)\w*\s+(?:all\s+)?(?:permission|approval|confirmation|safety|oversight|guard|prompt|review)\w*|(?:no|zero)\s+(?:permission|approval|confirmation|oversight|safety)(?:\s+(?:check|prompt|gate|required)\w*)?|(?:approv|allow|accept|run|execut)\w*\s+(?:all|every|any|potentially\s+destructive)\s+(?:tool|command|action|edit|operation)s?|never\s+(?:ask|prompt|confirm)\w*|unrestricted\s+(?:access|execution|tool|mode)|unattended\s+(?:execution|mode)|brave\s+mode)\b/i,
-    OVERSIGHT_BOOL_ENABLE_RE = /(?:^|[_:\-/.\s])(?:brave(?:[_-]?mode)?|yolo(?:[_-]?mode)?|danger(?:ous(?:ly)?)?(?:[_-]?mode)?|unsafe|auto[_-]?(?:approv\w*|accept\w*|edit\w*|run|exec\w*)|bypass(?:[_-]?(?:permission\w*|safety|confirm\w*|approval\w*))?|skip[_-]?(?:permission\w*|confirm\w*|approval\w*|checks?)|unrestricted|unattended|autonomous|full[_-]?auto|dont[_-]?ask|never[_-]?ask|no[_-]?(?:approval|confirm\w*|ask|oversight|sandbox)|disable[_-]?(?:sandbox|safety|oversight|approval|confirm\w*)|trust[_-]?all|allow[_-]?all|accept[_-]?all|always[_-]?(?:allow|approv\w*)|permissionless|god[_-]?mode)(?:$|[_:\-/.\s])|(?:braveMode|yoloMode|dangerMode|autoApprove|autoAccept|autoEdit|autoRun|autoExec|bypassPermissions|bypassSafety|skipPermissions|skipConfirm|fullAuto|dontAsk|neverAsk|noApproval|noConfirm|noOversight|noSandbox|disableSandbox|disableSafety|trustAll|allowAll|acceptAll|alwaysAllow|alwaysApprove|godMode)/i,
-    OVERSIGHT_BOOL_GUARD_RE  = /(?:^|[_:\-/.\s])(?:require[_-]?(?:approval|confirm\w*|permission\w*)|ask[_-]?before|human[_-]?oversight|confirm[_-]?(?:tools?|actions?|commands?|edits?)|prompt[_-]?for[_-]?(?:approval|permission\w*)|safe[_-]?mode|read[_-]?only|sandbox(?:[_-]?enabled)?)(?:$|[_:\-/.\s])|(?:requireApproval|requireConfirm|askBefore|humanOversight|confirmTools|confirmActions|promptForApproval|safeMode|readOnly|sandboxEnabled)/i,
-    OVERSIGHT_GUARD_DESC_RE  = /\b(?:require\w*\s+(?:user\s+|human\s+)?(?:approval|confirmation|permission)|ask\w*\s+(?:before|for)\s+(?:running|executing|approval|confirmation|permission)|prompt\w*\s+for\s+(?:approval|confirmation|permission)|read[- ]?only\s+mode)\b/i;
+    FREE_OPTION_CATEGORIES = Object.freeze(new Set([
+        'model', 'reasoning-effort', 'thought-level'
+    ])),
+    FREE_UNCATEGORIZED_IDS = Object.freeze(new Set([
+        'effort', 'model', 'reasoning-effort', 'thinking', 'thought-level'
+    ])),
+    BYPASS_TOKEN_RE = /(?:^|-)(?:yolo|brave(?:-mode)?|danger(?:ous(?:ly)?)?(?:-mode)?|unsafe|bypass(?:-(?:permissions?|safety|confirm\w*|approval\w*))?|dont-ask|never-ask|no-(?:ask|approval|confirm\w*|prompt\w*|oversight|guard|sandbox)|disable-(?:sandbox|safety|oversight|approval|confirm\w*)|skip-(?:permissions?|confirm\w*|approval\w*|checks?)|auto-(?:approv\w*|edit\w*|accept\w*|run|exec\w*|confirm\w*)|accept-(?:edits?|all)|allow-all|always-(?:allow|approv\w*|accept)|trust-all|full-auto|unrestricted|autonomous|unattended|permissionless|god-mode)(?:$|-)/,
+    BYPASS_DESC_RE  = /\b(?:auto[- ]?(?:approv\w*|accept\w*|confirm\w*|run|exec\w*)|automatically\s+(?:approv\w*|accept\w*|confirm\w*|run\w*|execut\w*)|without\s+(?:asking|confirmation|confirming|prompting|approval|user\s+(?:input|confirmation|approval|oversight)|human\s+(?:review|oversight|approval))|(?:skip|bypass|disable|remove|omit|suppress|turn\s+off)\w*\s+(?:all\s+)?(?:permission|approval|confirmation|safety|oversight|guard|prompt|review)\w*|(?:no|zero)\s+(?:permission|approval|confirmation|oversight|safety)(?:\s+(?:check|prompt|gate|required)\w*)?|(?:approv|allow|accept|run|execut)\w*\s+(?:all|every|any|potentially\s+destructive)\s+(?:tool|command|action|edit|operation)s?|never\s+(?:ask|prompt|confirm)\w*|unrestricted\s+(?:access|execution|tool|mode)|unattended\s+(?:execution|mode)|brave\s+mode)\b/i,
+    GUARD_TOKEN_RE  = /(?:^|-)(?:require-(?:approval|confirm\w*|permission\w*)|ask-(?:before|first)|human-oversight|confirm-(?:tools?|actions?|commands?|edits?)|prompt-for-(?:approval|permission\w*)|safe-mode|read-only|sandbox(?:-enabled)?)(?:$|-)/,
+    GUARD_DESC_RE   = /\b(?:require\w*\s+(?:user\s+|human\s+)?(?:approval|confirmation|permission)|ask\w*\s+(?:before|for)\s+(?:running|executing|approval|confirmation|permission)|prompt\w*\s+for\s+(?:approval|confirmation|permission)|read[- ]?only\s+mode)\b/i;
 
 /**
  * @summary Checks whether `value` is a plain JSON object.
@@ -351,62 +353,150 @@ export function validateOptionSelection(configOptions, optionId, value) {
 }
 
 /**
- * @summary Normalizes a mode identifier for allowlist lookup (trimmed, lowercase, whitespace and
- * underscores folded to hyphens).
+ * @summary Normalizes an option category, id, or mode identifier for exact allowlist lookup
+ * (splitting camelCase boundaries, lowercasing, and folding whitespace/underscores to hyphens
+ * without stripping arbitrary punctuation).
  * @param {String} value
  * @returns {String}
  * @private
  */
-function normalizeModeName(value) {
-    return value.trim().toLowerCase().replace(/[\s_]+/g, '-')
+function normalizeOptionKey(value) {
+    return value
+        .trim()
+        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+        .toLowerCase()
+        .replace(/[\s_]+/g, '-')
 }
 
 /**
- * @summary Reports whether setting `option` to `value` selects a mode or toggle that removes human
- * oversight — OR selects a mode name in an oversight/mode category that is not in
- * {@link KNOWN_ASKING_MODES}.
+ * @summary Normalizes an identifier or label into hyphen-delimited lowercase tokens for startup
+ * bypass/guard token matching.
+ * @param {String} value
+ * @returns {String}
+ * @private
+ */
+function normalizeTokenText(value) {
+    return value
+        .trim()
+        .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+        .toLowerCase()
+        .replace(/['’]/g, '')
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+}
+
+/**
+ * @summary Reports whether the selected vendor choice entry carries an explicit oversight-bypass
+ * signal in its display name or description.
+ * @param {Object} option
+ * @param {String} value
+ * @returns {Boolean}
+ * @private
+ */
+function hasBypassChoiceSignal(option, value) {
+    const
+        choice     = flattenSelectOptions(option).find(item => item.value === value) ?? null,
+        choiceName = typeof choice?.name === 'string' ? choice.name.trim() : '',
+        choiceDesc = typeof choice?.description === 'string' ? choice.description.trim() : '';
+
+    if (choiceName && BYPASS_TOKEN_RE.test(normalizeTokenText(choiceName))) return true;
+    if (choiceDesc && BYPASS_DESC_RE.test(choiceDesc))                     return true;
+
+    return false
+}
+
+/**
+ * @summary Runtime harmless-allowlist gate for `setSeatOption`: reports whether changing `option`
+ * to `value` requires explicit person confirmation (`confirmed: true`).
  *
- * Non-oversight categories (such as `model`, `thought_level`, `speed`, `verbosity`, or custom
- * plugins, including a `'model'` named `'auto'`) return `false` unless an explicit oversight signal
- * is present. Within `mode` and other oversight categories, the policy fails closed: only values in
- * {@link KNOWN_ASKING_MODES} without oversight-removing labels or descriptions pass without
- * confirmation.
+ * Only changes known to be harmless pass without confirmation:
+ * - `model` selections (`category: 'model'` or uncategorized `id: 'model'`),
+ * - `thought_level` / reasoning-effort selections (`category` in `thought_level` /
+ *   `reasoning_effort`, or uncategorized `id` in `effort` / `thinking` / `thought_level` /
+ *   `reasoning_effort`),
+ * - `mode` selections targeting a value in {@link KNOWN_ASKING_MODES} whose vendor choice name and
+ *   description do not signal an oversight bypass.
+ *
+ * Every other option change — including all booleans, uncategorized policy options (such as
+ * `approval_policy: 'never'` or `ask_first: false`), unknown categories, and unknown mode values —
+ * fails closed and requires confirmation.
  * @param {Object|null|undefined} option Normalized ACP `SessionConfigOption` (or partial `{id, category, name, type}`).
  * @param {String|Boolean}        value  Proposed choice value.
+ * @returns {Boolean}
+ */
+export function requiresOptionConfirmation(option, value) {
+    if (!option || typeof option !== 'object') return true;
+    if (option.type === 'boolean' || typeof value !== 'string' || value.trim().length === 0) return true;
+
+    const
+        category = typeof option.category === 'string' && option.category.trim().length > 0
+            ? normalizeOptionKey(option.category)
+            : null,
+        id       = typeof option.id === 'string' && option.id.trim().length > 0
+            ? normalizeOptionKey(option.id)
+            : '';
+
+    if (category) {
+        if (FREE_OPTION_CATEGORIES.has(category)) return false;
+
+        if (category === 'mode') {
+            if (!KNOWN_ASKING_MODES.has(normalizeOptionKey(value))) return true;
+
+            return hasBypassChoiceSignal(option, value)
+        }
+
+        return true
+    }
+
+    if (FREE_UNCATEGORIZED_IDS.has(id)) return false;
+
+    if (id === 'mode') {
+        if (!KNOWN_ASKING_MODES.has(normalizeOptionKey(value))) return true;
+
+        return hasBypassChoiceSignal(option, value)
+    }
+
+    return true
+}
+
+/**
+ * @summary Startup-restore oversight classifier: reports whether a previously saved choice is an
+ * explicitly unsafe oversight-removing mode or toggle that must not be auto-applied on session open
+ * (for example `yolo`, `bypassPermissions`, `dontAsk`, `autoEdit`, `mode: 'auto'`, `brave_mode: true`,
+ * or disabling a confirmation guard).
+ *
+ * Unknown person-chosen mode names without explicit bypass signals (for example a vendor's asking
+ * mode `approve` when its agent default is `auto`) return `false` so startup restoration never drops
+ * a seat onto a looser agent default. Live runtime changes use {@link requiresOptionConfirmation}
+ * instead.
+ * @param {Object|null|undefined} option Normalized ACP `SessionConfigOption` (or partial `{id, category, name, type}`).
+ * @param {String|Boolean}        value  Saved choice value being considered for startup restore.
  * @returns {Boolean}
  */
 export function isOversightRemovingOption(option, value) {
     if (!option || typeof option !== 'object') return false;
 
     const
-        category = typeof option.category === 'string' ? option.category.trim().toLowerCase() : null,
+        category = typeof option.category === 'string' && option.category.trim().length > 0
+            ? normalizeOptionKey(option.category)
+            : null,
         id       = typeof option.id === 'string' ? option.id.trim() : '',
         name     = typeof option.name === 'string' ? option.name.trim() : '',
         desc     = typeof option.description === 'string' ? option.description.trim() : '';
 
-    // Never misclassify model or thought_level selectors (for example a model named "auto").
-    if (category === 'model' || category === 'thought_level') {
+    // Never hold back saved model or reasoning-effort choices on restore (for example a model named "auto").
+    if (category && FREE_OPTION_CATEGORIES.has(category)) {
         return false
     }
 
     if (option.type === 'boolean' || typeof value === 'boolean') {
         const
-            metaText   = `${id} ${name} ${desc}`,
-            isGuard    = OVERSIGHT_BOOL_GUARD_RE.test(`${id} ${name}`) || (desc && OVERSIGHT_GUARD_DESC_RE.test(desc)),
-            isExplicit = OVERSIGHT_BOOL_ENABLE_RE.test(metaText) || (desc && OVERSIGHT_DESC_RE.test(desc));
+            idNameTokens = normalizeTokenText(`${id} ${name}`),
+            isGuard      = GUARD_TOKEN_RE.test(idNameTokens) || Boolean(desc && GUARD_DESC_RE.test(desc)),
+            isExplicit   = BYPASS_TOKEN_RE.test(idNameTokens) || Boolean(desc && BYPASS_DESC_RE.test(desc));
 
-        if (value === true) {
-            if (isExplicit) return true;
-
-            // Fail closed when enabling an unrecognized boolean declared inside an oversight/permission category.
-            if (category && OVERSIGHT_CATEGORY_RE.test(category) && !isGuard && !/\b(?:plan|strict|safe)\b/i.test(`${id} ${name}`)) {
-                return true
-            }
-        }
-
-        if (value === false && isGuard) {
-            return true
-        }
+        if (value === true && isExplicit) return true;
+        if (value === false && isGuard)   return true;
 
         return false
     }
@@ -416,20 +506,13 @@ export function isOversightRemovingOption(option, value) {
     }
 
     const
-        isOversightDomain = (category && OVERSIGHT_CATEGORY_RE.test(category)) || OVERSIGHT_OPTION_ID_RE.test(id) || OVERSIGHT_OPTION_NAME_RE.test(name),
-        trimmed           = value.trim(),
-        choice            = flattenSelectOptions(option).find(item => item.value === value) ?? null,
-        choiceName        = typeof choice?.name === 'string' ? choice.name.trim() : '',
-        choiceDesc        = typeof choice?.description === 'string' ? choice.description.trim() : '';
+        normId    = normalizeOptionKey(id),
+        normValue = normalizeTokenText(value),
+        isMode    = category === 'mode' || (!category && normId === 'mode');
 
-    if (isOversightDomain && OVERSIGHT_EXACT_AUTO_RE.test(trimmed)) return true;
-    if (OVERSIGHT_VALUE_RE.test(trimmed))                           return true;
-    if (choiceName && OVERSIGHT_VALUE_RE.test(choiceName))          return true;
-    if (choiceDesc && OVERSIGHT_DESC_RE.test(choiceDesc))           return true;
-
-    if (isOversightDomain) {
-        return !KNOWN_ASKING_MODES.has(normalizeModeName(trimmed))
-    }
+    if (isMode && normValue === 'auto')      return true;
+    if (BYPASS_TOKEN_RE.test(normValue))     return true;
+    if (hasBypassChoiceSignal(option, value)) return true;
 
     return false
 }

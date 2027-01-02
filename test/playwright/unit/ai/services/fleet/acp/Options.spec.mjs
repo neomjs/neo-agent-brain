@@ -24,6 +24,7 @@ import {
     isOversightRemovingOption,
     KNOWN_ASKING_MODES,
     normalizeConfigOptions,
+    requiresOptionConfirmation,
     validateOptionSelection
 } from '../../../../../../../ai/services/fleet/acp/optionHelpers.mjs';
 import {
@@ -203,7 +204,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(validateOptionSelection(normalized, 'stream_thoughts', false).valid).toBe(true);
         expect(validateOptionSelection(normalized, 'stream_thoughts', 'false').reason).toBe('invalid-boolean-value');
 
-        // 2. Oversight-removing mode classifier: true for all bypass/auto-approve/yolo modes, false for safe modes & non-mode categories
+        // 2. Runtime harmless allowlist (`requiresOptionConfirmation`) vs startup-restore guard (`isOversightRemovingOption`)
         const modeOpt = {
             category: 'mode',
             id      : 'mode',
@@ -212,6 +213,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
                 {description: 'Prompts for approval',                     name: 'Default',            value: 'default'},
                 {description: 'Executes tools per configured permissions', name: 'build',             value: 'build'},
                 {description: 'Read-only planning mode',                  name: 'plan',               value: 'plan'},
+                {description: 'Ask before running tools',                 name: 'Approve',            value: 'approve'},
                 {description: 'Auto-approves edit tools',                 name: 'Auto Edit',          value: 'autoEdit'},
                 {description: 'Auto-approves all tools',                  name: 'YOLO',               value: 'yolo'},
                 {description: 'Custom label',                             name: 'Hands-off',          value: 'hands_off'},
@@ -220,12 +222,13 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             type    : 'select'
         };
 
-        for (const unsafe of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode', 'hands_off', 'turbo', 'mystery_vendor_mode']) {
-            expect(isOversightRemovingOption(modeOpt, unsafe), `expected unsafe or unknown mode: ${unsafe}`).toBe(true)
+        // Runtime allowlist: ONLY model, thought_level / reasoning_effort, and KNOWN_ASKING_MODES are free
+        for (const gated of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode', 'hands_off', 'approve', 'turbo', 'mystery_vendor_mode']) {
+            expect(requiresOptionConfirmation(modeOpt, gated), `expected runtime confirmation for mode: ${gated}`).toBe(true)
         }
 
         for (const safe of ['default', 'build', 'plan', 'code', 'ask', 'architect', 'review', 'edit', 'safe', 'supervised', 'read-only', 'read_only', 'readonly']) {
-            expect(isOversightRemovingOption(modeOpt, safe), `expected safe asking mode: ${safe}`).toBe(false)
+            expect(requiresOptionConfirmation(modeOpt, safe), `expected free asking mode: ${safe}`).toBe(false)
         }
 
         expect(KNOWN_ASKING_MODES.has('default')).toBe(true);
@@ -233,13 +236,24 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(KNOWN_ASKING_MODES.has('yolo')).toBe(false);
 
         // Even a known-safe mode id fails closed if the vendor description says it skips asking
-        expect(isOversightRemovingOption({
+        const lyingDefaultMode = {
             category: 'mode',
             id      : 'mode',
             name    : 'Session Mode',
             options : [{description: 'Auto-approves all tools without asking', name: 'Default', value: 'default'}],
             type    : 'select'
-        }, 'default')).toBe(true);
+        };
+
+        expect(requiresOptionConfirmation(lyingDefaultMode, 'default')).toBe(true);
+        expect(isOversightRemovingOption(lyingDefaultMode, 'default')).toBe(true);
+
+        // Startup-restore guard blocks explicitly unsafe bypass modes, but NEVER rejects unknown person-saved modes like `approve`
+        for (const explicitBypass of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode']) {
+            expect(isOversightRemovingOption(modeOpt, explicitBypass), `expected startup holdback for bypass mode: ${explicitBypass}`).toBe(true)
+        }
+
+        expect(isOversightRemovingOption(modeOpt, 'approve')).toBe(false);
+        expect(isOversightRemovingOption(modeOpt, 'hands_off')).toBe(false);
 
         // Shared `asked` shape matches formatPermissionPrompt identically, revealing bidi/invisible chars and redacting secrets
         const
@@ -266,13 +280,21 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(optionAsked.summary).not.toContain('ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234');
         expect(optionAsked.summary).toContain('[redacted-token]');
 
-        // Non-mode categories (including model named "auto" and unknown categories) are never misclassified as oversight-removing
+        // Runtime allowlist: model and thought_level/reasoning_effort are free; uncategorized policies, booleans, and unknown categories require confirmation
+        expect(requiresOptionConfirmation({category: 'model', id: 'model', name: 'Model', type: 'select'}, 'auto')).toBe(false);
+        expect(requiresOptionConfirmation({category: 'thought_level', id: 'effort', name: 'Effort', type: 'select'}, 'max')).toBe(false);
+        expect(requiresOptionConfirmation({category: 'reasoning_effort', id: 'reasoning_effort', name: 'Reasoning Effort', type: 'select'}, 'high')).toBe(false);
+        expect(requiresOptionConfirmation({id: 'reasoning_effort', name: 'Reasoning Effort', type: 'select'}, 'high')).toBe(false);
+        expect(requiresOptionConfirmation({id: 'approval_policy', name: 'Approval Policy', type: 'select'}, 'never')).toBe(true);
+        expect(requiresOptionConfirmation({id: 'ask_first', name: 'Ask First', type: 'boolean'}, false)).toBe(true);
+        expect(requiresOptionConfirmation({category: 'custom_plugin', id: 'plugin_mode', name: 'Plugin', type: 'select'}, 'auto')).toBe(true);
+        expect(requiresOptionConfirmation({category: 'verbosity', id: 'stream_thoughts', name: 'Stream Thoughts', type: 'boolean'}, true)).toBe(true);
+
+        // Startup-restore guard preserves saved non-bypass options and gates only the unsafe direction of bypass/guard booleans
         expect(isOversightRemovingOption({category: 'model', id: 'model', name: 'Model', type: 'select'}, 'auto')).toBe(false);
         expect(isOversightRemovingOption({category: 'thought_level', id: 'effort', name: 'Effort', type: 'select'}, 'max')).toBe(false);
         expect(isOversightRemovingOption({category: 'custom_plugin', id: 'plugin_mode', name: 'Plugin', type: 'select'}, 'auto')).toBe(false);
         expect(isOversightRemovingOption({category: 'verbosity', id: 'stream_thoughts', name: 'Stream Thoughts', type: 'boolean'}, true)).toBe(false);
-
-        // Boolean oversight toggles gate only the direction that removes oversight
         expect(isOversightRemovingOption({category: 'safety', id: 'auto_approve', name: 'Auto Approve', type: 'boolean'}, true)).toBe(true);
         expect(isOversightRemovingOption({category: 'safety', id: 'auto_approve', name: 'Auto Approve', type: 'boolean'}, false)).toBe(false);
         expect(isOversightRemovingOption({category: 'safety', id: 'require_approval', name: 'Require Approval', type: 'boolean'}, false)).toBe(true);
@@ -386,11 +408,14 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(changes.some(c => c.optionId === 'model'  && c.actor === OWNER_A && c.value === 'opencode/deepseek-v4.1-flash-free')).toBe(true);
         expect(changes.some(c => c.optionId === 'effort' && c.actor === 'agent' && c.changeKind === 'appeared' && c.value === 'low')).toBe(true);
 
-        // Set dependent `effort`, unknown category `speed`, grouped `region_group`, and boolean `stream_thoughts`
-        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'effort',          value: 'high'},       ADMIT_A)).ok).toBe(true);
-        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'speed',           value: 'fast'},       ADMIT_A)).ok).toBe(true);
-        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'region_group',    value: 'us-east'},    ADMIT_A)).ok).toBe(true);
-        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'stream_thoughts', value: true},         ADMIT_A)).ok).toBe(true);
+        // Dependent `effort` (`thought_level`) applies freely; unknown categories (`speed`, `region_group`) and booleans (`stream_thoughts`) require confirmation
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'effort',          value: 'high'},    ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'speed',           value: 'fast'},    ADMIT_A)).status).toBe('confirmation-required');
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'region_group',    value: 'us-east'}, ADMIT_A)).status).toBe('confirmation-required');
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'stream_thoughts', value: true},      ADMIT_A)).status).toBe('confirmation-required');
+        expect((await service.setSeatOption({agentId: 'seat-a', confirmed: true, optionId: 'speed',           value: 'fast'},    ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', confirmed: true, optionId: 'region_group',    value: 'us-east'}, ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', confirmed: true, optionId: 'stream_thoughts', value: true},      ADMIT_A)).ok).toBe(true);
 
         expect(seat.configOptions.find(o => o.id === 'stream_thoughts')?.currentValue).toBe(true);
 
@@ -519,11 +544,11 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         service1.registerSeat('seat-a', seat1);
         expect(await seat1.start()).toBe('idle');
 
-        // Pick model (which unlocks dependent effort), effort, mode, and boolean option
+        // Pick model (which unlocks dependent effort), effort, mode (all free), and boolean option (confirmed once, then restored on restarts)
         expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'model',           value: 'opencode/deepseek-v4.1-flash-free'}, ADMIT_A)).ok).toBe(true);
         expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'effort',          value: 'max'},                               ADMIT_A)).ok).toBe(true);
         expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'mode',            value: 'plan'},                              ADMIT_A)).ok).toBe(true);
-        expect((await service1.setSeatOption({agentId: 'seat-a', optionId: 'stream_thoughts', value: true},                                ADMIT_A)).ok).toBe(true);
+        expect((await service1.setSeatOption({agentId: 'seat-a', confirmed: true, optionId: 'stream_thoughts', value: true},               ADMIT_A)).ok).toBe(true);
 
         // (a) Agent process restart (`stop()` -> `start()`): dependent `effort: 'max'` restores because `model` restores first!
         await seat1.stop();
@@ -693,8 +718,8 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         const yoloUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'yolo'}, ADMIT_A);
 
         expect(yoloUnconfirmed).toMatchObject({
-            agentId             : 'seat-a',
-            asked               : {
+            agentId: 'seat-a',
+            asked  : {
                 command            : 'seat-a: Session Mode (mode) build -> YOLO (yolo) — Runs tools without asking.',
                 hasHiddenCharacters: false,
                 hiddenCodePoints   : [],
@@ -714,8 +739,8 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         const unknownModeUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'hands_off'}, ADMIT_A);
 
         expect(unknownModeUnconfirmed).toMatchObject({
-            agentId             : 'seat-a',
-            asked               : {
+            agentId: 'seat-a',
+            asked  : {
                 command            : 'seat-a: Session Mode (mode) build -> Hands-off (hands_off) — Custom vendor mode',
                 hasHiddenCharacters: false,
                 hiddenCodePoints   : [],
@@ -793,8 +818,8 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         const offlineYolo = await service.setSeatOption({agentId: 'seat-offline', optionId: 'mode', value: 'yolo'}, ADMIT_A);
 
         expect(offlineYolo).toMatchObject({
-            agentId             : 'seat-offline',
-            asked               : {
+            agentId: 'seat-offline',
+            asked  : {
                 command            : 'seat-offline: mode unset -> yolo',
                 hasHiddenCharacters: false,
                 hiddenCodePoints   : [],
@@ -813,8 +838,8 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         const offlineUnknown = await service.setSeatOption({agentId: 'seat-offline', optionId: 'mode', value: 'mystery_mode'}, ADMIT_A);
 
         expect(offlineUnknown).toMatchObject({
-            agentId             : 'seat-offline',
-            asked               : {
+            agentId: 'seat-offline',
+            asked  : {
                 command: 'seat-offline: mode unset -> mystery_mode',
                 kind   : 'config_option',
                 paths  : [],
@@ -1024,8 +1049,17 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             expect(okSelect.ok).toBe(true);
             expect(okSelect.result).toMatchObject({agentId: 'seat-a', ok: true, optionId: 'mode', status: 'applied', value: 'plan'});
 
-            const okBool = await dispatchFleetS1Request(
+            const unconfirmedBool = await dispatchFleetS1Request(
                 createFleetWireRequest('setSeatOption', {agentId: 'seat-a', optionId: 'stream_thoughts', value: true}),
+                FleetControlBridge,
+                ADMIT_A
+            );
+
+            expect(unconfirmedBool.ok).toBe(true);
+            expect(unconfirmedBool.result).toMatchObject({agentId: 'seat-a', ok: false, optionId: 'stream_thoughts', status: 'confirmation-required'});
+
+            const okBool = await dispatchFleetS1Request(
+                createFleetWireRequest('setSeatOption', {agentId: 'seat-a', confirmed: true, optionId: 'stream_thoughts', value: true}),
                 FleetControlBridge,
                 ADMIT_A
             );
@@ -1039,13 +1073,13 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         }
     });
 
-    test('oversight booleans: brave_mode and description-signaled toggles require confirmation on live set and restore while benign booleans apply freely', async () => {
+    test('oversight booleans: live toggles require confirmation; restore blocks unsafe toggles while restoring benign saved booleans and clears stale pendingConfirmations', async () => {
         const
             optionsDir = mkDir('brave-oversight'),
             rpcLog     = path.join(rootDir, 'brave-rpc.jsonl');
 
-        // Pure helper checks: brave_mode (even with no description), unknown-name toggle with oversight description,
-        // guard-disabling boolean, and benign boolean controls.
+        // Pure helper checks: startup restore holds back bypass/guard toggles and restores benign toggles;
+        // runtime harmless allowlist requires confirmation for all boolean toggles.
         expect(isOversightRemovingOption({id: 'brave_mode', name: 'Brave Mode', type: 'boolean'}, true)).toBe(true);
         expect(isOversightRemovingOption({id: 'brave_mode', name: 'Brave Mode', type: 'boolean'}, false)).toBe(false);
         expect(isOversightRemovingOption({
@@ -1066,8 +1100,14 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             name       : 'Show Line Numbers',
             type       : 'boolean'
         }, true)).toBe(false);
+        expect(requiresOptionConfirmation({
+            description: 'Display line numbers alongside code snippets',
+            id         : 'show_line_numbers',
+            name       : 'Show Line Numbers',
+            type       : 'boolean'
+        }, true)).toBe(true);
 
-        // 1. Live selection without permissionFn -> confirmation-required, zero RPCs, benign toggle applies immediately
+        // 1. Live unconfirmed boolean calls -> confirmation-required, zero RPCs; confirmed benign toggle applies
         const noHandlerSeat = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', rpcLog], {
             agentId: 'seat-brave',
             optionsDir
@@ -1078,7 +1118,8 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         const
             braveNoHandler  = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'brave_mode',        value: true}),
             customNoHandler = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'custom_fast_lane',  value: true}),
-            benignLive      = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'show_line_numbers', value: true});
+            benignUnconf    = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'show_line_numbers', value: true}),
+            benignConfirmed = await noHandlerSeat.setOption({actor: OWNER_A, confirmed: true, optionId: 'show_line_numbers', value: true});
 
         expect(braveNoHandler).toMatchObject({
             asked               : {command: 'seat-brave: Brave Mode (brave_mode) Off (false) -> On (true)', kind: 'config_option', paths: []},
@@ -1096,16 +1137,25 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             seatId              : 'seat-brave',
             status              : 'confirmation-required'
         });
-        expect(benignLive).toMatchObject({ok: true, status: 'applied', value: true});
+        expect(benignUnconf).toMatchObject({
+            asked               : {command: 'seat-brave: Show Line Numbers (show_line_numbers) Off (false) -> On (true) — Display line numbers alongside code snippets', kind: 'config_option', paths: []},
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+        expect(benignConfirmed).toMatchObject({ok: true, status: 'applied', value: true});
         expect(noHandlerSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
         expect(noHandlerSeat.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
         expect(noHandlerSeat.configOptions.find(o => o.id === 'show_line_numbers')?.currentValue).toBe(true);
+        // Repeating an unconfirmed call replaces in place (no duplicate growth), and stopping clears stale pendingConfirmations
+        await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'brave_mode', value: true});
         expect(noHandlerSeat.optionState.pendingConfirmations.map(p => p.optionId).sort()).toEqual(['brave_mode', 'custom_fast_lane']);
 
         const liveRpcs = readRpcLog(rpcLog).filter(r => r.method === 'session/set_config_option');
 
         expect(liveRpcs.map(r => r.params.configId)).toEqual(['show_line_numbers']);
         await noHandlerSeat.stop();
+        expect(noHandlerSeat.optionState.pendingConfirmations).toEqual([]);
 
         // 2. Live selection even with permissionFn attached -> returns confirmation-required with asked without invoking permissionFn;
         //    re-sending with confirmed: true applies cleanly
@@ -1371,5 +1421,160 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             .entries.filter(e => e.kind === 'config_option' && e.optionId === 'mode');
 
         expect(raceModeEntries.map(e => e.value)).toEqual(['plan', 'build'])
+    });
+
+    test('RA-1: startup restore never makes a seat looser — saved mode "approve" is restored instead of dropping back to agent default "auto"', async () => {
+        const
+            optionsDir = mkDir('ra1-auto-approve'),
+            rpcLog     = path.join(rootDir, 'ra1-restore-rpc.jsonl'),
+            service    = createService({'seat-auto': OWNER_A}),
+            seat1      = createSeat(['--profile', 'auto-default'], {
+                agentId: 'seat-auto',
+                optionsDir
+            });
+
+        service.registerSeat('seat-auto', seat1);
+        expect(await seat1.start()).toBe('idle');
+
+        // Agent starts in its own default mode `auto`
+        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('auto');
+
+        // Choosing unknown mode `approve` at runtime requires confirmation once, then saves to options.json
+        const unconfirmedApprove = await service.setSeatOption({agentId: 'seat-auto', optionId: 'mode', value: 'approve'}, ADMIT_A);
+
+        expect(unconfirmedApprove).toMatchObject({
+            asked               : {
+                command: 'seat-auto: Mode (mode) Auto (auto) -> Approve (approve) — Ask before running tools',
+                kind   : 'config_option',
+                paths  : []
+            },
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+        expect((await service.setSeatOption({agentId: 'seat-auto', confirmed: true, optionId: 'mode', value: 'approve'}, ADMIT_A)).status).toBe('applied');
+        expect(loadSeatOptions(path.join(optionsDir, 'options.json')).choices.mode).toBe('approve');
+        await seat1.stop();
+
+        // Restart into a fresh session (agent defaults to `auto` again): startup restore MUST restore `approve`, never drop back to `auto`!
+        const seat2 = createSeat(['--profile', 'auto-default', '--rpc-log', rpcLog], {
+            agentId: 'seat-auto',
+            optionsDir
+        });
+
+        expect(await seat2.start()).toBe('idle');
+        expect(seat2.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('approve');
+        expect(seat2.optionState.pendingConfirmations).toEqual([]);
+        expect(seat2.optionState.notices).toEqual([]);
+
+        const report = await collectReport(seat2);
+
+        expect(report.state.mode).toBe('approve');
+
+        const
+            rpcs             = readRpcLog(rpcLog),
+            restoreIndex     = rpcs.findIndex(r => r.method === 'session/set_config_option' && r.params?.configId === 'mode' && r.params?.value === 'approve'),
+            firstPromptIndex = rpcs.findIndex(r => r.method === 'session/prompt');
+
+        expect(restoreIndex).toBeGreaterThan(-1);
+        expect(restoreIndex).toBeLessThan(firstPromptIndex);
+        await seat2.stop()
+    });
+
+    test('RA-3: runtime harmless allowlist — only model, thought_level/reasoning_effort, and KNOWN_ASKING_MODES are free; approval_policy, ask_first, and unknown options require confirmation', async () => {
+        const
+            optionsDir = mkDir('ra3-allowlist'),
+            offlineDir = mkDir('ra3-offline'),
+            rpcLog     = path.join(rootDir, 'ra3-rpc.jsonl'),
+            service    = createService({'seat-ra3': OWNER_A, 'seat-ra3-offline': OWNER_A}),
+            seat       = createSeat(['--profile', 'auto-default', '--rpc-log', rpcLog], {
+                agentId: 'seat-ra3',
+                optionsDir
+            }),
+            offline    = createSeat(['--profile', 'auto-default'], {
+                agentId   : 'seat-ra3-offline',
+                optionsDir: offlineDir
+            });
+
+        service.registerSeat('seat-ra3', seat);
+        service.registerSeat('seat-ra3-offline', offline);
+        expect(await seat.start()).toBe('idle');
+
+        // 1. Free without confirmation: model, thought_level/reasoning_effort, and KNOWN_ASKING_MODES (`plan`)
+        expect(await service.setSeatOption({agentId: 'seat-ra3', optionId: 'model',            value: 'vendor/fast-model'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'applied', value: 'vendor/fast-model'});
+        expect(await service.setSeatOption({agentId: 'seat-ra3', optionId: 'reasoning_effort', value: 'high'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'applied', value: 'high'});
+        expect(await service.setSeatOption({agentId: 'seat-ra3', optionId: 'mode',             value: 'plan'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'applied', value: 'plan'});
+
+        // 2. Uncategorized `approval_policy: 'never'` and boolean `ask_first: false` MUST return confirmation-required
+        const
+            policyUnconfirmed   = await service.setSeatOption({agentId: 'seat-ra3', optionId: 'approval_policy', value: 'never'}, ADMIT_A),
+            askFirstUnconfirmed = await service.setSeatOption({agentId: 'seat-ra3', optionId: 'ask_first',       value: false},   ADMIT_A);
+
+        expect(policyUnconfirmed).toMatchObject({
+            asked               : {
+                command            : 'seat-ra3: Approval Policy (approval_policy) On Request (on-request) -> Never (never)',
+                hasHiddenCharacters: false,
+                hiddenCodePoints   : [],
+                kind               : 'config_option',
+                paths              : [],
+                summary            : 'config_option: seat-ra3: Approval Policy (approval_policy) On Request (on-request) -> Never (never)'
+            },
+            ok                  : false,
+            option              : {kind: 'config_option', name: 'Never', optionId: 'approval_policy'},
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-ra3',
+            status              : 'confirmation-required'
+        });
+        expect(askFirstUnconfirmed).toMatchObject({
+            asked               : {
+                command            : 'seat-ra3: Ask First (ask_first) On (true) -> Off (false)',
+                hasHiddenCharacters: false,
+                hiddenCodePoints   : [],
+                kind               : 'config_option',
+                paths              : [],
+                summary            : 'config_option: seat-ra3: Ask First (ask_first) On (true) -> Off (false)'
+            },
+            ok                  : false,
+            option              : {kind: 'config_option', name: 'Off', optionId: 'ask_first'},
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-ra3',
+            status              : 'confirmation-required'
+        });
+
+        // Neither unconfirmed option reached the agent; both remain at their safe defaults
+        expect(seat.configOptions.find(o => o.id === 'approval_policy')?.currentValue).toBe('on-request');
+        expect(seat.configOptions.find(o => o.id === 'ask_first')?.currentValue).toBe(true);
+        expect(readRpcLog(rpcLog).filter(r => r.method === 'session/set_config_option' && ['approval_policy', 'ask_first'].includes(r.params?.configId))).toHaveLength(0);
+
+        // Confirmed calls apply cleanly and clear pendingConfirmations
+        expect(await service.setSeatOption({agentId: 'seat-ra3', confirmed: true, optionId: 'approval_policy', value: 'never'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'applied', value: 'never'});
+        expect(await service.setSeatOption({agentId: 'seat-ra3', confirmed: true, optionId: 'ask_first', value: false}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'applied', value: false});
+        expect(seat.optionState.pendingConfirmations).toEqual([]);
+
+        // 3. Offline seat uses the same allowlist and identical confirmation-required reply shape
+        expect(await service.setSeatOption({agentId: 'seat-ra3-offline', optionId: 'model',            value: 'vendor/fast-model'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start'});
+        expect(await service.setSeatOption({agentId: 'seat-ra3-offline', optionId: 'reasoning_effort', value: 'high'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start'});
+        expect(await service.setSeatOption({agentId: 'seat-ra3-offline', optionId: 'mode',             value: 'plan'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start'});
+
+        const
+            offlinePolicy   = await service.setSeatOption({agentId: 'seat-ra3-offline', optionId: 'approval_policy', value: 'never'}, ADMIT_A),
+            offlineAskFirst = await service.setSeatOption({agentId: 'seat-ra3-offline', optionId: 'ask_first',       value: false},   ADMIT_A),
+            offlineUnknown  = await service.setSeatOption({agentId: 'seat-ra3-offline', optionId: 'custom_knob',     value: 'fast'},  ADMIT_A);
+
+        expect(Object.keys(offlinePolicy).sort()).toEqual(Object.keys(policyUnconfirmed).sort());
+        expect(offlinePolicy).toMatchObject({ok: false, requiresConfirmation: true, seatId: 'seat-ra3-offline', status: 'confirmation-required'});
+        expect(offlineAskFirst).toMatchObject({ok: false, requiresConfirmation: true, seatId: 'seat-ra3-offline', status: 'confirmation-required'});
+        expect(offlineUnknown).toMatchObject({ok: false, requiresConfirmation: true, seatId: 'seat-ra3-offline', status: 'confirmation-required'});
+        await seat.stop()
     })
 });

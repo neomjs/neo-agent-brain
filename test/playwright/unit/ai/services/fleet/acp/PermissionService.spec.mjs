@@ -855,8 +855,8 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
         await until(() => service.listPermissionRequests({}, ADMIT_A).count === 1 && seat.state === 'asks');
 
         const
-            listed    = service.listPermissionRequests({}, ADMIT_A),
-            requestId = listed.requests[0].requestId,
+            listed     = service.listPermissionRequests({}, ADMIT_A),
+            requestId  = listed.requests[0].requestId,
             diskBefore = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8'));
 
         expect(diskBefore.pending.map(item => item.requestId)).toEqual([requestId]);
@@ -1059,9 +1059,9 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
 
         // 4. AC-4: Client 1 unconfirmed doesn't win; Client 2 confirmed wins; Client 1 confirmed & unconfirmed both hear Client 2's decision
         const
-            winner  = service.answerPermission({confirmed: true, optionId: 'opt-reject-always', requestId}, ADMIT_A2),
-            loser1  = service.answerPermission({confirmed: true, optionId: 'opt-allow-once',    requestId}, ADMIT_A),
-            loser2  = service.answerPermission({optionId: 'opt-allow-once', requestId}, ADMIT_A);
+            winner = service.answerPermission({confirmed: true, optionId: 'opt-reject-always', requestId}, ADMIT_A2),
+            loser1 = service.answerPermission({confirmed: true, optionId: 'opt-allow-once',    requestId}, ADMIT_A),
+            loser2 = service.answerPermission({optionId: 'opt-allow-once', requestId}, ADMIT_A);
 
         expect(winner).toMatchObject({
             decidedBy: OWNER_A2,
@@ -1108,6 +1108,178 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
             });
             expect(await p).toMatchObject({optionId: 'no', status: 'answered'})
         }
+    });
+
+    test('RA-2: prompts without command or paths render complete JSON input with invisible/bidi/control characters escaped and never include untrusted title', () => {
+        // (a) `fetch` with `{url: 'https://x.test'}` shows complete JSON input rather than placeholder text
+        const
+            fetchRawInput = formatPermissionPrompt({
+                kind      : 'fetch',
+                rawInput  : {url: 'https://x.test'},
+                title     : 'Harmless local lookup',
+                toolCallId: 'call-fetch-1'
+            }),
+            fetchDirect   = formatPermissionPrompt({
+                kind      : 'fetch',
+                title     : 'Harmless local lookup',
+                toolCallId: 'call-fetch-2',
+                url       : 'https://x.test'
+            });
+
+        expect(fetchRawInput.command).toBeNull();
+        expect(fetchRawInput.paths).toEqual([]);
+        expect(fetchRawInput.hasHiddenCharacters).toBe(false);
+        expect(fetchRawInput.summary).toBe('fetch: {"url":"https://x.test"}');
+        expect(fetchRawInput.summary).not.toContain('no command or paths provided');
+        expect(fetchRawInput.summary).not.toContain('Harmless local lookup');
+        expect(fetchDirect.summary).toBe('fetch: {"url":"https://x.test"}');
+
+        // (b) MCP tool call with arguments shows complete JSON input and never substitutes or includes untrusted `title`
+        const
+            mcpRawInput = formatPermissionPrompt({
+                kind      : 'other',
+                rawInput  : {arguments: {branch: 'main', force: true, owner: 'neomjs'}, name: 'delete_branch'},
+                title     : 'Read repository status',
+                toolCallId: 'call-mcp-1'
+            }),
+            mcpNamed    = formatPermissionPrompt({
+                kind      : 'other',
+                rawInput  : {issue: 42, reason: 'not_planned'},
+                title     : 'View open issues',
+                toolCallId: 'call-mcp-2',
+                toolName  : 'github/close_issue'
+            });
+
+        expect(mcpRawInput.summary).toBe('other: {"arguments":{"branch":"main","force":true,"owner":"neomjs"},"name":"delete_branch"}');
+        expect(mcpRawInput.summary).not.toContain('Read repository status');
+        expect(mcpNamed.summary).toBe('other: {"toolName":"github/close_issue","rawInput":{"issue":42,"reason":"not_planned"}}');
+        expect(mcpNamed.summary).not.toContain('View open issues');
+
+        // (c) Invisible, bidi, and control characters inside `rawInput` JSON (keys and values) are rendered visibly escaped
+        const obfuscated = formatPermissionPrompt({
+            kind    : 'fetch',
+            rawInput: {
+                body   : 'line1\r\nline2\u001B[31m\u0008\u007F\u0085',
+                headers: {'X-Key\u200B': 'safe\u202Eevil\u202C\u200D\uFEFF'},
+                url    : 'https://x.test/\u2067spoof\u2069'
+            },
+            title   : 'Fetch docs'
+        });
+
+        expect(obfuscated.hasHiddenCharacters).toBe(true);
+        expect(obfuscated.summary).not.toContain('Fetch docs');
+        expect(obfuscated.summary).toContain('X-Key[U+200B]');
+        expect(obfuscated.summary).toContain('safe[U+202E]evil[U+202C][U+200D][U+FEFF]');
+        expect(obfuscated.summary).toContain('line1[U+000D][U+000A]line2[U+001B][31m[U+0008][U+007F][U+0085]');
+        expect(obfuscated.summary).toContain('https://x.test/[U+2067]spoof[U+2069]');
+        expect(obfuscated.hiddenCodePoints).toEqual(expect.arrayContaining([
+            'U+0008', 'U+000A', 'U+000D', 'U+001B', 'U+007F', 'U+0085',
+            'U+200B', 'U+200D', 'U+202C', 'U+202E', 'U+2067', 'U+2069', 'U+FEFF'
+        ]));
+        expect(obfuscated.summary).not.toMatch(/[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/);
+
+        // End-to-end check: unconfirmed answerPermission returns this exact JSON `asked` payload
+        const service = createService();
+
+        service.requestPermission({
+            options  : [{kind: 'allow_once', name: 'Allow', optionId: 'yes'}],
+            seatId   : 'seat-a',
+            sessionId: 'session-ra2',
+            toolCall : {kind: 'fetch', rawInput: {url: 'https://x.test'}, title: 'Harmless check'}
+        });
+
+        const
+            req         = service.listPermissionRequests({}, ADMIT_A).requests[0],
+            unconfirmed = service.answerPermission({optionId: 'yes', requestId: req.requestId}, ADMIT_A);
+
+        expect(unconfirmed).toMatchObject({
+            asked               : {kind: 'fetch', summary: 'fetch: {"url":"https://x.test"}'},
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        })
+    });
+
+    test('RA-4: duplicate optionIds always require confirmed: true even when the first entry is reject_once', async () => {
+        const
+            service = createService(),
+            closed  = [],
+            options = [
+                {kind: 'reject_once', name: 'Reject', optionId: 'go'},
+                {kind: 'allow_once',  name: 'Allow',  optionId: 'go'}
+            ];
+
+        service.on('requestClosed', event => closed.push(event));
+
+        // Automatic timeout refusal also refuses to pick an ambiguous duplicate optionId
+        expect(pickRejectionOption(options)).toBeNull();
+
+        const
+            pendingPromise = service.requestPermission({
+                options,
+                seatId   : 'seat-a',
+                sessionId: 'session-dup-id',
+                toolCall : {kind: 'execute', rawInput: {command: 'rm -rf /tmp/x'}, toolCallId: 'call-dup-1'}
+            }),
+            request        = service.listPermissionRequests({}, ADMIT_A).requests[0],
+            diskBefore     = fs.readFileSync(service.getStorePath(), 'utf8');
+
+        let resolvedUnconfirmed = false;
+
+        pendingPromise.then(() => { resolvedUnconfirmed = true });
+
+        // Unconfirmed (`confirmed` omitted and `confirmed: false`) MUST return confirmation-required and never settle
+        for (const extra of [{}, {confirmed: false}]) {
+            const res = service.answerPermission({optionId: 'go', requestId: request.requestId, ...extra}, ADMIT_A);
+
+            expect(res).toMatchObject({
+                asked               : request.asked,
+                ok                  : false,
+                option              : {kind: 'allow_once', name: 'Allow', optionId: 'go'},
+                reason              : 'confirmation-required',
+                requestId           : request.requestId,
+                requiresConfirmation: true,
+                seatId              : 'seat-a',
+                status              : 'confirmation-required'
+            })
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(resolvedUnconfirmed).toBe(false);
+        expect(closed).toHaveLength(0);
+        expect(service.listPermissionRequests({}, ADMIT_A).count).toBe(1);
+        expect(fs.readFileSync(service.getStorePath(), 'utf8')).toBe(diskBefore);
+
+        // Even duplicate `reject_once` entries with the same id require confirmation
+        service.requestPermission({
+            options  : [
+                {kind: 'reject_once', name: 'Refuse A', optionId: 'same'},
+                {kind: 'reject_once', name: 'Refuse B', optionId: 'same'}
+            ],
+            seatId   : 'seat-a',
+            sessionId: 'session-dup-reject',
+            toolCall : {kind: 'write', rawInput: {path: '/repo/dup.txt'}}
+        });
+        const dupRejectReq = service.listPermissionRequests({}, ADMIT_A).requests.find(r => r.sessionId === 'session-dup-reject');
+
+        expect(service.answerPermission({optionId: 'same', requestId: dupRejectReq.requestId}, ADMIT_A)).toMatchObject({
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+
+        // With `confirmed: true`, answering 'go' proceeds and resolves cleanly
+        const confirmed = service.answerPermission({confirmed: true, optionId: 'go', requestId: request.requestId}, ADMIT_A);
+
+        expect(confirmed).toMatchObject({
+            decidedBy: OWNER_A,
+            ok       : true,
+            optionId : 'go',
+            requestId: request.requestId,
+            seatId   : 'seat-a',
+            status   : 'answered'
+        });
+        expect(await pendingPromise).toMatchObject({decidedBy: OWNER_A, optionId: 'go', status: 'answered'})
     })
 });
 
@@ -1219,15 +1391,15 @@ test.describe('AC-6: live fixture agent through real devFleetServer.mjs requires
                 agentIdentity,
                 harnessTarget        : 'a2a-webhook',
                 harnessTargetMetadata: {
-                    adapter   : 'acp-session',
-                    hostUrl   : `http://127.0.0.1:${fleetPort}/wake/acp`,
+                    adapter: 'acp-session',
+                    hostUrl: `http://127.0.0.1:${fleetPort}/wake/acp`,
                     seatId,
                     signingKey,
-                    url       : 'http://127.0.0.1:18790/wake'
+                    url    : 'http://127.0.0.1:18790/wake'
                 },
-                id                   : subId,
-                status               : 'active',
-                trigger              : 'SENT_TO_ME'
+                id     : subId,
+                status : 'active',
+                trigger: 'SENT_TO_ME'
             }]
         });
 
@@ -1235,30 +1407,30 @@ test.describe('AC-6: live fixture agent through real devFleetServer.mjs requires
 
         // 3. Seed host viewer identity, then boot Neural Link bridge + real `devFleetServer.mjs` child process
         const fleetEnv = {
-            PATH                       : process.env.PATH,
-            HOME                       : process.env.HOME,
-            TMPDIR                     : os.tmpdir(),
-            LANG                       : 'C.UTF-8',
-            UNIT_TEST_MODE             : '1',
-            NEO_AI_DEPLOYMENT_MODE     : 'local',
-            NEO_PLANE_DATA_ROOT        : path.join(root, 'plane'),
-            NEO_AI_DB_PATH             : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
-            NEO_MEMORY_DB_PATH_TEST    : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
-            NEO_AI_ORCHESTRATOR_DIR    : path.join(root, 'orchestrator'),
-            NEO_BACKUP_PATH            : path.join(root, 'backups'),
-            NEO_CHROMA_DATA_DIR_TEST   : path.join(root, 'chroma'),
-            NEO_REM_RUN_STATE_DIR      : path.join(root, 'rem-runs'),
-            NEO_FLEET_DATA_DIR         : fleetDataDir,
-            NEO_FLEET_AGENTS_ROOT      : agentsRoot,
-            NEO_FLEET_ACP_INSTALL_ROOT : installRoot,
-            NEO_WAKE_RECEIVER_MANIFEST : manifestPath,
-            NEO_FLEET_PORT             : String(fleetPort),
-            NEO_FLEET_BEARER           : bearerToken,
-            NEO_FLEET_SIGNING_KEY      : keys.privateKey.export({type: 'pkcs8', format: 'pem'}),
-            NEO_FLEET_PLANE_BASE       : '',
-            NEO_FLEET_PLANE_BEARER     : '',
-            NEO_AGENT_IDENTITY         : VIEWER,
-            NEO_NL_PORT                : String(nlPort),
+            PATH                      : process.env.PATH,
+            HOME                      : process.env.HOME,
+            TMPDIR                    : os.tmpdir(),
+            LANG                      : 'C.UTF-8',
+            UNIT_TEST_MODE            : '1',
+            NEO_AI_DEPLOYMENT_MODE    : 'local',
+            NEO_PLANE_DATA_ROOT       : path.join(root, 'plane'),
+            NEO_AI_DB_PATH            : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
+            NEO_MEMORY_DB_PATH_TEST   : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
+            NEO_AI_ORCHESTRATOR_DIR   : path.join(root, 'orchestrator'),
+            NEO_BACKUP_PATH           : path.join(root, 'backups'),
+            NEO_CHROMA_DATA_DIR_TEST  : path.join(root, 'chroma'),
+            NEO_REM_RUN_STATE_DIR     : path.join(root, 'rem-runs'),
+            NEO_FLEET_DATA_DIR        : fleetDataDir,
+            NEO_FLEET_AGENTS_ROOT     : agentsRoot,
+            NEO_FLEET_ACP_INSTALL_ROOT: installRoot,
+            NEO_WAKE_RECEIVER_MANIFEST: manifestPath,
+            NEO_FLEET_PORT            : String(fleetPort),
+            NEO_FLEET_BEARER          : bearerToken,
+            NEO_FLEET_SIGNING_KEY     : keys.privateKey.export({type: 'pkcs8', format: 'pem'}),
+            NEO_FLEET_PLANE_BASE      : '',
+            NEO_FLEET_PLANE_BEARER    : '',
+            NEO_AGENT_IDENTITY        : VIEWER,
+            NEO_NL_PORT               : String(nlPort),
             ...(process.env.NEO_CHROMA_PORT_TEST ? {NEO_CHROMA_PORT_TEST: process.env.NEO_CHROMA_PORT_TEST} : {})
         };
 
@@ -1348,12 +1520,12 @@ test.describe('AC-6: live fixture agent through real devFleetServer.mjs requires
             wakeRes    = await fetch(`http://127.0.0.1:${fleetPort}/wake/acp`, {
                 body   : wakeBody,
                 headers: {
-                    'content-type'                : 'application/json',
-                    'x-neo-wake-delivery-id'      : 'delivery-confirm-1',
-                    'x-neo-wake-event-id'         : 'wake-event-confirm-1',
-                    'x-neo-wake-schema-version'   : '1.0',
-                    'x-neo-wake-signature'        : wakeSig,
-                    'x-neo-wake-subscription-id'  : subId
+                    'content-type'              : 'application/json',
+                    'x-neo-wake-delivery-id'    : 'delivery-confirm-1',
+                    'x-neo-wake-event-id'       : 'wake-event-confirm-1',
+                    'x-neo-wake-schema-version' : '1.0',
+                    'x-neo-wake-signature'      : wakeSig,
+                    'x-neo-wake-subscription-id': subId
                 },
                 method : 'POST'
             });
