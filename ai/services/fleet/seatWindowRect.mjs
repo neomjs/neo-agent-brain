@@ -641,6 +641,8 @@ export async function captureSeatWindow({record, keepsWindow = true, readFn = nu
  * @summary Unified placement for both Start restore (`waitForWindow: true`, `allowLastCaptured: true`)
  * and explicit Apply (`waitForWindow: false`, `allowLastCaptured: false`). On Start, waits for the
  * window first and re-reads `.neo-fleet-window.json` afterward so a target saved during Start wins.
+ * Returns `state: 'kept'` without calling `placeFn` when the observed window already matches the
+ * resolved rectangle, and `state: 'applied'` (`'restored'` for `last-captured`) after a move.
  * @param {Object} options
  * @returns {Promise<Object>}
  */
@@ -730,7 +732,7 @@ export async function settleSeatWindowPlacement({
 
         placement.observed = {...observed};
         placement.rect     = {...observed};
-        if (sameWindowRect(observed, desiredRect)) return settle(usingTarget ? 'applied' : 'kept');
+        if (sameWindowRect(observed, desiredRect)) return settle('kept');
 
         const after = await place(record.pid, desiredRect, {
             instanceHome: record.instanceHome, harnessType: record.harnessType,
