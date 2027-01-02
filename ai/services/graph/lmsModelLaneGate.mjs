@@ -176,11 +176,11 @@ export function buildLmsReplacementPlans({
 }
 
 /**
- * @summary Returns true when the configured OpenAI-compatible graph provider's LM Studio chat lane
- * is intentionally switched off in the single operator lane record.
+ * @summary Returns true when the LM Studio chat lane is intentionally switched off in the single
+ * operator lane record (`AiConfig.orchestrator.lms.laneRecordPath`).
  * @param {String} [laneRecordPath=AiConfig.orchestrator.lms.laneRecordPath]
  * @returns {Boolean}
  */
-export function isChatLaneOperatorPaused(laneRecordPath = AiConfig.orchestrator.lms.laneRecordPath) {
-    return AiConfig.graphProvider === 'openAiCompatible' && readModelLaneRecordSync(laneRecordPath).lanes.chat.enabled === false;
+export function isLmsChatLaneOperatorPaused(laneRecordPath = AiConfig.orchestrator.lms.laneRecordPath) {
+    return readModelLaneRecordSync(laneRecordPath).lanes.chat.enabled === false;
 }

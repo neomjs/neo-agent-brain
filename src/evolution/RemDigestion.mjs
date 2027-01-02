@@ -23,7 +23,7 @@ import {
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
 import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
-import {isChatLaneOperatorPaused}                 from '../../ai/services/graph/lmsModelLaneGate.mjs';
+import {isLmsChatLaneOperatorPaused}              from '../../ai/services/graph/lmsModelLaneGate.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
@@ -474,7 +474,7 @@ class RemDigestion extends Base {
             };
         }
 
-        if (isChatLaneOperatorPaused(laneRecordPath)) {
+        if (AiConfig.graphProvider === 'openAiCompatible' && isLmsChatLaneOperatorPaused(laneRecordPath)) {
             this.logger.info('[RemDigestion] LM Studio chat lane is operator-paused; skipping REM extraction without consuming session retry attempts.');
             return {perPhaseStates: [this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'})], perSessionStates: [], sessionsProcessed: 0, sessionsDeferred: 0, skipped: true, reasonCode: 'chat-lane-paused'};
         }
@@ -886,7 +886,7 @@ class RemDigestion extends Base {
                             ? 0
                             : Number(session.meta.digestAttempts) || 0;
 
-                        if (ingestErrors === 0 && isChatLaneOperatorPaused(laneRecordPath)) {
+                        if (ingestErrors === 0 && AiConfig.graphProvider === 'openAiCompatible' && isLmsChatLaneOperatorPaused(laneRecordPath)) {
                             Object.assign(sessionState, {digestState: 'undigested', deferReason: 'chat-lane-paused', digestAttempts: priorDigestAttempts});
                             this.logger.info(`[RemDigestion] Session ${session.meta.sessionId} extraction paused by operator chat-lane switch; preserving digestAttempts=${priorDigestAttempts}.`);
                             continue;
@@ -1092,7 +1092,7 @@ class RemDigestion extends Base {
             return outcome;
         };
 
-        if (isChatLaneOperatorPaused(laneRecordPath)) {
+        if (AiConfig.graphProvider === 'openAiCompatible' && isLmsChatLaneOperatorPaused(laneRecordPath)) {
             perPhaseStates.push(this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'}));
             return await finalize('skipped', {reasonCode: 'chat-lane-paused', skipReason: 'LM Studio chat lane is operator-paused'});
         }
