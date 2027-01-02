@@ -32,6 +32,12 @@ export const DATED_ITEMS_SCHEMA = 'dated-items.v1';
  */
 export const DATED_ITEMS_NEXT_LIMIT = 3;
 
+/**
+ * How many days ahead of its date a row already is its owner's next promise.
+ * @type {Number}
+ */
+export const NEXT_PROMISE_DAYS = 7;
+
 const
     DAY_MS          = 86_400_000,
     ISO_DATE_REGEXP = /^\d{4}-\d{2}-\d{2}$/;
@@ -81,6 +87,7 @@ export function computeDaysOverdue(due, today) {
  * @param {Object} [options={}]
  * @param {String} [options.sourcePath=''] Resolved `datedItemsSourcePath` leaf value.
  * @param {Date|String|Number} [options.now=new Date()] Current time used to derive the UTC calendar date.
+ * @param {String} [options.owner] Handle without `@`; only this owner's rows are read.
  * @param {Function} [options.readFile=fs.readFileSync] Injectable file reader (`(path, 'utf8') => string`).
  * @returns {{
  *   status: ('unconfigured'|'unreadable'|'ok'),
@@ -95,6 +102,7 @@ export function computeDaysOverdue(due, today) {
 export function readDatedItems({
     sourcePath = '',
     now        = new Date(),
+    owner,
     readFile   = fs.readFileSync
 } = {}) {
     const today = toUtcDateString(now);
@@ -184,7 +192,7 @@ export function readDatedItems({
           missing        = [];
 
     parsed.rows.forEach((row, index) => {
-        if (!row || typeof row !== 'object') {
+        if (!row || typeof row !== 'object' || (owner && row.owner !== owner)) {
             return;
         }
 
@@ -220,4 +228,23 @@ export function readDatedItems({
         next,
         missing
     };
+}
+
+/**
+ * @summary Returns the one row a seat has to move first: its open row with the earliest date, overdue or due
+ * within {@link NEXT_PROMISE_DAYS}.
+ *
+ * A row whose date was moved is still found here, while `overdue` loses it.
+ * @param {Object} options
+ * @param {String} options.identity The seat, `@<handle>`.
+ * @param {Date|String|Number} [options.now=new Date()]
+ * @param {String} [options.sourcePath] As in {@link readDatedItems}.
+ * @param {Function} [options.readFile] As in {@link readDatedItems}.
+ * @returns {Object|null} The register row, `null` without one or without a readable register.
+ */
+export function readNextPromise({identity, now = new Date(), readFile, sourcePath}) {
+    const {overdue, next, today} = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
+          lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS);
+
+    return [...overdue, ...next].filter(row => row.due <= lastDay).sort((a, b) => a.due.localeCompare(b.due))[0] ?? null;
 }

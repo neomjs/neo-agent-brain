@@ -147,7 +147,7 @@ const rotationOf = (db, id) => JSON.parse(db.prepare('SELECT data FROM Nodes WHE
  * @summary One lane pass over `db` with a recording sender and defect-note publisher.
  * @returns {Promise<{outcome: Object, sent: Object[], logs: Object[], notes: Object[]}>}
  */
-async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence = {mode: 'present', until: null}, publishDefectNote, readRotationRecord, waitsLogged} = {}) {
+async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence = {mode: 'present', until: null}, publishDefectNote, readNextPromise, readRotationRecord, waitsLogged} = {}) {
     const sent    = [], logs = [], notes = [];
     const outcome = await runSessionRotation({
         db,
@@ -158,6 +158,7 @@ async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence 
         deliveredWithoutSuccessorMs: TYPED_MS,
         writeLog                   : (level, message) => logs.push({level, message}),
         publishDefectNote          : publishDefectNote || (async note => { notes.push(note) }),
+        readNextPromise,
         readRotationRecord,
         waitsLogged,
         now
@@ -384,6 +385,39 @@ test.describe('session-rotation lane (#1383)', () => {
         for (const part of ['[sunset successor]', 'tagged sunset-successor', 'inReplyTo MESSAGE:receipt']) expect(present).toContain(part);
 
         expect(present).toContain('The operator is present.')
+    });
+
+    test('the first prompt names the seat\'s next dated promise as an act, and no log line carries its text', async () => {
+        const
+            db      = createGraph(),
+            asked   = [],
+            promise = {id: 'fm-walks', item: 'three of five walks\n   passed', due: '2026-11-20'};
+
+        insertRoute(db);
+        insertSelfMessage(db, 'MESSAGE:receipt', 10);
+
+        const {sent, logs} = await runLane(db, {readNextPromise: identity => { asked.push(identity); return promise }}),
+              {prompt}     = sent[0].envelope.payload,
+              plain        = buildRotationPrompt({agentIdentity: SEAT, receiptMessageId: 'MESSAGE:receipt', operatorPresence: {mode: 'present', until: null}}),
+              sentence     = ' Before its other steps, move your next dated promise: three of five walks passed (row fm-walks, due 2026-11-20). It leaves with its receipt.';
+
+        expect(asked).toEqual([SEAT]);
+        // one sentence more, and not a letter of the rest changes
+        expect(prompt).toBe(plain.replace(' The operator is present.', `${sentence} The operator is present.`));
+        expect(prompt).not.toMatch(/\n/);
+        expect(JSON.stringify(logs)).not.toContain('walks')
+    });
+
+    test('a seat without a dated promise gets the prompt as it was', async () => {
+        const db = createGraph();
+
+        insertRoute(db);
+        insertSelfMessage(db, 'MESSAGE:receipt', 10);
+
+        const {sent} = await runLane(db, {readNextPromise: () => null});
+
+        expect(sent[0].envelope.payload.prompt).toBe(buildRotationPrompt({agentIdentity: SEAT, receiptMessageId: 'MESSAGE:receipt', operatorPresence: {mode: 'present', until: null}}));
+        expect(sent[0].envelope.payload.prompt).not.toContain('promise')
     });
 
     test('the receipt count (#1401): an unstamped receipt reads its count from its subject, so a deferred summary lane holds nothing (Vega\'s 02:23:24Z sunset)', async () => {
@@ -895,9 +929,15 @@ test.describe('session-rotation lane (#1383)', () => {
               dispatched = [],
               seat       = '@neo-rotation-e2e',
               sqlite     = GraphService.db.storage.db,
-              ids        = ['WAKE_SUB:rotation-e2e', 'MESSAGE:rotation-e2e-receipt'];
+              ids        = ['WAKE_SUB:rotation-e2e', 'MESSAGE:rotation-e2e-receipt'],
+              register   = path.join(stateDir, 'dated-items.json'),
+              today      = new Date().toISOString().slice(0, 10);
 
         await state.init();
+        await fs.writeFile(register, JSON.stringify({
+            schema: 'dated-items.v1',
+            rows  : [{id: 'e2e-promise', item: 'what this seat owes', owner: seat.slice(1), state: 'open', due: today}]
+        }));
 
         const receiver = createWakeReceiver({
             manifest: {schemaVersion: 1, routes: {'WAKE_SUB:rotation-e2e': {
@@ -932,7 +972,7 @@ test.describe('session-rotation lane (#1383)', () => {
                       markCompleted: (taskName, details) => records.completed.push(details),
                       markFailed   : (taskName, code)    => records.failed.push(code)
                   },
-                  rotateSunsetSessions: () => Orchestrator.prototype.rotateSunsetSessions.call({writeLog() {}})
+                  rotateSunsetSessions: () => Orchestrator.prototype.rotateSunsetSessions.call({datedItemsSourcePath: register, writeLog() {}})
               },
               run      = () => executeCandidate({
                   candidate      : {taskName: LANE, descriptor, trigger: {reason: 'spec'}},
@@ -955,7 +995,8 @@ test.describe('session-rotation lane (#1383)', () => {
                 eventId: rotationEventId('MESSAGE:rotation-e2e-receipt'),
                 payload: {receiptMessageId: 'MESSAGE:rotation-e2e-receipt', reason: 'sunset_restart', holdUntil: expect.any(String)}
             });
-            expect(dispatched[0].envelope.payload.prompt).toContain(seat)
+            expect(dispatched[0].envelope.payload.prompt).toContain(seat);
+            expect(dispatched[0].envelope.payload.prompt).toContain(`what this seat owes (row e2e-promise, due ${today})`)
         } finally {
             await new Promise(resolve => receiver.server.close(resolve));
             await fs.rm(stateDir, {recursive: true, force: true});

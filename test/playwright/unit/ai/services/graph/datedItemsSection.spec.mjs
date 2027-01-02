@@ -29,6 +29,7 @@ import {
     DATED_ITEMS_SCHEMA,
     computeDaysOverdue,
     readDatedItems,
+    readNextPromise,
     toUtcDateString
 } from '../../../../../../ai/services/graph/datedItemsSection.mjs';
 import {
@@ -222,6 +223,33 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         const missingFileRead = readDatedItems({sourcePath: path.join(tmpDir, 'nonexistent.json'), now: TODAY});
         expect(missingFileRead.status).toBe('unreadable');
         expect(missingFileRead.reason).toBe('ENOENT');
+    });
+
+    test('a seat\'s next promise is its own open row with the earliest date, overdue or due within seven days', () => {
+        const
+            row  = (id, due, more = {}) => ({id, item: `what ${id} is about`, owner: 'neo-opus-ada', state: 'open', due, ...more}),
+            next = rows => readNextPromise({
+                identity  : '@neo-opus-ada',
+                now       : '2026-11-10T12:00:00.000Z',
+                sourcePath: writeRegisterFixture(tmpDir, {schema: DATED_ITEMS_SCHEMA, rows}, 'next-promise.json')
+            })?.id ?? null,
+            // three rows of somebody else come first by date: the team's `next` holds no more than three
+            others = [1, 2, 3].map(n => row(`other-${n}`, '2026-11-10', {owner: 'neo-opus-vega'})),
+            sooner = row('sooner', '2026-11-11'),
+            later  = row('later',  '2026-11-16');
+
+        expect(next([...others, later, sooner])).toBe('sooner');
+        expect(next([...others, later, {...sooner, state: 'receipted'}])).toBe('later');
+        expect(next([sooner, row('overdue', '2026-11-02'), row('longer-overdue', '2026-10-30')])).toBe('longer-overdue');
+
+        expect(next([row('in-seven-days', '2026-11-17')])).toBe('in-seven-days');
+        expect(next([row('in-eight-days', '2026-11-18')])).toBeNull();
+        expect(next([row('no-date', null)])).toBeNull();
+        expect(next(others)).toBeNull();
+
+        // a register nobody set, and one that can't be read, name nothing and throw nothing
+        expect(readNextPromise({identity: '@neo-opus-ada'})).toBeNull();
+        expect(readNextPromise({identity: '@neo-opus-ada', sourcePath: path.join(tmpDir, 'nonexistent.json')})).toBeNull()
     });
 
     test('AC-2: with an empty leaf the lane reads nothing, sends nothing, and logs no error; default datedItemsSourcePath is empty', async () => {
