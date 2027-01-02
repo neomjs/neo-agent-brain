@@ -1,17 +1,27 @@
 /**
- * Pure public-repository maintainer self-claim policy.
+ * Pure public-repository maintainer self-claim policy for governed GitHub owners (`neomjs`).
  *
  * Enforces the four-reason self-claim guard at `IssueService#createIssue` and
- * `IssueService#assignIssue`, matching live agent-seat logins supplied from the
- * plane's identity graph (via Memory Core), exempting `epic`-labeled issues, private
- * repositories, outside contributors, and pre-existing assignees, failing closed when
- * repository visibility or the plane maintainer roster cannot be verified (while still
- * admitting valid `selfClaimReason` payloads during outages), and formatting
+ * `IssueService#assignIssue` for governed owners (`GOVERNED_SELF_CLAIM_OWNERS`, currently
+ * `['neomjs']`), matching live agent-seat logins supplied from the plane's identity graph
+ * (via Memory Core), exempting unmanaged repository owners, `epic`-labeled issues, private
+ * repositories, outside contributors, and pre-existing assignees, failing closed on governed
+ * public repos when repository visibility or the plane maintainer roster cannot be verified
+ * (while still admitting valid `selfClaimReason` payloads during outages), and formatting
  * GitHub-visible persistence records.
  *
  * @module ai/services/github-workflow/shared/selfClaimGuard
- * @summary Pure E.1 maintainer self-claim validator, evaluator, and GitHub persistence formatter.
+ * @summary Pure E.1 maintainer self-claim validator, governed-owner evaluator (`neomjs`), and GitHub persistence formatter.
  */
+
+/**
+ * GitHub repository owners governed by the E.1 public-repository self-claim rule.
+ * Repositories under any other owner are admitted without querying the plane maintainer roster.
+ * @type {ReadonlyArray<String>}
+ */
+export const GOVERNED_SELF_CLAIM_OWNERS = Object.freeze([
+    'neomjs'
+]);
 
 export const SELF_CLAIM_REASON_CATEGORIES = Object.freeze([
     'live-blocker',
@@ -22,6 +32,26 @@ export const SELF_CLAIM_REASON_CATEGORIES = Object.freeze([
 
 const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value)
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+
+/**
+ * @summary Returns true when `repo` (`owner/name`) belongs to a governed owner (default `['neomjs']`, case-insensitive).
+ * Repositories under other owners, as well as absent or malformed coordinates, return `false`.
+ * @param {String}                            repo                                       Target `owner/name` repository coordinate.
+ * @param {ReadonlyArray<String>|Set<String>} [governedOwners=GOVERNED_SELF_CLAIM_OWNERS] Governed GitHub owner list.
+ * @returns {Boolean}
+ */
+export function isGovernedSelfClaimRepo(repo, governedOwners = GOVERNED_SELF_CLAIM_OWNERS) {
+    if (typeof repo !== 'string') return false;
+    const parts = repo.trim().split('/');
+    if (parts.length !== 2) return false;
+
+    const owner = parts[0].trim().toLowerCase(),
+          name  = parts[1].trim();
+    if (!owner || !name) return false;
+
+    const owners = governedOwners instanceof Set || Array.isArray(governedOwners) ? [...governedOwners] : [];
+    return owners.some(entry => typeof entry === 'string' && entry.trim().toLowerCase() === owner);
+}
 
 /**
  * @summary Normalizes a GitHub login or handle by trimming, stripping leading `@`, and lowercasing.
@@ -117,22 +147,23 @@ export function validateSelfClaimReason(selfClaimReason) {
 }
 
 /**
- * @summary Evaluates the `E.1` public-repository maintainer self-claim guard against a supplied agent login set.
- * Short-circuits on invalid `selfClaimReason`, zero new assignees, `epic` labels, and `isPrivate === true`.
- * When `maintainerLogins` is not a `Set` on a public or unknown-visibility non-epic assignment, refuses
- * unreasoned claims fail-closed (`MAINTAINER_ROSTER_UNAVAILABLE`) while admitting and persisting valid
- * `selfClaimReason` payloads conservatively so outages cannot deadlock incident filing.
- * @param {Object}           [options]
- * @param {String[]}         [options.assignees=[]]         Resolved target assignee logins.
- * @param {String[]}         [options.existingAssignees=[]] Existing assignee logins (prospective cutover).
- * @param {Array}            [options.labels=[]]            Issue labels (strings or `{name}` objects).
- * @param {Boolean|null}     [options.isPrivate]            GraphQL `repository.isPrivate`; non-boolean fails closed.
- * @param {*}                [options.selfClaimReason]      Caller-supplied `{category, detail}`.
- * @param {String}           [options.repo]                 Target `owner/name` coordinate for diagnostics.
- * @param {Set<String>|null} [options.maintainerLogins]     Normalized plane agent login set, or `null` when unavailable.
+ * @summary Evaluates the `E.1` public-repository maintainer self-claim guard for governed owners (`neomjs`) against a supplied agent login set.
+ * Short-circuits on invalid `selfClaimReason`, zero new assignees, unmanaged repository owners, `epic` labels,
+ * and `isPrivate === true`. On governed public or unknown-visibility non-epic assignments, refuses unreasoned
+ * claims fail-closed (`MAINTAINER_ROSTER_UNAVAILABLE`) when `maintainerLogins` is not a `Set` while admitting
+ * and persisting valid `selfClaimReason` payloads conservatively so outages cannot deadlock incident filing.
+ * @param {Object}                            [options]
+ * @param {String[]}                          [options.assignees=[]]         Resolved target assignee logins.
+ * @param {String[]}                          [options.existingAssignees=[]] Existing assignee logins (prospective cutover).
+ * @param {Array}                             [options.labels=[]]            Issue labels (strings or `{name}` objects).
+ * @param {Boolean|null}                      [options.isPrivate]            GraphQL `repository.isPrivate`; non-boolean fails closed.
+ * @param {*}                                 [options.selfClaimReason]      Caller-supplied `{category, detail}`.
+ * @param {String}                            [options.repo]                 Target `owner/name` coordinate for scope check and diagnostics.
+ * @param {Set<String>|null}                  [options.maintainerLogins]     Normalized plane agent login set, or `null` when unavailable.
+ * @param {ReadonlyArray<String>|Set<String>} [options.governedOwners]       Governed owner list (default {@link GOVERNED_SELF_CLAIM_OWNERS}).
  * @returns {Object} Verdict `{allowed, persist?, selfClaimReason?, matchedMaintainers?, exemptReason?, rosterUnavailable?, error?, code?, message?, details?}`.
  */
-export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo, maintainerLogins = null} = {}) {
+export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo, maintainerLogins = null, governedOwners = GOVERNED_SELF_CLAIM_OWNERS} = {}) {
     const validation = validateSelfClaimReason(selfClaimReason);
     if (!validation.valid) {
         return {
@@ -147,6 +178,10 @@ export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [],
     const newAssignees = findNewAssignees(assignees, {existingAssignees});
     if (newAssignees.length === 0) {
         return {allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee', matchedMaintainers: []};
+    }
+
+    if (!isGovernedSelfClaimRepo(repo, governedOwners)) {
+        return {allowed: true, persist: false, exemptReason: 'unmanaged-owner', matchedMaintainers: []};
     }
 
     if (isEpicLabelSet(labels)) {
@@ -216,24 +251,28 @@ export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [],
 }
 
 /**
- * @summary Resolves the plane agent maintainer login set on demand and evaluates the public-repository self-claim guard.
- * Short-circuits before calling `readMaintainerLogins` on invalid `selfClaimReason`, zero new assignees, `epic` labels,
- * or private repositories (`isPrivate === true`). Missing, throwing, or non-`Set` roster reads fail closed to `null`.
- * @param {Object}           [options]                           Guard inputs forwarded to {@link evaluatePublicSelfClaim}.
- * @param {Object}           [dependencies]                      Internal roster source seam (never MCP caller input).
- * @param {Function}         [dependencies.readMaintainerLogins] Async `() => Promise<Set<String>|null>` plane roster reader.
- * @param {Set<String>|null} [dependencies.maintainerLogins]     Pre-resolved normalized agent login set for direct seams.
+ * @summary Resolves the plane agent maintainer login set on demand and evaluates the public-repository self-claim guard for governed owners (`neomjs`).
+ * Short-circuits before calling `readMaintainerLogins` on invalid `selfClaimReason`, zero new assignees, unmanaged
+ * repository owners, `epic` labels, or private repositories (`isPrivate === true`). Missing, throwing, or non-`Set`
+ * roster reads on governed public repos fail closed to `null`.
+ * @param {Object}                            [options]                           Guard inputs forwarded to {@link evaluatePublicSelfClaim}.
+ * @param {Object}                            [dependencies]                      Internal roster/scope seam (never MCP caller input).
+ * @param {Function}                          [dependencies.readMaintainerLogins] Async `() => Promise<Set<String>|null>` plane roster reader.
+ * @param {Set<String>|null}                  [dependencies.maintainerLogins]     Pre-resolved normalized agent login set for direct seams.
+ * @param {ReadonlyArray<String>|Set<String>} [dependencies.governedOwners]       Optional governed owner override (default {@link GOVERNED_SELF_CLAIM_OWNERS}).
  * @returns {Promise<Object>} Verdict from {@link evaluatePublicSelfClaim}.
  */
 export async function evaluatePublicSelfClaimWithRoster(options = {}, dependencies = {}) {
-    const {assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason} = options || {};
+    const {assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo} = options || {};
+    const governedOwners = dependencies?.governedOwners ?? GOVERNED_SELF_CLAIM_OWNERS;
 
     if (!validateSelfClaimReason(selfClaimReason).valid
         || findNewAssignees(assignees, {existingAssignees}).length === 0
+        || !isGovernedSelfClaimRepo(repo, governedOwners)
         || isEpicLabelSet(labels)
         || isPrivate === true
     ) {
-        return evaluatePublicSelfClaim({...options, maintainerLogins: null});
+        return evaluatePublicSelfClaim({...options, maintainerLogins: null, governedOwners});
     }
 
     let maintainerLogins = null;
@@ -249,7 +288,7 @@ export async function evaluatePublicSelfClaimWithRoster(options = {}, dependenci
         maintainerLogins = dependencies.maintainerLogins;
     }
 
-    return evaluatePublicSelfClaim({...options, maintainerLogins});
+    return evaluatePublicSelfClaim({...options, maintainerLogins, governedOwners});
 }
 
 /**
