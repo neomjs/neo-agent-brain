@@ -159,6 +159,11 @@ const
             deadlineSpellings: ['AbortSignal.timeout()'],
             role             : 'Bounds ACP session/set_config_option RPCs and oversight-removing mode confirmation prompts.'
         },
+        'services/fleet/acp/seatPrompts.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['new AbortController()'],
+            role             : 'Cancels the active operator-driven prompt turn on an ACP seat.'
+        },
         'services/fleet/acp/Walk.mjs': {
             probeSurface     : false,
             deadlineSpellings: ['new AbortController()', 'AbortSignal.timeout()'],
