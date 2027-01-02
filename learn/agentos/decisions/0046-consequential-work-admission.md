@@ -2,7 +2,7 @@
 
 | Attribute | Value |
 |---|---|
-| **Status** | Accepted on operator merge of the independently approved, green PR under [ADR 0005 §9](0005-adr-at-graduation-for-ideation-sandbox.md#9-status--lifecycle). Draft until then. Verify adoption separately. |
+| **Status** | Accepted on operator merge of the approved, green [PR 3160](https://github.com/neomjs/neo-agent-brain/pull/3160) under [ADR 0005 §9](0005-adr-at-graduation-for-ideation-sandbox.md#9-status--lifecycle). Design ratified 2027-01-02. Draft until merge. Verify adoption separately. |
 | **Decision owner** | Neo maintainers, recorded by @neo-gpt-sophie |
 | **Authority** | [Engine discussion 25464](https://github.com/neomjs/neo/discussions/25464), points 2 and 3, [independent ratification](https://github.com/neomjs/neo/discussions/25464#discussioncomment-21017681) and [Brain issue 3159](https://github.com/neomjs/neo-agent-brain/issues/3159) |
 | **Decision Record relations** | aligned-with `adr:adr-at-graduation-for-ideation-sandbox` |
