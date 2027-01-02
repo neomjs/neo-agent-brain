@@ -401,7 +401,8 @@ test.describe('devFleetServer real-server ACP promptSeat + cancelSeatTurn + SSE 
             text  : 'say returned-on-stop'
         }]);
 
-        // Also confirm persisted readTranscript over the real HTTP wire carries the exact same entry.
+        // Also confirm persisted readTranscript over the real HTTP wire carries the exact same entries
+        // and strictly one turn_end per turn (cancelled on turn 1, end_turn on turn 2, interrupted without error on turn 3).
         const sessionId = sse.entries.find(e => e.sessionId)?.sessionId;
         const readBack  = await call('readTranscript', {agentId: seatId, sessionId});
 
@@ -413,7 +414,63 @@ test.describe('devFleetServer real-server ACP promptSeat + cancelSeatTurn + SSE 
             role  : 'user',
             source: 'cockpit',
             text  : 'say returned-on-stop'
-        }])
+        }]);
+
+        const turn3Ends = readBack.result.entries.filter(e => e.kind === 'turn_end' && e.turn === 3);
+
+        expect(turn3Ends).toHaveLength(1);
+        expect(turn3Ends[0]).toMatchObject({
+            interrupted: true,
+            kind       : 'turn_end',
+            stopReason : 'interrupted',
+            turn       : 3
+        });
+        expect(turn3Ends[0].error).toBeUndefined();
+        expect(sse.entries).toEqual(readBack.result.entries);
+
+        // 5. Restart the seat and crash mid-turn (`die`) -> live SSE and persisted transcript deliver
+        //    the exact same single error turn_end carrying the crash reason.
+        const restarted = await call('startAgent', seatId);
+
+        expect(restarted.ok, JSON.stringify(restarted)).toBe(true);
+        expect(restarted.result, JSON.stringify(restarted)).toMatchObject({id: seatId, running: true, state: 'running'});
+
+        const crashSse = await openSseClient(`${baseUrl}/fleet/seats/${seatId}/stream`, {
+            Authorization: `Bearer ${bearer}`
+        });
+
+        sseClients.push(crashSse);
+        expect(crashSse.status).toBe(200);
+        await expect.poll(() => crashSse.entries.length, {timeout: 5000}).toBe(readBack.result.entries.length);
+
+        expect((await call('promptSeat', {agentId: seatId, text: 'die'})).result).toEqual({
+            agentId: seatId,
+            ok     : true,
+            status : 'started'
+        });
+
+        await expect.poll(() => crashSse.entries.some(e => e.kind === 'turn_end' && e.turn === 4), {timeout: 5000}).toBe(true);
+        await expect.poll(async () => {
+            const runtime = await call('fleetRuntimeStatus');
+
+            return runtime.result?.find?.(row => row.agentId === seatId)?.state
+        }, {timeout: 5000}).toBe('failed');
+
+        const afterCrashRead = await call('readTranscript', {agentId: seatId, sessionId});
+
+        expect(afterCrashRead.ok, JSON.stringify(afterCrashRead)).toBe(true);
+
+        const turn4Ends = afterCrashRead.result.entries.filter(e => e.kind === 'turn_end' && e.turn === 4);
+
+        expect(turn4Ends).toHaveLength(1);
+        expect(turn4Ends[0]).toMatchObject({
+            interrupted: true,
+            kind       : 'turn_end',
+            stopReason : 'error',
+            turn       : 4
+        });
+        expect(turn4Ends[0].error).toContain('code 3');
+        expect(crashSse.entries).toEqual(afterCrashRead.result.entries)
     });
 
     test('real devFleetServer keeps a 20,018-character streamed agent answer and 20,018-character prompt whole across live SSE, readTranscript, and the JSONL file', async () => {

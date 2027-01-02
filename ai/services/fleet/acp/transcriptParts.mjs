@@ -451,6 +451,33 @@ export function parseTranscriptLine(line) {
 }
 
 /**
+ * @summary Builds one normalized `turn_end` entry payload and interruption flag from a settled
+ * turn outcome or mid-turn seat exit.
+ * @param {Object}      [options={}]
+ * @param {String|null} [options.cancelledBy=null]
+ * @param {String|null} [options.error=null]
+ * @param {String|null} [options.stopReason='end_turn']
+ * @param {Object|null} [options.usage=null]
+ * @returns {{interrupted: Boolean, payload: Object}}
+ */
+export function buildTurnEndEntry({cancelledBy=null, error=null, stopReason='end_turn', usage=null}={}) {
+    const
+        resolvedStop = stopReason ?? 'end_turn',
+        interrupted  = Boolean(error) || resolvedStop === 'cancelled' || resolvedStop === 'interrupted' || resolvedStop === 'error',
+        payload      = {
+            kind      : 'turn_end',
+            stopReason: resolvedStop
+        };
+
+    if (cancelledBy) payload.cancelledBy = cancelledBy;
+    if (usage)       payload.usage       = usage;
+    if (error)       payload.error       = error;
+    if (interrupted) payload.interrupted = true;
+
+    return {interrupted, payload}
+}
+
+/**
  * @summary Splits prompt content (string or ACP content-block array) into concatenated plain text
  * and any trailing non-text blocks.
  * @param {String|Object[]} content

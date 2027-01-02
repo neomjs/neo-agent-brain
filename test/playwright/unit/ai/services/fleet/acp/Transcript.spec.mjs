@@ -143,7 +143,12 @@ test.describe('Neo.ai.services.fleet.acp.Transcript', () => {
             .toEqual(afterReload.entries.map((_, index) => index + 1));
         expect(afterReload.entries.filter(entry => entry.kind === 'message' && entry.role === 'agent' && entry.text === 'Hello Ada'))
             .toHaveLength(1);
-        expect(afterReload.entries.at(-1)).toMatchObject({kind: 'turn_end', stopReason: 'error', turn: 5});
+
+        const turn5Ends = afterReload.entries.filter(entry => entry.kind === 'turn_end' && entry.turn === 5);
+
+        expect(turn5Ends).toHaveLength(1);
+        expect(turn5Ends[0]).toMatchObject({interrupted: true, kind: 'turn_end', stopReason: 'error', turn: 5});
+        expect(turn5Ends[0].error).toContain('code 3');
 
         // Destroying the seat destroys its transcript cleanly.
         const ref = second.transcript;
@@ -1606,5 +1611,275 @@ process.kill(process.pid, 'SIGKILL');
 
             expect(findSecrets(raw), `${name} triggered repository secret scanner`).toEqual([])
         }
+    });
+
+    test('stopping, crashing, cancelling, closing, or restarting a seat mid-turn emits exactly one turn_end across v1 and v2', async () => {
+        const until = predicate => expect.poll(predicate, {timeout: 5000}).toBe(true);
+
+        // 1. Stop mid-turn across both protocol v1 and v2: one interrupted turn_end, no error,
+        //    no duplicate on destroy/closeSession, and retention runs on seat exit.
+        for (const [label, extraArgs, allowProtocolV2] of [['v1', [], false], ['v2', ['--protocol', '2'], true]]) {
+            const
+                dir            = mkDir(`single-end-stop-${label}`),
+                workDir        = mkDir(`single-end-stop-work-${label}`),
+                gateFile       = path.join(workDir, 'hold.flag'),
+                presenceEvents = [],
+                seat           = trackSeat({
+                    agentId       : `seat-stop-${label}`,
+                    allowProtocolV2,
+                    args          : [AGENT, ...extraArgs],
+                    cwd           : workDir,
+                    recordPresence: payload => { presenceEvents.push(payload) },
+                    transcriptDir : dir
+                });
+
+            fs.mkdirSync(workDir, {recursive: true});
+
+            // Seed an older closed session so enforcing retention on stop can compress it.
+            const seed = trackTranscript({agentId: `seat-stop-${label}`, dir, seatMaxBytes: 1000});
+
+            seed.openSession('older-session');
+            seed.onTurnStart({content: 'x'.repeat(1200), sessionId: 'older-session'});
+            seed.onTurnEnd({sessionId: 'older-session', stopReason: 'end_turn'});
+            seed.destroy();
+
+            seat.transcript.seatMaxBytes = 1000;
+            expect(await seat.start()).toBe('idle');
+            const sessionId = seat.sessionId;
+            let   seenChunk = false;
+
+            seat.transcript.on('chunk', ({role, text}) => {
+                if (role === 'agent' && text.includes('working')) seenChunk = true
+            });
+
+            const pending = seat.prompt(`hold ${gateFile}`).catch(error => error);
+
+            await until(() => seenChunk);
+            await seat.stop();
+
+            const promptError = await pending;
+
+            expect(promptError).toBeInstanceOf(Error);
+            expect(promptError.message).toContain('the seat was stopped');
+
+            // Destroying immediately after stop must not write a second turn_end via closeSession(true).
+            seat.destroy();
+
+            const
+                recorded = readTranscript({agentId: `seat-stop-${label}`, dir, sessionId}),
+                turnEnds = recorded.entries.filter(entry => entry.kind === 'turn_end');
+
+            expect(turnEnds, `${label} stop should leave one turn_end`).toHaveLength(1);
+            expect(turnEnds[0]).toMatchObject({
+                interrupted: true,
+                kind       : 'turn_end',
+                stopReason : 'interrupted',
+                turn       : 1
+            });
+            expect(turnEnds[0].error).toBeUndefined();
+            expect(fs.existsSync(path.join(dir, 'older-session.jsonl.gz'))).toBe(true);
+            expect(presenceEvents.filter(event => event.action === 'terminal').at(-1))
+                .toMatchObject({action: 'terminal', terminalState: 'aborted'})
+        }
+
+        // 2. Crash mid-turn (die and SIGKILL) across v1 and v2: one error turn_end with redacted crash reason,
+        //    and restarting the same Seat instance continues cleanly with one turn_end on Turn 2.
+        for (const [label, extraArgs, allowProtocolV2, mode] of [
+            ['v1-die',     [],                  false, 'die'],
+            ['v1-sigkill', [],                  false, 'sigkill'],
+            ['v2-die',     ['--protocol', '2'], true,  'die'],
+            ['v2-sigkill', ['--protocol', '2'], true,  'sigkill']
+        ]) {
+            const
+                dir      = mkDir(`single-end-crash-${label}`),
+                workDir  = mkDir(`single-end-crash-work-${label}`),
+                gateFile = path.join(workDir, 'hold-crash.flag'),
+                seat     = trackSeat({
+                    agentId      : `seat-crash-${label}`,
+                    allowProtocolV2,
+                    args         : [AGENT, ...extraArgs],
+                    cwd          : workDir,
+                    transcriptDir: dir
+                });
+
+            fs.mkdirSync(workDir, {recursive: true});
+            expect(await seat.start()).toBe('idle');
+            const sessionId = seat.sessionId;
+
+            if (mode === 'die') {
+                await seat.prompt('die').catch(() => {})
+            } else {
+                let seenChunk = false;
+
+                seat.transcript.on('chunk', ({role, text}) => {
+                    if (role === 'agent' && text.includes('working')) seenChunk = true
+                });
+
+                const pending = seat.prompt(`hold ${gateFile}`).catch(() => {});
+
+                await until(() => seenChunk);
+                process.kill(seat.child.pid, 'SIGKILL');
+                await pending
+            }
+
+            expect(seat.state).toBe('failed');
+
+            const
+                recorded  = readTranscript({agentId: `seat-crash-${label}`, dir, sessionId}),
+                turn1Ends = recorded.entries.filter(entry => entry.kind === 'turn_end' && entry.turn === 1);
+
+            expect(turn1Ends, `${label} crash should leave one turn_end`).toHaveLength(1);
+            expect(turn1Ends[0]).toMatchObject({
+                interrupted: true,
+                kind       : 'turn_end',
+                stopReason : 'error',
+                turn       : 1
+            });
+            expect(turn1Ends[0].error).toContain(mode === 'die' ? 'code 3' : 'SIGKILL');
+
+            // Restarting the same Seat instance and completing Turn 2 records one clean turn_end on Turn 2.
+            expect(await seat.start()).toBe('idle');
+            await seat.prompt('say after-crash');
+            await seat.stop();
+
+            const afterRestart = readTranscript({agentId: `seat-crash-${label}`, dir, sessionId});
+
+            expect(afterRestart.entries.filter(entry => entry.kind === 'turn_end').map(entry => ({
+                interrupted: Boolean(entry.interrupted),
+                stopReason : entry.stopReason,
+                turn       : entry.turn
+            }))).toEqual([
+                {interrupted: true,  stopReason: 'error',    turn: 1},
+                {interrupted: false, stopReason: 'end_turn', turn: 2}
+            ])
+        }
+
+        // 3. Crash reason redaction: seat tokens and credential patterns never leak into turn_end.error.
+        const
+            redactDir  = mkDir('single-end-crash-redact'),
+            redactWork = mkDir('single-end-crash-redact-work'),
+            seatToken  = 'tok_crash_secret_987654321',
+            ghToken    = `ghp_${'R'.repeat(36)}`,
+            redactSeat = trackSeat({
+                agentId      : 'seat-crash-redact',
+                cwd          : redactWork,
+                serverToken  : seatToken,
+                transcriptDir: redactDir
+            });
+
+        fs.mkdirSync(redactWork, {recursive: true});
+        expect(await redactSeat.start()).toBe('idle');
+        const redactSessionId = redactSeat.sessionId;
+        const redactPending   = redactSeat.prompt('wait').catch(() => {});
+
+        await until(() => redactSeat.state === 'busy');
+        redactSeat.connection.close(new Error(`pipe broke with ${seatToken} and ${ghToken}`));
+        await redactPending;
+
+        const
+            redactRead = readTranscript({agentId: 'seat-crash-redact', dir: redactDir, sessionId: redactSessionId}),
+            redactEnds = redactRead.entries.filter(entry => entry.kind === 'turn_end');
+
+        expect(redactEnds).toHaveLength(1);
+        expect(redactEnds[0]).toMatchObject({interrupted: true, kind: 'turn_end', stopReason: 'error', turn: 1});
+        expect(redactEnds[0].error).not.toContain(seatToken);
+        expect(redactEnds[0].error).not.toContain(ghToken);
+
+        // 4. Cancel mid-turn across v1 and v2: one cancelled turn_end with cancelledBy, interrupted, no error.
+        for (const [label, extraArgs, allowProtocolV2] of [['v1', [], false], ['v2', ['--protocol', '2'], true]]) {
+            const
+                dir     = mkDir(`single-end-cancel-${label}`),
+                workDir = mkDir(`single-end-cancel-work-${label}`),
+                seat    = trackSeat({
+                    agentId      : `seat-cancel-${label}`,
+                    allowProtocolV2,
+                    args         : [AGENT, ...extraArgs],
+                    cwd          : workDir,
+                    transcriptDir: dir
+                });
+
+            fs.mkdirSync(workDir, {recursive: true});
+            expect(await seat.start()).toBe('idle');
+            const sessionId = seat.sessionId;
+            let   seenWait  = false;
+
+            seat.transcript.on('chunk', ({role, text}) => {
+                if (role === 'agent' && text.includes('waiting')) seenWait = true
+            });
+
+            const pending = seat.prompt('wait');
+
+            await until(() => seenWait);
+            expect(seat.cancel({actor: 'owner:test-cancel'})).toBe(true);
+            await pending;
+            await seat.stop();
+
+            const
+                recorded = readTranscript({agentId: `seat-cancel-${label}`, dir, sessionId}),
+                turnEnds = recorded.entries.filter(entry => entry.kind === 'turn_end');
+
+            expect(turnEnds, `${label} cancel should leave one turn_end`).toHaveLength(1);
+            expect(turnEnds[0]).toMatchObject({
+                cancelledBy: 'owner:test-cancel',
+                interrupted: true,
+                kind       : 'turn_end',
+                stopReason : 'cancelled',
+                turn       : 1
+            });
+            expect(turnEnds[0].error).toBeUndefined()
+        }
+
+        // 5. Server killed mid-turn (no stateChange/turnEnd before exit): reopening writes one interrupted
+        //    turn_end, and reopening repeatedly never duplicates it; direct closeSession(true) + trailing
+        //    onTurnEnd also writes only one turn_end.
+        const
+            reopenDir   = mkDir('single-end-reopen'),
+            crashedPath = path.join(reopenDir, 'mid-turn-kill.jsonl');
+
+        fs.mkdirSync(reopenDir, {mode: 0o700, recursive: true});
+        fs.writeFileSync(crashedPath, `${JSON.stringify({
+            agentId  : 'seat-reopen',
+            kind     : 'message',
+            role     : 'user',
+            seq      : 1,
+            sessionId: 'mid-turn-kill',
+            text     : 'killed before turn end',
+            ts       : '2026-12-27T00:00:00.000Z',
+            turn     : 1
+        })}\n`, {mode: 0o600});
+
+        const firstOpen = trackTranscript({agentId: 'seat-reopen', dir: reopenDir});
+
+        firstOpen.openSession('mid-turn-kill');
+        firstOpen.openSession('mid-turn-kill');
+        firstOpen.destroy();
+
+        const secondOpen = trackTranscript({agentId: 'seat-reopen', dir: reopenDir});
+
+        secondOpen.openSession('mid-turn-kill');
+        secondOpen.destroy();
+
+        const
+            reopenRead = readTranscript({agentId: 'seat-reopen', dir: reopenDir, sessionId: 'mid-turn-kill'}),
+            reopenEnds = reopenRead.entries.filter(entry => entry.kind === 'turn_end');
+
+        expect(reopenEnds).toHaveLength(1);
+        expect(reopenEnds[0]).toMatchObject({interrupted: true, kind: 'turn_end', stopReason: 'interrupted', turn: 1});
+        expect(reopenEnds[0].error).toBeUndefined();
+
+        const closeRace = trackTranscript({agentId: 'seat-close-race', dir: reopenDir});
+
+        closeRace.openSession('close-then-turnend');
+        closeRace.onTurnStart({content: 'active turn', sessionId: 'close-then-turnend'});
+        closeRace.closeSession(true);
+        closeRace.onTurnEnd({error: 'late error', sessionId: 'close-then-turnend', stopReason: 'error'});
+        closeRace.destroy();
+
+        const closeRaceEnds = readTranscript({agentId: 'seat-close-race', dir: reopenDir, sessionId: 'close-then-turnend'})
+            .entries.filter(entry => entry.kind === 'turn_end');
+
+        expect(closeRaceEnds).toHaveLength(1);
+        expect(closeRaceEnds[0]).toMatchObject({interrupted: true, kind: 'turn_end', stopReason: 'interrupted', turn: 1});
+        expect(closeRaceEnds[0].error).toBeUndefined()
     })
 });

@@ -207,7 +207,8 @@ export async function runSeatTurn(seat, {author=null, content, reject, resolve, 
         const
             cancelledBy  = seat.turnCancelledBy,
             scrubbed     = seat.redactError(error),
-            authRequired = scrubbed?.code === ERROR_CODES.authRequired;
+            authRequired = scrubbed?.code === ERROR_CODES.authRequired,
+            stopped      = !seat.child && seat.state === 'stopped';
 
         seat.turnCancelledBy = null;
 
@@ -228,12 +229,12 @@ export async function runSeatTurn(seat, {author=null, content, reject, resolve, 
             answer    : null,
             ...(cancelledBy ? {cancelledBy} : {}),
             endedAt   : new Date(nowFn()).toISOString(),
-            error     : scrubbed?.message ?? seat.redact(String(error)),
-            errorData : error?.data ? seat.redact(error.data) : null,
+            error     : stopped ? null : (scrubbed?.message ?? seat.redact(String(error))),
+            errorData : stopped ? null : (error?.data ? seat.redact(error.data) : null),
             seat,
             sessionId : seat.sessionId,
             startedAt,
-            stopReason: 'error',
+            stopReason: stopped ? 'interrupted' : 'error',
             turnId,
             usage     : null
         });
