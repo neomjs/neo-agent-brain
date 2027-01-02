@@ -70,7 +70,7 @@ async function startPlane(identities) {
 }
 
 /**
- * @summary Allocates an ephemeral loopback TCP port.
+ * @summary Allocates an ephemeral loopback TCP port for tests whose child binds `NEO_FLEET_PORT`.
  * @returns {Promise<Number>}
  */
 function allocatePort() {
@@ -80,6 +80,33 @@ function allocatePort() {
             server.close(() => resolve(port))
         })
     })
+}
+
+/**
+ * @summary Holds an exclusive loopback TCP listener on an OS-assigned port for the lifetime of a
+ * fail-closed boot test. Keeping the socket bound eliminates the released-ephemeral-port TOCTOU
+ * race across parallel workers, forces any child attempt to bind `NEO_FLEET_PORT` into an immediate
+ * `EADDRINUSE` refusal, and counts any probe connections made against the occupied port.
+ * @returns {Promise<{port: Number, connections: Function, close: Function}>}
+ */
+async function startPortSentinel() {
+    let connections = 0;
+
+    const server = net.createServer(socket => {
+        connections++;
+        socket.destroy()
+    });
+
+    await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen({host: '127.0.0.1', port: 0, exclusive: true}, resolve)
+    });
+
+    return {
+        port       : server.address().port,
+        connections: () => connections,
+        close      : () => new Promise(resolve => server.close(() => resolve()))
+    }
 }
 
 /**
@@ -143,12 +170,14 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
             NEO_REM_RUN_STATE_DIR   : path.join(dir, 'rem-runs'),
             NEO_FLEET_DATA_DIR      : path.join(dir, 'fleet'),
             NEO_FLEET_AGENTS_ROOT   : path.join(dir, 'fleet', 'agents'),
-            NEO_FLEET_PORT          : String(await allocatePort()),
-            NEO_FLEET_SIGNING_KEY   : privateKey.export({type: 'pkcs8', format: 'pem'}),
-            NEO_FLEET_PLANE_BASE    : plane.base,
-            NEO_FLEET_PLANE_BEARER  : PLANE_BEARER,
-            NEO_AGENT_IDENTITY      : VIEWER,
-            NEO_NL_PORT             : String(nlPort),
+            NEO_FLEET_PORT          : overrides.NEO_FLEET_PORT !== undefined
+                ? String(overrides.NEO_FLEET_PORT)
+                : String(await allocatePort()),
+            NEO_FLEET_SIGNING_KEY : privateKey.export({type: 'pkcs8', format: 'pem'}),
+            NEO_FLEET_PLANE_BASE  : plane.base,
+            NEO_FLEET_PLANE_BEARER: PLANE_BEARER,
+            NEO_AGENT_IDENTITY    : VIEWER,
+            NEO_NL_PORT           : String(nlPort),
             ...overrides
         }
     }
@@ -352,25 +381,33 @@ test.describe('devFleetServer receives its process bearer on the launcher pipe (
         }
     ]) {
         test(`refuses boot fail-closed without listening on ${name}`, async () => {
-            const
-                env   = await fleetEnv(envOverrides),
-                fleet = startFleet(env, extraPipes);
+            const sentinel = await startPortSentinel();
 
-            writeFrame?.(fleet.child.stdio[3]);
+            try {
+                const
+                    env   = await fleetEnv({...envOverrides, NEO_FLEET_PORT: String(sentinel.port)}),
+                    fleet = startFleet(env, extraPipes);
 
-            await expect.poll(() => fleet.child.exitCode, {timeout: 60_000, message: () => fleet.log().slice(-3000)})
-                .toBe(1);
+                writeFrame?.(fleet.child.stdio[3]);
 
-            expect(fleet.log()).toMatch(expectedReason);
-            expect(fleet.log()).not.toContain('[fleet] authenticated app<->fleet transport listening');
-            if (secretToForbid) {
-                expect(fleet.log()).not.toContain(secretToForbid)
+                await expect.poll(() => fleet.child.exitCode, {timeout: 60_000, message: () => fleet.log().slice(-3000)})
+                    .toBe(1);
+
+                expect(fleet.log()).toMatch(expectedReason);
+                expect(sentinel.connections()).toBe(0);
+                expect(fleet.log()).not.toContain('[fleet] authenticated app<->fleet transport listening');
+                expect(fleet.log()).not.toContain('[fleet] boot phase transport');
+                expect(fleet.log()).not.toContain('EADDRINUSE');
+                expect(fleet.log()).not.toContain('is occupied and NOT reusable');
+                if (secretToForbid) {
+                    expect(fleet.log()).not.toContain(secretToForbid)
+                }
+                if (envOverrides.NEO_FLEET_BEARER) {
+                    expect(fleet.log()).not.toContain(envOverrides.NEO_FLEET_BEARER)
+                }
+            } finally {
+                await sentinel.close()
             }
-            if (envOverrides.NEO_FLEET_BEARER) {
-                expect(fleet.log()).not.toContain(envOverrides.NEO_FLEET_BEARER)
-            }
-
-            await expect(fetch(`http://127.0.0.1:${env.NEO_FLEET_PORT}/fleet/probe`)).rejects.toThrow()
         })
     }
 

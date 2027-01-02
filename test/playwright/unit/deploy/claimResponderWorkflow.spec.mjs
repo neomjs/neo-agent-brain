@@ -4,14 +4,15 @@ import path               from 'node:path';
 import {load as loadYaml} from 'js-yaml';
 
 const
-    repoRoot             = path.resolve(process.cwd()),
-    claimWorkflowPath    = path.join(repoRoot, '.github/workflows/claim-responder.yml'),
-    mergeWorkflowPath    = path.join(repoRoot, '.github/workflows/merge-comment.yml'),
-    contributingPath     = path.join(repoRoot, 'CONTRIBUTING.md'),
-    CANONICAL_ENGINE_SHA = '3a1c247551a378c11434bbee7fe3063043d0840f',
-    LEGACY_ENGINE_SHA    = '049850eda36e203580f8f00bbce6943e86419311',
-    PERMISSION_RANK      = Object.freeze({none: 0, read: 1, write: 2}),
-    CALLED_CLAIM_PERMS   = Object.freeze({
+    repoRoot            = path.resolve(process.cwd()),
+    claimWorkflowPath   = path.join(repoRoot, '.github/workflows/claim-responder.yml'),
+    mergeWorkflowPath   = path.join(repoRoot, '.github/workflows/merge-comment.yml'),
+    releaseWorkflowPath = path.join(repoRoot, '.github/workflows/release-held-runs.yml'),
+    contributingPath    = path.join(repoRoot, 'CONTRIBUTING.md'),
+    LEGACY_ENGINE_SHA   = '049850eda36e203580f8f00bbce6943e86419311',
+    HEX_SHA_RE          = /^[0-9a-f]{40}$/,
+    PERMISSION_RANK     = Object.freeze({none: 0, read: 1, write: 2}),
+    CALLED_CLAIM_PERMS  = Object.freeze({
         actions        : 'write',
         checks         : 'read',
         contents       : 'read',
@@ -33,6 +34,63 @@ const
 function readWorkflow(filePath) {
     const raw = fs.readFileSync(filePath, 'utf8');
     return {doc: loadYaml(raw), raw}
+}
+
+/**
+ * @summary Extracts the immutable 40-lowercase-hex commit SHA from an Engine reusable-workflow `uses` reference.
+ * @param {String|undefined} uses Workflow job `uses` value.
+ * @param {String} expectedWorkflowFile Expected workflow filename under `neomjs/neo/.github/workflows/`.
+ * @returns {String|null} The 40-character lowercase hex SHA when valid, or `null` on path or ref mismatch.
+ */
+function extractPinnedEngineWorkflowSha(uses, expectedWorkflowFile) {
+    if (typeof uses !== 'string') return null;
+
+    const prefix = `neomjs/neo/.github/workflows/${expectedWorkflowFile}@`;
+
+    if (!uses.startsWith(prefix)) return null;
+
+    const ref = uses.slice(prefix.length);
+
+    return HEX_SHA_RE.test(ref) ? ref : null
+}
+
+/**
+ * @summary Validates that Engine reusable-workflow callers pin one shared immutable 40-hex SHA in lockstep and reject the legacy SHA.
+ * @param {Array<{file: String, uses: String|undefined}>} callers Workflow filenames paired with their job `uses` strings.
+ * @returns {{sha: String|null, violations: String[]}} Shared pinned SHA when valid, plus mismatch descriptions (empty when valid).
+ */
+function validatePinnedEngineWorkflowCallers(callers) {
+    const
+        violations = [],
+        pins       = [];
+
+    for (const {file, uses} of callers) {
+        const sha = extractPinnedEngineWorkflowSha(uses, file);
+
+        if (!sha) {
+            violations.push(`${file}: expected immutable 40-hex pin on neomjs/neo/.github/workflows/${file}@<40-hex>, got '${uses ?? ''}'`);
+            continue
+        }
+
+        if (sha === LEGACY_ENGINE_SHA) {
+            violations.push(`${file}: pins superseded legacy Engine SHA ${LEGACY_ENGINE_SHA}`)
+        }
+
+        pins.push({file, sha})
+    }
+
+    const uniqueShas = [...new Set(pins.map(({sha}) => sha))];
+
+    if (uniqueShas.length > 1) {
+        violations.push(
+            `Engine workflow callers must pin one shared SHA in lockstep, found skew: ${pins.map(({file, sha}) => `${file}@${sha}`).join(', ')}`
+        )
+    }
+
+    return {
+        sha: violations.length === 0 && uniqueShas.length === 1 ? uniqueShas[0] : null,
+        violations
+    }
 }
 
 /**
@@ -97,7 +155,7 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
     });
 
     test('new pushes use the same pinned Engine evaluator without a local queue or manual inputs', () => {
-        const {doc} = readWorkflow(path.join(repoRoot, '.github/workflows/release-held-runs.yml'));
+        const {doc, raw} = readWorkflow(releaseWorkflowPath);
 
         expect(doc.on).toEqual({pull_request_target: {types: ['opened', 'reopened', 'synchronize']}});
         expect(doc.permissions).toEqual({
@@ -110,15 +168,19 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
         expect(doc.jobs).toEqual({
             release: {
                 if  : `github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["COLLABORATOR","MEMBER","OWNER"]'), github.event.pull_request.author_association)`,
-                uses: `neomjs/neo/.github/workflows/release-held-runs.yml@${CANONICAL_ENGINE_SHA}`
+                uses: expect.stringMatching(/^neomjs\/neo\/\.github\/workflows\/release-held-runs\.yml@[0-9a-f]{40}$/)
             }
-        })
+        });
+        expect(raw).not.toContain('actions/checkout');
+        expect(raw).not.toContain('pull_request.head');
+        expect(raw).not.toContain(LEGACY_ENGINE_SHA);
     });
 
-    test('claim-responder and merge-comment pin the exact immutable canonical Engine SHA with zero local concurrency, inputs, or steps', () => {
+    test('claim-responder, merge-comment, and release-held-runs pin one shared immutable Engine SHA with zero local concurrency, inputs, or steps', () => {
         const
             claim        = readWorkflow(claimWorkflowPath),
             merge        = readWorkflow(mergeWorkflowPath),
+            release      = readWorkflow(releaseWorkflowPath),
             claimEntries = Object.entries(claim.doc.jobs ?? {}),
             mergeEntries = Object.entries(merge.doc.jobs ?? {});
 
@@ -128,7 +190,6 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
 
         const respond = claimEntries[0][1];
         expect(respond.concurrency).toBeUndefined();
-        expect(respond.uses).toBe(`neomjs/neo/.github/workflows/claim-responder.yml@${CANONICAL_ENGINE_SHA}`);
         expect(respond.with).toBeUndefined();
         expect(respond.secrets).toBeUndefined();
         expect(respond.steps).toBeUndefined();
@@ -149,13 +210,65 @@ test.describe('claim-responder and merge-comment workflow caller contract', () =
 
         const comment = mergeEntries[0][1];
         expect(comment.concurrency).toBeUndefined();
-        expect(comment.uses).toBe(`neomjs/neo/.github/workflows/merge-comment.yml@${CANONICAL_ENGINE_SHA}`);
         expect(comment.with).toBeUndefined();
         expect(comment.steps).toBeUndefined();
         expect(comment['runs-on']).toBeUndefined();
         expect(merge.raw).not.toContain('actions/checkout');
         expect(merge.raw).not.toContain('pull_request.head');
         expect(merge.raw).not.toContain(LEGACY_ENGINE_SHA);
+
+        const pinValidation = validatePinnedEngineWorkflowCallers([
+            {file: 'claim-responder.yml',   uses: respond.uses},
+            {file: 'merge-comment.yml',     uses: comment.uses},
+            {file: 'release-held-runs.yml', uses: release.doc.jobs?.release?.uses}
+        ]);
+
+        expect(pinValidation.violations).toEqual([]);
+        expect(pinValidation.sha).toMatch(HEX_SHA_RE);
+    });
+
+    test('Engine workflow pin validator accepts lockstep SHA bumps and rejects skew, mutable refs, wrong paths, and the legacy SHA', () => {
+        const
+            priorSha  = '3a1c247551a378c11434bbee7fe3063043d0840f',
+            bumpedSha = '836a91a5de9472d98761942742200dcf7f052d13';
+
+        expect(validatePinnedEngineWorkflowCallers([
+            {file: 'claim-responder.yml',   uses: `neomjs/neo/.github/workflows/claim-responder.yml@${bumpedSha}`},
+            {file: 'merge-comment.yml',     uses: `neomjs/neo/.github/workflows/merge-comment.yml@${bumpedSha}`},
+            {file: 'release-held-runs.yml', uses: `neomjs/neo/.github/workflows/release-held-runs.yml@${bumpedSha}`}
+        ])).toEqual({sha: bumpedSha, violations: []});
+
+        const skewed = validatePinnedEngineWorkflowCallers([
+            {file: 'claim-responder.yml',   uses: `neomjs/neo/.github/workflows/claim-responder.yml@${priorSha}`},
+            {file: 'merge-comment.yml',     uses: `neomjs/neo/.github/workflows/merge-comment.yml@${bumpedSha}`},
+            {file: 'release-held-runs.yml', uses: `neomjs/neo/.github/workflows/release-held-runs.yml@${bumpedSha}`}
+        ]);
+        expect(skewed.sha).toBeNull();
+        expect(skewed.violations).toEqual([
+            `Engine workflow callers must pin one shared SHA in lockstep, found skew: claim-responder.yml@${priorSha}, merge-comment.yml@${bumpedSha}, release-held-runs.yml@${bumpedSha}`
+        ]);
+
+        const mutableAndMalformed = validatePinnedEngineWorkflowCallers([
+            {file: 'claim-responder.yml',   uses: 'neomjs/neo/.github/workflows/claim-responder.yml@dev'},
+            {file: 'merge-comment.yml',     uses: 'neomjs/neo/.github/workflows/merge-comment.yml@v2.37.11'},
+            {file: 'release-held-runs.yml', uses: `neomjs/neo/.github/workflows/claim-responder.yml@${bumpedSha}`}
+        ]);
+        expect(mutableAndMalformed.sha).toBeNull();
+        expect(mutableAndMalformed.violations).toHaveLength(3);
+        expect(extractPinnedEngineWorkflowSha(`neomjs/neo/.github/workflows/claim-responder.yml@${bumpedSha.slice(0, 12)}`, 'claim-responder.yml')).toBeNull();
+        expect(extractPinnedEngineWorkflowSha(`neomjs/neo/.github/workflows/claim-responder.yml@${bumpedSha.toUpperCase()}`, 'claim-responder.yml')).toBeNull();
+
+        const legacy = validatePinnedEngineWorkflowCallers([
+            {file: 'claim-responder.yml',   uses: `neomjs/neo/.github/workflows/claim-responder.yml@${LEGACY_ENGINE_SHA}`},
+            {file: 'merge-comment.yml',     uses: `neomjs/neo/.github/workflows/merge-comment.yml@${LEGACY_ENGINE_SHA}`},
+            {file: 'release-held-runs.yml', uses: `neomjs/neo/.github/workflows/release-held-runs.yml@${LEGACY_ENGINE_SHA}`}
+        ]);
+        expect(legacy.sha).toBeNull();
+        expect(legacy.violations).toEqual([
+            `claim-responder.yml: pins superseded legacy Engine SHA ${LEGACY_ENGINE_SHA}`,
+            `merge-comment.yml: pins superseded legacy Engine SHA ${LEGACY_ENGINE_SHA}`,
+            `release-held-runs.yml: pins superseded legacy Engine SHA ${LEGACY_ENGINE_SHA}`
+        ]);
     });
 
     test('only read access to Actions cannot cover the nested held-run job', () => {
