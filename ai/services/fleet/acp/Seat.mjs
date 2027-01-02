@@ -180,7 +180,7 @@ class Seat extends Base {
          */
         optionState_: null,
         /**
-         * Optional folder where per-seat option choices (`options.json`) are persisted.
+         * The folder in which this seat keeps its option choices (`options.json`). Without one they end with it.
          * @member {String|null} optionsDir=null
          */
         optionsDir: null,
@@ -209,12 +209,6 @@ class Seat extends Base {
          * @member {Number|null} permissionTimeoutMs=null
          */
         permissionTimeoutMs: null,
-        /**
-         * Whether to persist per-seat option choices under `AiConfig.fleet.agentsRoot/<agentId>/options.json`
-         * when {@link #optionsDir} is not explicitly set.
-         * @member {Boolean} persistOptions=false
-         */
-        persistOptions: false,
         /**
          * Negotiated ACP protocol version: `null` before the first hello, then the version agreed last (`1` or `2`).
          * @member {Number|null} protocolVersion_=null

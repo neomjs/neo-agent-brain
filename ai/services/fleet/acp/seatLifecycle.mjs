@@ -790,6 +790,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         env                : seatEnv,
         mcpServers         : opts.mcpServers ?? null,
         nodePath           : opts.nodePath ?? null,
+        optionsDir         : seatRoot,
         permissionTimeoutMs: opts.permissionTimeoutMs ?? null,
         recordPresence,
         serverPlan,

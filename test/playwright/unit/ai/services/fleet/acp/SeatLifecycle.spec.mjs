@@ -408,6 +408,58 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         expect(await send('setSeatOption', option)).toMatchObject({ok: false, reason: 'not-running-here'})
     });
 
+    test('what a person chose for a seat survives a Fleet restart, and a mode without oversight waits for a yes without holding the start', async () => {
+        installFakeAgentVersion('second-acp', '2.0.0', ['--with-oversight'], OPTIONS_FIXTURE);
+
+        const
+            admission = {ownerPrincipal: operatorPrincipal},
+            ids       = ['neo-acp-one', 'neo-acp-two'],
+            choose    = (agentId, optionId, value) => optionService.setSeatOption({agentId, optionId, value}, admission),
+            chosen    = agentId => Object.fromEntries(FleetLifecycleService.getSeat(agentId).configOptions
+                .filter(({id}) => ['mode', 'model'].includes(id)).map(({currentValue, id}) => [id, currentValue])),
+            sayYes    = ({request}) => permissionService.answerPermission({optionId: 'allow_once', requestId: request.requestId}, admission),
+            startAll  = async () => {
+                for (const id of ids) await FleetLifecycleService.start(id, {cwd: workDir})
+            },
+            restart   = async () => {
+                await FleetLifecycleService.stopSelfOwningSeats();
+                simulateFleetRestart();
+                await startAll()
+            };
+
+        ids.forEach(id => FleetRegistryService.defineAgent(
+            {acpAgent: 'second-acp', credential: `ghp_${id}`, githubUsername: id, harnessType: 'acp', id, launchOwner: 'fleet'}, admission
+        ));
+        await startAll();
+
+        expect((await choose(ids[0], 'model', 'opencode/deepseek-v4.1-flash-free')).status).toBe('applied');
+        expect((await choose(ids[0], 'mode',  'plan')).status).toBe('applied');
+        expect((await choose(ids[1], 'model', 'opencode/flint-v1.1-free')).status).toBe('applied');
+
+        await restart();
+
+        expect(ids.map(chosen)).toEqual([
+            {mode: 'plan',  model: 'opencode/deepseek-v4.1-flash-free'},
+            {mode: 'build', model: 'opencode/flint-v1.1-free'}
+        ]);
+
+        permissionService.on('requestOpen', sayYes);
+        expect((await choose(ids[0], 'mode', 'yolo')).status).toBe('applied');
+        permissionService.un('requestOpen', sayYes);
+
+        // Nobody is there to answer now. A start that asked would wait until its time is up
+        await restart();
+
+        expect(chosen(ids[0])).toEqual({mode: 'build', model: 'opencode/deepseek-v4.1-flash-free'});
+        expect(permissionService.listPermissionRequests({}, admission).count).toBe(0);
+        expect(optionService.getOptionState({agentId: ids[0]}, admission).optionState.pendingConfirmations)
+            .toMatchObject([{currentValue: 'build', desiredValue: 'yolo', optionId: 'mode'}]);
+
+        permissionService.on('requestOpen', sayYes);
+        expect((await choose(ids[0], 'mode', 'yolo')).status).toBe('applied');
+        expect(optionService.getOptionState({agentId: ids[0]}, admission).optionState.pendingConfirmations).toEqual([])
+    });
+
     test('unknown or missing acpAgent is refused listing known agent IDs and stores nothing; plane-mode preserves acpAgent/acpVersion', async () => {
         expect(() => FleetRegistryService.defineAgent({
             acpAgent      : 'no-such-agent',
