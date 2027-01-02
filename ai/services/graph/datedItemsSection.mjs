@@ -45,6 +45,12 @@ export const LOOK_BACK_KIND = 'look-back';
 export const P0_KIND = 'p0';
 
 /**
+ * `kind` of a mountain, the one large outcome its `seats` work on for weeks. It has no date.
+ * @type {String}
+ */
+export const MOUNTAIN_KIND = 'mountain';
+
+/**
  * How many days ahead of its date a row already is its owner's next promise.
  * @type {Number}
  */
@@ -226,8 +232,8 @@ export function readDatedItems({
     };
 }
 
-/** @summary Picks the open P0 out of one {@link readDatedItems} answer, or `null`. */
-const findOpenP0 = ({overdue, next, missing}) => [...overdue, ...next, ...missing].find(row => row.kind === P0_KIND) ?? null;
+/** @summary Picks the first open row of a kind, dated or not, out of one {@link readDatedItems} answer, or `null`. */
+const findOpen = ({overdue, next, missing}, kind) => [...overdue, ...next, ...missing].find(row => row.kind === kind) ?? null;
 
 /**
  * @summary Returns the open P0 that binds a seat, dated or not, or `null`.
@@ -238,7 +244,16 @@ const findOpenP0 = ({overdue, next, missing}) => [...overdue, ...next, ...missin
  * @returns {Object|null}
  */
 export function readOpenP0({identity, readFile, sourcePath}) {
-    return findOpenP0(readDatedItems({owner: identity.replace(/^@/, ''), readFile, sourcePath}));
+    return findOpen(readDatedItems({owner: identity.replace(/^@/, ''), readFile, sourcePath}), P0_KIND);
+}
+
+/**
+ * @summary Returns the mountain a seat works on, or `null`.
+ * @param {Object} options As in {@link readOpenP0}.
+ * @returns {Object|null}
+ */
+export function readMountain({identity, readFile, sourcePath}) {
+    return findOpen(readDatedItems({owner: identity.replace(/^@/, ''), readFile, sourcePath}), MOUNTAIN_KIND);
 }
 
 /**
@@ -260,7 +275,7 @@ export function readNextPromise({identity, now = new Date(), readFile, sourcePat
           lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS),
           isLookBackDue          = row => row.kind === LOOK_BACK_KIND && row.due <= today;
 
-    return findOpenP0(items) ?? [...overdue, ...next]
+    return findOpen(items, P0_KIND) ?? [...overdue, ...next]
         .filter(row => row.due <= lastDay)
         .sort((a, b) => isLookBackDue(b) - isLookBackDue(a) || a.due.localeCompare(b.due))[0] ?? null;
 }

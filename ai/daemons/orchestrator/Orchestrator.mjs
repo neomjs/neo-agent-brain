@@ -87,7 +87,7 @@ import {createRemDigestion}                           from '../../../src/evoluti
 import ConceptDiscoveryService                        from '../../services/ingestion/ConceptDiscoveryService.mjs';
 import SwarmHeartbeatService                          from './services/SwarmHeartbeatService.mjs';
 import GoldenPathSynthesizer                          from '../../services/graph/GoldenPathSynthesizer.mjs';
-import {readNextPromise}                              from '../../services/graph/datedItemsSection.mjs';
+import {readMountain, readNextPromise}                from '../../services/graph/datedItemsSection.mjs';
 import {getDueTask as tenantRepoSyncGetDueTaskImport} from './scheduling/tenantRepoSync.mjs';
 import {authorityLeaseFilename}                       from './authorityLease.mjs';
 import {FileLeaseLostError}                           from '../shared/fileLease.mjs';
@@ -414,6 +414,7 @@ export class Orchestrator extends OrchestratorBase {
             windowMs, minIntervalMs, deliveredWithoutSuccessorMs,
             writeLog          : this.writeLog.bind(this),
             publishDefectNote : note => this.publishDefectNote(note),
+            readMountain      : identity => readMountain({identity, sourcePath: this.datedItemsSourcePath}),
             readNextPromise   : identity => readNextPromise({identity, sourcePath: this.datedItemsSourcePath}),
             readRotationRecord: readWakeRecord,
             waitsLogged       : this.rotationWaitsLogged

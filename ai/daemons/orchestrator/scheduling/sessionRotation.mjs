@@ -399,6 +399,7 @@ export async function runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog =
  * @param {Function} options.writeLog `(level, message)`.
  * @param {Function} [options.publishDefectNote] `(note) => Promise`, the mailbox publisher an `incomplete`
  *   record's note goes through.
+ * @param {Function} [options.readMountain] `identity => Object|null`, the row of the seat's mountain, private like the next.
  * @param {Function} [options.readNextPromise] `identity => Object|null`, the seat's next row of the dated register
  *   for the prompt. Its text is private, so no log line carries it.
  * @param {Function} [options.readRotationRecord] `({subscriptionId, eventId}) => Promise<Object|null>`, the
@@ -410,7 +411,7 @@ export async function runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog =
  * @param {Number} [options.now=Date.now()]
  * @returns {Promise<{requested: Number, completed: Number, refused: Number, incomplete: Number, waiting: Number}>}
  */
-export async function runSessionRotation({db, deliver, emitWakePulse, operatorPresence, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, writeLog, publishDefectNote, readNextPromise, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
+export async function runSessionRotation({db, deliver, emitWakePulse, operatorPresence, windowMs, minIntervalMs, deliveredWithoutSuccessorMs, writeLog, publishDefectNote, readMountain, readNextPromise, readRotationRecord, waitsLogged = new Map(), now = Date.now()}) {
     if (typeof emitWakePulse === 'function') {
         await runSeatSleepWakes({db, emitWakePulse, windowMs, writeLog, now})
     }
@@ -529,7 +530,7 @@ export async function runSessionRotation({db, deliver, emitWakePulse, operatorPr
             subscription    : route,
             receiptMessageId: receipt.id,
             oldSessionId    : record.oldSessionId,
-            prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence, promise: readNextPromise?.(identity), wakeAt: receipt.wakeAt ?? seatSleep?.wakeAt ?? null, wokenBy: record.wokenBy}),
+            prompt          : buildRotationPrompt({agentIdentity: identity, receiptMessageId: receipt.id, operatorPresence, mountain: readMountain?.(identity), promise: readNextPromise?.(identity), wakeAt: receipt.wakeAt ?? seatSleep?.wakeAt ?? null, wokenBy: record.wokenBy}),
             emittedAt       : nowIso,
             holdUntil       : new Date(effectiveDueAt(receipt, {seatSleep, manualWokenAt, heldUntil}) + windowMs).toISOString()
         }));

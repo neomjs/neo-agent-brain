@@ -147,7 +147,7 @@ const rotationOf = (db, id) => JSON.parse(db.prepare('SELECT data FROM Nodes WHE
  * @summary One lane pass over `db` with a recording sender and defect-note publisher.
  * @returns {Promise<{outcome: Object, sent: Object[], logs: Object[], notes: Object[]}>}
  */
-async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence = {mode: 'present', until: null}, publishDefectNote, readNextPromise, readRotationRecord, waitsLogged} = {}) {
+async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence = {mode: 'present', until: null}, publishDefectNote, readMountain, readNextPromise, readRotationRecord, waitsLogged} = {}) {
     const sent    = [], logs = [], notes = [];
     const outcome = await runSessionRotation({
         db,
@@ -158,6 +158,7 @@ async function runLane(db, {now = NOW, delivery = 'delivered', operatorPresence 
         deliveredWithoutSuccessorMs: TYPED_MS,
         writeLog                   : (level, message) => logs.push({level, message}),
         publishDefectNote          : publishDefectNote || (async note => { notes.push(note) }),
+        readMountain,
         readNextPromise,
         readRotationRecord,
         waitsLogged,
@@ -399,7 +400,7 @@ test.describe('session-rotation lane (#1383)', () => {
         const {sent, logs} = await runLane(db, {readNextPromise: identity => { asked.push(identity); return promise }}),
               {prompt}     = sent[0].envelope.payload,
               plain        = buildRotationPrompt({agentIdentity: SEAT, receiptMessageId: 'MESSAGE:receipt', operatorPresence: {mode: 'present', until: null}}),
-              sentence     = ' Before its other steps, move your next dated promise: three of five walks passed (row fm-walks, due 2026-11-20). It leaves with its receipt.';
+              sentence     = ' Before the handover\'s other steps, move your next dated promise: three of five walks passed (row fm-walks, due 2026-11-20). It leaves with its receipt.';
 
         expect(asked).toEqual([SEAT]);
         // one sentence more, and not a letter of the rest changes
@@ -417,10 +418,31 @@ test.describe('session-rotation lane (#1383)', () => {
         insertSelfMessage(db, 'MESSAGE:receipt', 10);
 
         const {sent, logs} = await runLane(db, {readNextPromise: () => ({id: 'p0-fire', item: 'the fire\n   in the hall', kind: 'p0'})}),
-              sentence     = ' Before its other steps stands an open P0: the fire in the hall (row p0-fire). Nothing else comes before it, and only the operator closes it.';
+              sentence     = ' Before the handover\'s other steps stands an open P0: the fire in the hall (row p0-fire). Nothing else comes before it, and only the operator closes it.';
 
         expect(sent[0].envelope.payload.prompt).toBe(plain.replace(' The operator is present.', `${sentence} The operator is present.`));
         expect(JSON.stringify(logs)).not.toContain('fire in')
+    });
+
+    test('a seat\'s mountain stays in front of its dated promise, an open P0 silences it, and no log line carries its text', async () => {
+        const
+            mountain = {id: 'mountain-one', item: 'the long\n   climb', kind: 'mountain'},
+            stays    = ' Your mountain stays the long climb (row mountain-one). A new session doesn\'t change that: its next step comes before anything the handover puts first.',
+            first    = async promise => {
+                const db = createGraph();
+
+                insertRoute(db);
+                insertSelfMessage(db, 'MESSAGE:receipt', 10);
+
+                const {sent, logs} = await runLane(db, {readMountain: () => mountain, readNextPromise: () => promise});
+
+                expect(JSON.stringify(logs)).not.toContain('long');
+                return sent[0].envelope.payload.prompt
+            };
+
+        expect(await first(null)).toContain(`.${stays} The operator is present.`);
+        expect(await first({id: 'walks', item: 'five walks', due: '2026-11-20'})).toContain(`${stays} Before the handover's other steps, move your next dated promise: five walks`);
+        expect(await first({id: 'fire', item: 'the fire', kind: 'p0'})).not.toMatch(/mountain|climb/)
     });
 
     test('a seat without a dated promise gets the prompt as it was', async () => {
@@ -951,7 +973,7 @@ test.describe('session-rotation lane (#1383)', () => {
         await state.init();
         await fs.writeFile(register, JSON.stringify({
             schema: 'dated-items.v1',
-            rows  : [{id: 'e2e-promise', item: 'what this seat owes', owner: seat.slice(1), state: 'open', due: today}]
+            rows  : [{id: 'e2e-promise', item: 'what this seat owes', owner: seat.slice(1), state: 'open', due: today}, {id: 'e2e-mountain', item: 'what it climbs', kind: 'mountain', owner: 'somebody', seats: [seat.slice(1)], state: 'open', due: null}]
         }));
 
         const receiver = createWakeReceiver({
@@ -1011,7 +1033,8 @@ test.describe('session-rotation lane (#1383)', () => {
                 payload: {receiptMessageId: 'MESSAGE:rotation-e2e-receipt', reason: 'sunset_restart', holdUntil: expect.any(String)}
             });
             expect(dispatched[0].envelope.payload.prompt).toContain(seat);
-            expect(dispatched[0].envelope.payload.prompt).toContain(`what this seat owes (row e2e-promise, due ${today})`)
+            expect(dispatched[0].envelope.payload.prompt).toContain(`what this seat owes (row e2e-promise, due ${today})`);
+            expect(dispatched[0].envelope.payload.prompt).toContain('what it climbs (row e2e-mountain)')
         } finally {
             await new Promise(resolve => receiver.server.close(resolve));
             await fs.rm(stateDir, {recursive: true, force: true});

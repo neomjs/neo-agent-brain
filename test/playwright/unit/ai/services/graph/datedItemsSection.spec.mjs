@@ -30,6 +30,7 @@ import {
     computeDaysOverdue,
     findOverdueLookBack,
     readDatedItems,
+    readMountain,
     readNextPromise,
     toUtcDateString
 } from '../../../../../../ai/services/graph/datedItemsSection.mjs';
@@ -283,6 +284,19 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         // a register nobody set, and one that can't be read, name nothing and throw nothing
         expect(readNextPromise({identity: '@neo-opus-ada'})).toBeNull();
         expect(readNextPromise({identity: '@neo-opus-ada', sourcePath: path.join(tmpDir, 'nonexistent.json')})).toBeNull()
+    });
+
+    test('a seat\'s mountain is the first open row that names it, and it is never its next promise', () => {
+        const
+            row      = (id, more = {}) => ({id, item: id, kind: 'mountain', owner: 'neo-opus-vega', seats: ['neo-opus-ada'], state: 'open', due: null, ...more}),
+            options  = rows => ({identity: '@neo-opus-ada', sourcePath: writeRegisterFixture(tmpDir, {schema: DATED_ITEMS_SCHEMA, rows}, 'mountain.json')}),
+            mountain = rows => readMountain(options(rows))?.id ?? null;
+
+        expect(mountain([row('other', {seats: ['neo-gpt-emmy']}), row('one'), row('two')])).toBe('one');
+        expect(mountain([row('mine', {owner: 'neo-opus-ada', seats: undefined})])).toBe('mine');
+        expect(mountain([row('climbed', {state: 'receipted'})])).toBeNull();
+        expect(mountain([row('no-mountain', {kind: 'p0'})])).toBeNull();
+        expect(readNextPromise(options([row('one')]))).toBeNull()
     });
 
     test('a repository owes its look back from the day after it was due, and a moved date or a round nobody opened doesn\'t free it', () => {

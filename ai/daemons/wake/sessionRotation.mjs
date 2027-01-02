@@ -832,21 +832,24 @@ export function isAsleep(read, now, options = {}) {
  * @param {Object|null} [options.promise] The seat's next row of the dated register, `{id, item, due, kind}`. It is named
  *   as an act before the handover's other steps, because the handover puts what its writer avoids last. A row of
  *   kind `p0` may lack `due`.
+ * @param {Object|null} [options.mountain] The row of the seat's mountain, `{id, item}`. An open P0 silences it.
  * @param {String|null} [options.wakeAt] The handover's wake time.
  * @param {String} [options.wokenBy] The id of the message that woke the seat before it.
  * @returns {String}
  */
-export function buildRotationPrompt({agentIdentity, receiptMessageId, operatorPresence, promise, wakeAt, wokenBy}) {
+export function buildRotationPrompt({agentIdentity, receiptMessageId, operatorPresence, mountain, promise, wakeAt, wokenBy}) {
     const until = operatorPresence.mode === 'away' && operatorPresence.until ? ` until ${operatorPresence.until}` : '',
           when  = wakeAt ? `${wokenBy ? 'before' : 'at'} the wake time (${wakeAt}) of` : 'after',
           first = wokenBy ? `the unread high-priority ${wokenBy} woke you, so read the handover first, then that message` : 'read it first',
           // the prompt is typed into a window, where a line break would send it half written
-          item  = String(promise?.item).replace(/\s+/g, ' ').trim(),
-          act   = !promise ? '' : promise.kind === 'p0'
-              ? ` Before its other steps stands an open P0: ${item} (row ${promise.id}). Nothing else comes before it, and only the operator closes it.`
-              : ` Before its other steps, move your next dated promise: ${item} (row ${promise.id}, due ${promise.due}). It leaves with its receipt.`;
+          line  = row => String(row.item).replace(/\s+/g, ' ').trim(),
+          isP0  = promise?.kind === 'p0',
+          stays = mountain && !isP0 ? ` Your mountain stays ${line(mountain)} (row ${mountain.id}). A new session doesn't change that: its next step comes before anything the handover puts first.` : '',
+          act   = !promise ? '' : isP0
+              ? ` Before the handover's other steps stands an open P0: ${line(promise)} (row ${promise.id}). Nothing else comes before it, and only the operator closes it.`
+              : ` Before the handover's other steps, move your next dated promise: ${line(promise)} (row ${promise.id}, due ${promise.due}). It leaves with its receipt.`;
 
-    return `/context-recovery Fresh session for ${agentIdentity}, opened by the plane ${when} your sunset handover ${receiptMessageId}: ${first}, then send the quiet [sunset successor] self-DM tagged ${SUNSET_SUCCESSOR_TAG} with inReplyTo ${receiptMessageId}.${act} The operator is ${operatorPresence.mode}${until}.`
+    return `/context-recovery Fresh session for ${agentIdentity}, opened by the plane ${when} your sunset handover ${receiptMessageId}: ${first}, then send the quiet [sunset successor] self-DM tagged ${SUNSET_SUCCESSOR_TAG} with inReplyTo ${receiptMessageId}.${stays}${act} The operator is ${operatorPresence.mode}${until}.`
 }
 
 /**
