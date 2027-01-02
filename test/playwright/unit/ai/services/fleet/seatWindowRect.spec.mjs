@@ -802,4 +802,49 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
             fs.rmSync(home, {recursive: true, force: true})
         }
     });
+
+    test('settleSeatWindowPlacement returns state kept with zero placeFn calls when a target seat is already in place, and applied when moved', async () => {
+        const
+            home          = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-window-kept-')),
+            savedTarget   = {displayUuid: BENQ_UUID, rect: {x: 960, y: 0, width: 960, height: 1067}},
+            benqRight     = {displayUuid: BENQ_UUID, displayId: '4', name: 'BenQ MA270U', isPrimary: false, bounds: {x: 2056, y: 0, width: 3840, height: 2160}, workArea: {x: 2056, y: 25, width: 3840, height: 2135}},
+            desiredRect   = {x: 3016, y: 25, width: 960, height: 1067},
+            record        = {id: 'maryam', pid: 4242, pidStartedAt: OWNER.startedAt, instanceHome: home, harnessType: 'antigravity'};
+
+        try {
+            writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: savedTarget});
+
+            const keptCalls = [];
+            const alreadyThere = await settleSeatWindowPlacement({
+                instanceHome     : home,
+                record,
+                readFn           : async () => ({...desiredRect}),
+                placeFn          : async (_pid, rect) => { keptCalls.push(rect); return {...rect} },
+                displaysReadFn   : async () => ({supported: true, displays: [benqRight]}),
+                platform         : 'darwin',
+                waitForWindow    : false,
+                allowLastCaptured: false
+            });
+
+            expect(alreadyThere).toMatchObject({state: 'kept', source: 'target', displayUuid: BENQ_UUID, rect: desiredRect});
+            expect(keptCalls).toEqual([]);
+
+            const movedCalls = [];
+            const moved = await settleSeatWindowPlacement({
+                instanceHome     : home,
+                record,
+                readFn           : async () => OTHER,
+                placeFn          : async (_pid, rect) => { movedCalls.push(rect); return {...rect} },
+                displaysReadFn   : async () => ({supported: true, displays: [benqRight]}),
+                platform         : 'darwin',
+                waitForWindow    : false,
+                allowLastCaptured: false
+            });
+
+            expect(moved).toMatchObject({state: 'applied', source: 'target', displayUuid: BENQ_UUID, rect: desiredRect});
+            expect(movedCalls).toEqual([desiredRect])
+        } finally {
+            fs.rmSync(home, {recursive: true, force: true})
+        }
+    });
 });
