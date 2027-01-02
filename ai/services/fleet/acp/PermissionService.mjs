@@ -122,12 +122,22 @@ class PermissionService extends SeatService {
 
     /**
      * @summary Answers one waiting ACP permission request for whoever may decide for its seat.
-     * First answer wins synchronously; any later answer receives what was decided and by whom. Whom
-     * {@link #decidesForSeat} refuses learns no prior outcome and changes nothing in the queue.
+     * Checks caller validity, admission/seat authority, prior settlement, and offered option lookup
+     * first (in that order). A one-time refusal settles immediately only when `optionId` matches a
+     * single unambiguous option of kind `'reject_once'`; duplicate `optionId`s and every other
+     * offered option (`allow_once`, `allow_always`, `reject_always`, or any unknown kind) require
+     * `confirmed: true`, otherwise leaving the request pending and returning
+     * `status: 'confirmation-required'` with the formatted `asked` payload and resolved `option`.
+     * First confirmed answer wins synchronously; any later answer receives what was decided and by
+     * whom. Whom {@link #decidesForSeat} refuses learns no prior outcome or question text and changes
+     * nothing in the queue.
      * @param {Object}      [params={}]
-     * @param {String}       params.optionId  One of the offered option IDs on the waiting request.
-     * @param {String}       params.requestId Identifier returned by {@link #listPermissionRequests}.
-     * @param {Object|null} [admission=null]  Server-stamped, see {@link #actorOf}.
+     * @param {Boolean}     [params.confirmed=false] Explicit person confirmation required for any option other than an unambiguous `reject_once`.
+     * @param {String}       params.optionId         One of the offered option IDs on the waiting request.
+     * @param {String}       params.requestId        Identifier returned by {@link #listPermissionRequests}.
+     * @param {Object|null} [admission=null]         Server-stamped, see {@link #actorOf}.
+     * @param {Object}      [options={}]
+     * @param {Object|null} [options.registry=null]
      * @returns {Object}
      */
     answerPermission(params={}, admission=null, {registry=null}={}) {
@@ -139,10 +149,14 @@ class PermissionService extends SeatService {
             return {ok: false, reason: 'invalid-params', status: 'rejected'}
         }
 
-        const {optionId, requestId} = params;
+        const {confirmed, optionId, requestId} = params;
 
         if (!isNonEmptyString(requestId) || !isNonEmptyString(optionId)) {
             return {ok: false, reason: 'requestId and optionId must be non-empty strings', status: 'rejected'}
+        }
+
+        if (confirmed !== undefined && typeof confirmed !== 'boolean') {
+            return {ok: false, reason: 'confirmed must be a boolean', status: 'rejected'}
         }
 
         const
@@ -183,10 +197,29 @@ class PermissionService extends SeatService {
             }
         }
 
-        const option = pendingEntry.request.options.find(item => item.optionId === choiceId);
+        const matchingOptions = pendingEntry.request.options.filter(item => item.optionId === choiceId);
 
-        if (!option) {
+        if (!matchingOptions.length) {
             return {ok: false, reason: 'invalid-option', requestId: id, seatId, status: 'rejected'}
+        }
+
+        const
+            isDuplicateOptionId = matchingOptions.length > 1,
+            option              = isDuplicateOptionId
+                ? (matchingOptions.find(item => item.kind !== 'reject_once') ?? matchingOptions[0])
+                : matchingOptions[0];
+
+        if ((isDuplicateOptionId || option.kind !== 'reject_once') && confirmed !== true) {
+            return {
+                asked               : pendingEntry.request.asked,
+                ok                  : false,
+                option,
+                reason              : 'confirmation-required',
+                requestId           : id,
+                requiresConfirmation: true,
+                seatId,
+                status              : 'confirmation-required'
+            }
         }
 
         const settled = me.settlePending(id, {
@@ -497,8 +530,16 @@ class PermissionService extends SeatService {
         me.ensureLoaded();
 
         const
-            asked             = formatPermissionPrompt(toolCall),
-            normalizedOptions = normalizePermissionOptions(options),
+            scrubbedToolCall = redactValue(toolCall),
+            scrubbedOptions  = Array.isArray(options)
+                ? options.map(item => (
+                    item && typeof item === 'object'
+                        ? {...item, ...(typeof item.name === 'string' ? {name: redactValue(item.name)} : {})}
+                        : item
+                ))
+                : [],
+            asked             = formatPermissionPrompt(scrubbedToolCall),
+            normalizedOptions = normalizePermissionOptions(scrubbedOptions),
             requestId         = `perm-${crypto.randomUUID()}`,
             since             = new Date().toISOString(),
             effectiveTimeout  = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null,
@@ -538,12 +579,14 @@ class PermissionService extends SeatService {
             }
 
             if (ruleDecision && isNonEmptyString(ruleDecision.optionId)) {
-                const matched = normalizedOptions.find(item => item.optionId === ruleDecision.optionId.trim());
+                const
+                    targetId = ruleDecision.optionId.trim(),
+                    matches  = normalizedOptions.filter(item => item.optionId === targetId);
 
-                if (matched) {
+                if (matches.length === 1) {
                     return me.recordImmediateClose(request, {
                         decidedBy: isNonEmptyString(ruleDecision.decidedBy) ? ruleDecision.decidedBy.trim() : 'rule',
-                        option   : matched,
+                        option   : matches[0],
                         reason   : isNonEmptyString(ruleDecision.reason) ? ruleDecision.reason.trim() : 'rule-matched',
                         status   : 'answered'
                     })

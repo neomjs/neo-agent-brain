@@ -1,10 +1,12 @@
 /**
  * @module ai/services/fleet/acp/permissionFormatting
  * @summary Pure display formatter and invisible/direction-changing character revealer for ACP
- * permission requests. Composes what a person sees strictly from structured `kind`, `command`,
- * and `paths` (never the agent-authored `title`) so the cockpit and durable transcripts present
- * identical, tamper-resistant descriptions of the requested act.
+ * permission and option-confirmation requests. Composes what a person sees strictly from structured
+ * fields (never the agent-authored `title`) so the cockpit, confirmation dialogs, and durable
+ * transcripts present identical, tamper-resistant descriptions of the requested act.
  */
+
+import {redactValue} from './transcriptParts.mjs';
 
 const
     EXPLICIT_INVISIBLE_CODEPOINTS = new Set([
@@ -35,7 +37,11 @@ const
         'target', 'targetPath', 'source', 'sourcePath',
         'destination', 'dest', 'cwd', 'dir', 'directory'
     ]),
-    PATH_ARRAY_KEYS   = Object.freeze(['paths', 'files', 'targets']);
+    PATH_ARRAY_KEYS         = Object.freeze(['paths', 'files', 'targets']),
+    TOOL_CALL_METADATA_KEYS = Object.freeze(new Set([
+        'content', 'itemKind', 'kind', 'locations', 'rawInput',
+        'rawOutput', 'sessionUpdate', 'status', 'title', 'toolCallId'
+    ]));
 
 /**
  * @summary Reports whether one Unicode code point is invisible, control, format, direction-changing,
@@ -210,10 +216,102 @@ function extractPaths(toolCall) {
 }
 
 /**
+ * @summary Extracts the structured tool input payload when neither `command` nor `paths` was
+ * extracted (for example `fetch` `{url}` calls or MCP tool arguments), strictly excluding the
+ * untrusted agent-authored `title` and protocol metadata fields.
+ * @param {Object|null} toolCall
+ * @returns {*}
+ * @private
+ */
+function extractFallbackInput(toolCall) {
+    if (!toolCall || typeof toolCall !== 'object') return undefined;
+
+    const
+        hasRawInput = toolCall.rawInput !== undefined && toolCall.rawInput !== null,
+        extra       = {};
+    let hasExtra = false;
+
+    for (const [key, value] of Object.entries(toolCall)) {
+        if (TOOL_CALL_METADATA_KEYS.has(key) || value === undefined) continue;
+
+        extra[key] = value;
+        hasExtra   = true
+    }
+
+    if (hasRawInput && hasExtra) {
+        return {...extra, rawInput: toolCall.rawInput}
+    }
+
+    if (hasRawInput) {
+        return toolCall.rawInput
+    }
+
+    return hasExtra ? extra : undefined
+}
+
+/**
+ * @summary Recursively prepares a structured tool input payload for JSON serialization, revealing
+ * every invisible, control, format, and bidi-control character (including CR, LF, ESC, C0/C1, DEL,
+ * and zero-width characters) as explicit `[U+XXXX]` markers across both object keys and string
+ * values before `JSON.stringify` runs.
+ * @param {*}       value
+ * @param {Set}     hidden Accumulator for discovered hidden Unicode code-point labels.
+ * @param {WeakSet} [seen=new WeakSet()] Cycle guard.
+ * @returns {*}
+ * @private
+ */
+function sanitizeInputForJson(value, hidden, seen=new WeakSet()) {
+    if (typeof value === 'string') {
+        const cleaned = revealInvisibleCharacters(value);
+
+        cleaned.hiddenCodePoints.forEach(cp => hidden.add(cp));
+        return cleaned.text
+    }
+
+    if (value === null || typeof value === 'boolean') return value;
+    if (typeof value === 'number')                    return Number.isFinite(value) ? value : String(value);
+    if (typeof value === 'bigint')                    return String(value);
+    if (typeof value !== 'object')                    return undefined;
+
+    if (seen.has(value)) return '[Circular]';
+
+    seen.add(value);
+
+    try {
+        if (Array.isArray(value)) {
+            return value.map(item => {
+                const sanitized = sanitizeInputForJson(item, hidden, seen);
+
+                return sanitized === undefined ? null : sanitized
+            })
+        }
+
+        const out = {};
+
+        for (const [rawKey, rawVal] of Object.entries(value)) {
+            const sanitizedVal = sanitizeInputForJson(rawVal, hidden, seen);
+
+            if (sanitizedVal === undefined) continue;
+
+            const keyClean = revealInvisibleCharacters(rawKey);
+
+            keyClean.hiddenCodePoints.forEach(cp => hidden.add(cp));
+            out[keyClean.text] = sanitizedVal
+        }
+
+        return out
+    } finally {
+        seen.delete(value)
+    }
+}
+
+/**
  * @summary Composes the single canonical human-visible description of an ACP permission request
- * purely from structured `kind`, `command`, and `paths`. The agent-authored `title` is never read,
- * so a misleading title cannot alter what the cockpit or transcript displays. Every invisible,
- * control, format, and bidi-override code point is rendered explicitly as `[U+XXXX]`.
+ * purely from structured `kind`, `command`, `paths`, and — when neither `command` nor `paths` is
+ * present — the tool's complete structured input payload formatted as JSON. The agent-authored
+ * `title` is never read, so a misleading title cannot alter what the cockpit or transcript
+ * displays. Every invisible, control, format, and bidi-override code point is rendered explicitly
+ * as `[U+XXXX]`.
  * @param {Object|null} toolCall Raw ACP `toolCall` object from `session/request_permission`.
  * @returns {Readonly<{command: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
  */
@@ -252,7 +350,19 @@ export function formatPermissionPrompt(toolCall) {
     } else if (paths.length > 0) {
         summary = `${kindClean.text}: ${paths.join(', ')}`
     } else {
-        summary = `${kindClean.text} (no command or paths provided)`
+        const fallbackInput = extractFallbackInput(toolCall);
+
+        if (fallbackInput !== undefined) {
+            const
+                sanitized = sanitizeInputForJson(fallbackInput, hidden),
+                json      = sanitized !== undefined ? JSON.stringify(sanitized) : undefined;
+
+            summary = json !== undefined
+                ? `${kindClean.text}: ${json}`
+                : `${kindClean.text} (no command or paths provided)`
+        } else {
+            summary = `${kindClean.text} (no command or paths provided)`
+        }
     }
 
     const hiddenCodePoints = [...hidden].sort();
@@ -265,6 +375,74 @@ export function formatPermissionPrompt(toolCall) {
         paths              : Object.freeze(paths),
         summary
     })
+}
+
+/**
+ * @summary Formats one ACP config option choice scalar using the vendor's display label when present.
+ * @param {*}           value
+ * @param {Object|null} [choice=null]
+ * @returns {String}
+ * @private
+ */
+function formatOptionChoiceLabel(value, choice=null) {
+    if (value === null || value === undefined || value === '') {
+        return 'unset'
+    }
+
+    if (typeof value === 'boolean') {
+        return value ? 'On (true)' : 'Off (false)'
+    }
+
+    const
+        raw        = String(value),
+        choiceName = typeof choice?.name === 'string' && choice.name.trim().length > 0 ? choice.name.trim() : null;
+
+    return choiceName && choiceName !== raw ? `${choiceName} (${raw})` : raw
+}
+
+/**
+ * @summary Composes a confirmation-prompt description for a `setSeatOption` change in the exact
+ * same frozen shape as {@link formatPermissionPrompt}: `{command, hasHiddenCharacters,
+ * hiddenCodePoints, kind, paths, summary}`. Includes which seat, which option, from what to what,
+ * and the vendor's own option/choice words, with secrets redacted and invisible or direction-changing
+ * characters revealed as `[U+XXXX]` so one client renderer draws both permission and option prompts.
+ * @param {Object}        params
+ * @param {Object|null}   [params.choice=null]        Vendor select/boolean choice entry for `value`.
+ * @param {Object|null}   [params.currentChoice=null] Vendor select/boolean choice entry for `currentValue`.
+ * @param {*}             [params.currentValue=null]  Current active or saved option value, or `null`.
+ * @param {Object|null}   [params.option=null]        Normalized ACP `SessionConfigOption` (or partial `{id, name, type, description}`).
+ * @param {String|null}   [params.seatId=null]        Seat identifier whose option would change.
+ * @param {String|Boolean} params.value               Proposed option value.
+ * @returns {Readonly<{command: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
+ */
+export function formatOptionConfirmationPrompt({
+    choice        = null,
+    currentChoice = null,
+    currentValue  = null,
+    option        = null,
+    seatId        = null,
+    value
+}={}) {
+    const
+        seatLabel   = typeof seatId === 'string' && seatId.trim().length > 0 ? seatId.trim() : null,
+        optionId    = typeof option?.id === 'string' && option.id.trim().length > 0 ? option.id.trim() : 'option',
+        optionName  = typeof option?.name === 'string' && option.name.trim().length > 0 ? option.name.trim() : optionId,
+        optionLabel = optionName !== optionId ? `${optionName} (${optionId})` : optionName,
+        fromLabel   = formatOptionChoiceLabel(currentValue, currentChoice),
+        toLabel     = formatOptionChoiceLabel(value, choice),
+        choiceDesc  = typeof choice?.description === 'string' && choice.description.trim().length > 0 ? choice.description.trim() : null,
+        optionDesc  = (typeof value === 'boolean' || option?.type === 'boolean') && typeof option?.description === 'string' && option.description.trim().length > 0
+            ? option.description.trim()
+            : null,
+        vendorDesc  = choiceDesc ?? optionDesc,
+        prefix      = seatLabel ? `${seatLabel}: ` : '',
+        suffix      = vendorDesc ? ` — ${vendorDesc}` : '',
+        command     = `${prefix}${optionLabel} ${fromLabel} -> ${toLabel}${suffix}`;
+
+    return formatPermissionPrompt(redactValue({
+        kind    : 'config_option',
+        rawInput: {command}
+    }))
 }
 
 /**
@@ -299,16 +477,27 @@ export function normalizePermissionOptions(options) {
 
 /**
  * @summary Selects the safest offered rejection option for automatic denials (such as permission wait
- * timeouts). Prefers `reject_once`, falls back to `reject_always`, and never chooses an `allow_*`
- * option — returning `null` when no rejection option was offered so the seat cancels instead.
+ * timeouts). Prefers `reject_once`, falls back to `reject_always`, skips any duplicate/ambiguous
+ * `optionId`, and never chooses an `allow_*` option — returning `null` when no unambiguous
+ * rejection option was offered so the seat cancels instead.
  * @param {Object[]|null} options
  * @returns {Object|null}
  */
 export function pickRejectionOption(options) {
     if (!Array.isArray(options)) return null;
 
-    return options.find(option => option?.kind === 'reject_once')
-        ?? options.find(option => option?.kind === 'reject_always')
+    const counts = new Map();
+
+    for (const option of options) {
+        if (typeof option?.optionId === 'string' && option.optionId.length > 0) {
+            counts.set(option.optionId, (counts.get(option.optionId) ?? 0) + 1)
+        }
+    }
+
+    const unique = options.filter(option => counts.get(option?.optionId) === 1);
+
+    return unique.find(option => option?.kind === 'reject_once')
+        ?? unique.find(option => option?.kind === 'reject_always')
         ?? null
 }
 

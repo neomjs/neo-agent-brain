@@ -9,13 +9,14 @@
 import AiConfig from '../../../config.mjs';
 import {
     buildOptionStateSnapshot,
-    buildOversightPermissionRequest,
     diffConfigOptions,
     extractSessionConfigOptions,
     findConfigOption,
+    flattenSelectOptions,
     isOversightRemovingOption,
     isValidOptionValue,
     normalizeConfigOptions,
+    requiresOptionConfirmation,
     sortRestoreEntries,
     validateOptionSelection
 } from './optionHelpers.mjs';
@@ -24,6 +25,11 @@ import {
     resolveSeatOptionsPath,
     saveSeatOptions
 } from './optionStore.mjs';
+import {
+    formatOptionConfirmationPrompt,
+    normalizePermissionOptions
+} from './permissionFormatting.mjs';
+import {redactValue} from './transcriptParts.mjs';
 
 /**
  * @summary Ensures and returns the seat's internal option-state bag.
@@ -187,51 +193,98 @@ function emitOptionChange(seat, payload) {
 }
 
 /**
- * @summary Asks `seat.permissionFn` to approve an oversight-removing option choice in the current
- * session. Returns `{approved, decidedBy}` or `{approved: false, hasHandler: false}` when no
- * permission handler is attached.
- * @param {Neo.ai.services.fleet.acp.Seat} seat
- * @param {Object}                         details
- * @param {Object|null}                    details.choice
- * @param {Object}                         details.option
- * @param {String}                         details.reason
- * @param {String|Boolean}                 details.value
- * @returns {Promise<{approved: Boolean, decidedBy: String|null, hasHandler: Boolean}>}
+ * @summary Removes stale `pendingConfirmations` entries whose option vanished from `configOptions`,
+ * whose desired value is no longer valid, or whose desired value is already active.
+ * @param {Object}   bag
+ * @param {Object[]} [configOptions=[]]
  * @private
  */
-async function askOversightConfirmation(seat, {choice, option, reason, value}) {
-    if (typeof seat.permissionFn !== 'function') {
-        return {approved: false, decidedBy: null, hasHandler: false}
-    }
+function prunePendingConfirmations(bag, configOptions=[]) {
+    if (!bag?.pendingConfirmations.length) return;
 
+    bag.pendingConfirmations = bag.pendingConfirmations.filter(item => {
+        const validation = validateOptionSelection(configOptions, item.optionId, item.desiredValue);
+
+        return validation.valid && validation.option.currentValue !== item.desiredValue
+    })
+}
+
+/**
+ * @summary Builds the confirmation payload (`asked` and normalized `option`) returned when a
+ * `setSeatOption` call requires explicit person confirmation, matching `PermissionService`'s
+ * `asked` and `option` shapes so one client renderer draws both prompts.
+ * @param {Neo.ai.services.fleet.acp.Seat} seat
+ * @param {Object}                         details
+ * @param {Object|null}                    [details.choice=null]
+ * @param {Object}                         details.option
+ * @param {String|Boolean}                 details.value
+ * @returns {{asked: Object, option: Object}}
+ * @private
+ */
+function buildOptionConfirmation(seat, {choice=null, option, value}) {
     const
-        request = buildOversightPermissionRequest({
-            choice,
+        bag          = ensureOptionBag(seat),
+        flatChoices  = flattenSelectOptions(option),
+        currentValue = option?.currentValue !== undefined && option?.currentValue !== null && option?.currentValue !== ''
+            ? option.currentValue
+            : (bag.desiredChoices[option?.id] ?? null),
+        currentChoice = typeof currentValue === 'boolean'
+            ? {name: currentValue ? 'On' : 'Off', value: currentValue}
+            : (flatChoices.find(item => item.value === currentValue) ?? null),
+        targetChoice  = choice
+            ?? (typeof value === 'boolean'
+                ? {name: value ? 'On' : 'Off', value}
+                : (flatChoices.find(item => item.value === value) ?? null)),
+        asked         = formatOptionConfirmationPrompt({
+            choice: targetChoice,
+            currentChoice,
+            currentValue,
             option,
-            reason,
-            sessionId: seat.sessionId,
+            seatId: seat.agentId ?? null,
             value
         }),
-        signal  = AbortSignal.timeout(AiConfig.fleet.acp.startTimeoutMs);
+        optionId      = typeof option?.id === 'string' && option.id.trim().length > 0 ? option.id.trim() : 'option',
+        optionLabel   = redactValue(typeof targetChoice?.name === 'string' && targetChoice.name.trim().length > 0
+            ? targetChoice.name.trim()
+            : String(value)),
+        formattedOpt  = normalizePermissionOptions([{
+            kind: 'config_option',
+            name: optionLabel,
+            optionId
+        }])[0];
 
-    let rawResult = null;
+    return {asked, option: formattedOpt}
+}
 
-    try {
-        rawResult = await seat.permissionFn(request, {seat, signal})
-    } catch {
-        rawResult = null
+/**
+ * @summary Builds the canonical `status: 'confirmation-required'` reply carrying the 6-key `asked`
+ * prompt and normalized `option` for both offline and live-session `setSeatOption` confirmation
+ * gates so both call sites stay identical.
+ * @param {Neo.ai.services.fleet.acp.Seat} seat
+ * @param {Object}                         details
+ * @param {Object|null}                    [details.choice=null]
+ * @param {Object}                         details.option
+ * @param {String}                         details.optionId
+ * @param {String|Boolean}                 details.value
+ * @returns {Object}
+ * @private
+ */
+function buildConfirmationRequiredReply(seat, {choice=null, option, optionId, value}) {
+    const {asked, option: formattedOption} = buildOptionConfirmation(seat, {choice, option, value});
+
+    return {
+        asked,
+        configOptions       : seat.configOptions,
+        ok                  : false,
+        option              : formattedOption,
+        optionId,
+        optionState         : seat.optionState,
+        reason              : 'oversight-confirmation-required',
+        requiresConfirmation: true,
+        seatId              : seat.agentId ?? null,
+        status              : 'confirmation-required',
+        value
     }
-
-    const
-        decisionObj = rawResult && typeof rawResult === 'object' ? rawResult : null,
-        optionId    = decisionObj ? decisionObj.optionId : rawResult,
-        matched     = request.options.find(item => item.optionId === optionId) ?? null,
-        approved    = Boolean(matched && (matched.kind === 'allow_once' || matched.kind === 'allow_always')),
-        decidedBy   = typeof decisionObj?.decidedBy === 'string' && decisionObj.decidedBy.trim()
-            ? decisionObj.decidedBy.trim()
-            : null;
-
-    return {approved, decidedBy, hasHandler: true}
 }
 
 /**
@@ -302,6 +355,7 @@ async function sendOptionChangeRpc(seat, {actor, option, optionId, persist=true,
     seat.configOptions       = nextOptions;
     bag.notices              = bag.notices.filter(item => item.optionId !== optionId);
     bag.pendingConfirmations = bag.pendingConfirmations.filter(item => item.optionId !== optionId);
+    prunePendingConfirmations(bag, nextOptions);
 
     if (!applied) {
         const
@@ -582,6 +636,7 @@ export function handleAgentOptionUpdate(seat, {configOptions=null, currentModeId
     const changes = diffConfigOptions(previousOptions, nextOptions);
 
     seat.configOptions = nextOptions;
+    prunePendingConfirmations(bag, nextOptions);
     refreshSeatOptionState(seat);
 
     if (replay) return;
@@ -604,8 +659,11 @@ export function handleAgentOptionUpdate(seat, {configOptions=null, currentModeId
 /**
  * @summary Sets one config option on `seat`:
  * - Validates against the agent's currently offered `configOptions` when a session is open.
- * - Refuses to auto-enable an oversight-removing mode without confirmation (asks via `permissionFn`
- *   if attached, or returns `status: 'confirmation-required'` leaving the safe default active).
+ * - Allows only harmless changes (`model`, `thought_level` / reasoning-effort, and `mode` targets
+ *   in `KNOWN_ASKING_MODES`) without confirmation; every other option change returns
+ *   `status: 'confirmation-required'` with `asked` (same shape as `PermissionService`) and leaves
+ *   the current state active unless `confirmed: true` is passed, both with and without an open
+ *   session.
  * - Defers changes arriving during an active turn (`busy` / `asks`) into `pendingOptionChanges` so
  *   they apply cleanly right after the running turn finishes and before the next prompt.
  * - Sends `session/set_config_option`, replaces `configOptions` completely, persists the choice,
@@ -644,24 +702,32 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
         }
     }
 
-    const hasOpenSession = Boolean(seat.connection && !seat.connection.closeReason && seat.sessionId && !seat.ending);
+    if (confirmed !== undefined && typeof confirmed !== 'boolean') {
+        return {
+            configOptions: seat.configOptions,
+            ok           : false,
+            optionId     : id,
+            optionState  : seat.optionState,
+            reason       : 'confirmed must be a boolean',
+            status       : 'rejected'
+        }
+    }
+
+    const
+        isConfirmed    = confirmed === true,
+        hasOpenSession = Boolean(seat.connection && !seat.connection.closeReason && seat.sessionId && !seat.ending);
 
     if (!hasOpenSession) {
         const
-            knownOption = findConfigOption(seat.configOptions, id) ?? {category: id === 'mode' ? 'mode' : null, id, name: id},
+            knownOption = findConfigOption(seat.configOptions, id) ?? {category: null, id, name: id},
             storePath   = resolveSeatOptionsPath(seat.optionsDir);
 
-        if (isOversightRemovingOption(knownOption, value) && !confirmed) {
-            return {
-                configOptions       : seat.configOptions,
-                ok                  : false,
-                optionId            : id,
-                optionState         : seat.optionState,
-                reason              : 'oversight-confirmation-required',
-                requiresConfirmation: true,
-                status              : 'confirmation-required',
+        if (requiresOptionConfirmation(knownOption, value) && !isConfirmed) {
+            return buildConfirmationRequiredReply(seat, {
+                option  : knownOption,
+                optionId: id,
                 value
-            }
+            })
         }
 
         if (!storePath) {
@@ -705,61 +771,34 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
         }
     }
 
-    const {choice, option} = validation;
-    let   effectiveActor   = actor;
+    const
+        {choice, option} = validation,
+        effectiveActor   = actor;
 
-    if (isOversightRemovingOption(option, value) && !confirmed) {
-        const approval = await askOversightConfirmation(seat, {
+    if (requiresOptionConfirmation(option, value) && !isConfirmed) {
+        const message = `Choice '${value}' for '${option.name}' requires confirmation before enabling.`;
+
+        prunePendingConfirmations(bag, seat.configOptions);
+        bag.pendingConfirmations = [
+            ...bag.pendingConfirmations.filter(item => item.optionId !== id),
+            {
+                category    : option.category ?? null,
+                currentValue: option.currentValue,
+                desiredValue: value,
+                message,
+                name        : option.name,
+                optionId    : id,
+                reason      : 'confirmation-required'
+            }
+        ];
+        refreshSeatOptionState(seat);
+
+        return buildConfirmationRequiredReply(seat, {
             choice,
             option,
-            reason: 'set-oversight-mode',
+            optionId: id,
             value
-        });
-
-        if (!approval.approved) {
-            if (!approval.hasHandler) {
-                const message = `Choice '${value}' for '${option.name}' removes human oversight and requires confirmation before enabling.`;
-
-                bag.pendingConfirmations = [
-                    ...bag.pendingConfirmations.filter(item => item.optionId !== id),
-                    {
-                        category    : option.category ?? null,
-                        currentValue: option.currentValue,
-                        desiredValue: value,
-                        message,
-                        name        : option.name,
-                        optionId    : id,
-                        reason      : 'oversight-removing-mode'
-                    }
-                ];
-                refreshSeatOptionState(seat);
-
-                return {
-                    configOptions       : seat.configOptions,
-                    ok                  : false,
-                    optionId            : id,
-                    optionState         : seat.optionState,
-                    reason              : 'oversight-confirmation-required',
-                    requiresConfirmation: true,
-                    status              : 'confirmation-required',
-                    value
-                }
-            }
-
-            return {
-                configOptions: seat.configOptions,
-                ok           : false,
-                optionId     : id,
-                optionState  : seat.optionState,
-                reason       : 'oversight-confirmation-declined',
-                status       : 'refused',
-                value
-            }
-        }
-
-        if (approval.decidedBy) {
-            effectiveActor = approval.decidedBy
-        }
+        })
     }
 
     const enqueuePendingOption = () => {
@@ -779,6 +818,7 @@ export async function setSeatOption(seat, {actor='user', confirmed=false, option
         // Own deferred settlement unconditionally so callers that do not await `applied` never trigger
         // unhandled rejections on `stop()` or flush RPC failure; direct awaiters still observe rejections.
         deferred.promise.catch(() => {});
+        bag.pendingConfirmations = bag.pendingConfirmations.filter(item => item.optionId !== id);
 
         if (existing !== -1) {
             const superseded = bag.pendingChanges[existing];
@@ -982,13 +1022,18 @@ export async function flushPendingSeatOptionChanges(seat) {
 export function rejectPendingSeatOptionChanges(seat, error) {
     const bag = seat.optionBag;
 
-    if (!bag?.pendingChanges.length) return;
+    if (!bag) return;
 
     const
-        pending = bag.pendingChanges,
-        reason  = error instanceof Error ? error.message : 'seat-stopped';
+        hadConfirmations = bag.pendingConfirmations.length > 0,
+        pending          = bag.pendingChanges;
 
-    bag.pendingChanges = [];
+    if (!pending.length && !hadConfirmations) return;
+
+    const reason = error instanceof Error ? error.message : 'seat-stopped';
+
+    bag.pendingChanges       = [];
+    bag.pendingConfirmations = [];
 
     if (!seat.isDestroyed) {
         for (const entry of pending) {
@@ -1020,7 +1065,10 @@ export function rejectPendingSeatOptionChanges(seat, error) {
             })
         }
 
-        syncSeatOptionChoices(seat);
+        if (pending.length) {
+            syncSeatOptionChoices(seat)
+        }
+
         refreshSeatOptionState(seat)
     }
 

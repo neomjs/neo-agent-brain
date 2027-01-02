@@ -17,6 +17,9 @@
  * **Derived / synthetic test profiles and flags:**
  * - `--profile kimi`: derived from `kimi acp` v0.36.1 live `initialize` + `-32000` auth gate and
  *   the ACP `configOptions` schema (`[model, thinking, mode]` with `default`/`plan`/`auto`/`yolo`).
+ * - `--profile auto-default`: synthetic vendor profile whose own default mode is `auto`, offering
+ *   an asking mode named `approve`, a `reasoning_effort` (`thought_level`) selector, plus
+ *   uncategorized `approval_policy` (`on-request`/`never`) and boolean `ask_first` options.
  * - `--protocol <1|2>`: negotiate ACP v1 or v2.
  * - `--drop-model <value>`: omit one model from offered options (simulates vanished choice).
  * - `--with-extras`: add an unknown category (`speed`, with custom field `customMeta`), grouped
@@ -122,6 +125,17 @@ function createSessionState(sessionId) {
         }
     }
 
+    if (profile === 'auto-default') {
+        return {
+            approvalPolicy : 'on-request',
+            askFirst       : true,
+            mode           : 'auto',
+            model          : 'vendor/default-model',
+            reasoningEffort: 'medium',
+            sessionId
+        }
+    }
+
     if (profile === 'gemini-legacy') {
         return {
             mode : 'default',
@@ -146,6 +160,62 @@ function createSessionState(sessionId) {
 }
 
 function buildConfigOptions(state) {
+    if (profile === 'auto-default') {
+        return [
+            {
+                category    : 'model',
+                currentValue: state.model,
+                id          : 'model',
+                name        : 'Model',
+                options     : [
+                    {name: 'Vendor Default', value: 'vendor/default-model'},
+                    {name: 'Vendor Fast',    value: 'vendor/fast-model'}
+                ],
+                type        : 'select'
+            },
+            {
+                category    : 'thought_level',
+                currentValue: state.reasoningEffort,
+                id          : 'reasoning_effort',
+                name        : 'Reasoning Effort',
+                options     : [
+                    {name: 'Low',    value: 'low'},
+                    {name: 'Medium', value: 'medium'},
+                    {name: 'High',   value: 'high'}
+                ],
+                type        : 'select'
+            },
+            {
+                category    : 'mode',
+                currentValue: state.mode,
+                id          : 'mode',
+                name        : 'Mode',
+                options     : [
+                    {description: 'Runs tools automatically', name: 'Auto',    value: 'auto'},
+                    {description: 'Ask before running tools', name: 'Approve', value: 'approve'},
+                    {description: 'Read-only planning mode',  name: 'Plan',    value: 'plan'}
+                ],
+                type        : 'select'
+            },
+            {
+                currentValue: state.approvalPolicy,
+                id          : 'approval_policy',
+                name        : 'Approval Policy',
+                options     : [
+                    {name: 'On Request', value: 'on-request'},
+                    {name: 'Never',      value: 'never'}
+                ],
+                type        : 'select'
+            },
+            {
+                currentValue: state.askFirst,
+                id          : 'ask_first',
+                name        : 'Ask First',
+                type        : 'boolean'
+            }
+        ]
+    }
+
     if (profile === 'kimi') {
         const
             models   = KIMI_MODELS.filter(m => m.value !== droppedModel),
@@ -214,7 +284,8 @@ function buildConfigOptions(state) {
         modeOptions.push(
             {description: 'Skips permission checks for all tools.', name: 'Bypass Permissions', value: 'bypassPermissions'},
             {description: 'Runs tools without asking.',             name: 'YOLO',               value: 'yolo'},
-            {description: 'Never asks for approval.',               name: 'Dont Ask',           value: 'dontAsk'}
+            {description: 'Never asks for approval.',               name: 'Dont Ask',           value: 'dontAsk'},
+            {description: 'Custom vendor mode',                     name: 'Hands-off',          value: 'hands_off'}
         )
     }
 
@@ -452,10 +523,19 @@ const methods = {
             }
         } else if (configId === 'effort') {
             state.effort = value
+        } else if (configId === 'reasoning_effort') {
+            state.reasoningEffort = value
         } else if (configId === 'thinking') {
             state.thinking = value
         } else if (configId === 'mode') {
             state.mode = value
+        } else if (configId === 'approval_policy') {
+            state.approvalPolicy = value
+        } else if (configId === 'ask_first') {
+            if (type !== 'boolean' || typeof value !== 'boolean') {
+                throw {code: -32602, message: 'Boolean config option requires {type: "boolean", value: boolean}'}
+            }
+            state.askFirst = value
         } else if (configId === 'speed') {
             state.speed = value
         } else if (configId === 'region_group') {

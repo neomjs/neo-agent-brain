@@ -255,12 +255,12 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         expect(installService.isVersionInUse('fake-acp', '1.0.0')).toBe(true);
         expect(FleetRegistryService.getAgent('neo-acp-one').sessionId).toBe('session-1');
 
-        // Verify PermissionService handles permission requests on the live seat.
+        // Verify PermissionService handles permission requests on the live seat (confirming allow_once).
         const permReply = new Promise(resolve => {
             permissionService.on('requestOpen', ({request}) => {
                 const yes = request.options.find(option => option.optionId === 'yes');
                 resolve(permissionService.answerPermission(
-                    {optionId: yes.optionId, requestId: request.requestId},
+                    {confirmed: true, optionId: yes.optionId, requestId: request.requestId},
                     {ownerPrincipal: operatorPrincipal}
                 ))
             })
@@ -423,10 +423,9 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         const
             admission = {ownerPrincipal: operatorPrincipal},
             ids       = ['neo-acp-one', 'neo-acp-two'],
-            choose    = (agentId, optionId, value) => optionService.setSeatOption({agentId, optionId, value}, admission),
+            choose    = (agentId, optionId, value, extra = {}) => optionService.setSeatOption({agentId, optionId, value, ...extra}, admission),
             chosen    = agentId => Object.fromEntries(FleetLifecycleService.getSeat(agentId).configOptions
                 .filter(({id}) => ['mode', 'model'].includes(id)).map(({currentValue, id}) => [id, currentValue])),
-            sayYes    = ({request}) => permissionService.answerPermission({optionId: 'allow_once', requestId: request.requestId}, admission),
             startAll  = async () => {
                 for (const id of ids) await FleetLifecycleService.start(id, {cwd: workDir})
             },
@@ -452,9 +451,16 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
             {mode: 'build', model: 'opencode/flint-v1.1-free'}
         ]);
 
-        permissionService.on('requestOpen', sayYes);
-        expect((await choose(ids[0], 'mode', 'yolo')).status).toBe('applied');
-        permissionService.un('requestOpen', sayYes);
+        // Unconfirmed oversight mode returns confirmation-required with `asked`, never blocking on PermissionService
+        expect(await choose(ids[0], 'mode', 'yolo')).toMatchObject({
+            asked               : {kind: 'config_option'},
+            ok                  : false,
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : ids[0],
+            status              : 'confirmation-required'
+        });
+        expect((await choose(ids[0], 'mode', 'yolo', {confirmed: true})).status).toBe('applied');
 
         // Nobody is there to answer now. A start that asked would wait until its time is up
         await restart();
@@ -464,8 +470,8 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         expect(optionService.getOptionState({agentId: ids[0]}, admission).optionState.pendingConfirmations)
             .toMatchObject([{currentValue: 'build', desiredValue: 'yolo', optionId: 'mode'}]);
 
-        permissionService.on('requestOpen', sayYes);
-        expect((await choose(ids[0], 'mode', 'yolo')).status).toBe('applied');
+        expect((await choose(ids[0], 'mode', 'yolo')).status).toBe('confirmation-required');
+        expect((await choose(ids[0], 'mode', 'yolo', {confirmed: true})).status).toBe('applied');
         expect(optionService.getOptionState({agentId: ids[0]}, admission).optionState.pendingConfirmations).toEqual([])
     });
 
