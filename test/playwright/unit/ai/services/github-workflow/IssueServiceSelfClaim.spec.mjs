@@ -147,7 +147,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
             repo     : 'neomjs/neo-agent-brain',
             title    : 'Public ungoverned claim',
             assignees: ['@me']
-        });
+        }, {registers: {}});
         expect(publicRefused.code).toBe('SELF_CLAIM_REASON_REQUIRED');
         expect(posts).toBe(0);
         expect(queries).toHaveLength(1);
@@ -157,7 +157,7 @@ test.describe('Neo.ai.services.github-workflow.IssueService — E.1 public-repo 
             repo     : 'neomjs/neo-stage',
             title    : 'Private repo work',
             assignees: ['@me']
-        });
+        }, {registers: {}});
         expect(privateAllowed.error).toBeUndefined();
         expect(posts).toBe(1);
         expect(queries).toHaveLength(2);
