@@ -544,8 +544,10 @@ class PermissionService extends SeatService {
             since             = new Date().toISOString(),
             effectiveTimeout  = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null,
             request           = Object.freeze({
+                agentTitle         : asked.agentTitle,
                 asked,
                 command            : asked.command,
+                details            : asked.details,
                 hasHiddenCharacters: asked.hasHiddenCharacters,
                 hiddenCodePoints   : asked.hiddenCodePoints,
                 kind               : asked.kind,

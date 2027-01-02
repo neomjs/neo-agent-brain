@@ -234,7 +234,7 @@ Silence never allows anything, and it isn't a `no` either:
 
 ### What "no question" protects from — and where the boundary stops
 
-When a prompt arrives for a human decision, [`formatPermissionPrompt()`](../../../ai/services/fleet/acp/permissionFormatting.mjs) builds what the cockpit and transcript display **strictly from structured `kind`, `command`, and `paths` — never from the agent-authored `title`**. It also reveals every invisible, control, format, or bidirectional-override Unicode code point as an explicit `[U+XXXX]` marker so hidden command obfuscation cannot slip past a quick glance.
+When a prompt arrives for a human decision, [`formatPermissionPrompt()`](../../../ai/services/fleet/acp/permissionFormatting.mjs) builds `summary`, `command`, `paths`, and remaining-input `details` **strictly from structured input fields — never from the agent-authored `title`** (which is scrubbed and exposed separately in `agentTitle` as a quote from the agent). When `summary` leaves out remaining arguments, it names the omitted keys via `(also: …)` while `details` carries them in full. It also scrubs secrets and reveals every invisible, control, format, or bidirectional-override Unicode code point across keys, values, and `agentTitle` as an explicit `[U+XXXX]` marker so hidden command obfuscation cannot slip past a quick glance.
 
 Outside permission prompts, the seat enforces structural containment even when no question is asked ([ADR 0044 §4](../decisions/0044-an-acp-agent-takes-a-seat.md)):
 

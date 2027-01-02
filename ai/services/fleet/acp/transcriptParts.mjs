@@ -173,29 +173,46 @@ export function mergeToolCallUpdate(current, update) {
 
 /**
  * @summary Recursively replaces every known credential shape across strings, arrays, and plain
- * objects using the repository's shared {@link redactCredentials} authority.
- * @param {*} value
+ * objects (including object keys and own `__proto__` properties) using the repository's shared
+ * {@link redactCredentials} authority.
+ * @param {*}       value
+ * @param {WeakSet} [seen=new WeakSet()] Cycle guard.
  * @returns {*} Redacted deep copy.
  */
-export function redactValue(value) {
+export function redactValue(value, seen=new WeakSet()) {
     if (typeof value === 'string') return redactCredentials(value);
-    if (Array.isArray(value))      return value.map(item => redactValue(item));
 
-    if (value && typeof value === 'object') {
+    if (!value || typeof value !== 'object') return value;
+    if (seen.has(value))                     return '[Circular]';
+
+    seen.add(value);
+
+    try {
+        if (Array.isArray(value)) {
+            return value.map(item => redactValue(item, seen))
+        }
+
         const out = {};
 
         for (const [key, item] of Object.entries(value)) {
-            if (SECRET_KEY_RE.test(key) && typeof item === 'string' && item.length > 0) {
-                out[key] = '[redacted]'
-            } else {
-                out[key] = redactValue(item)
-            }
+            const
+                outKey = redactCredentials(key),
+                outVal = SECRET_KEY_RE.test(key) && typeof item === 'string' && item.length > 0
+                    ? '[redacted]'
+                    : redactValue(item, seen);
+
+            Object.defineProperty(out, outKey, {
+                configurable: true,
+                enumerable  : true,
+                value       : outVal,
+                writable    : true
+            })
         }
 
         return out
+    } finally {
+        seen.delete(value)
     }
-
-    return value
 }
 
 /**

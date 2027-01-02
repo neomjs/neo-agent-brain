@@ -1,8 +1,9 @@
 /**
  * @module ai/services/fleet/acp/permissionFormatting
  * @summary Pure display formatter and invisible/direction-changing character revealer for ACP
- * permission and option-confirmation requests. Composes what a person sees strictly from structured
- * fields (never the agent-authored `title`) so the cockpit, confirmation dialogs, and durable
+ * permission and option-confirmation requests. Composes `summary`, `command`, `paths`, and
+ * remaining-input `details` strictly from structured fields (never the agent-authored `title`,
+ * which is exposed separately in `agentTitle`) so the cockpit, confirmation dialogs, and durable
  * transcripts present identical, tamper-resistant descriptions of the requested act.
  */
 
@@ -112,13 +113,49 @@ export function revealInvisibleCharacters(input) {
 }
 
 /**
+ * @summary Defines an own enumerable data property without triggering `Object.prototype.__proto__`.
+ * @param {Object} target
+ * @param {String} key
+ * @param {*}      value
+ * @private
+ */
+function defineOwnProp(target, key, value) {
+    Object.defineProperty(target, key, {
+        configurable: true,
+        enumerable  : true,
+        value,
+        writable    : true
+    })
+}
+
+/**
+ * @summary Records one `(source, key)` pair as fully represented in `command` or `paths` so
+ * {@link extractRemainingInput} omits only keys already extracted without keeping a second key list.
+ * @param {WeakMap<Object, Set<String>>} consumed
+ * @param {Object}                       source
+ * @param {String}                       key
+ * @private
+ */
+function markConsumed(consumed, source, key) {
+    let keys = consumed.get(source);
+
+    if (!keys) {
+        keys = new Set();
+        consumed.set(source, keys)
+    }
+
+    keys.add(key)
+}
+
+/**
  * @summary Extracts a string command from a structured tool-call input object without ever consulting
- * the untrusted `title` field.
- * @param {Object|null} toolCall
+ * the untrusted `title` field, marking every fully represented key in `consumed`.
+ * @param {Object|null}                  toolCall
+ * @param {WeakMap<Object, Set<String>>} consumed
  * @returns {String|null}
  * @private
  */
-function extractCommand(toolCall) {
+function extractCommand(toolCall, consumed) {
     if (!toolCall || typeof toolCall !== 'object') return null;
 
     const
@@ -131,17 +168,25 @@ function extractCommand(toolCall) {
         if (Array.isArray(source.argv) && source.argv.length) {
             const tokens = source.argv.filter(item => typeof item === 'string' && item.length > 0);
 
-            if (tokens.length) return tokens.join(' ')
+            if (tokens.length) {
+                if (tokens.length === source.argv.length) markConsumed(consumed, source, 'argv');
+                return tokens.join(' ')
+            }
         }
 
         for (const key of COMMAND_KEYS) {
             const value = source[key];
 
             if (typeof value === 'string' && value.length > 0) {
+                markConsumed(consumed, source, key);
+
                 if (Array.isArray(source.args) && source.args.length) {
                     const args = source.args.filter(item => typeof item === 'string' && item.length > 0);
 
-                    if (args.length) return `${value} ${args.join(' ')}`
+                    if (args.length) {
+                        if (args.length === source.args.length) markConsumed(consumed, source, 'args');
+                        return `${value} ${args.join(' ')}`
+                    }
                 }
 
                 return value
@@ -150,7 +195,10 @@ function extractCommand(toolCall) {
             if (Array.isArray(value) && value.length) {
                 const tokens = value.filter(item => typeof item === 'string' && item.length > 0);
 
-                if (tokens.length) return tokens.join(' ')
+                if (tokens.length) {
+                    if (tokens.length === value.length) markConsumed(consumed, source, key);
+                    return tokens.join(' ')
+                }
             }
         }
     }
@@ -160,12 +208,14 @@ function extractCommand(toolCall) {
 
 /**
  * @summary Extracts deduplicated filesystem or target paths from structured ACP `locations` and
- * `rawInput` fields without consulting the untrusted `title` field.
- * @param {Object|null} toolCall
+ * `rawInput` fields without consulting the untrusted `title` field, marking every fully represented
+ * key in `consumed`.
+ * @param {Object|null}                  toolCall
+ * @param {WeakMap<Object, Set<String>>} consumed
  * @returns {String[]}
  * @private
  */
-function extractPaths(toolCall) {
+function extractPaths(toolCall, consumed) {
     if (!toolCall || typeof toolCall !== 'object') return [];
 
     const
@@ -196,18 +246,33 @@ function extractPaths(toolCall) {
 
     for (const source of sources) {
         for (const key of PATH_SCALAR_KEYS) {
-            add(source[key])
+            const value = source[key];
+
+            if (typeof value === 'string' && value.length > 0) {
+                add(value);
+                markConsumed(consumed, source, key)
+            }
         }
 
         for (const key of PATH_ARRAY_KEYS) {
-            if (Array.isArray(source[key])) {
+            if (Array.isArray(source[key]) && source[key].length > 0) {
+                let allConsumed = true;
+
                 for (const item of source[key]) {
-                    if (typeof item === 'string') {
+                    if (typeof item === 'string' && item.length > 0) {
                         add(item)
-                    } else if (item && typeof item === 'object') {
-                        add(item.path)
+                    } else if (item && typeof item === 'object' && !Array.isArray(item) && typeof item.path === 'string' && item.path.length > 0) {
+                        add(item.path);
+
+                        if (Object.keys(item).some(prop => prop !== 'path')) {
+                            allConsumed = false
+                        }
+                    } else {
+                        allConsumed = false
                     }
                 }
+
+                if (allConsumed) markConsumed(consumed, source, key)
             }
         }
     }
@@ -216,35 +281,58 @@ function extractPaths(toolCall) {
 }
 
 /**
- * @summary Extracts the structured tool input payload when neither `command` nor `paths` was
- * extracted (for example `fetch` `{url}` calls or MCP tool arguments), strictly excluding the
- * untrusted agent-authored `title` and protocol metadata fields.
- * @param {Object|null} toolCall
+ * @summary Extracts all structured tool input fields not already represented in `command` or `paths`
+ * (tracked dynamically in `consumed`), strictly excluding protocol metadata and the untrusted
+ * agent-authored `title`, while preserving own `__proto__` properties.
+ * @param {Object|null}                  toolCall
+ * @param {WeakMap<Object, Set<String>>} consumed
  * @returns {*}
  * @private
  */
-function extractFallbackInput(toolCall) {
+function extractRemainingInput(toolCall, consumed) {
     if (!toolCall || typeof toolCall !== 'object') return undefined;
 
     const
-        hasRawInput = toolCall.rawInput !== undefined && toolCall.rawInput !== null,
-        extra       = {};
-    let hasExtra = false;
+        rawInput    = toolCall.rawInput,
+        isPlainRaw  = Boolean(rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)),
+        consumedRaw = isPlainRaw ? consumed.get(rawInput) : null,
+        consumedTop = consumed.get(toolCall);
+
+    let remainingRaw    = undefined,
+        hasRemainingRaw = false;
+
+    if (isPlainRaw) {
+        const filteredRaw = {};
+
+        for (const [key, value] of Object.entries(rawInput)) {
+            if (consumedRaw?.has(key) || value === undefined) continue;
+
+            defineOwnProp(filteredRaw, key, value);
+            hasRemainingRaw = true
+        }
+
+        if (hasRemainingRaw) remainingRaw = filteredRaw
+    } else if (rawInput !== undefined && rawInput !== null) {
+        remainingRaw    = rawInput;
+        hasRemainingRaw = true
+    }
+
+    const extra    = {};
+    let   hasExtra = false;
 
     for (const [key, value] of Object.entries(toolCall)) {
-        if (TOOL_CALL_METADATA_KEYS.has(key) || value === undefined) continue;
+        if (TOOL_CALL_METADATA_KEYS.has(key) || consumedTop?.has(key) || value === undefined) continue;
 
-        extra[key] = value;
-        hasExtra   = true
+        defineOwnProp(extra, key, value);
+        hasExtra = true
     }
 
-    if (hasRawInput && hasExtra) {
-        return {...extra, rawInput: toolCall.rawInput}
+    if (hasRemainingRaw && hasExtra) {
+        defineOwnProp(extra, 'rawInput', remainingRaw);
+        return extra
     }
 
-    if (hasRawInput) {
-        return toolCall.rawInput
-    }
+    if (hasRemainingRaw) return remainingRaw;
 
     return hasExtra ? extra : undefined
 }
@@ -253,7 +341,7 @@ function extractFallbackInput(toolCall) {
  * @summary Recursively prepares a structured tool input payload for JSON serialization, revealing
  * every invisible, control, format, and bidi-control character (including CR, LF, ESC, C0/C1, DEL,
  * and zero-width characters) as explicit `[U+XXXX]` markers across both object keys and string
- * values before `JSON.stringify` runs.
+ * values before `JSON.stringify` runs, preserving own `__proto__` keys.
  * @param {*}       value
  * @param {Set}     hidden Accumulator for discovered hidden Unicode code-point labels.
  * @param {WeakSet} [seen=new WeakSet()] Cycle guard.
@@ -296,7 +384,7 @@ function sanitizeInputForJson(value, hidden, seen=new WeakSet()) {
             const keyClean = revealInvisibleCharacters(rawKey);
 
             keyClean.hiddenCodePoints.forEach(cp => hidden.add(cp));
-            out[keyClean.text] = sanitizedVal
+            defineOwnProp(out, keyClean.text, sanitizedVal)
         }
 
         return out
@@ -307,23 +395,41 @@ function sanitizeInputForJson(value, hidden, seen=new WeakSet()) {
 
 /**
  * @summary Composes the single canonical human-visible description of an ACP permission request
- * purely from structured `kind`, `command`, `paths`, and — when neither `command` nor `paths` is
- * present — the tool's complete structured input payload formatted as JSON. The agent-authored
- * `title` is never read, so a misleading title cannot alter what the cockpit or transcript
- * displays. Every invisible, control, format, and bidi-override code point is rendered explicitly
- * as `[U+XXXX]`.
+ * strictly from structured `kind`, `command`, `paths`, and remaining unconsumed input (`details`).
+ * Any arguments not already shown in `command` or `paths` are serialized as JSON into `details`
+ * (`null` when nothing remains), and `summary` names every omitted top-level key via
+ * `(also: k1, k2, ...)` so nothing decisive is hidden. The agent-authored `title` is never included
+ * in `summary` or `details`; it is scrubbed and revealed separately in `agentTitle` (`null` when
+ * absent). Secrets are redacted across keys and values, own `__proto__` keys are preserved, and
+ * every invisible, control, format, and bidi-override code point is rendered explicitly as `[U+XXXX]`.
  * @param {Object|null} toolCall Raw ACP `toolCall` object from `session/request_permission`.
- * @returns {Readonly<{command: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
+ * @returns {Readonly<{agentTitle: String|null, command: String|null, details: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
  */
 export function formatPermissionPrompt(toolCall) {
     const
-        rawKind    = typeof toolCall?.kind === 'string' && toolCall.kind.trim().length > 0 ? toolCall.kind.trim() : 'action',
-        rawCommand = extractCommand(toolCall),
-        rawPaths   = extractPaths(toolCall),
-        hidden     = new Set(),
-        kindClean  = revealInvisibleCharacters(rawKind);
+        safeToolCall = redactValue(toolCall),
+        consumed     = new WeakMap(),
+        rawKind      = typeof safeToolCall?.kind === 'string' && safeToolCall.kind.trim().length > 0 ? safeToolCall.kind.trim() : 'action',
+        rawCommand   = extractCommand(safeToolCall, consumed),
+        rawPaths     = extractPaths(safeToolCall, consumed),
+        remaining    = extractRemainingInput(safeToolCall, consumed),
+        hidden       = new Set(),
+        kindClean    = revealInvisibleCharacters(rawKind);
 
     kindClean.hiddenCodePoints.forEach(cp => hidden.add(cp));
+
+    let agentTitle = null;
+
+    if (typeof safeToolCall?.title === 'string' && safeToolCall.title.length > 0) {
+        const
+            titleClean   = revealInvisibleCharacters(safeToolCall.title),
+            trimmedTitle = titleClean.text.trim();
+
+        if (trimmedTitle.length > 0) {
+            agentTitle = trimmedTitle;
+            titleClean.hiddenCodePoints.forEach(cp => hidden.add(cp))
+        }
+    }
 
     let command = null;
 
@@ -341,34 +447,53 @@ export function formatPermissionPrompt(toolCall) {
         return cleaned.text
     });
 
+    let details       = null,
+        remainingKeys = [];
+
+    if (remaining !== undefined) {
+        const sanitized = sanitizeInputForJson(remaining, hidden);
+
+        if (sanitized !== undefined) {
+            const json = JSON.stringify(sanitized);
+
+            if (json !== undefined) {
+                details = json;
+
+                if (sanitized && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
+                    remainingKeys = Object.keys(sanitized)
+                }
+            }
+        }
+    }
+
     let summary;
 
-    if (command !== null && paths.length > 0) {
-        summary = `${kindClean.text}: ${command} [${paths.join(', ')}]`
-    } else if (command !== null) {
-        summary = `${kindClean.text}: ${command}`
-    } else if (paths.length > 0) {
-        summary = `${kindClean.text}: ${paths.join(', ')}`
-    } else {
-        const fallbackInput = extractFallbackInput(toolCall);
-
-        if (fallbackInput !== undefined) {
-            const
-                sanitized = sanitizeInputForJson(fallbackInput, hidden),
-                json      = sanitized !== undefined ? JSON.stringify(sanitized) : undefined;
-
-            summary = json !== undefined
-                ? `${kindClean.text}: ${json}`
-                : `${kindClean.text} (no command or paths provided)`
+    if (command !== null || paths.length > 0) {
+        if (command !== null && paths.length > 0) {
+            summary = `${kindClean.text}: ${command} [${paths.join(', ')}]`
+        } else if (command !== null) {
+            summary = `${kindClean.text}: ${command}`
         } else {
-            summary = `${kindClean.text} (no command or paths provided)`
+            summary = `${kindClean.text}: ${paths.join(', ')}`
         }
+
+        if (details !== null) {
+            const omitted = remainingKeys.length > 0 ? remainingKeys.join(', ') : 'rawInput';
+
+            summary = `${summary} (also: ${omitted})`
+        }
+    } else if (details !== null) {
+        summary = `${kindClean.text}: ${details}`
+    } else {
+        summary = `${kindClean.text} (no command or paths provided)`
     }
 
     const hiddenCodePoints = [...hidden].sort();
 
     return Object.freeze({
+        agentTitle,
         command,
+        details,
         hasHiddenCharacters: hiddenCodePoints.length > 0,
         hiddenCodePoints   : Object.freeze(hiddenCodePoints),
         kind               : kindClean.text,
@@ -402,10 +527,11 @@ function formatOptionChoiceLabel(value, choice=null) {
 
 /**
  * @summary Composes a confirmation-prompt description for a `setSeatOption` change in the exact
- * same frozen shape as {@link formatPermissionPrompt}: `{command, hasHiddenCharacters,
- * hiddenCodePoints, kind, paths, summary}`. Includes which seat, which option, from what to what,
- * and the vendor's own option/choice words, with secrets redacted and invisible or direction-changing
- * characters revealed as `[U+XXXX]` so one client renderer draws both permission and option prompts.
+ * same frozen shape as {@link formatPermissionPrompt}: `{agentTitle, command, details,
+ * hasHiddenCharacters, hiddenCodePoints, kind, paths, summary}`. Includes which seat, which option,
+ * from what to what, and the vendor's own option/choice words, with secrets redacted and invisible
+ * or direction-changing characters revealed as `[U+XXXX]` so one client renderer draws both
+ * permission and option prompts.
  * @param {Object}        params
  * @param {Object|null}   [params.choice=null]        Vendor select/boolean choice entry for `value`.
  * @param {Object|null}   [params.currentChoice=null] Vendor select/boolean choice entry for `currentValue`.
@@ -413,7 +539,7 @@ function formatOptionChoiceLabel(value, choice=null) {
  * @param {Object|null}   [params.option=null]        Normalized ACP `SessionConfigOption` (or partial `{id, name, type, description}`).
  * @param {String|null}   [params.seatId=null]        Seat identifier whose option would change.
  * @param {String|Boolean} params.value               Proposed option value.
- * @returns {Readonly<{command: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
+ * @returns {Readonly<{agentTitle: String|null, command: String|null, details: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
  */
 export function formatOptionConfirmationPrompt({
     choice        = null,
