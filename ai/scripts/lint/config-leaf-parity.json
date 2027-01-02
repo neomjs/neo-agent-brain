@@ -228,6 +228,7 @@
         "fleet.acp.registryUrl",
         "fleet.acp.startTimeoutMs",
         "fleet.acp.stopGraceMs",
+        "fleet.acp.transcriptMessageMaxBytes",
         "fleet.acp.transcriptResultMaxBytes",
         "fleet.acp.transcriptSeatMaxBytes",
         "fleet.admissionTokenFile",

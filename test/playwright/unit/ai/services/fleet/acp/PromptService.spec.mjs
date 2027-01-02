@@ -944,8 +944,8 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             prevBridge    = {promptService: FleetControlBridge.promptService, registry: FleetControlBridge.registry};
 
         hubs.push(hub);
-        // Lower spill threshold to prove author/source stay intact even when prompt text spills beside the JSONL.
-        seat.transcript.resultMaxBytes = 128;
+        // Lower message text spill threshold to prove author/source stay intact even when prompt text spills beside the JSONL.
+        seat.transcript.messageMaxBytes = 128;
         service.registerSeat('seat-a', seat);
         expect(await seat.start()).toBe('idle');
         expect(seat.protocolVersion).toBe(2);
