@@ -106,17 +106,48 @@ test.describe('ensureLmsModelsLoaded + repairProviderRoleSetResidency — operat
         }
     });
 
-    test('getLmsLoadedModels preserves sizeBytes from lms ps --json', () => {
+    test('getLmsLoadedModels preserves sizeBytes, status, queued, and lastUsedTime from lms ps --json', () => {
         const rows = getLmsLoadedModels([
-            {identifier: CHAT_MODEL, contextLength: 131072, parallel: 1, sizeBytes: CHAT_BYTES}
+            {
+                identifier   : CHAT_MODEL,
+                contextLength: 131072,
+                parallel     : 1,
+                sizeBytes    : CHAT_BYTES,
+                status       : 'processingPrompt',
+                queued       : 1,
+                lastUsedTime : null
+            },
+            {
+                identifier   : EMBED_MODEL,
+                contextLength: 32768,
+                parallel     : 1,
+                sizeBytes    : 4676804928,
+                status       : 'idle',
+                queued       : 0,
+                lastUsedTime : 1798881108294
+            }
         ], {strict: true});
 
-        expect(rows).toEqual([{
-            id           : CHAT_MODEL,
-            contextLength: 131072,
-            parallel     : 1,
-            sizeBytes    : CHAT_BYTES
-        }]);
+        expect(rows).toEqual([
+            {
+                id           : CHAT_MODEL,
+                contextLength: 131072,
+                parallel     : 1,
+                sizeBytes    : CHAT_BYTES,
+                status       : 'processingPrompt',
+                queued       : 1,
+                lastUsedTime : null
+            },
+            {
+                id           : EMBED_MODEL,
+                contextLength: 32768,
+                parallel     : 1,
+                sizeBytes    : 4676804928,
+                status       : 'idle',
+                queued       : 0,
+                lastUsedTime : 1798881108294
+            }
+        ]);
     });
 
     test('AC-1 & AC-2 (chat off -> restart -> back on): unloads in 1 pass, stays unloaded across 3+ passes, repair & restart without writing a second file, and reloads in 1 pass when re-enabled', async () => {
