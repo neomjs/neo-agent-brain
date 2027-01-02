@@ -205,6 +205,35 @@ test.describe('fleetGraphSceneSource', () => {
         expect(malformed.scene).toBeNull()
     });
 
+    test('a graph read and a route read that fail each leave one line with their reason in the log', async () => {
+        const down = message => async () => { throw new Error(message) },
+              warn = console.warn, lines = [];
+
+        console.warn = (...args) => lines.push(args.join(' '));
+
+        try {
+            await createFleetGraphSceneSource(seams({getGraphScene: down('Memory Core is not available')})).readGraphScene();
+            await createFleetGraphSceneSource(seams({getComputedRoute: down('the route sidecar is locked')})).readGraphScene()
+        } finally {
+            console.warn = warn
+        }
+
+        expect(lines).toEqual([
+            '[fleet] graph scene read failed: Memory Core is not available',
+            '[fleet] graph scene route read failed: the route sidecar is locked'
+        ])
+    });
+
+    test('the route is asked for with an argument object, which the tool service requires', async () => {
+        const strict = async args => {
+                  if (!args || typeof args !== 'object') throw new TypeError('expected object, received undefined');
+                  return {status: 'missing', reason: 'route-not-found'}
+              },
+              read   = await createFleetGraphSceneSource(seams({getComputedRoute: strict})).readGraphScene();
+
+        expect(read.capability).toEqual({state: 'degraded', reason: 'route-not-found'})
+    });
+
     test('an empty graph is degraded, not an empty ok', async () => {
         const read = await createFleetGraphSceneSource(seams({getGraphScene: async () => answerOf([], [])})).readGraphScene();
 

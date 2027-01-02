@@ -1,5 +1,6 @@
-import {CORPUS_GRAPH_ORIGIN} from '../graph/corpusProjectionContract.mjs';
-import {createHash} from 'node:crypto';
+import {CORPUS_GRAPH_ORIGIN}     from '../graph/corpusProjectionContract.mjs';
+import {createHash}              from 'node:crypto';
+import {logAndFormatReadFailure} from './fleetReadModelPrimitives.mjs';
 
 /**
  * @module ai/services/fleet/fleetGraphSceneSource
@@ -239,7 +240,7 @@ export function createFleetGraphSceneSource({
         async readGraphScene({maxNodes, maxEdges, maxBytes} = {}) {
             const
                 [route, graph] = await Promise.allSettled([
-                    getComputedRoute(),
+                    getComputedRoute({}),
                     getGraphScene({...(maxNodes ? {maxNodes} : {}), ...(maxEdges ? {maxEdges} : {})})
                 ]),
                 answer         = graph.value,
@@ -251,7 +252,14 @@ export function createFleetGraphSceneSource({
                     capturedAt: new Date(now()).toISOString()
                 });
 
+            // the envelope carries a code for the pane; what went wrong belongs in the server's log
+            if (route.status === 'rejected') {
+                logAndFormatReadFailure({error: route.reason, logPrefix: 'graph scene route read failed'})
+            }
+
             if (graph.status === 'rejected') {
+                logAndFormatReadFailure({error: graph.reason, logPrefix: 'graph scene read failed'});
+
                 return unavailable('graph-read-failed')
             }
 
