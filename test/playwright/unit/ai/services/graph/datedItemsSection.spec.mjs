@@ -269,6 +269,17 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         expect(next([row('no-date', null)])).toBeNull();
         expect(next(others)).toBeNull();
 
+        // one read decides: a register that breaks right after it can't drop the P0 again
+        let reads = 0;
+
+        const readFile = () => {
+            if (reads++) throw new Error('the second read');
+            return JSON.stringify({schema: DATED_ITEMS_SCHEMA, rows: [...older, row('p0', null, p0)]})
+        };
+
+        expect(readNextPromise({identity: '@neo-opus-ada', now: '2026-11-10', readFile, sourcePath: 'register.json'}).id).toBe('p0');
+        expect(reads).toBe(1);
+
         // a register nobody set, and one that can't be read, name nothing and throw nothing
         expect(readNextPromise({identity: '@neo-opus-ada'})).toBeNull();
         expect(readNextPromise({identity: '@neo-opus-ada', sourcePath: path.join(tmpDir, 'nonexistent.json')})).toBeNull()

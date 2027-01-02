@@ -226,6 +226,9 @@ export function readDatedItems({
     };
 }
 
+/** @summary Picks the open P0 out of one {@link readDatedItems} answer, or `null`. */
+const findOpenP0 = ({overdue, next, missing}) => [...overdue, ...next, ...missing].find(row => row.kind === P0_KIND) ?? null;
+
 /**
  * @summary Returns the open P0 that binds a seat, dated or not, or `null`.
  * @param {Object} options
@@ -235,9 +238,7 @@ export function readDatedItems({
  * @returns {Object|null}
  */
 export function readOpenP0({identity, readFile, sourcePath}) {
-    const {overdue, next, missing} = readDatedItems({owner: identity.replace(/^@/, ''), readFile, sourcePath});
-
-    return [...overdue, ...next, ...missing].find(row => row.kind === P0_KIND) ?? null;
+    return findOpenP0(readDatedItems({owner: identity.replace(/^@/, ''), readFile, sourcePath}));
 }
 
 /**
@@ -254,11 +255,12 @@ export function readOpenP0({identity, readFile, sourcePath}) {
  * @returns {Object|null} The register row, `null` without one or without a readable register.
  */
 export function readNextPromise({identity, now = new Date(), readFile, sourcePath}) {
-    const {overdue, next, today} = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
+    const items                  = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
+          {overdue, next, today} = items,
           lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS),
           isLookBackDue          = row => row.kind === LOOK_BACK_KIND && row.due <= today;
 
-    return readOpenP0({identity, readFile, sourcePath}) ?? [...overdue, ...next]
+    return findOpenP0(items) ?? [...overdue, ...next]
         .filter(row => row.due <= lastDay)
         .sort((a, b) => isLookBackDue(b) - isLookBackDue(a) || a.due.localeCompare(b.due))[0] ?? null;
 }
