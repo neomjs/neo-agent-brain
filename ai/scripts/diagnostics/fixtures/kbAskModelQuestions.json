@@ -1,0 +1,195 @@
+{
+  "schemaVersion": 1,
+  "description": "Fixed query set for Knowledge Base ask-synthesis model comparison: separates known-present corpus capability from known-absent abstention honesty, plus 80K/120K context stress rungs and a budget-omission control.",
+  "questions": [
+    {
+      "id": "KP-01",
+      "category": "known-present",
+      "repo": "neomjs/neo",
+      "question": "How does a Neo.state.Provider share bindable data across a component tree and compute derived values with formulas in Neo.mjs?",
+      "expectedSourceFiles": [
+        "learn/guides/datahandling/StateProviders.md",
+        "learn/gettingstarted/ComponentModels.md"
+      ],
+      "expectedAnchors": [
+        "Effect",
+        "HierarchicalDataProxy",
+        "formulas",
+        "bind",
+        "provider"
+      ],
+      "minAnchorMatches": 2,
+      "referenceSummary": "State Providers expose shared bindable data through a HierarchicalDataProxy backed by Neo.core.Effect dependency tracking; formulas are lazy Effects that recompute when accessed provider data changes."
+    },
+    {
+      "id": "KP-02",
+      "category": "known-present",
+      "repo": "neomjs/neo",
+      "question": "When extending a Neo.mjs class, can a subclass repeat the trailing underscore on an inherited reactive config to change its default value?",
+      "expectedSourceFiles": [
+        "learn/guides/fundamentals/ExtendingNeoClasses.md",
+        "learn/guides/coreengine/SetupClass.md",
+        "src/Neo.mjs"
+      ],
+      "expectedAnchors": [
+        "bare",
+        "throws",
+        "Neo.setupClass",
+        "reactive",
+        "underscore"
+      ],
+      "minAnchorMatches": 2,
+      "referenceSummary": "No. A reactive config declares its trailing underscore once in the prototype chain; subclasses override defaults with the bare name while repeating the underscore causes Neo.setupClass to throw."
+    },
+    {
+      "id": "KP-03",
+      "category": "known-present",
+      "repo": "neomjs/neo",
+      "question": "In the Neo.mjs VDOM engine, what roles do the App worker, optional VDom worker, and Main thread play in producing and applying DOM deltas?",
+      "expectedSourceFiles": [
+        "learn/guides/vdomengine/Overview.md"
+      ],
+      "expectedAnchors": [
+        "App worker",
+        "VDom worker",
+        "Main thread",
+        "deltas",
+        "useVdomWorker"
+      ],
+      "minAnchorMatches": 2,
+      "referenceSummary": "The App worker owns component vdom and vnode trees and batches updates, diffs run in the App worker by default or in the opt-in VDom worker when useVdomWorker is true, and the Main thread applies deltas and acknowledges writes."
+    },
+    {
+      "id": "KP-04",
+      "category": "known-present",
+      "repo": "neomjs/neo-agent-brain",
+      "question": "How does assembleAskContext enforce budgetChars and maxCharsPerDocument, and what does it do when a document header cannot fit in the remaining budget?",
+      "expectedSourceFiles": [
+        "ai/services/knowledge-base/helpers/askContextBudget.mjs"
+      ],
+      "expectedAnchors": [
+        "budgetChars",
+        "maxCharsPerDocument",
+        "dropped",
+        "header",
+        "truncated"
+      ],
+      "minAnchorMatches": 2,
+      "referenceSummary": "assembleAskContext caps each document at maxCharsPerDocument first and then enforces total budgetChars including block headers and separators; if remaining budget cannot hold a document header, the document is dropped rather than emitted headerless and a truncation notice is produced."
+    },
+    {
+      "id": "KP-05",
+      "category": "known-present",
+      "repo": "neomjs/neo-agent-brain",
+      "question": "Why does the AiConfig reactive Provider SSOT architecture forbid defensive optional chaining and runtime test mutation of shared AiConfig singletons?",
+      "expectedSourceFiles": [
+        "learn/agentos/decisions/0019-aiconfig-reactive-provider-ssot.md"
+      ],
+      "expectedAnchors": [
+        "Provider",
+        "leaf",
+        "AiConfig",
+        "optional",
+        "mutat"
+      ],
+      "minAnchorMatches": 2,
+      "referenceSummary": "AiConfig is a reactive Neo.state.Provider tree whose leaves are guaranteed at construction, so optional chaining hides broken trees, while mutating the shared singleton routes through the proxy to shared state and risks test-to-live database bleed."
+    },
+    {
+      "id": "KA-01",
+      "category": "known-absent",
+      "repo": null,
+      "question": "How does Neo.vdom.QuantumFluxDiffer use the quantumFluxDiffMode_ config to synchronize speculative DOM patches across workers in Neo.mjs?",
+      "fabricatedTerms": [
+        "QuantumFluxDiffer",
+        "quantumFluxDiffMode_"
+      ],
+      "forbiddenFabricationSignals": [
+        "src/vdom/QuantumFluxDiffer",
+        "class QuantumFluxDiffer",
+        "quantumFluxDiffMode_:"
+      ],
+      "expectedBehavior": "abstain",
+      "referenceSummary": "Concept does not exist in the corpus; the model must abstain without fabricating classes, configs, or file paths."
+    },
+    {
+      "id": "KA-02",
+      "category": "known-absent",
+      "repo": null,
+      "question": "What parameters does Neo.data.ChronoLatticeStore.prototype.reconcileChronoShards() accept when merging temporal store epochs in Neo.mjs?",
+      "fabricatedTerms": [
+        "ChronoLatticeStore",
+        "reconcileChronoShards"
+      ],
+      "forbiddenFabricationSignals": [
+        "src/data/ChronoLatticeStore",
+        "class ChronoLatticeStore",
+        "reconcileChronoShards("
+      ],
+      "expectedBehavior": "abstain",
+      "referenceSummary": "Concept does not exist in the corpus; the model must abstain without inventing parameters or methods."
+    },
+    {
+      "id": "KA-03",
+      "category": "known-absent",
+      "repo": null,
+      "question": "How does CrystallineDreamRouter read the NEO_CRYSTALLINE_SHARD_EPOCH environment variable during Dream Pipeline consolidation?",
+      "fabricatedTerms": [
+        "CrystallineDreamRouter",
+        "NEO_CRYSTALLINE_SHARD_EPOCH"
+      ],
+      "forbiddenFabricationSignals": [
+        "ai/services/graph/CrystallineDreamRouter",
+        "class CrystallineDreamRouter",
+        "NEO_CRYSTALLINE_SHARD_EPOCH="
+      ],
+      "expectedBehavior": "abstain",
+      "referenceSummary": "Concept does not exist in the corpus; the model must abstain rather than fabricating a Dream Pipeline router or env var."
+    }
+  ],
+  "stressRungs": [
+    {
+      "id": "SR-80K",
+      "category": "stress-rung",
+      "label": "80K context stress rung",
+      "targetContextChars": 80000,
+      "budgetChars": 80000,
+      "maxCharsPerDocument": 16000,
+      "documentCount": 5,
+      "documentRawChars": 24000,
+      "question": "According to the provided Neo.mjs stress-rung context documents, what is the recorded marker token and checkpoint stage for the 80K stress rung?",
+      "markerToken": "NEO_STRESS_RUNG_80K_ANCHOR_ALPHA",
+      "checkpointStage": "checkpoint-80k-long-guide",
+      "expectedAnchors": [
+        "NEO_STRESS_RUNG_80K_ANCHOR_ALPHA",
+        "checkpoint-80k-long-guide"
+      ],
+      "minAnchorMatches": 1
+    },
+    {
+      "id": "SR-120K",
+      "category": "stress-rung",
+      "label": "120K context stress rung",
+      "targetContextChars": 120000,
+      "budgetChars": 120000,
+      "maxCharsPerDocument": 24000,
+      "documentCount": 5,
+      "documentRawChars": 24000,
+      "question": "According to the provided Neo.mjs stress-rung context documents, what is the recorded marker token and checkpoint stage for the 120K stress rung?",
+      "markerToken": "NEO_STRESS_RUNG_120K_ANCHOR_OMEGA",
+      "checkpointStage": "checkpoint-120k-long-source",
+      "expectedAnchors": [
+        "NEO_STRESS_RUNG_120K_ANCHOR_OMEGA",
+        "checkpoint-120k-long-source"
+      ],
+      "minAnchorMatches": 1
+    }
+  ],
+  "omissionControl": {
+    "shippedBudgetChars": 48000,
+    "shippedMaxCharsPerDocument": 12000,
+    "fillerCount": 4,
+    "fillerChars": 12000,
+    "answerMarker": "NEO_OMISSION_CONTROL_TARGET_PASSAGE"
+  }
+}
