@@ -147,15 +147,16 @@ test.afterAll(() => {
 });
 
 test.describe('projectSeatHooks — the census of the real population', () => {
-    test('enumerates exactly the ten Agent-OS-owned hooks, split 8/2', () => {
+    test('enumerates exactly the eleven Agent-OS-owned hooks, split 9/2', () => {
         const hooks = enumerateHooks(REPO_ROOT);
 
         // The count is asserted so a future re-read cannot silently re-conflate the executables with
         // the config artifacts that leaf 6 also removed. The fifth Claude hook is the harness-id guard,
-        // the sixth the seat model guard, the seventh the writer stamp, the eighth the context gauge.
-        expect(hooks.length).toBe(10);
+        // the sixth the seat model guard, the seventh the writer stamp, the eighth the context gauge,
+        // the ninth the urgent mail.
+        expect(hooks.length).toBe(11);
 
-        expect(hooks.filter(hook => hook.harness === 'claude').length).toBe(8);
+        expect(hooks.filter(hook => hook.harness === 'claude').length).toBe(9);
         expect(hooks.filter(hook => hook.harness === 'codex').length).toBe(2);
 
         hooks.forEach(hook => expect(fs.existsSync(hook.source)).toBe(true))
@@ -586,15 +587,15 @@ function codexConfig(script) {
 }
 
 test.describe('projectSeatHooks — the deleted config artifacts (#250 census kind 2)', () => {
-    test('the real census is 10 executables + 1 config artifact, and never re-conflates them', () => {
+    test('the real census is 11 executables + 1 config artifact, and never re-conflates them', () => {
         const
             configs    = enumerateConfigs(REPO_ROOT),
             projection = enumerateProjection(REPO_ROOT);
 
         // The counts are the ticket's own, asserted so a re-read cannot silently merge the kinds.
-        expect(enumerateHooks(REPO_ROOT).length).toBe(10);
+        expect(enumerateHooks(REPO_ROOT).length).toBe(11);
         expect(configs.length).toBe(1);
-        expect(projection.length).toBe(11);
+        expect(projection.length).toBe(12);
 
         expect(configs.map(entry => entry.target).sort())
             .toEqual(['.codex/hooks.json']);

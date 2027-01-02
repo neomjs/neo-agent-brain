@@ -39,7 +39,13 @@
     "synchronously within 2 s, because a failed turn never reaches add_memory, which closes the others.",
     "contextGaugeHook is ours: once before each model request (PostToolBatch), and after a compaction, it tells",
     "a session that its handover is due. Both stay sync, because the harness delivers a background hook's",
-    "context later than the request it is meant for; the read is local, and 5 s bound it."
+    "context later than the request it is meant for; the read is local, and 5 s bound it.",
+    "urgentMailHook is ours: before each model request (PostToolBatch) it hands a working session its unread",
+    "high-priority direct mail, each message once, because the listener speaks only when a turn ends. It is sync",
+    "for the gauge's reason, and it reaches no plane: it reads the record its watcher keeps, a process of its",
+    "own that the hook starts and that reads the plane every 15 s. On Stop and StopFailure it ends that watcher,",
+    "since the listener polls from there; an interrupted turn's watcher ends with its lease. Normal and low mail,",
+    "and every broadcast, keep arriving with the digest."
   ],
   "events": {
     "PreToolUse": [
@@ -129,6 +135,11 @@
             "type": "command",
             "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/contextGaugeHook.mjs\"",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/urgentMailHook.mjs\"",
+            "timeout": 5
           }
         ]
       }
@@ -148,6 +159,11 @@
           },
           {
             "type": "command",
+            "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/urgentMailHook.mjs\" stop",
+            "timeout": 2
+          },
+          {
+            "type": "command",
             "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/wakeListenerHook.mjs\"",
             "asyncRewake": true,
             "timeout": 86400
@@ -161,6 +177,11 @@
           {
             "type": "command",
             "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/turnPresenceHook.mjs\" terminal",
+            "timeout": 2
+          },
+          {
+            "type": "command",
+            "command": "/usr/bin/env node \"$(git rev-parse --show-toplevel)/.claude/hooks/urgentMailHook.mjs\" stop",
             "timeout": 2
           },
           {
