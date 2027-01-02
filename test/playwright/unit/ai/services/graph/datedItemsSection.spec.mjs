@@ -260,6 +260,9 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         }
         expect(next([...older, row('p0', null, {...p0, state: 'receipted'})])).toBe('look-back');
         expect(next([...older, row('p0', null, {...p0, owner: 'neo-opus-vega'})])).toBe('look-back');
+        // one row binds its driver and every seat it names
+        expect(next([...older, row('p0', null, {...p0, owner: 'neo-opus-vega', seats: ['neo-gpt-emmy', 'neo-opus-ada']})])).toBe('p0');
+        expect(next([...older, row('p0', null, {...p0, owner: 'neo-opus-vega', seats: 'neo-gpt-emmy'})])).toBe('look-back');
 
         expect(next([row('in-seven-days', '2026-11-17')])).toBe('in-seven-days');
         expect(next([row('in-eight-days', '2026-11-18')])).toBeNull();
