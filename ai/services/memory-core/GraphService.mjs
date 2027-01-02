@@ -14,7 +14,7 @@ import fsExtra                                 from 'fs-extra';
 import {isDeepStrictEqual}                     from 'node:util';
 import {normalizeNodeDescription, projectNode} from './nodeProjection.mjs';
 import {LEGACY_RAW_MEMORY_NODE_LABEL}          from './helpers/rawMemoryGraphIdentity.mjs';
-import {toSceneColumns}                        from './helpers/sceneColumns.mjs';
+import {compareCodeUnits, toSceneColumns}      from './helpers/sceneColumns.mjs';
 import {syncCachedEdgeProperties}              from './helpers/syncCachedEdgeProperties.mjs';
 import {
     DAEMON_TENANT_SCOPE,
@@ -1574,18 +1574,18 @@ class GraphService extends Base {
      * collapse to one. `counts.unlinked` names the answered nodes without an answered edge, which a view
      * drawn by relations may want to place apart.
      *
-     * A budget keeps the best-connected nodes (degree, then id), so the unlinked go first, and the edges
-     * among them. When kept edges still exceed `maxEdges`, structural edges are kept ahead of ephemeral
-     * message fan-out (ranked by endpoint degree within the split tier) and re-sorted lexicographically.
-     * `truncated` names a budget cut only: a row the viewer may not see is absent, not cut.
+     * A budget cuts the ephemeral nodes first, messages above all, and then the least connected (degree, then
+     * id), so mail never takes the place of work. When the edges among the kept nodes still exceed `maxEdges`,
+     * structural edges are kept ahead of ephemeral message fan-out (ranked by endpoint degree within the split
+     * tier). `truncated` names a budget cut only: a row the viewer may not see is absent, not cut.
      *
      * The answer is columnar, because a tool result crosses the plane twice over (text and structured
      * content): `kinds` and `types` are dictionaries, `nodes` holds parallel `ids` / `kinds` / `labels`
      * lists, and `edges` is a flat `[source, target, type, …]` list of indices into them.
      *
-     * The tables are read in keyset pages, yielding between pages: a whole-graph read takes seconds, and the
-     * plane's other requests share this thread. So the read is not one atomic snapshot: a row written while
-     * it runs may or may not be in the scene.
+     * The tables are read in pages by `rowid`, yielding between pages and between the steps of the packing: a
+     * whole-graph read takes seconds, and the plane's other requests share this thread. So the read is not one
+     * atomic snapshot: a row written while it runs may or may not be in the scene.
      *
      * A read holds the whole graph while it runs, so only one runs at a time: calls of one viewer with one
      * budget share it, and a read that differs waits for the ones before it. No answer outlives its read.
@@ -1660,8 +1660,9 @@ class GraphService extends Base {
             anchorWindowMs = aiConfig.strategicAnchorWindowMs,
             nowMs          = Date.now(),
             visible        = new Map(),
-            links          = new Map(),
-            degree         = new Map(),
+            relations      = [],
+            types          = new Map(),
+            yieldThread    = () => new Promise(resolve => setImmediate(resolve)),
             text           = value => typeof value === 'string' ? value : null,
             // an ISO string (issues, memories, retrospectives) or a file's mtime, as whole ms
             epochMs   = value => {
@@ -1672,15 +1673,16 @@ class GraphService extends Base {
                 const id = normalizeAgentIdentityNodeId(text(value)?.trim());
                 return id && id !== '@' ? id : null;
             },
-            // every page is a whole statement: an iterator held open across a yield would leave this shared
-            // connection busy for every request that runs in between
+            // Every page is a whole statement: an iterator held open across a yield would leave this shared
+            // connection busy for every request that runs in between. The rows come in the order they lie in the
+            // file. In the order of their ids, SQLite would look each one up at another place of it.
             pages     = async (table, visit) => {
-                const statement = sqlite.prepare(`SELECT id, data FROM ${table} WHERE ${rlsSql.clause} AND id > ? ORDER BY id LIMIT 5000`);
+                const statement = sqlite.prepare(`SELECT rowid AS place, data FROM ${table} WHERE ${rlsSql.clause} AND rowid > ? ORDER BY rowid LIMIT 5000`);
 
-                for (let after = '', rows; (rows = statement.all(...rlsSql.params, after)).length;) {
+                for (let after = 0, rows; (rows = statement.all(...rlsSql.params, after)).length;) {
                     rows.forEach(row => visit(JSON.parse(row.data)));
-                    after = rows[rows.length - 1].id;
-                    await new Promise(resolve => setImmediate(resolve))
+                    after = rows[rows.length - 1].place;
+                    await yieldThread()
                 }
             };
 
@@ -1712,19 +1714,22 @@ class GraphService extends Base {
             }
         });
 
-        await pages('Edges', edge => {
-            const
-                {source, target, type = null} = edge,
-                key                           = `${source}\u0000${target}\u0000${type ?? ''}`;
+        const nodes = [...visible.values()].sort((a, b) => compareCodeUnits(a.id, b.id));
 
-            if (!links.has(key) && visible.has(source) && visible.has(target) && isRlsVisible(edge, rlsUserId, rlsTenantId)) {
-                links.set(key, {source, target, type});
-                degree.set(source, (degree.get(source) ?? 0) + 1);
-                degree.set(target, (degree.get(target) ?? 0) + 1)
+        await yieldThread();
+
+        const places = new Map(nodes.map((node, place) => [node.id, place]));
+
+        await pages('Edges', edge => {
+            const source = places.get(edge.source), target = places.get(edge.target);
+
+            if (source !== undefined && target !== undefined && isRlsVisible(edge, rlsUserId, rlsTenantId)) {
+                types.has(edge.type) || types.set(edge.type, types.size);
+                relations.push(source, target, types.get(edge.type))
             }
         });
 
-        return toSceneColumns({budget, degree, links, sources, visible})
+        return toSceneColumns({budget, nodes, relations, sources, types: [...types.keys()], yieldThread})
     }
 
     /**

@@ -845,4 +845,75 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix);
         }
     });
+
+    test.describe('a store whose rows lie in any order', () => {
+        /**
+         * @summary Reads a graph from a store of its own, whose rows lie in the order they're handed over.
+         * @param {Object[]} nodes
+         * @param {Object[]} edges
+         * @param {Object} [budget]
+         * @returns {Promise<Object>} The columnar answer.
+         */
+        async function readStored(nodes, edges, budget) {
+            const
+                GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
+                originalDb   = GraphService.db,
+                dbPath       = path.join(os.tmpdir(), `graph-scene-order-${globalThis.crypto.randomUUID()}.sqlite`),
+                storage      = Neo.create(SQLite, {dbPath});
+
+            try {
+                await storage.ready();
+                storage.RequestContextService = {getUserId: () => null};
+                storage.addNodes(nodes);
+                storage.addEdges(edges);
+                GraphService.db = {storage};
+
+                return await GraphService.readSceneGraph(budget)
+            } finally {
+                GraphService.db = originalDb;
+                if (storage.db?.open) storage.db.close();
+                for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix)
+            }
+        }
+
+        test('the answer is the same, with its nodes and relations in the order of their texts', async () => {
+            const
+                nodes    = ['b', 'd', 'B', 'a', 'c'].map(id => node(id)),
+                edges    = [
+                    edge('e-1', 'c', 'a', 'RESOLVES'),
+                    edge('e-2', 'a', 'b', 'RESOLVES'),
+                    edge('e-3', 'a', 'b', 'MENTIONS'),
+                    edge('e-4', 'c', 'a', 'RESOLVES'), // the same relation a second time
+                    edge('e-5', 'B', 'c', 'MENTIONS'),
+                    edge('e-6', 'b', 'a', 'MENTIONS')
+                ],
+                answer   = await readStored(nodes, edges),
+                reversed = await readStored(nodes.toReversed(), edges.toReversed());
+
+            expect(rowsOf(answer)).toEqual({
+                nodes: ['B', 'a', 'b', 'c', 'd'],
+                edges: ['B -MENTIONS-> c', 'a -MENTIONS-> b', 'a -RESOLVES-> b', 'b -MENTIONS-> a', 'c -RESOLVES-> a']
+            });
+            expect(answer.counts).toEqual({nodes: 5, edges: 5, unlinked: 1});
+            expect(JSON.stringify(reversed)).toBe(JSON.stringify(answer))
+        });
+
+        test('a node budget cuts the messages before any work, however well connected they are', async () => {
+            const
+                work     = ['issue-1', 'issue-2', 'pr-3'].map(id => node(id)),
+                messages = [1, 2, 3].map(index => node(`MESSAGE:${index}`, {kind: 'MESSAGE'})),
+                edges    = [
+                    edge('w-1', 'pr-3', 'issue-1', 'RESOLVES'),
+                    // the third message names everything, the first two name each other
+                    ...['issue-1', 'pr-3', 'MESSAGE:1', 'MESSAGE:2'].map(id => edge(`m-3-${id}`, 'MESSAGE:3', id, 'REFERENCES')),
+                    edge('m-1-2', 'MESSAGE:1', 'MESSAGE:2', 'IN_REPLY_TO')
+                ],
+                roomForOne  = await readStored([...messages, ...work], edges, {maxNodes: 4}),
+                roomForNone = await readStored([...messages, ...work], edges, {maxNodes: 2});
+
+            expect(roomForOne.nodes.ids, 'issue-2 has no relation and stays; of the messages the best connected does').toEqual(['MESSAGE:3', 'issue-1', 'issue-2', 'pr-3']);
+            expect(roomForOne.truncated.nodes).toBe(true);
+            expect(roomForNone.nodes.ids, 'among work the degree decides').toEqual(['issue-1', 'pr-3'])
+        })
+    })
 });
