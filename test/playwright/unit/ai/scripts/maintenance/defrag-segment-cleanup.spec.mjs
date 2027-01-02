@@ -485,13 +485,45 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         expect(calls).toEqual([]);
     });
 
+    function createSqliteBackedProbeClient({file, target, onCreate} = {}) {
+        const sql    = statement => execFileSync('sqlite3', [file, statement]),
+              probes = new Map(),
+              calls  = {create: [], del: []};
+        let seq = 0;
+
+        return {
+            calls,
+            probes,
+            sql,
+            async getCollection({name}) {
+                return name === target.name ? target : {id: 'absent'}
+            },
+            async createCollection({name}) {
+                const id = `probe-id-${++seq}`;
+                calls.create.push(name);
+                probes.set(name, id);
+                if (onCreate) {
+                    await onCreate({id, name, sql});
+                } else {
+                    sql(`INSERT INTO collections VALUES ('${id}','${name}','main',3);`);
+                }
+                return {id, name}
+            },
+            async deleteCollection({name}) {
+                calls.del.push(name);
+                probes.delete(name);
+                sql(`DELETE FROM collections WHERE name='${name}';`);
+            }
+        }
+    }
+
     test('checks the endpoint and sibling segments again after promotion', async () => {
         test.skip(!sqlite3Available, 'requires sqlite3');
         const file   = path.join(tmpRoot, 'chroma.sqlite3'),
-              sql    = statement => execFileSync('sqlite3', [file, statement]),
               target = {name: 'kb', id: 'old'},
-              client = {getCollection: async ({name}) => name === 'kb' ? target : {id: 'absent'}},
-              check  = options => inspectDefragStore({dbPath: tmpRoot, client, collectionNames: ['kb'], ...options});
+              client = createSqliteBackedProbeClient({file, target}),
+              {sql}  = client,
+              check  = options => inspectDefragStore({dbPath: tmpRoot, client, collectionNames: ['kb'], endpoint: '127.0.0.1:8000', probeDelayMs: 0, ...options});
         sql('CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT, database_id TEXT, dimension INTEGER);' +
             'CREATE TABLE segments (id TEXT PRIMARY KEY, scope TEXT, collection TEXT);');
         await expect(check()).rejects.toThrow(/registry/);
@@ -501,6 +533,9 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         await expect(check({collectionNames: []})).rejects.toThrow(/target/i);
         await expect(check({collectionNames: ['kb','mc']})).rejects.toThrow(/registry/);
         const previous = await check(), before = resolveLiveSegmentIds({dbPath: tmpRoot});
+        expect(client.calls.create).toHaveLength(1);
+        expect(client.calls.del).toEqual(client.calls.create);
+        expect(client.probes.size).toBe(0);
         target.id = 'new';
         await expect(check({previous, liveSegmentIds: before})).rejects.toThrow(/registry/);
         sql(`UPDATE collections SET id='new' WHERE id='old';
@@ -510,6 +545,8 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         await expect(check({previous, liveSegmentIds: before})).rejects.toThrow(/segment/i);
         const current = resolveLiveSegmentIds({dbPath: tmpRoot});
         await check({previous, liveSegmentIds: current});
+        // Post-promotion recheck (`previous` supplied) does not run a second write probe.
+        expect(client.calls.create).toHaveLength(1);
         await fs.rename(file, file + '.original');
         await fs.copyFile(file + '.original', file);
         await expect(check({previous, liveSegmentIds: current})).rejects.toThrow(/file changed/);
@@ -520,6 +557,151 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         await expect(check()).rejects.toThrow(/incomplete collection/i);
         sql("DELETE FROM collections WHERE id='sibling';");
         await expect(check({previous, liveSegmentIds: resolveLiveSegmentIds({dbPath: tmpRoot})})).rejects.toThrow(/sibling/i);
+    });
+
+    test('refuses a byte-identical copy folder, names folder and endpoint, and removes the probe collection', async () => {
+        test.skip(!sqlite3Available, 'requires sqlite3');
+        const liveDir  = path.join(tmpRoot, 'live'),
+              copyDir  = path.join(tmpRoot, 'copy'),
+              liveFile = path.join(liveDir, 'chroma.sqlite3'),
+              target   = {name: 'kb', id: 'live-kb-id'},
+              endpoint = '127.0.0.1:18765';
+
+        await fs.ensureDir(liveDir);
+        const client = createSqliteBackedProbeClient({file: liveFile, target});
+        client.sql(`
+            CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT, database_id TEXT, dimension INTEGER);
+            CREATE TABLE segments (id TEXT PRIMARY KEY, scope TEXT, collection TEXT);
+            INSERT INTO collections VALUES ('live-kb-id','kb','main',3);
+            INSERT INTO segments VALUES ('seg-v','VECTOR','live-kb-id'), ('seg-m','METADATA','live-kb-id');
+        `);
+        await fs.copy(liveDir, copyDir);
+
+        let caught;
+        try {
+            await inspectDefragStore({
+                dbPath         : copyDir,
+                client,
+                collectionNames: ['kb'],
+                endpoint,
+                probeAttempts  : 2,
+                probeDelayMs   : 0
+            });
+        } catch (error) {
+            caught = error;
+        }
+
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught.message).toContain(copyDir);
+        expect(caught.message).toContain(endpoint);
+        expect(client.calls.create).toHaveLength(1);
+        expect(client.calls.del).toEqual(client.calls.create);
+        expect(client.probes.size).toBe(0);
+        // Live store still has only the untouched target collection, with zero leftover probe rows.
+        expect(execFileSync('sqlite3', [liveFile, 'SELECT name, id FROM collections;'], {encoding: 'utf8'}).trim())
+            .toBe('kb|live-kb-id');
+    });
+
+    test('waits for delayed probe visibility and deletes the probe collection after success, refusal, or mid-probe error', async () => {
+        test.skip(!sqlite3Available, 'requires sqlite3');
+        const file   = path.join(tmpRoot, 'chroma.sqlite3'),
+              target = {name: 'kb', id: 'kb-id'},
+              sql    = statement => execFileSync('sqlite3', [file, statement]);
+
+        sql(`
+            CREATE TABLE collections (id TEXT PRIMARY KEY, name TEXT, database_id TEXT, dimension INTEGER);
+            CREATE TABLE segments (id TEXT PRIMARY KEY, scope TEXT, collection TEXT);
+            INSERT INTO collections VALUES ('kb-id','kb','main',3);
+            INSERT INTO segments VALUES ('seg-v','VECTOR','kb-id'), ('seg-m','METADATA','kb-id');
+        `);
+
+        // 1. Delayed visibility + transient SQLITE_BUSY: appears on the 3rd probe read.
+        let   pendingInsert = null, probeReadCount = 0;
+        const delayedClient = createSqliteBackedProbeClient({
+            file,
+            target,
+            onCreate({id, name}) {
+                pendingInsert = () => sql(`INSERT INTO collections VALUES ('${id}','${name}','main',3);`);
+            }
+        });
+        const execWithDelay = async (cmd, args) => {
+            if (pendingInsert) {
+                probeReadCount++;
+                if (probeReadCount === 1) throw new Error('Error: database is locked');
+                if (probeReadCount === 3) {
+                    pendingInsert();
+                    pendingInsert = null;
+                }
+            }
+            return {stdout: execFileSync(cmd, args, {encoding: 'utf8'})}
+        };
+
+        const result = await inspectDefragStore({
+            dbPath         : tmpRoot,
+            client         : delayedClient,
+            collectionNames: ['kb'],
+            endpoint       : '127.0.0.1:18766',
+            execFn         : execWithDelay,
+            probeAttempts  : 4,
+            probeDelayMs   : 0
+        });
+        expect(result.siblings.size).toBe(0);
+        expect(probeReadCount).toBe(3);
+        expect(delayedClient.calls.del).toEqual(delayedClient.calls.create);
+        expect(delayedClient.probes.size).toBe(0);
+
+        // 2. Failure in the middle (SQLite throws non-busy error): probe is still cleaned up.
+        let   readCalls     = 0;
+        const midFailClient = createSqliteBackedProbeClient({file, target});
+        await expect(inspectDefragStore({
+            dbPath         : tmpRoot,
+            client         : midFailClient,
+            collectionNames: ['kb'],
+            endpoint       : '127.0.0.1:18766',
+            probeDelayMs   : 0,
+            execFn         : async (cmd, args) => {
+                if (++readCalls === 2) throw new Error('simulated mid-probe sqlite failure');
+                return {stdout: execFileSync(cmd, args, {encoding: 'utf8'})}
+            }
+        })).rejects.toThrow('simulated mid-probe sqlite failure');
+        expect(midFailClient.calls.create).toHaveLength(1);
+        expect(midFailClient.calls.del).toEqual(midFailClient.calls.create);
+        expect(midFailClient.probes.size).toBe(0);
+
+        // 3. Cleanup failure after refusal never masks the primary mismatch error; after success it fails closed.
+        const origWarn = console.warn;
+        console.warn = () => {};
+        try {
+            const refuseFailDelete = createSqliteBackedProbeClient({file, target, onCreate: () => {}});
+            refuseFailDelete.deleteCollection = async ({name}) => {
+                refuseFailDelete.calls.del.push(name);
+                throw new Error('delete failed');
+            };
+            await expect(inspectDefragStore({
+                dbPath         : tmpRoot,
+                client         : refuseFailDelete,
+                collectionNames: ['kb'],
+                endpoint       : '127.0.0.1:18766',
+                probeAttempts  : 1,
+                probeDelayMs   : 0
+            })).rejects.toThrow(new RegExp(`${tmpRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*127\\.0\\.0\\.1:18766`));
+
+            const okFailDelete = createSqliteBackedProbeClient({file, target});
+            okFailDelete.deleteCollection = async ({name}) => {
+                okFailDelete.calls.del.push(name);
+                sql(`DELETE FROM collections WHERE name='${name}';`);
+                throw new Error('cleanup delete failed');
+            };
+            await expect(inspectDefragStore({
+                dbPath         : tmpRoot,
+                client         : okFailDelete,
+                collectionNames: ['kb'],
+                endpoint       : '127.0.0.1:18766',
+                probeDelayMs   : 0
+            })).rejects.toThrow('cleanup delete failed');
+        } finally {
+            console.warn = origWarn;
+        }
     });
 
     test('resolveLiveSegmentIds parses multiline sqlite output, trimming blanks and whitespace', async () => {

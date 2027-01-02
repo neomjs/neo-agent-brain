@@ -1579,7 +1579,7 @@ async function defragChromaDB(options = createDefragCommand().parse().opts()) {
         const DB_PATH = config.path,
               client  = new ChromaClient({host: config.host, port: config.port}),
               dummyEf = AiConfig.dummyEmbeddingFunction,
-              store   = {client, dbPath: DB_PATH, collectionNames: config.collections, embeddingFunction: dummyEf};
+              store   = {client, dbPath: DB_PATH, collectionNames: config.collections, embeddingFunction: dummyEf, endpoint: `${config.host}:${config.port}`};
 
         log(`   📂 Database Path: ${DB_PATH}`);
         log(`   🔌 Host: ${config.host}:${config.port}`);

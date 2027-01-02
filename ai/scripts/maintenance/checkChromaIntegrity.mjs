@@ -1,6 +1,7 @@
 import {program}      from 'commander';
 import {ChromaClient} from 'chromadb';
 import {execFile}     from 'child_process';
+import {randomUUID}   from 'crypto';
 import fs             from 'fs-extra';
 import os             from 'os';
 import path           from 'path';
@@ -58,11 +59,7 @@ registerNeoChromaEmbeddingFunctions({
  */
 export function classifySqliteCheck(output) {
     const normalized = String(output || '').trim();
-
-    return {
-        ok    : normalized === 'ok',
-        output: normalized
-    }
+    return {ok: normalized === 'ok', output: normalized}
 }
 
 /**
@@ -72,11 +69,7 @@ export function classifySqliteCheck(output) {
  * @returns {String}
  */
 export function resolveSqlitePath({sqlitePath, memoryCoreConfig = mcConfig} = {}) {
-    if (sqlitePath) {
-        return path.resolve(sqlitePath)
-    }
-
-    return path.join(memoryCoreConfig.engines.chroma.dataDir, 'chroma.sqlite3')
+    return sqlitePath ? path.resolve(sqlitePath) : path.join(memoryCoreConfig.engines.chroma.dataDir, 'chroma.sqlite3')
 }
 
 /**
@@ -85,10 +78,7 @@ export function resolveSqlitePath({sqlitePath, memoryCoreConfig = mcConfig} = {}
  * @param {Object} [options.memoryCoreConfig=mcConfig]
  * @returns {String[]}
  */
-export function resolveCollectionNames({
-    knowledgeBaseConfig = kbConfig,
-    memoryCoreConfig    = mcConfig
-} = {}) {
+export function resolveCollectionNames({knowledgeBaseConfig = kbConfig, memoryCoreConfig = mcConfig} = {}) {
     return [
         knowledgeBaseConfig.collectionName,
         memoryCoreConfig.collections.memory,
@@ -102,9 +92,7 @@ export function resolveCollectionNames({
  * @returns {Number}
  */
 export function countFailedApiSteps(collectionResults = []) {
-    return collectionResults.reduce((count, collection) => {
-        return count + (collection.steps || []).filter(step => step.ok === false).length
-    }, 0)
+    return collectionResults.reduce((count, collection) => count + (collection.steps || []).filter(step => step.ok === false).length, 0)
 }
 
 /**
@@ -123,20 +111,13 @@ export function countFailedCoverageRows(coverageResults = []) {
  * @param {String} [options.tmpRoot=os.tmpdir()]
  * @returns {Promise<{snapshotPath: String, tmpDir: String}>}
  */
-export async function copySqliteSnapshot({
-    sourcePath,
-    fsModule = fs,
-    tmpRoot  = os.tmpdir()
-} = {}) {
-    if (!await fsModule.pathExists(sourcePath)) {
-        throw new Error(`Chroma SQLite file not found: ${sourcePath}`)
-    }
+export async function copySqliteSnapshot({sourcePath, fsModule = fs, tmpRoot = os.tmpdir()} = {}) {
+    if (!await fsModule.pathExists(sourcePath)) throw new Error(`Chroma SQLite file not found: ${sourcePath}`);
 
     const tmpDir       = await fsModule.mkdtemp(path.join(tmpRoot, 'neo-chroma-integrity-')),
           snapshotPath = path.join(tmpDir, 'chroma.sqlite3');
 
     await fsModule.copy(sourcePath, snapshotPath);
-
     return {snapshotPath, tmpDir}
 }
 
@@ -147,23 +128,12 @@ export async function copySqliteSnapshot({
  * @param {Function} [options.execFn=execFileAsync]
  * @returns {Promise<Object>}
  */
-export async function runSqlitePragma({
-    snapshotPath,
-    pragma,
-    execFn = execFileAsync
-} = {}) {
+export async function runSqlitePragma({snapshotPath, pragma, execFn = execFileAsync} = {}) {
     try {
-        const {stdout} = await execFn('sqlite3', [snapshotPath, `pragma ${pragma};`], {
-            maxBuffer: 64 * 1024 * 1024
-        });
-
+        const {stdout} = await execFn('sqlite3', [snapshotPath, `pragma ${pragma};`], {maxBuffer: 64 * 1024 * 1024});
         return classifySqliteCheck(stdout)
     } catch (error) {
-        return {
-            ok    : false,
-            output: '',
-            error : error.message
-        }
+        return {ok: false, output: '', error: error.message}
     }
 }
 
@@ -174,32 +144,23 @@ export async function runSqlitePragma({
  */
 async function runStep(label, fn) {
     try {
-        return {
-            label,
-            ok   : true,
-            value: await fn()
-        }
+        return {label, ok: true, value: await fn()}
     } catch (error) {
-        return {
-            label,
-            ok   : false,
-            error: error.message
-        }
+        return {label, ok: false, error: error.message}
     }
 }
+
+const normalizeSampleSize = (value, fallback) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback
+};
 
 /**
  * @param {*} value
  * @returns {Number}
  */
 export function normalizeExportabilitySampleSize(value) {
-    const parsed = Number(value);
-
-    if (!Number.isFinite(parsed) || parsed < 1) {
-        return DEFAULT_STORED_EMBEDDING_EXPORTABILITY_SAMPLE_SIZE
-    }
-
-    return Math.floor(parsed)
+    return normalizeSampleSize(value, DEFAULT_STORED_EMBEDDING_EXPORTABILITY_SAMPLE_SIZE)
 }
 
 /**
@@ -208,13 +169,7 @@ export function normalizeExportabilitySampleSize(value) {
  * @returns {Number}
  */
 export function normalizeVectorCoverageSampleSize(value) {
-    const parsed = Number(value);
-
-    if (!Number.isFinite(parsed) || parsed < 1) {
-        return DEFAULT_VECTOR_COVERAGE_SAMPLE_SIZE
-    }
-
-    return Math.floor(parsed)
+    return normalizeSampleSize(value, DEFAULT_VECTOR_COVERAGE_SAMPLE_SIZE)
 }
 
 /**
@@ -224,18 +179,12 @@ export function normalizeVectorCoverageSampleSize(value) {
  */
 export function parseSqliteJsonRows(stdout) {
     const trimmed = String(stdout || '').trim();
-
-    if (!trimmed) {
-        return []
-    }
-
-    return JSON.parse(trimmed)
+    return trimmed ? JSON.parse(trimmed) : []
 }
 
 /**
- * @summary Checks a writable local store against the current endpoint before copying and
- * again before KB cleanup. A physical clone can match. Callers still need an owned store
- * and quiescent writers throughout maintenance.
+ * @summary Checks a writable local store against the current endpoint before copying (including
+ * a disposable write-ownership probe to reject physical copies) and again before KB cleanup.
  * @param {Object} options
  * @param {String} options.dbPath Local Chroma persist directory.
  * @param {Object} options.client Client for the intended endpoint.
@@ -243,9 +192,17 @@ export function parseSqliteJsonRows(stdout) {
  * @param {Object} [options.embeddingFunction] Raw-vector client adapter.
  * @param {Object} [options.previous] Pre-copy observation when checking the promoted registry.
  * @param {Set<String>} [options.liveSegmentIds] Whole-store keep-set about to be used for cleanup.
+ * @param {String} [options.endpoint] Endpoint label for mismatch errors.
+ * @param {Function} [options.execFn] SQLite invocation seam.
+ * @param {Number} [options.probeAttempts=11] Max registry reads while waiting for the write probe.
+ * @param {Number} [options.probeDelayMs=100] Delay in milliseconds between probe registry reads.
  * @returns {Promise<Object>} File identity and sibling segments that must survive the rewrite.
  */
-export async function inspectDefragStore({dbPath, client, collectionNames, embeddingFunction, previous, liveSegmentIds}) {
+export async function inspectDefragStore({
+    dbPath, client, collectionNames, embeddingFunction, previous, liveSegmentIds,
+    endpoint = client?.apiClient?.getConfig?.()?.baseUrl || 'unknown endpoint',
+    execFn, probeAttempts = 11, probeDelayMs = 100
+}) {
     if (!dbPath || !collectionNames.length) throw new Error('Defrag needs a local store and at least one target collection.');
 
     const snapshotPath = path.join(dbPath, 'chroma.sqlite3'),
@@ -263,7 +220,7 @@ export async function inspectDefragStore({dbPath, client, collectionNames, embed
     await fs.access(dbPath, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
     await fs.access(snapshotPath, fs.constants.R_OK | fs.constants.W_OK);
 
-    const rows    = await readCollectionSegmentRows({snapshotPath}),
+    const rows    = await readCollectionSegmentRows({snapshotPath, execFn}),
           targets = new Set();
 
     for (const name of collectionNames) {
@@ -271,7 +228,7 @@ export async function inspectDefragStore({dbPath, client, collectionNames, embed
               matches = rows.filter(row => row.collectionId === id && row.collectionName === name);
 
         if (!id || matches.length !== 1) {
-            throw new Error(`Defrag registry does not match the endpoint for '${name}'.`);
+            throw new Error(`Defrag registry '${dbPath}' does not match endpoint '${endpoint}' for '${name}'.`);
         }
         targets.add(id);
     }
@@ -287,6 +244,41 @@ export async function inspectDefragStore({dbPath, client, collectionNames, embed
 
     if (previous && [...previous.siblings].some(segment => !siblings.has(segment))) {
         throw new Error('Defrag registry lost sibling segments.');
+    }
+
+    if (!previous) {
+        const probeName = `neo-defrag-probe-${randomUUID()}`,
+              attempts  = Math.max(1, probeAttempts);
+        let   primaryError;
+
+        try {
+            const probe = await client.createCollection({name: probeName, embeddingFunction: embeddingFunction ?? null});
+            let   seen  = false;
+
+            for (let attempt = 0; probe?.id && attempt < attempts && !seen; attempt++) {
+                if (attempt > 0 && probeDelayMs > 0) await new Promise(resolve => setTimeout(resolve, probeDelayMs));
+                try {
+                    const probeRows = await readCollectionSegmentRows({snapshotPath, collectionNames: [probeName], execFn});
+                    seen = probeRows.some(row => row.collectionId === probe.id && row.collectionName === probeName);
+                } catch (error) {
+                    if (attempt + 1 >= attempts || !/database is locked|SQLITE_BUSY/i.test(error.message)) throw error;
+                }
+            }
+
+            if (!seen) {
+                throw new Error(`Defrag store '${dbPath}' did not record the write probe from endpoint '${endpoint}'.`);
+            }
+        } catch (error) {
+            primaryError = error;
+            throw error;
+        } finally {
+            try {
+                await client.deleteCollection({name: probeName});
+            } catch (cleanupError) {
+                if (!primaryError) throw cleanupError;
+                console.warn(`⚠️  Could not delete defrag probe collection '${probeName}': ${cleanupError.message}`);
+            }
+        }
     }
 
     return {dev: file.dev, ino: file.ino, siblings}
@@ -1203,18 +1195,10 @@ export function printHuman(result, log = console.log) {
                       duplicate = collection.duplicateCollectionName ? ' duplicate-name' : '';
 
                 log(`- ${collection.name} [${collection.collectionId}]: ${status}${duplicate} metadata=${collection.metadataRowCount} vector=${collection.vectorIndexIdCount} overlap=${collection.overlapCount} missing=${collection.missingFromVectorCount} extra=${collection.extraInVectorCount} pending=${collection.pendingInQueueCount ?? 0}`);
-                if (collection.error) {
-                    log(`  - vector metadata: ${collection.error}`);
-                }
-                if (collection.missingFromVectorSample.length) {
-                    log(`  - missing sample: ${collection.missingFromVectorSample.join(', ')}`);
-                }
-                if (collection.extraInVectorSample.length) {
-                    log(`  - extra sample: ${collection.extraInVectorSample.join(', ')}`);
-                }
-                if (collection.pendingInQueueSample?.length) {
-                    log(`  - pending sample: ${collection.pendingInQueueSample.join(', ')}`);
-                }
+                if (collection.error) log(`  - vector metadata: ${collection.error}`);
+                if (collection.missingFromVectorSample.length) log(`  - missing sample: ${collection.missingFromVectorSample.join(', ')}`);
+                if (collection.extraInVectorSample.length) log(`  - extra sample: ${collection.extraInVectorSample.join(', ')}`);
+                if (collection.pendingInQueueSample?.length) log(`  - pending sample: ${collection.pendingInQueueSample.join(', ')}`);
             }
         }
     }
