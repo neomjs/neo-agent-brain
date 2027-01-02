@@ -1,23 +1,27 @@
-import aiConfig                                                                      from '../../mcp/server/knowledge-base/config.mjs';
-import Base                                                                          from 'neo.mjs/src/core/Base.mjs';
-import {buildChatModel}                                                              from '../../provider/buildChatModel.mjs';
-import {PROVIDER_TIMEOUT_CODE}                                                       from '../../provider/createTimeoutError.mjs';
-import ChromaManager                                                                 from './ChromaManager.mjs';
-import fs                                                                            from 'fs-extra';
-import logger                                                                        from '../../mcp/server/knowledge-base/logger.mjs';
-import path                                                                          from 'path';
-import QueryService                                                                  from './QueryService.mjs';
-import {assembleAskContext}                                                          from './helpers/askContextBudget.mjs';
-import {prioritizeOversizedDocument, splitMarkdownSections}                          from './helpers/prioritizeOversizedDocument.mjs';
-import InteractiveBatchQueue                                                         from '../../provider/InteractiveBatchQueue.mjs';
-import {checkAskRateLimit}                                                           from './helpers/askRateLimit.mjs';
-import {isRemoteKnowledgeBaseDeployment, KB_BULK_SYNC_HINT}                          from './helpers/deploymentMode.mjs';
-import {getMissingAskSynthesisLeaves}                                                from './helpers/askSynthesisGuard.mjs';
-import GraphService                                                                  from '../memory-core/GraphService.mjs';
-import {CONCEPT_EXPANSION_EDGE_TYPES, KB_TERMINAL_EDGE_TYPES, enrichWithConceptWalk} from '../graph/conceptAnchoredRetrieval.mjs';
-import {hasFormerLoginMentionCandidate, resolveGraphFormerLoginMentions}             from '../graph/graphIdentityAliases.mjs';
-import {buildKbFileResolveCandidate}                                                 from './conceptWalkKbFileGate.mjs';
-import KBRecorderService                                                             from './KBRecorderService.mjs';
+import aiConfig                                             from '../../mcp/server/knowledge-base/config.mjs';
+import Base                                                 from 'neo.mjs/src/core/Base.mjs';
+import {buildChatModel}                                     from '../../provider/buildChatModel.mjs';
+import {PROVIDER_TIMEOUT_CODE}                              from '../../provider/createTimeoutError.mjs';
+import ChromaManager                                        from './ChromaManager.mjs';
+import fs                                                   from 'fs-extra';
+import logger                                               from '../../mcp/server/knowledge-base/logger.mjs';
+import path                                                 from 'path';
+import QueryService                                         from './QueryService.mjs';
+import {assembleAskContext}                                 from './helpers/askContextBudget.mjs';
+import {prioritizeOversizedDocument, splitMarkdownSections} from './helpers/prioritizeOversizedDocument.mjs';
+import InteractiveBatchQueue                                from '../../provider/InteractiveBatchQueue.mjs';
+import {checkAskRateLimit}                                  from './helpers/askRateLimit.mjs';
+import {isRemoteKnowledgeBaseDeployment, KB_BULK_SYNC_HINT} from './helpers/deploymentMode.mjs';
+import {getMissingAskSynthesisLeaves}                       from './helpers/askSynthesisGuard.mjs';
+import GraphService                                         from '../memory-core/GraphService.mjs';
+import {
+    CONCEPT_EXPANSION_EDGE_TYPES,
+    KB_TERMINAL_EDGE_TYPES,
+    enrichWithConceptWalk
+} from '../graph/conceptAnchoredRetrieval.mjs';
+import {hasFormerLoginMentionCandidate, resolveGraphFormerLoginMentions} from '../graph/graphIdentityAliases.mjs';
+import {buildKbFileResolveCandidate}                                     from './conceptWalkKbFileGate.mjs';
+import KBRecorderService                                                 from './KBRecorderService.mjs';
 
 const primaryRepoHydrationTypes = new Set([
     'blog', 'concept', 'discussion', 'pull', 'raw', 'release', 'ticket'
@@ -609,8 +613,14 @@ class SearchService extends Base {
                 };
             };
 
-        // 1. Retrieve most relevant files using QueryService's scoring logic
-        const queryResult = await QueryService.queryDocuments({query: retrievalQuery, type, limit, includeMetadata: true});
+        // 1. Retrieve ranked files via QueryService, over-fetching 2x so collapsing bare + workspace-prefixed
+        // duplicate rows of the same file still yields up to `limit` distinct sources for synthesis.
+        const queryResult = await QueryService.queryDocuments({
+            query          : retrievalQuery,
+            type,
+            limit          : limit * 2,
+            includeMetadata: true
+        });
 
         const emptyFlat = queryResult.message || !queryResult.results || queryResult.results.length === 0;
 
@@ -622,20 +632,44 @@ class SearchService extends Base {
             return withAliases(await this.#emptyFlatResponse());
         }
 
-        const references = (queryResult.results || []).map(r => ({
-            name  : r.source.split('/').pop(),
-            source: r.source,
-            score : Number(r.score)
-        }));
+        // Deduplicate flat hits by repository and canonical file path (keeping the highest-ranked stored
+        // `source` untouched and capping back to `limit`). This applies to every `ask()` call, with or
+        // without `conceptWalk`, so legacy bare-path and workspace-prefixed twins of the same file do not
+        // consume two slots in the 48k synthesis prompt.
+        const
+            getFile     = ({source}) => String(source || '').replace(/^node_modules\/neo\.mjs\//, ''),
+            getFlatKey  = ref => {
+                const file = getFile(ref);
+                return this.isNonLocalTenantReference(ref.metadata || {}) && ref.metadata?.repoSlug
+                    ? `${ref.metadata.repoSlug}::${file}`
+                    : file
+            },
+            seenFlat    = new Set(),
+            flatCandidates = [];
 
-        // Opt-in concept-anchored wrap (default OFF → `references` above is the byte-identical flat
-        // path). The walk augments — never displaces — the embedding references with concept-
-        // neighborhood KB docs (a CONCEPT→FILE edge → the doc whose metadata.source matches), each
-        // re-authorized through the SAME read-side tenant filter via QueryService.findDocBySource
-        // (buildKbFileResolveCandidate fails closed). GraphService is reached directly — the
-        // IngestionService precedent for a KB-domain service reading the graph.
+        for (const r of (queryResult.results || [])) {
+            const candidate = {
+                name    : r.source.split('/').pop(),
+                source  : r.source,
+                score   : Number(r.score),
+                metadata: r.metadata || {}
+            };
+            const key = getFlatKey(candidate);
+
+            if (key && seenFlat.has(key)) continue;
+            if (key) seenFlat.add(key);
+
+            flatCandidates.push(candidate);
+            if (flatCandidates.length >= limit) break
+        }
+
+        const references = flatCandidates.map(({metadata, ...ref}) => ref);
+
+        // Opt-in concept-anchored wrap: when `conceptWalk` is off, `references` above (after flat-path
+        // duplicate-file collapse) is used directly. When on, the walk augments — never displaces — those
+        // flat references with concept-neighborhood KB docs, each re-authorized through QueryService.findDocBySource.
         let responseReferences = references,
-            walkContextRefs    = references,   // metadata-bearing set, internal to the synthesis context
+            walkContextRefs    = flatCandidates,   // metadata-bearing set, internal to the synthesis context
             conceptWalkEvent   = null;
 
         if (conceptWalk) {
@@ -643,18 +677,29 @@ class SearchService extends Base {
             // makes graph reads return empty WITHOUT throwing (distinct from a hard failure), so without
             // this wait a request racing transient initialization silently contributes nothing though
             // the graph is ready moments later. `ready()` also resolves with `db===null` when init
-            // FAILED, so a completed-unavailable graph still degrades to the flat path (byte-identical),
-            // never a wait-forever. KB startup does not otherwise await GraphService (concept-walk gate 4).
+            // FAILED, so a completed-unavailable graph still degrades to the flat path, never a wait-forever.
+            // KB startup does not otherwise await GraphService (concept-walk gate 4).
             await GraphService.ready();
 
+            // A flat hit without `extractionIdentity` hydrates from disk as the whole file, so the walk
+            // must never add any section of that file again regardless of chunk name or repository label.
+            // Revision-bound chunked hits key on `(canonicalFile, metadata.name)` so distinct sections survive.
+            const
+                wholeFiles     = new Set(flatCandidates.filter(({metadata}) => !metadata?.extractionIdentity).map(getFile)),
+                getCandidateId = ref => {
+                    const file = getFile(ref);
+                    if (!file) return ref?.id ?? null;
+                    return wholeFiles.has(file) ? file : `${file}\u001f${ref.metadata?.name ?? ''}`
+                };
+
             const enriched = await enrichWithConceptWalk({
-                graphService         : GraphService,
-                query                : retrievalQuery,
-                candidates           : references,
-                conceptWalk          : true,
+                graphService: GraphService,
+                query       : retrievalQuery,
+                candidates  : flatCandidates,
+                conceptWalk : true,
                 // Discovery keeps candidates in the graph. Legacy seeds have no validation flag.
                 admitConcept         : properties => properties?.validated !== false,
-                getCandidateId       : ref => ref.source,
+                getCandidateId,
                 traversableNodeLabels: ['FILE'],
                 traversableLabels    : ['CONCEPT'],   // fork-1: KB expands through CONCEPT only; FILE is terminal (a candidate, never traversed THROUGH past the KB result boundary)
                 traversableEdgeTypes : CONCEPT_EXPANSION_EDGE_TYPES, // (i) expansion: walk THROUGH concept↔concept relations only
@@ -667,8 +712,7 @@ class SearchService extends Base {
 
             // A walk-surfaced doc's hydrated `metadata` is synthesis-internal (it feeds the context
             // documents below) — it must NOT leak into the RESPONSE references the caller receives. Keep
-            // the metadata-bearing set for the context build; strip `metadata` from the response set
-            // (flat references carry none, so the strip only affects the walk-added docs).
+            // the metadata-bearing set for the context build; strip `metadata` from the response set.
             walkContextRefs    = enriched.candidates;
             responseReferences = enriched.candidates.map(({metadata, ...ref}) => ref);
             conceptWalkEvent   = enriched.event
@@ -696,19 +740,12 @@ class SearchService extends Base {
             return withWalk(this.#createDegradedSynthesisResponse({references: responseReferences, error: reason, code}));
         }
 
-        // Flat context mapping stays byte-identical (index-aligned to queryResult.results); walk-
-        // surfaced docs (identified by the `via` marker, order-independent) append their own metadata
-        // so they reach synthesis too.
-        const contextReferences = (queryResult.results || []).map((r, index) => ({
-            ...references[index],
-            metadata: r.metadata || {}
+        // Reuse the deduplicated metadata-bearing candidate list directly for synthesis context so
+        // flat and walk-surfaced documents stay aligned without reintroducing collapsed twins.
+        const contextReferences = walkContextRefs.map(ref => ({
+            ...ref,
+            metadata: ref.metadata || {}
         }));
-
-        if (conceptWalkEvent) {
-            walkContextRefs
-                .filter(ref => ref.via === 'concept-walk')
-                .forEach(ref => contextReferences.push({...ref, metadata: ref.metadata || {}}));
-        }
 
         // 2. Read source contents for context.
         //

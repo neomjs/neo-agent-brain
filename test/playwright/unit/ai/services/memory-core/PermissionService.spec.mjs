@@ -230,8 +230,12 @@ test.describe('Neo.ai.services.memory-core.PermissionService', () => {
             sqlite.prepare = prepare
         }
 
-        expect(prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all(...Array(7).fill('')).map(row => row.detail))
-            .toEqual(['SEARCH Edges USING INDEX idx_edges_source (source=? AND type=? AND target=?)'])
+        const details = prepare.call(sqlite, `EXPLAIN QUERY PLAN ${sql}`).all(...Array(7).fill('')).map(row => row.detail);
+
+        expect(details).toHaveLength(1);
+        expect(details[0]).toMatch(
+            /^SEARCH Edges USING (?:COVERING )?INDEX idx_edges_(?:source \(source=\? AND type=\? AND target=\?\)|target \(target=\? AND type=\? AND source=\?\))$/
+        )
     });
 
     test('listPermissions denies access when requesting for another identity', async () => {

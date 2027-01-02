@@ -5,11 +5,12 @@ import {isEntityTenantVisible}                      from '../memory-core/helpers
  * @module ai/services/graph/conceptAnchoredRetrieval
  * @summary Concept-anchored retrieval enrichment wrapper over the flat embedding path.
  *
- * Owner contract: WRAP, never replace — the flat embedding path stays byte-identical when the
- * `conceptWalk` flag is absent; this module only ADDS walk-derived candidates that have re-entered
- * the caller's own RLS/tenant/trust filter chain. Resolver design is LEXICAL-FIRST by measured
- * necessity: only 8.2% of live CONCEPT nodes carry a `semanticVectorId` (probe artifact,
- * 2026-07-02), so cluster-key matching over node ids is the full-coverage first slice; semantic
+ * Owner contract: WRAP, never replace — when `conceptWalk` is absent, `enrichWithConceptWalk` returns the
+ * caller's flat candidates untouched (caller-owned flat deduplication, such as `SearchService.ask`'s
+ * duplicate-file collapse, runs before the wrap); when opted in, this module only ADDS walk-derived
+ * candidates that have re-entered the caller's own RLS/tenant/trust filter chain. Resolver design is
+ * LEXICAL-FIRST by measured necessity: only 8.2% of live CONCEPT nodes carry a `semanticVectorId` (probe
+ * artifact, 2026-07-02), so cluster-key matching over node ids is the full-coverage first slice; semantic
  * assist over the vectored subset is the recall-extender once the canonical spine lands.
  *
  * Alias tolerance (mechanical scope): resolution groups CONCEPT/CLASS ids that share a NORMALIZED
@@ -24,14 +25,19 @@ import {isEntityTenantVisible}                      from '../memory-core/helpers
  * Transport stays logger-based here so this module never mints an unowned data file; the schema is the contract.
  */
 export const RETRIEVAL_EVENT_SCHEMA = Object.freeze({
-    event           : 'concept-walk-retrieval',
-    query           : 'String — the caller query, verbatim',
-    resolvedConcepts: 'String[] — cluster keys that matched',
-    walkContributed : 'Boolean — did any walk candidate survive filtering',
-    candidatesAdded : 'Number — walk candidates appended after dedup + filters',
-    filteredOut     : 'Number — walk candidates dropped by tenant/tombstone/trust filters',
-    walkDurationMs  : 'Number — wall-clock ms spent in the concept-walk phase (resolve + walk + gate), for the latency budget',
-    truncated       : 'Boolean — did the request-global edge budget OR the hydration maxCandidates ceiling cut work short (more existed than were returned)'
+    event             : 'concept-walk-retrieval',
+    query             : 'String — the caller query, verbatim',
+    resolvedConcepts  : 'String[] — cluster keys that matched',
+    walkContributed   : 'Boolean — did any walk candidate survive filtering',
+    candidatesAdded   : 'Number — walk candidates appended after dedup + filters',
+    filteredOut       : 'Number — walk candidates dropped by tenant/tombstone/trust filters',
+    edgesExamined     : 'Number — incident edges examined during the concept walk',
+    eligibleHops      : 'Number — eligible hops admitted within the hop budget',
+    hydrationAttempts : 'Number — candidate hydration attempts executed against the caller gate',
+    hopTruncated      : 'Boolean — did the request-global hop budget drop additional eligible edges',
+    hydrationTruncated: 'Boolean — did the hydration maxCandidates ceiling drop additional eligible candidates',
+    walkDurationMs    : 'Number — wall-clock ms spent in the concept-walk phase (resolve + walk + gate), for the latency budget',
+    truncated         : 'Boolean — backward-compatible OR of hopTruncated || hydrationTruncated'
 });
 
 /**
@@ -340,7 +346,7 @@ export async function enrichWithConceptWalk({
     conceptWalk    = false,
     admitConcept   = null,
     resolveCandidate,
-    getCandidateId = candidate => candidate?.id,
+    getCandidateId = candidate => candidate?.id ?? null,
     emit,
     now                  = () => Date.now(),
     traversableNodeLabels = null,
@@ -367,14 +373,19 @@ export async function enrichWithConceptWalk({
 
     if (!resolved.length) {
         const event = {
-            event           : RETRIEVAL_EVENT_SCHEMA.event,
+            event             : RETRIEVAL_EVENT_SCHEMA.event,
             query,
-            resolvedConcepts: [],
-            walkContributed : false,
-            candidatesAdded : 0,
-            filteredOut     : 0,
-            walkDurationMs  : now() - walkStartedAt,
-            truncated       : false
+            resolvedConcepts  : [],
+            walkContributed   : false,
+            candidatesAdded   : 0,
+            filteredOut       : 0,
+            edgesExamined     : 0,
+            eligibleHops      : 0,
+            hydrationAttempts : 0,
+            hopTruncated      : false,
+            hydrationTruncated: false,
+            walkDurationMs    : now() - walkStartedAt,
+            truncated         : false
         };
 
         emit?.(event);
@@ -382,14 +393,20 @@ export async function enrichWithConceptWalk({
     }
 
     const
-        seen        = new Set(candidates.map(getCandidateId).filter(Boolean)),
-        walkVisited = new Set(),
-        added       = [];
+        seen         = new Set(candidates.map(getCandidateId).filter(Boolean)),
+        walkVisited  = new Set(),
+        added        = [],
+        terminalPair = (terminalEdgeTypes || traversableNodeLabels)
+            ? {edgeTypes: terminalEdgeTypes, nodeLabels: traversableNodeLabels}
+            : null;
 
     let filteredOut        = 0,
+        edgesExamined      = 0,
+        eligibleHops       = 0,
         hydrationAttempts  = 0,
         remainingHopBudget = hopBudget,
-        truncated          = false;
+        hopTruncated       = false,
+        hydrationTruncated = false;
 
     // Security-by-default: with no explicit rlsPredicate, bind the GraphService-owned per-node RLS seam
     // so the walk never traverses THROUGH a node the requester can't see. A graphService without the
@@ -408,15 +425,10 @@ export async function enrichWithConceptWalk({
             : null);
 
     for (const cluster of resolved) {
-        if (truncated) break;
-        // request-global budget spent with clusters still unwalked → honest truncation (more existed)
-        if (remainingHopBudget <= 0) { truncated = true; break }
+        if (hopTruncated || hydrationTruncated) break;
 
         for (const memberId of cluster.members) {
-            if (truncated) break;
-            // budget spent with members still unwalked → honest truncation; checked at the loop TOP so it
-            // never overfires on an exact fit (the last member consuming the budget with none left to walk)
-            if (remainingHopBudget <= 0) { truncated = true; break }
+            if (hopTruncated || hydrationTruncated) break;
 
             // A graph-tier read error mid-walk (the SQLite edge query throwing on an unavailable /
             // locked store — readRawNodeEdges guards a MISSING db but not a db that throws on the
@@ -427,22 +439,22 @@ export async function enrichWithConceptWalk({
             try {
                 walk = walkConceptNeighborhood({
                     graphService, conceptId: memberId, maxHops, hopBudget: remainingHopBudget,
-                    traversableLabels, traversableEdgeTypes, admitConcept,
+                    traversableLabels, traversableEdgeTypes, terminalPair, admitConcept,
                     includeFileRoots: traversableNodeLabels?.includes('FILE'),
                     edgeRlsPredicate: effectiveEdgeRlsPredicate, rlsPredicate: effectiveRlsPredicate
                 })
             } catch {
-                walk = {hops: [], truncated: false}
+                walk = {hops: [], truncated: false, edgesExamined: 0}
             }
 
             // Request-global edge budget: `hopBudget` is shared across ALL resolved clusters/members
-            // (NOT reset per member), so a wide alias-fan cannot multiply the walk's edge cost. Decrement
-            // by this member's consumed hops. A walk that cut hops WITHIN this member (walk.truncated) is
-            // honest truncation. Request-global EXHAUSTION is flagged at the loop tops instead, so it only
-            // reports truncation when a remaining cluster/member is actually skipped — never on an exact
-            // fit (the last member consuming the budget with nothing left to walk).
+            // (NOT reset per member), so a wide alias-fan cannot multiply the walk's edge cost. Passing
+            // `remainingHopBudget` (including `0`) lets the walk mark `hopTruncated` only when an
+            // additional eligible edge is actually dropped, preserving exact-fit semantics.
+            edgesExamined      += walk.edgesExamined ?? walk.hops.length;
+            eligibleHops       += walk.hops.length;
             remainingHopBudget -= walk.hops.length;
-            if (walk.truncated) truncated = true;
+            if (walk.truncated) hopTruncated = true;
 
             // BFS parent map for full-path reconstruction: keep each neighbor's FIRST (lowest-depth)
             // reaching hop — the shortest-path parent edge buildConceptPath traces back through.
@@ -455,12 +467,6 @@ export async function enrichWithConceptWalk({
             }
 
             for (const hop of walk.hops) {
-                // bounded-hydration ceiling: bounds total hydration ATTEMPTS, not just successful appends —
-                // a rejected hydration still did the expensive gate round-trip, so it counts; otherwise a
-                // flood of unauthorized candidates evades the ceiling (up to hopBudget hydrations for a
-                // maxCandidates of 40). `truncated` reports honestly that more may exist.
-                if (hydrationAttempts >= maxCandidates) { truncated = true; break }
-
                 const nodeId = hop.neighborId;
 
                 // explicit config-declared node-type filter — the caller declares which neighbor labels
@@ -477,6 +483,15 @@ export async function enrichWithConceptWalk({
 
                 // dedup: already in the embedding set, or already surfaced by an earlier walk hop
                 if (!nodeId || seen.has(nodeId) || walkVisited.has(nodeId)) continue;
+
+                // bounded-hydration ceiling: evaluated AFTER eligibility + pre-hydration dedup so an
+                // exact-fit budget never overfires when only non-terminal or already-seen hops remain.
+                // Counts total hydration ATTEMPTS (including rejects), since every gate call spends the
+                // bounded round-trip resource.
+                if (hydrationAttempts >= maxCandidates) {
+                    hydrationTruncated = true;
+                    break
+                }
 
                 walkVisited.add(nodeId);
 
@@ -497,11 +512,9 @@ export async function enrichWithConceptWalk({
                     continue
                 }
 
-                // Post-hydration dedup by the RESOLVED identity, not the raw nodeId: two id-dialects
-                // (`file:x` vs `file-x`) are distinct nodes that hydrate to the SAME source, and a walk
-                // node can resolve to a candidate already in the embedding (flat) set (`seen` seeds from
-                // it). Dedup on the hydrated id so neither a dialect twin nor a flat-set duplicate is
-                // appended twice.
+                // Post-hydration dedup by canonical `(canonicalSource, sectionKey)` / resolved identity:
+                // dialect twins (`file:x` vs `file-x`) and bare vs `node_modules/neo.mjs/` twins of the
+                // same section collapse cleanly while distinct sections remain separate.
                 const hydratedId = getCandidateId(hydrated);
                 if (hydratedId && seen.has(hydratedId)) continue;
                 if (hydratedId) seen.add(hydratedId);
@@ -517,16 +530,23 @@ export async function enrichWithConceptWalk({
         }
     }
 
-    const event = {
-        event           : RETRIEVAL_EVENT_SCHEMA.event,
-        query,
-        resolvedConcepts: resolved.map(cluster => cluster.clusterKey),
-        walkContributed : added.length > 0,
-        candidatesAdded : added.length,
-        filteredOut,
-        walkDurationMs  : now() - walkStartedAt,
-        truncated
-    };
+    const
+        truncated = hopTruncated || hydrationTruncated,
+        event     = {
+            event           : RETRIEVAL_EVENT_SCHEMA.event,
+            query,
+            resolvedConcepts: resolved.map(cluster => cluster.clusterKey),
+            walkContributed : added.length > 0,
+            candidatesAdded : added.length,
+            filteredOut,
+            edgesExamined,
+            eligibleHops,
+            hydrationAttempts,
+            hopTruncated,
+            hydrationTruncated,
+            walkDurationMs  : now() - walkStartedAt,
+            truncated
+        };
 
     emit?.(event);
 

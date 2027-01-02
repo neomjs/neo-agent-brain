@@ -45,23 +45,47 @@ export function conceptClusterKey(id) {
 /**
  * @summary Reads the RAW edge rows incident to a node — full stored property set, no projection, no RLS.
  *
- * Diagnostic-substrate seam: reaches the SQLite handle the same way the route-ledger sibling does.
- * Callers own the privacy contract on anything they render from the result.
+ * Diagnostic-substrate seam: reaches the SQLite handle the same way the route-ledger sibling does,
+ * running one `UNION` per paired `(edgeTypes, nodeLabels)` filter and direction with deterministic
+ * `ORDER BY id` so SQLite seeks both `idx_edges_source` and `idx_edges_target` on `(node, type)`
+ * without loading ineligible rows into JS. Callers own the privacy contract on anything they render.
  *
  * @param {Object} options
  * @param {Object} options.graphService Bound GraphService instance.
  * @param {String} options.nodeId Node id whose incident edges to read.
+ * @param {Array<{edgeTypes?: String[]|null, nodeLabels?: String[]|null}>|null} [options.eligiblePairs=null]
+ *     Optional paired `(edge.type, neighbor.label)` eligibility filter.
  * @returns {Object[]} Rows `{id, source, target, type, weight, propertyKeys, properties, readAt}`.
  */
-export function readRawNodeEdges({graphService, nodeId}) {
+export function readRawNodeEdges({graphService, nodeId, eligiblePairs = null}) {
     const sqliteDb = graphService?.db?.storage?.db;
 
     if (!sqliteDb) return [];
 
     const
-        readAt = new Date().toISOString(),
-        stmt   = sqliteDb.prepare('SELECT id, source, target, type, data FROM Edges WHERE source = ? OR target = ?'),
-        rows   = stmt.all(nodeId, nodeId);
+        pairs   = eligiblePairs ? eligiblePairs.filter(Boolean) : [{}],
+        params  = [],
+        isIn    = (column, values) => values ? ` AND ${column} IN (${values.map(() => '?').join(', ')})` : '',
+        selects = [];
+
+    for (const {edgeTypes = null, nodeLabels = null} of pairs) {
+        if ((edgeTypes && !edgeTypes.length) || (nodeLabels && !nodeLabels.length)) continue;
+
+        for (const [near, far] of [['source', 'target'], ['target', 'source']]) {
+            params.push(nodeId, ...(edgeTypes || []), ...(nodeLabels || []));
+            selects.push(
+                `SELECT e.id AS id, e.source, e.target, e.type, e.data FROM Edges e` +
+                `${nodeLabels ? ` JOIN Nodes n ON n.id = e.${far}` : ''}` +
+                ` WHERE e.${near} = ?${isIn('e.type', edgeTypes)}${isIn(`json_extract(n.data, '$.label')`, nodeLabels)}`
+            )
+        }
+    }
+
+    if (!selects.length) return [];
+
+    const
+        rows   = sqliteDb.prepare(`${selects.join(' UNION ')} ORDER BY id`).all(...params),
+        readAt = new Date().toISOString();
 
     return rows.map(row => {
         let properties = {};
@@ -132,11 +156,17 @@ export function detectAxisPresence(properties = {}) {
  *     false the edge is skipped ENTIRELY (never a hop / parent / path, never expands or hydrates), because
  *     node-RLS on the endpoints does not authorize the connecting relation. Default null = no edge gate
  *     (probe full-graph reachability). Distinct from `rlsPredicate` (which gates NODE traversal).
- * @returns {Object} `{root, hops: [{fromId, edge, neighborId, neighborLabel, axisPresence}], truncated}`
+ * @param {{edgeTypes?: String[]|null, nodeLabels?: String[]|null}|null} [options.terminalPair=null] Opt-in
+ *     terminal `(edge.type, neighbor.label)` eligibility pair pushed down to SQLite alongside expansion edges
+ *     on interior hops (and alone on the final hop where nothing expands further).
+ * @param {Array<{edgeTypes?: String[]|null, nodeLabels?: String[]|null}>|null} [options.eligiblePairs=null]
+ *     Optional explicit paired `(edge.type, neighbor.label)` SQLite filter overriding `terminalPair`.
+ * @returns {Object} `{root, hops: [{fromId, edge, neighborId, neighborLabel, axisPresence}], truncated, edgesExamined}`
  */
 export function walkConceptNeighborhood({
     graphService, conceptId, maxHops = 2, hopBudget = 80, traversableLabels = null,
-    traversableEdgeTypes = null, edgeRlsPredicate = null, rlsPredicate = null, admitConcept = null, includeFileRoots = false
+    traversableEdgeTypes = null, terminalPair = null, eligiblePairs = null, edgeRlsPredicate = null,
+    rlsPredicate = null, admitConcept = null, includeFileRoots = false
 }) {
     if (rlsPredicate || admitConcept) {
         const rootNode  = graphService?.db?.getNode?.(conceptId),
@@ -144,7 +174,7 @@ export function walkConceptNeighborhood({
 
         if ((rlsPredicate && !rlsPredicate(conceptId, rootLabel)) ||
             (rootLabel === 'CONCEPT' && admitConcept && !admitConcept(rootNode?.properties))) {
-            return {root: conceptId, hops: [], truncated: false}
+            return {root: conceptId, hops: [], truncated: false, edgesExamined: 0}
         }
     }
 
@@ -152,16 +182,25 @@ export function walkConceptNeighborhood({
         visited = new Set([conceptId]),
         hops    = [];
 
-    let frontier  = [conceptId],
-        truncated = false;
+    let frontier      = [conceptId],
+        edgesExamined = 0,
+        truncated     = false;
+
+    const expansionPair = {edgeTypes: traversableEdgeTypes, nodeLabels: traversableLabels};
 
     for (let depth = 1; depth <= maxHops && frontier.length > 0; depth++) {
-        const next = [];
+        const
+            next               = [],
+            depthEligiblePairs = eligiblePairs ?? (terminalPair
+                ? [terminalPair, ...(depth < maxHops ? [expansionPair] : [])]
+                : null);
 
         for (const fromId of frontier) {
-            const edges = readRawNodeEdges({graphService, nodeId: fromId});
+            const edges = readRawNodeEdges({graphService, nodeId: fromId, eligiblePairs: depthEligiblePairs});
 
             for (const edge of edges) {
+                edgesExamined++;
+
                 // edge-RLS (retrieval path): a foreign / other-tenant edge between two visible nodes is a
                 // DISTINCT leak surface (relation + provenance). Skip it BEFORE it becomes a hop / parent /
                 // path or consumes budget / expands / hydrates — node-RLS on the endpoints does NOT authorize
@@ -181,7 +220,7 @@ export function walkConceptNeighborhood({
                 // hops.push / budget / path. Measurement mode (rlsPredicate=null) short-circuits → recorded,
                 // privacy applied at render via applyPrivacyContract.
                 if (rlsPredicate && !rlsPredicate(neighborId, label)) continue;
-                if (label === 'CONCEPT' && admitConcept && !admitConcept(node.properties)) continue;
+                if (label === 'CONCEPT' && admitConcept && !admitConcept(node?.properties)) continue;
 
                 if (hops.length >= hopBudget) {
                     truncated = true;
@@ -194,8 +233,8 @@ export function walkConceptNeighborhood({
                 hops.push({
                     depth,
                     fromId,
-                    edgeId       : edge.id,
-                    edgeType     : edge.type,
+                    edgeId  : edge.id,
+                    edgeType: edge.type,
                     ...(targetRoot ? {targetRoot} : {}),
                     weight       : edge.weight,
                     propertyKeys : edge.propertyKeys,
@@ -228,7 +267,7 @@ export function walkConceptNeighborhood({
         if (truncated) break
     }
 
-    return {root: conceptId, hops, truncated}
+    return {root: conceptId, hops, truncated, edgesExamined}
 }
 
 /**

@@ -239,7 +239,7 @@ test.describe('MailboxService.listMessages — the cost of a page is bounded by 
                   details              = planRows.map(row => row.detail);
 
             expect(details.some(d => d.includes('idx_nodes_label')), `idx_nodes_label scan in ${JSON.stringify(view)}: ${details.join(' | ')}`).toBe(false);
-            expect(details.some(d => d.includes('SEARCH e USING INDEX idx_edges_target')), `idx_edges_target missing in ${JSON.stringify(view)}`).toBe(true);
+            expect(details.some(d => /SEARCH e USING (?:COVERING )?INDEX idx_edges_target/.test(d)), `idx_edges_target missing in ${JSON.stringify(view)}`).toBe(true);
             expect(details.some(d => d.includes('sqlite_autoindex_Nodes_1')), `Nodes PK lookup missing in ${JSON.stringify(view)}`).toBe(true);
 
             if (view.fromIdentity) {

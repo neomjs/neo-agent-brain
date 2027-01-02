@@ -12,8 +12,11 @@ setup({
 });
 
 import {test, expect} from '@playwright/test';
+import Database       from 'better-sqlite3';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
+import CoreDatabase   from '../../../../../../ai/graph/Database.mjs';
+import SQLite         from '../../../../../../ai/graph/storage/SQLite.mjs';
 
 import {
     CONTRACT_AXES,
@@ -28,36 +31,37 @@ import {
 } from '../../../../../../ai/services/graph/conceptNeighborhoodProbe.mjs';
 
 /**
- * Hermetic GraphService fake exposing exactly the seams the probe consumes. `nodes` start in the cache;
- * `stored` nodes are in storage only until `db.getNode` reads one and caches it, as the real Database does.
- * Any write-path access fails the test, enforcing the probe's zero-write contract.
+ * Hermetic in-memory SQLite GraphService fixture exposing exactly the seams the probe consumes. `nodes`
+ * start in the cache; `stored` nodes are in storage only until `db.getNode` reads one and caches it, as
+ * the real Database does. Any write-path access fails the test, enforcing the probe's zero-write contract.
  */
 function createGraphServiceFixture({edges = [], nodes = [], stored = [], failOnWrite = null} = {}) {
     const
         nodeMap   = new Map(nodes.map(n => [n.id, n])),
-        storedMap = new Map(stored.map(n => [n.id, n]));
+        storedMap = new Map(stored.map(n => [n.id, n])),
+        sqlite    = new Database(':memory:');
+
+    sqlite.exec(`
+        CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT);
+        CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT);
+    `);
+
+    const
+        insertNode = sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)'),
+        insertEdge = sqlite.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)');
+
+    for (const n of [...nodes, ...stored]) {
+        insertNode.run(n.id, JSON.stringify({id: n.id, label: n.label, properties: n.properties || {}}))
+    }
+
+    for (const e of edges) {
+        insertEdge.run(e.id, e.source, e.target, e.type, JSON.stringify({properties: e.properties || {}}))
+    }
 
     return {
         db: {
             storage: {
-                db: {
-                    prepare(sql) {
-                        if (!/^SELECT id, source, target, type, data FROM Edges/.test(sql)) {
-                            throw new Error(`Unexpected SQL from read-only probe: ${sql}`)
-                        }
-                        return {
-                            all: (a, b) => edges
-                                .filter(e => e.source === a || e.target === b || e.source === b || e.target === a)
-                                .map(e => ({
-                                    id    : e.id,
-                                    source: e.source,
-                                    target: e.target,
-                                    type  : e.type,
-                                    data  : JSON.stringify({properties: e.properties || {}})
-                                }))
-                        }
-                    }
-                }
+                db: sqlite
             },
             nodes: {
                 get: id => nodeMap.get(id) || null
@@ -178,11 +182,11 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
             graphService: fixture, conceptId: 'c-root', maxHops: 2, traversableLabels: ['CONCEPT']
         });
 
-        // the second hop is the walk's usual edge back to the root
+        // deterministic ORDER BY id orders depth-2 edge 'a1' (file-deep) before 'r1' (back to root)
         expect(walk.hops.map(h => [h.neighborId, h.neighborLabel])).toEqual([
             ['c-sib',     'CONCEPT'],
-            ['c-root',    'CONCEPT'],
-            ['file-deep', 'FILE']
+            ['file-deep', 'FILE'],
+            ['c-root',    'CONCEPT']
         ]);
     });
 
@@ -352,5 +356,208 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
         expect(md).toContain('## OQ5 decision inputs (data only — the epic decides)');
         expect(md).toContain('aggregate-only');
         expect(md).not.toContain('mem-1');
+    });
+
+    test('readRawNodeEdges returns empty for a missing store and filters paired (edgeType, neighborLabel) rules in SQLite', () => {
+        expect(readRawNodeEdges({graphService: null, nodeId: 'golden-path'})).toEqual([]);
+        expect(readRawNodeEdges({graphService: {db: {storage: {}}}, nodeId: 'golden-path'})).toEqual([]);
+
+        const fixture = createGraphServiceFixture({
+            nodes: [
+                {id: 'c-root',   label: 'CONCEPT'},
+                {id: 'c-sib',    label: 'CONCEPT'},
+                {id: 'file-ok',  label: 'FILE'},
+                {id: 'file-bad', label: 'FILE'},
+                {id: 'msg-1',    label: 'MESSAGE'}
+            ],
+            edges: [
+                {id: 'e1', source: 'c-root', target: 'msg-1',    type: 'MENTIONS',       properties: {}},
+                {id: 'e2', source: 'c-root', target: 'file-bad', type: 'RELATES_TO',     properties: {}},
+                {id: 'e3', source: 'c-root', target: 'c-sib',    type: 'IMPLEMENTED_BY', properties: {}},
+                {id: 'e4', source: 'c-root', target: 'file-ok',  type: 'IMPLEMENTED_BY', properties: {}},
+                {id: 'e5', source: 'c-sib',  target: 'c-root',   type: 'RELATES_TO',     properties: {}}
+            ]
+        });
+
+        const pairs = [
+            {edgeTypes: ['RELATES_TO'],     nodeLabels: ['CONCEPT']},
+            {edgeTypes: ['IMPLEMENTED_BY'], nodeLabels: ['FILE']}
+        ];
+
+        // Paired SQLite filter keeps only (RELATES_TO, CONCEPT) and (IMPLEMENTED_BY, FILE), dropping cross-pairs.
+        const filtered = readRawNodeEdges({graphService: fixture, nodeId: 'c-root', eligiblePairs: pairs});
+
+        expect(filtered.map(edge => edge.id)).toEqual(['e4', 'e5']);
+    });
+
+    test('real SQLite pushes paired UNION eligibility + ORDER BY id and preserves all 4 KB FILE edges among 417 incident edges across index states', async () => {
+        const storage = Neo.create(SQLite, {dbPath: ':memory:'});
+
+        await storage.ready();
+
+        const
+            db            = Neo.create(CoreDatabase, {storage}),
+            graphService  = {db},
+            conceptId     = 'CONCEPT:neural-link',
+            eligiblePairs = [
+                {edgeTypes: ['PARENT_CONCEPT', 'RELATES_TO', 'ANALOGOUS_TO', 'REQUIRES'], nodeLabels: ['CONCEPT']},
+                {edgeTypes: ['IMPLEMENTED_BY', 'EXPLAINED_BY', 'EXEMPLIFIED_BY'],         nodeLabels: ['FILE']}
+            ];
+
+        try {
+            const
+                insertNode = storage.db.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)'),
+                insertEdge = storage.db.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)');
+
+            const seed = storage.db.transaction(() => {
+                insertNode.run(conceptId, JSON.stringify({id: conceptId, label: 'CONCEPT', properties: {}}));
+
+                // 413 ineligible incident edges across outgoing and incoming directions, including cross-pairs
+                // (RELATES_TO -> FILE and IMPLEMENTED_BY -> CONCEPT) that a Cartesian union would admit.
+                for (let i = 0; i < 400; i++) {
+                    const msgId = `MESSAGE:noise-${String(i).padStart(4, '0')}`;
+
+                    insertNode.run(msgId, JSON.stringify({id: msgId, label: 'MESSAGE', properties: {}}));
+                    insertEdge.run(
+                        `edge-000-msg-${String(i).padStart(4, '0')}`,
+                        i % 2 === 0 ? msgId : conceptId,
+                        i % 2 === 0 ? conceptId : msgId,
+                        'MENTIONS',
+                        JSON.stringify({properties: {weight: 1}})
+                    );
+                }
+
+                for (let i = 0; i < 11; i++) {
+                    const memId = `MEMORY:noise-${String(i).padStart(2, '0')}`;
+
+                    insertNode.run(memId, JSON.stringify({id: memId, label: 'AGENT_MEMORY', properties: {}}));
+                    insertEdge.run(
+                        `edge-001-mem-${String(i).padStart(2, '0')}`,
+                        memId,
+                        conceptId,
+                        'TAGGED_CONCEPT',
+                        JSON.stringify({properties: {weight: 1}})
+                    );
+                }
+
+                insertNode.run('file:cross-relates.mjs', JSON.stringify({id: 'file:cross-relates.mjs', label: 'FILE', properties: {}}));
+                insertEdge.run('edge-002-cross-file', conceptId, 'file:cross-relates.mjs', 'RELATES_TO', JSON.stringify({properties: {}}));
+
+                insertNode.run('CONCEPT:cross-impl', JSON.stringify({id: 'CONCEPT:cross-impl', label: 'CONCEPT', properties: {}}));
+                insertEdge.run('edge-003-cross-concept', conceptId, 'CONCEPT:cross-impl', 'IMPLEMENTED_BY', JSON.stringify({properties: {}}));
+
+                // 4 eligible KB FILE edges placed with lexicographically late IDs (outgoing + incoming).
+                const kbFiles = [
+                    {id: 'edge-zzz-01', source: conceptId,                         target: 'file:learn/agentos/NeuralLink.md',       type: 'EXPLAINED_BY'},
+                    {id: 'edge-zzz-02', source: conceptId,                         target: 'file:ai/mcp/server/neural-link/Server.mjs', type: 'IMPLEMENTED_BY'},
+                    {id: 'edge-zzz-03', source: 'file:ai/services/neural-link/Bridge.mjs', target: conceptId,                          type: 'IMPLEMENTED_BY'},
+                    {id: 'edge-zzz-04', source: conceptId,                         target: 'file:examples/neural-link/Demo.mjs',       type: 'EXEMPLIFIED_BY'}
+                ];
+
+                for (const entry of kbFiles) {
+                    const fileNodeId = entry.source === conceptId ? entry.target : entry.source;
+
+                    insertNode.run(fileNodeId, JSON.stringify({id: fileNodeId, label: 'FILE', properties: {}}));
+                    insertEdge.run(entry.id, entry.source, entry.target, entry.type, JSON.stringify({properties: {weight: 1}}));
+                }
+            });
+
+            seed();
+
+            expect(storage.db.prepare('SELECT COUNT(*) AS c FROM Edges').get().c).toBe(417);
+
+            const runWalk = () => walkConceptNeighborhood({
+                graphService,
+                conceptId,
+                maxHops             : 1,
+                hopBudget           : 80,
+                traversableLabels   : ['CONCEPT'],
+                traversableEdgeTypes: ['PARENT_CONCEPT', 'RELATES_TO', 'ANALOGOUS_TO', 'REQUIRES'],
+                eligiblePairs
+            });
+
+            const expectedOrder = [
+                'file:learn/agentos/NeuralLink.md',
+                'file:ai/mcp/server/neural-link/Server.mjs',
+                'file:ai/services/neural-link/Bridge.mjs',
+                'file:examples/neural-link/Demo.mjs'
+            ];
+
+            // State 1: 3-column idx_edges_target (post-upgrade default) — verify SQL pushdown query plan too.
+            let   capturedQuery = null;
+            const realPrepare   = storage.db.prepare.bind(storage.db);
+
+            storage.db.prepare = sql => {
+                const stmt = realPrepare(sql);
+
+                if (sql.includes('UNION')) {
+                    const realAll = stmt.all.bind(stmt);
+
+                    return {
+                        all: (...params) => {
+                            capturedQuery = {sql, params};
+                            return realAll(...params)
+                        }
+                    }
+                }
+
+                return stmt
+            };
+
+            let withCompositeIndex;
+
+            try {
+                withCompositeIndex = runWalk();
+            } finally {
+                storage.db.prepare = realPrepare
+            }
+
+            expect(capturedQuery).toBeTruthy();
+
+            const planDetails = storage.db.prepare(`EXPLAIN QUERY PLAN ${capturedQuery.sql}`)
+                .all(...capturedQuery.params)
+                .map(row => row.detail);
+
+            expect(planDetails.some(d => d.includes('idx_edges_source (source=? AND type=?)'))).toBe(true);
+            expect(planDetails.some(d => d.includes('idx_edges_target (target=? AND type=?)'))).toBe(true);
+            expect(withCompositeIndex.hops.map(h => h.neighborId)).toEqual(expectedOrder);
+            expect(withCompositeIndex.edgesExamined).toBe(4);
+            expect(withCompositeIndex.truncated).toBe(false);
+
+            // State 2: legacy 1-column idx_edges_target — result and order stay deterministic.
+            storage.db.exec('DROP INDEX idx_edges_target; CREATE INDEX idx_edges_target ON Edges(target); ANALYZE;');
+            const withLegacyIndex = runWalk();
+
+            expect(withLegacyIndex.hops.map(h => h.neighborId)).toEqual(expectedOrder);
+            expect(withLegacyIndex.edgesExamined).toBe(4);
+            expect(withLegacyIndex.truncated).toBe(false);
+
+            // State 3: rebuilt 3-column idx_edges_target again — identical deterministic output.
+            storage.initSchema();
+            const afterRebuild = runWalk();
+
+            expect(afterRebuild.hops.map(h => h.neighborId)).toEqual(expectedOrder);
+            expect(afterRebuild.edgesExamined).toBe(4);
+            expect(afterRebuild.truncated).toBe(false);
+
+            // Node and relation visibility gates run BEFORE consuming hopBudget on real SQLite too.
+            const gated = walkConceptNeighborhood({
+                graphService,
+                conceptId,
+                maxHops         : 1,
+                hopBudget       : 1,
+                eligiblePairs,
+                edgeRlsPredicate: edge => edge.id !== 'edge-zzz-01',
+                rlsPredicate    : nodeId => nodeId !== 'file:ai/mcp/server/neural-link/Server.mjs'
+            });
+
+            expect(gated.hops.map(h => h.neighborId)).toEqual(['file:ai/services/neural-link/Bridge.mjs']);
+            expect(gated.truncated).toBe(true);
+            expect(gated.edgesExamined).toBe(4);
+        } finally {
+            db.destroy();
+            storage.db?.close();
+            storage.destroy?.()
+        }
     });
 });
