@@ -25,6 +25,7 @@ import InstallService                                from '../../../../../../../
 import LoginService                                  from '../../../../../../../ai/services/fleet/acp/LoginService.mjs';
 import OptionService                                 from '../../../../../../../ai/services/fleet/acp/OptionService.mjs';
 import PermissionService                             from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
+import PromptService                                 from '../../../../../../../ai/services/fleet/acp/PromptService.mjs';
 import SeatStreamHub                                 from '../../../../../../../ai/services/fleet/acp/SeatStreamHub.mjs';
 import WakeService, {createManifestAcpRouteResolver} from '../../../../../../../ai/services/fleet/acp/WakeService.mjs';
 import {
@@ -53,7 +54,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         ]);
 
     let tmpRoot, dataDir, agentsRoot, installRoot, workDir,
-        installService, loginService, optionService, permissionService, seatStreamHub, wakeService,
+        installService, loginService, optionService, permissionService, promptService, seatStreamHub, wakeService,
         fakeAcpRegistry, servers;
 
     const
@@ -147,6 +148,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         loginService      = Neo.create(LoginService.constructor,      {singleton: false, registry: FleetRegistryService});
         optionService     = Neo.create(OptionService.constructor,     {singleton: false, registry: FleetRegistryService});
         permissionService = Neo.create(PermissionService.constructor, {singleton: false, dataDir, registry: FleetRegistryService});
+        promptService     = Neo.create(PromptService.constructor,     {singleton: false, registry: FleetRegistryService});
         seatStreamHub     = Neo.create(SeatStreamHub,                 {agentsRoot});
         wakeService       = Neo.create(WakeService.constructor,       {singleton: false});
 
@@ -159,6 +161,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
             loginService,
             optionService,
             permissionService,
+            promptService,
             registryService: fakeAcpRegistry,
             seatStreamHub,
             wakeService
@@ -187,6 +190,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
 
         FleetControlBridge.loginService  = null;
         FleetControlBridge.optionService = null;
+        FleetControlBridge.promptService = null;
         FleetControlBridge.registry      = null;
         FleetControlBridge.planeFleet    = null;
 
@@ -194,6 +198,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         loginService.destroy();
         optionService.destroy();
         permissionService.destroy();
+        promptService.destroy();
         wakeService.destroy();
         installService.destroy();
 
@@ -349,6 +354,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         expect(failedStatus).toMatchObject({authRequired: null, pid: null, running: false, state: 'failed'});
         expect(failedStatus.failureReason).toContain('SIGKILL');
         expect(wakeService.getSeat('neo-acp-login')).toBeNull();
+        expect(promptService.getSeat('neo-acp-login')).toBeNull();
         expect(seatStreamHub.getStats().attachedSeats).toBe(0);
         expect(installService.isVersionInUse('fake-acp', '1.0.0')).toBe(false);
 
@@ -362,6 +368,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         priorRecord.cleanupAcpSeat?.({destroySeat: true});
 
         expect(wakeService.getSeat('neo-acp-login')).toBe(nextSeat);
+        expect(promptService.getSeat('neo-acp-login')).toBe(nextSeat);
         expect(seatStreamHub.getStats().attachedSeats).toBe(1);
         expect(loginService.getLoginState({agentId: 'neo-acp-login'}, {ownerPrincipal: operatorPrincipal}).ok).toBe(true);
         expect(installService.isVersionInUse('fake-acp', '1.0.0')).toBe(true)
@@ -377,7 +384,7 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
             await FleetLifecycleService.start(id, {cwd: workDir})
         }
 
-        Object.assign(FleetControlBridge, {loginService, optionService, registry: FleetRegistryService});
+        Object.assign(FleetControlBridge, {loginService, optionService, promptService, registry: FleetRegistryService});
 
         const
             bearerToken = crypto.randomBytes(32).toString('base64url'),
@@ -400,12 +407,14 @@ test.describe.serial('ACP registry seat lifecycle in Fleet', () => {
         optionService.on('optionChange', change => changes.push(change));
 
         expect(await send('startSeatLogin', {agentId: 'neo-acp-login', methodId: 'oauth'})).toMatchObject({ok: true, seatState: 'idle', status: 'authenticated'});
+        expect(await send('promptSeat', {agentId: 'neo-acp-login', text: 'say hello'})).toMatchObject({ok: true, status: 'started'});
         expect(await send('setSeatOption', option)).toMatchObject({ok: true, status: 'applied', value: 'plan'});
         expect(changes).toMatchObject([{actor: 'local:@clio-test', agentId: 'neo-acp-options', value: 'plan'}]);
 
         await FleetLifecycleService.stop('neo-acp-options');
 
-        expect(await send('setSeatOption', option)).toMatchObject({ok: false, reason: 'not-running-here'})
+        expect(await send('setSeatOption', option)).toMatchObject({ok: false, reason: 'not-running-here'});
+        expect(await send('promptSeat', {agentId: 'neo-acp-options', text: 'say nope'})).toMatchObject({ok: false, reason: 'not-running-here'})
     });
 
     test('what a person chose for a seat survives a Fleet restart, and a mode without oversight waits for a yes without holding the start', async () => {

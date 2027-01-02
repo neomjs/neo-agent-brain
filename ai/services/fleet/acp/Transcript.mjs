@@ -25,7 +25,7 @@ import {
 
 const
     FILE_MODE        = 0o600,
-    PRESERVED_KEYS   = new Set(['actor', 'agentId', 'category', 'changeKind', 'count', 'interrupted', 'kind', 'optionId', 'reason', 'replayed', 'role', 'seq', 'sessionId', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
+    PRESERVED_KEYS   = new Set(['actor', 'agentId', 'author', 'category', 'changeKind', 'count', 'interrupted', 'kind', 'optionId', 'reason', 'replayed', 'role', 'seq', 'sessionId', 'source', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
     SPILLABLE_FIELDS = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
 
 /**
@@ -500,12 +500,14 @@ class Transcript extends Base {
 
         me.fire('chunk', {
             agentId: me.agentId ?? null,
+            ...(stream.author ? {author: stream.author} : {}),
             baseSeq: me.seq,
             block  : redactedBlocks[0] ?? null,
             ...(redactedBlocks.length ? {blocks: redactedBlocks} : {}),
             ...(stream.id != null ? {id: stream.id} : {}),
             kind    : stream.kind,
             offset,
+            ...(stream.source ? {promptSource: stream.source} : {}),
             replayed: Boolean(stream.replayed),
             ...(reset ? {reset: true} : {}),
             role      : stream.role ?? null,
@@ -733,7 +735,7 @@ class Transcript extends Base {
      * @param {Object} data
      * @protected
      */
-    onTurnStart({content, sessionId}={}) {
+    onTurnStart({author=null, content, promptSource=null, sessionId, source=null}={}) {
         let me = this;
 
         if (!me.ensureSession(sessionId)) return;
@@ -746,12 +748,14 @@ class Transcript extends Base {
         me.turnOpen              = true;
 
         const
-            blocks = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}],
-            text   = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join(''),
-            extras = blocks.filter(block => block?.type !== 'text');
+            blocks         = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}],
+            text           = blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join(''),
+            extras         = blocks.filter(block => block?.type !== 'text'),
+            resolvedSource = promptSource ?? (source && source !== me.seat?.id ? source : null);
 
         if (text || extras.length) {
             me.openStreams.push({
+                ...(author ? {author} : {}),
                 blocks       : extras,
                 chunkCount   : 1,
                 fromTurnStart: true,
@@ -759,6 +763,7 @@ class Transcript extends Base {
                 kind         : 'message',
                 replayed     : false,
                 role         : 'user',
+                ...(resolvedSource ? {source: resolvedSource} : {}),
                 text,
                 turnPrompt   : true
             })
@@ -891,8 +896,17 @@ class Transcript extends Base {
 
                     if (unchanged) return;
 
-                    me.flushedPrompt = {blocks: [...nextBlocks], id: eventId, text: nextText};
+                    const {author, source} = me.flushedPrompt;
+
+                    me.flushedPrompt = {
+                        ...(author ? {author} : {}),
+                        blocks: [...nextBlocks],
+                        id    : eventId,
+                        ...(source ? {source} : {}),
+                        text  : nextText
+                    };
                     const stream = {
+                        ...(author ? {author} : {}),
                         blocks       : [...nextBlocks],
                         chunkCount   : 1,
                         fromTurnStart: false,
@@ -900,8 +914,9 @@ class Transcript extends Base {
                         kind         : event.itemKind,
                         replayed     : false,
                         role         : eventRole,
-                        text         : nextText,
-                        turnPrompt   : true
+                        ...(source ? {source} : {}),
+                        text      : nextText,
+                        turnPrompt: true
                     };
 
                     me.openStreams.push(stream);
@@ -1425,6 +1440,8 @@ class Transcript extends Base {
             };
 
             if (redacted.role)        compact.role        = redacted.role;
+            if (redacted.author)      compact.author      = redacted.author;
+            if (redacted.source)      compact.source      = redacted.source;
             if (redacted.interrupted) compact.interrupted = true;
             if (redacted.replayed)    compact.replayed    = true;
 
@@ -1459,8 +1476,10 @@ class Transcript extends Base {
 
         if (stream.turnPrompt) {
             me.flushedPrompt = {
+                ...(stream.author ? {author: stream.author} : {}),
                 blocks: [...stream.blocks],
                 id    : stream.id ?? null,
+                ...(stream.source ? {source: stream.source} : {}),
                 text  : stream.text
             }
         }
@@ -1473,6 +1492,8 @@ class Transcript extends Base {
         };
 
         if (stream.role)                       payload.role        = stream.role;
+        if (stream.author)                     payload.author      = stream.author;
+        if (stream.source)                     payload.source      = stream.source;
         if (stream.blocks.length)              payload.blocks      = stream.blocks;
         if (interrupted && !stream.turnPrompt) payload.interrupted = true;
         if (stream.replayed)                   payload.replayed    = true;

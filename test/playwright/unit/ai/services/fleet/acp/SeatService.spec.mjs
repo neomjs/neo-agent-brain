@@ -17,6 +17,7 @@ import {unwiredManualFamilyActResponse} from '../../../../../../../ai/services/f
 import LoginService                     from '../../../../../../../ai/services/fleet/acp/LoginService.mjs';
 import OptionService                    from '../../../../../../../ai/services/fleet/acp/OptionService.mjs';
 import PermissionService                from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
+import PromptService                    from '../../../../../../../ai/services/fleet/acp/PromptService.mjs';
 import SeatService                      from '../../../../../../../ai/services/fleet/acp/SeatService.mjs';
 
 const
@@ -94,8 +95,8 @@ test.describe('Neo.ai.services.fleet.acp.SeatService', () => {
         }
     });
 
-    test('answering, signing in and setting options ask this one rule', () => {
-        for (const each of [LoginService, OptionService, PermissionService]) {
+    test('answering, signing in, setting options and prompting ask this one rule', () => {
+        for (const each of [LoginService, OptionService, PermissionService, PromptService]) {
             expect(each).toBeInstanceOf(SeatService);
             expect(each.decidesForSeat).toBe(SeatService.prototype.decidesForSeat)
         }

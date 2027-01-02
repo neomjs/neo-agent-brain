@@ -604,7 +604,7 @@ class Seat extends Base {
     cancel() {
         let me = this;
 
-        if (me.state !== 'busy' && me.state !== 'asks') return false;
+        if (!me.connection || !me.turn || (me.state !== 'busy' && me.state !== 'asks')) return false;
 
         const {method, params} = me.connection.encodeCancel({sessionId: me.sessionId});
 
@@ -1391,16 +1391,25 @@ class Seat extends Base {
     /**
      * @summary Gives the agent something to do. Prompts run one after another.
      * @param {String|Object[]} content Plain text, or content blocks of the protocol.
+     * @param {Object}          [options={}]
+     * @param {String|null}     [options.author=null] Verified actor who authored a person-sent prompt.
+     * @param {String|null}     [options.source=null] Origin of the turn (`'operator'`, `'wake'`, etc.).
      * @returns {Promise<Object>} The agent's answer once the turn is over, with its `stopReason`. Rejects if the
      * process ends first; the prompt is then lost, unless its sender keeps it.
      */
-    prompt(content) {
+    prompt(content, {author=null, source=null}={}) {
         let me = this;
 
         if (!me.child || me.ending) return Promise.reject(protocolError('session/prompt', {message: `the seat is ${me.child ? 'ending' : me.state}`}));
 
         return me.trap(new Promise((resolve, reject) => {
-            const turn = {content: typeof content === 'string' ? [{type: 'text', text: content}] : content, reject, resolve};
+            const turn = {
+                author : typeof author === 'string' && author.trim() ? author.trim() : null,
+                content: typeof content === 'string' ? [{type: 'text', text: content}] : content,
+                reject,
+                resolve,
+                source : typeof source === 'string' && source.trim() ? source.trim() : null
+            };
 
             if (me.state === 'idle' && !me.reloading && !me.pendingReload && !hasPendingOptionWork(me)) {
                 me.runTurn(turn)
@@ -1604,14 +1613,16 @@ class Seat extends Base {
 
     /**
      * @param {Object}      turn
+     * @param {String|null} [turn.author=null]
      * @param {Object[]}    turn.content
      * @param {Function}    turn.reject
      * @param {Function}    turn.resolve
+     * @param {String|null} [turn.source=null]
      * @param {Object|null} [turn.wakeBatch=null]
      * @returns {Promise<void>}
      * @protected
      */
-    async runTurn({content, reject, resolve, wakeBatch=null}) {
+    async runTurn({author=null, content, reject, resolve, source=null, wakeBatch=null}) {
         let me           = this,
             promptBlocks = content,
             deliverRules = Boolean(me.workingRules && me.rulesDeliveredSessionId !== me.sessionId),
@@ -1626,13 +1637,15 @@ class Seat extends Base {
         }
 
         const
-            turnId    = `${me.sessionId ?? 'session'}:${randomUUID()}`,
-            nowFn     = typeof me.usageNow === 'function' ? me.usageNow : () => new Date(),
-            startedAt = new Date(nowFn()).toISOString();
+            turnId         = `${me.sessionId ?? 'session'}:${randomUUID()}`,
+            nowFn          = typeof me.usageNow === 'function' ? me.usageNow : () => new Date(),
+            startedAt      = new Date(nowFn()).toISOString(),
+            resolvedSource = source ?? (wakeBatch ? 'wake' : null);
 
         me.turn  = new AbortController();
         me.state = 'busy';
-        me.fire('turnStart', {content: me.redact(content), seat: me, sessionId: me.sessionId, startedAt, turnId});
+        // Observable#fire overwrites top-level `source` with `me.id`, so turn origin rides as `promptSource`.
+        me.fire('turnStart', {...(author ? {author} : {}), content: me.redact(content), ...(resolvedSource ? {promptSource: resolvedSource} : {}), seat: me, sessionId: me.sessionId, startedAt, turnId});
 
         try {
             const {completesOnResponse, method, params} = me.connection.encodePrompt({content: promptBlocks, sessionId: me.sessionId});

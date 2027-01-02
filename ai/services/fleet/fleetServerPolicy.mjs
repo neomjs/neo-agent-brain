@@ -86,6 +86,8 @@ export const FLEET_S1_METHOD_POLICY = Object.freeze({
     answerPermission       : 'ready',
     startSeatLogin         : 'ready',
     setSeatOption          : 'ready',
+    promptSeat             : 'ready',
+    cancelSeatTurn         : 'ready',
     listAcpRegistryAgents  : 'ready',
     inspectAcpRegistryAgent: 'ready',
     getAcpRegistryIcon     : 'ready'
@@ -177,6 +179,8 @@ export const FLEET_METHOD_SCOPE_CLASSES = Object.freeze({
     answerPermission       : 'lifecycle-write',
     startSeatLogin         : 'lifecycle-write',
     setSeatOption          : 'lifecycle-write',
+    promptSeat             : 'lifecycle-write',
+    cancelSeatTurn         : 'lifecycle-write',
     listAcpRegistryAgents  : 'read-observe',
     inspectAcpRegistryAgent: 'read-observe',
     getAcpRegistryIcon     : 'read-observe'

@@ -460,6 +460,7 @@ class SeatStream extends Base {
                 me.sendEntriesFrame(item.entries, item.sessionId)
             } else if (item.type === 'chunk') {
                 me.sendEvent('chunk', {
+                    ...(item.author ? {author: item.author} : {}),
                     baseSeq   : item.baseSeq,
                     ...(item.blocks.length ? {blocks: item.blocks} : {}),
                     chunkCount: item.chunkCount,
@@ -471,9 +472,10 @@ class SeatStream extends Base {
                     role     : item.role,
                     seatId   : me.seatId,
                     sessionId: item.sessionId,
-                    text     : item.text,
-                    totalLen : item.totalLen,
-                    turn     : item.turn
+                    ...(item.source ? {source: item.source} : {}),
+                    text    : item.text,
+                    totalLen: item.totalLen,
+                    turn    : item.turn
                 }, null, me.getLastSentSeq(item.sessionId) + 1)
             } else if (item.type === 'toolProgress') {
                 me.sendEvent('tool', {
@@ -606,6 +608,7 @@ class SeatStream extends Base {
             chunkSession = data.sessionId ?? me.activeSessionId,
             chunkBaseSeq = data.baseSeq ?? me.getLastSentSeq(chunkSession),
             chunkId      = data.id ?? null,
+            chunkSource  = data.promptSource ?? null,
             dataBlocks   = Array.isArray(data.blocks) ? data.blocks : (data.block ? [data.block] : []),
             text         = typeof data.text === 'string' ? data.text : '',
             last         = me.coalescedItems.at(-1);
@@ -613,10 +616,12 @@ class SeatStream extends Base {
         if (
             last &&
             last.type      === 'chunk' &&
+            last.author    === (data.author ?? null) &&
             last.id        === chunkId &&
             last.kind      === data.kind &&
             last.role      === (data.role ?? null) &&
             last.sessionId === chunkSession &&
+            last.source    === chunkSource &&
             last.baseSeq   === chunkBaseSeq &&
             last.replayed  === Boolean(data.replayed) &&
             !last.reset &&
@@ -628,6 +633,7 @@ class SeatStream extends Base {
             if (dataBlocks.length) last.blocks.push(...dataBlocks)
         } else {
             me.coalescedItems.push({
+                author    : data.author ?? null,
                 baseSeq   : chunkBaseSeq,
                 blocks    : [...dataBlocks],
                 chunkCount: 1,
@@ -638,6 +644,7 @@ class SeatStream extends Base {
                 reset     : Boolean(data.reset),
                 role      : data.role ?? null,
                 sessionId : chunkSession,
+                source    : chunkSource,
                 text,
                 totalLen  : data.totalLen ?? text.length,
                 turn      : data.turn ?? 0,
@@ -959,6 +966,7 @@ class SeatStream extends Base {
                         if (!stream || (!stream.text && !stream.blocks?.length)) continue;
 
                         me.sendEvent('chunk', {
+                            ...(stream.author ? {author: stream.author} : {}),
                             baseSeq   : snapshotBaseSeq,
                             ...(stream.blocks?.length ? {blocks: stream.blocks} : {}),
                             chunkCount: stream.chunkCount ?? 1,
@@ -970,9 +978,10 @@ class SeatStream extends Base {
                             role     : stream.role ?? null,
                             seatId   : me.seatId,
                             sessionId: snapshotSession,
-                            text     : stream.text ?? '',
-                            totalLen : (stream.text ?? '').length,
-                            turn     : openSnapshot.turn ?? 0
+                            ...(stream.source ? {source: stream.source} : {}),
+                            text    : stream.text ?? '',
+                            totalLen: (stream.text ?? '').length,
+                            turn    : openSnapshot.turn ?? 0
                         }, null, me.getLastSentSeq(snapshotSession) + 1)
                     }
                 }

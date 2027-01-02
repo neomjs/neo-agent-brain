@@ -15,6 +15,7 @@ import InstallService                                                           
 import LoginService                                                             from './LoginService.mjs';
 import OptionService                                                            from './OptionService.mjs';
 import PermissionService                                                        from './PermissionService.mjs';
+import PromptService                                                            from './PromptService.mjs';
 import AcpRegistryService                                                       from './RegistryService.mjs';
 import Seat                                                                     from './Seat.mjs';
 import WakeService                                                              from './WakeService.mjs';
@@ -291,6 +292,7 @@ export function resolveAcpHostServices(lifecycle) {
         loginService     : overrides.loginService      ?? LoginService,
         optionService    : overrides.optionService     ?? OptionService,
         permissionService: overrides.permissionService ?? PermissionService,
+        promptService    : overrides.promptService     ?? PromptService,
         registryService  : overrides.registryService   ?? AcpRegistryService,
         resolveLaunch    : overrides.resolveLaunch     ?? null,
         seatStreamHub    : overrides.seatStreamHub     ?? lifecycle?.seatStreamHub ?? null,
@@ -811,7 +813,8 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
     let cleaned           = false,
         detachStream      = null,
         unregisterLogin   = null,
-        unregisterOptions = null;
+        unregisterOptions = null,
+        unregisterPrompt  = null;
 
     if (pinnedVersion) {
         services.installService.pinSeat(id, {id: agent.acpAgent, version: pinnedVersion});
@@ -830,6 +833,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
 
     unregisterLogin   = services.loginService.registerSeat(id, seat);
     unregisterOptions = services.optionService.registerSeat(id, seat);
+    unregisterPrompt  = services.promptService.registerSeat(id, seat);
 
     const onLog = ({text}) => {
         if (lifecycle.processes.get(id) === record) {
@@ -856,6 +860,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             try { detachStream?.() } catch {}
             try { unregisterLogin?.() } catch {}
             try { unregisterOptions?.() } catch {}
+            try { unregisterPrompt?.() } catch {}
 
             if (pinnedVersion && activePinGeneration.get(id) === generation) {
                 activePinGeneration.delete(id);
