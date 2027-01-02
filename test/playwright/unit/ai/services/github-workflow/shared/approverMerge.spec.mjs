@@ -12,12 +12,12 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
     /** A pull request that an approver may merge: approved on its head at 10:00 by a seat of another family, one plain file. */
     const verdict = async ({
         repo = 'neomjs/neo', files = ['src/a.mjs'], changedFiles, onHead = [{login: 'reviewer', family: 'gpt', submittedAt: at('10:00')}],
-        approvals = [{oid: HEAD}], comments = [], reviews = [], truncated = '', known = true, ready = true, rest, node = {}, base = 'dev', checks = [{name: 'unit', state: 'success'}], readSnapshot
+        approvals = [{oid: HEAD}], reviewSubmissions = [], comments = [], reviews = [], truncated = '', known = true, ready = true, rest, node = {}, base = 'dev', checks = [{name: 'unit', state: 'success'}], readSnapshot
     } = {}) => {
         const rows   = files.map(file => typeof file === 'string' ? {filename: file, status: 'modified'} : file), paths = [],
             talk     = (name, rows) => rows && {pageInfo: {hasPreviousPage: truncated === name}, nodes: rows.map(row => row && {author: row[0] && {login: row[0]}, bodyHTML: row[1]})},
             snapshot = {
-                number       : 7, baseRefName: base, baseRefOid: OLD, headRefOid: HEAD, approvals: {available: known, nodes: approvals}, checks: {nodes: checks},
+                number       : 7, baseRefName: base, baseRefOid: OLD, headRefOid: HEAD, approvals: {available: known, nodes: approvals}, reviewSubmissions, checks: {nodes: checks},
                 approverFacts: readApproverFacts({
                     author  : {login: 'author'}, bodyHTML: '<p>Resolves #1</p>', changedFiles: changedFiles ?? files.length, baseRepository: {defaultBranchRef: {name: 'dev'}}, timelineItems: {nodes: []},
                     comments: talk('comments', comments), reviews: talk('reviews', reviews), ...node
@@ -38,14 +38,109 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
 
     test('lets the seat merge that approved this commit, and names the approval', async () => {
         expect(await verdict()).toEqual({
-            allowed: true, head: HEAD, reasons: [], again: 1, paths: ['GET /repos/neomjs/neo/pulls/7/files?per_page=100&page=1'],
-            review : {login: 'reviewer', family: 'gpt', submittedAt: at('10:00'), commit: HEAD}
+            allowed         : true, head: HEAD, reasons: [], again: 1, paths: ['GET /repos/neomjs/neo/pulls/7/files?per_page=100&page=1'],
+            review          : {login: 'reviewer', family: 'gpt', submittedAt: at('10:00'), commit: HEAD},
+            qualifyingLogins: ['reviewer']
         })
     });
 
-    test('the newest of several approvals on the head counts', async () => {
-        const {review} = await verdict({onHead: [{login: 'first', family: 'gpt', submittedAt: at('09:00')}, {login: 'second', family: 'claude', submittedAt: at('10:00')}]});
-        expect(review.login).toBe('second')
+    test('retains newest approval as review while surfacing all deduplicated standing qualifyingLogins', async () => {
+        const two = await verdict({onHead: [{login: 'first', family: 'gpt', submittedAt: at('09:00')}, {login: 'second', family: 'claude', submittedAt: at('10:00')}]});
+
+        expect(two.allowed).toBe(true);
+        expect(two.review).toEqual({login: 'second', family: 'claude', submittedAt: at('10:00'), commit: HEAD});
+        expect(two.qualifyingLogins).toEqual(['first', 'second']);
+
+        const repeated = await verdict({
+            onHead: [
+                {login: 'first', family: 'gpt', submittedAt: at('09:00')},
+                {login: 'second', family: 'claude', submittedAt: at('09:30')},
+                {login: 'first', family: 'gpt', submittedAt: at('10:00')}
+            ]
+        });
+
+        expect(repeated.review.login).toBe('first');
+        expect(repeated.qualifyingLogins).toEqual(['second', 'first'])
+    });
+
+    test('excludes pre-force-push approvals and superseded CHANGES_REQUESTED or DISMISSED reviews from qualifyingLogins', async () => {
+        const forced = time => ({timelineItems: {nodes: [{createdAt: at(time)}]}}),
+              first  = {login: 'first', family: 'gemini', submittedAt: at('09:00')},
+              second = {login: 'second', family: 'gpt', submittedAt: at('10:00')};
+
+        // Approval A predates force-push, approval B postdates force-push -> ONLY B qualifies.
+        const postPush = await verdict({onHead: [first, second], node: forced('09:30')});
+
+        expect(postPush.allowed).toBe(true);
+        expect(postPush.review.login).toBe('second');
+        expect(postPush.qualifyingLogins).toEqual(['second']);
+
+        // Reviewer A approved, then later submitted CHANGES_REQUESTED -> excluded from qualifyingLogins.
+        const rc = await verdict({
+            onHead           : [first, second],
+            reviewSubmissions: [
+                {login: 'first', state: 'APPROVED', submittedAt: at('09:00')},
+                {login: 'first', state: 'CHANGES_REQUESTED', submittedAt: at('09:15')},
+                {login: 'second', state: 'APPROVED', submittedAt: at('10:00')}
+            ]
+        });
+
+        expect(rc.allowed).toBe(true);
+        expect(rc.review.login).toBe('second');
+        expect(rc.qualifyingLogins).toEqual(['second']);
+
+        // Reviewer A approved, then later had a DISMISSED review -> excluded from qualifyingLogins.
+        const dismissed = await verdict({
+            onHead           : [first, second],
+            reviewSubmissions: [
+                {login: 'first', state: 'APPROVED', submittedAt: at('09:00')},
+                {login: 'first', state: 'DISMISSED', submittedAt: at('09:15')},
+                {login: 'second', state: 'APPROVED', submittedAt: at('10:00')}
+            ]
+        });
+
+        expect(dismissed.allowed).toBe(true);
+        expect(dismissed.qualifyingLogins).toEqual(['second']);
+
+        // Sole approver whose review was superseded refuses with APPROVAL_NOT_ON_HEAD (never APPROVAL_BEFORE_FORCE_PUSH).
+        const onlySuperseded = await verdict({
+            onHead           : [first],
+            approvals        : [{oid: HEAD, submittedAt: at('09:00'), author: {login: 'first'}}],
+            reviewSubmissions: [
+                {login: 'first', state: 'APPROVED', submittedAt: at('09:00')},
+                {login: 'first', state: 'CHANGES_REQUESTED', submittedAt: at('09:15')}
+            ]
+        });
+
+        expect(onlySuperseded.allowed).toBe(false);
+        expect(onlySuperseded.review).toBeNull();
+        expect(onlySuperseded.qualifyingLogins).toEqual([]);
+        expect(codes(onlySuperseded)).toEqual(['APPROVAL_NOT_ON_HEAD']);
+
+        // A follow-up COMMENTED review does not revoke approval, and re-approving after CHANGES_REQUESTED restores standing.
+        const commented = await verdict({
+            onHead           : [first, second],
+            reviewSubmissions: [
+                {login: 'first', state: 'APPROVED', submittedAt: at('09:00')},
+                {login: 'first', state: 'COMMENTED', submittedAt: at('09:15')},
+                {login: 'second', state: 'APPROVED', submittedAt: at('10:00')}
+            ]
+        });
+
+        expect(commented.qualifyingLogins).toEqual(['first', 'second']);
+
+        const reapproved = await verdict({
+            onHead           : [first, second, {login: 'first', family: 'gemini', submittedAt: at('10:15')}],
+            reviewSubmissions: [
+                {login: 'first', state: 'APPROVED', submittedAt: at('09:00')},
+                {login: 'first', state: 'CHANGES_REQUESTED', submittedAt: at('09:15')},
+                {login: 'second', state: 'APPROVED', submittedAt: at('10:00')},
+                {login: 'first', state: 'APPROVED', submittedAt: at('10:15')}
+            ]
+        });
+
+        expect(reapproved.review.login).toBe('first');
+        expect(reapproved.qualifyingLogins).toEqual(['second', 'first'])
     });
 
     test('an approval counts only for the commit its reviewer saw', async () => {

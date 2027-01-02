@@ -1510,4 +1510,285 @@ test.describe('ai/services/github-workflow/shared/approverMergeExecution (#2784)
             expect(calls.filter(c => c.method === 'PUT'), label).toHaveLength(0);
         }
     });
+
+    test('multi-approver admission lets any standing post-force-push cross-family approver merge while refusing all others', async () => {
+        const earlierApprover  = {login: 'neo-gemini-maryam', family: 'gemini', submittedAt: AT_10},
+              laterApprover    = {login: 'neo-gpt-euclid', family: 'gpt', submittedAt: AT_10_05},
+              buildRealVerdict = async ({onHead, forcePushedAt = null, reviewSubmissions = []}) => {
+                  const snapshot = {
+                      number       : PR_NUMBER,
+                      baseRefName  : 'dev',
+                      headRefOid   : HEAD,
+                      checks       : {nodes: []},
+                      approvals    : {available: true, hasPreviousPage: false, nodes: onHead.map(a => ({oid: HEAD, submittedAt: a.submittedAt, author: {login: a.login}}))},
+                      reviewSubmissions,
+                      holdComments : readMergeHoldComments({pageInfo: {hasPreviousPage: false}, nodes: []}),
+                      approverFacts: readApproverFacts({
+                          author        : {login: 'neo-fable-mnemosyne'},
+                          body          : 'Resolves #1',
+                          bodyHTML      : '<p>Resolves #1</p>',
+                          changedFiles  : 1,
+                          baseRepository: {defaultBranchRef: {name: 'dev'}},
+                          comments      : {pageInfo: {hasPreviousPage: false}, nodes: []},
+                          timelineItems : {nodes: forcePushedAt ? [{createdAt: forcePushedAt}] : []},
+                          reviews       : {pageInfo: {hasPreviousPage: false}, nodes: []}
+                      })
+                  };
+
+                  return resolveApproverMerge({
+                      repo         : `${OWNER}/${REPO}`,
+                      ready        : true,
+                      familyVerdict: {headApprovals: onHead},
+                      rest         : async () => [{filename: 'src/a.mjs'}],
+                      readSnapshot : async () => snapshot,
+                      snapshot
+                  });
+              };
+
+        // 1. Two standing post-force-push cross-family approvers: earlier approver A AND later approver B both execute commit-pinned PUT /merge.
+        const bothVerdict = await buildRealVerdict({onHead: [earlierApprover, laterApprover]});
+
+        expect(bothVerdict.allowed).toBe(true);
+        expect(bothVerdict.review.login).toBe(laterApprover.login);
+        expect(bothVerdict.qualifyingLogins).toEqual([earlierApprover.login, laterApprover.login]);
+
+        for (const actor of [earlierApprover, laterApprover]) {
+            const {rest, calls} = makeRest();
+            const receipt       = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: actor.login},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: actor.login}},
+                    principals   : {githubLogin: actor.login},
+                    approverMerge: bothVerdict
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt.merged, actor.login).toBe(true);
+            expect(receipt.attempted, actor.login).toBe(true);
+            expect(receipt.sha, actor.login).toBe(MERGE_SHA);
+            expect(receipt.reasons, actor.login).toEqual([]);
+            expect(calls.filter(c => c.method === 'PUT'), actor.login).toEqual([{
+                method : 'PUT',
+                path   : `/repos/${OWNER}/${REPO}/pulls/${PR_NUMBER}/merge`,
+                body   : {sha: HEAD, merge_method: 'squash'},
+                options: {retry: false}
+            }]);
+        }
+
+        // 2. Unrelated third seat or PR author is refused with VIEWER_NOT_QUALIFYING_APPROVER naming all qualifying logins.
+        for (const deniedLogin of ['neo-opus-vega', 'neo-fable-mnemosyne']) {
+            const {rest, calls} = makeRest();
+            const receipt       = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: deniedLogin},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: deniedLogin}},
+                    principals   : {githubLogin: deniedLogin},
+                    approverMerge: bothVerdict
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt.merged, deniedLogin).toBe(false);
+            expect(receipt.attempted, deniedLogin).toBe(false);
+            expect(receipt.reasons.map(r => r.code), deniedLogin).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(receipt.reasons[0].message, deniedLogin).toContain(earlierApprover.login);
+            expect(receipt.reasons[0].message, deniedLogin).toContain(laterApprover.login);
+            expect(calls.filter(c => c.method === 'PUT'), deniedLogin).toHaveLength(0);
+        }
+
+        // 3. Explicit empty qualifyingLogins fails closed even if legacy review.login matches viewer.
+        {
+            const {rest, calls} = makeRest();
+            const receipt       = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : VIEWER,
+                readReadiness    : async () => readyObservation({
+                    approverMerge: {
+                        allowed         : true,
+                        head            : HEAD,
+                        review          : {login: VIEWER.login, family: 'gpt', submittedAt: AT_10, commit: HEAD},
+                        qualifyingLogins: [],
+                        reasons         : []
+                    }
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(receipt.merged).toBe(false);
+            expect(receipt.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
+        }
+
+        // 4. Force-push boundary: earlier A predates forcePushedAt, later B postdates it -> only B is admitted; A is refused.
+        const postForcePushVerdict = await buildRealVerdict({
+            onHead       : [{...earlierApprover, submittedAt: AT_09}, laterApprover],
+            forcePushedAt: AT_10
+        });
+
+        expect(postForcePushVerdict.qualifyingLogins).toEqual([laterApprover.login]);
+        {
+            const {rest, calls} = makeRest();
+            const deniedEarly   = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: earlierApprover.login},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: earlierApprover.login}},
+                    principals   : {githubLogin: earlierApprover.login},
+                    approverMerge: postForcePushVerdict
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(deniedEarly.merged).toBe(false);
+            expect(deniedEarly.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(calls.filter(c => c.method === 'PUT')).toHaveLength(0);
+
+            const {rest: restB, calls: callsB} = makeRest();
+            const allowedLate                  = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: laterApprover.login},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: laterApprover.login}},
+                    principals   : {githubLogin: laterApprover.login},
+                    approverMerge: postForcePushVerdict
+                }),
+                rest     : restB,
+                isEnabled: () => true
+            });
+
+            expect(allowedLate.merged).toBe(true);
+            expect(callsB.filter(c => c.method === 'PUT')).toHaveLength(1);
+        }
+
+        // 5. Superseded review: earlier A approved then submitted CHANGES_REQUESTED/DISMISSED while B stands -> A refused, B succeeds.
+        for (const revokingState of ['CHANGES_REQUESTED', 'DISMISSED']) {
+            const supersededVerdict = await buildRealVerdict({
+                onHead           : [earlierApprover, laterApprover],
+                reviewSubmissions: [
+                    {login: earlierApprover.login, state: 'APPROVED', submittedAt: AT_10},
+                    {login: earlierApprover.login, state: revokingState, submittedAt: '2026-12-26T10:02:00Z'},
+                    {login: laterApprover.login, state: 'APPROVED', submittedAt: AT_10_05}
+                ]
+            });
+
+            expect(supersededVerdict.qualifyingLogins, revokingState).toEqual([laterApprover.login]);
+
+            const {rest, calls} = makeRest();
+            const denied        = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: earlierApprover.login},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: earlierApprover.login}},
+                    principals   : {githubLogin: earlierApprover.login},
+                    approverMerge: supersededVerdict
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(denied.merged, revokingState).toBe(false);
+            expect(denied.reasons.map(r => r.code), revokingState).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(calls.filter(c => c.method === 'PUT'), revokingState).toHaveLength(0);
+        }
+
+        // 6. Concurrent two-approver race: B merges first; A's PUT /merge hits 405 and reconciles truthfully as already merged by B with no error.
+        {
+            let mergedBy = null;
+
+            const {rest, calls} = makeRest({
+                mergeHandler: () => {
+                    if (!mergedBy) {
+                        mergedBy = laterApprover.login;
+                        return {merged: true, sha: MERGE_SHA};
+                    }
+                    throw httpError(405, 'Pull Request is not mergeable');
+                },
+                prHandler   : () => ({
+                    merged          : Boolean(mergedBy),
+                    merge_commit_sha: mergedBy ? MERGE_SHA : null,
+                    merged_by       : mergedBy ? {login: mergedBy} : null,
+                    head            : {sha: HEAD}
+                })
+            });
+
+            const winner = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: laterApprover.login},
+                branchContext    : {headRefName: 'feat/race', isCrossRepository: false, deleteBranchOnMerge: false},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: laterApprover.login}},
+                    principals   : {githubLogin: laterApprover.login},
+                    approverMerge: bothVerdict
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            const second = await executeApproverMerge({
+                mode             : 'recheck',
+                owner            : OWNER,
+                repo             : REPO,
+                prNumber         : PR_NUMBER,
+                verifiedCommitOid: HEAD,
+                viewer           : {login: earlierApprover.login},
+                branchContext    : {headRefName: 'feat/race', isCrossRepository: false, deleteBranchOnMerge: false},
+                readReadiness    : async () => readyObservation({
+                    acquisition  : {viewer: {login: earlierApprover.login}},
+                    principals   : {githubLogin: earlierApprover.login},
+                    approverMerge: bothVerdict
+                }),
+                rest,
+                isEnabled        : () => true
+            });
+
+            expect(winner).toMatchObject({attempted: true, merged: true, sha: MERGE_SHA, branchDeleted: true, reasons: []});
+            expect(second).toMatchObject({
+                attempted    : true,
+                merged       : true,
+                sha          : MERGE_SHA,
+                mergedBy     : laterApprover.login,
+                branchDeleted: null,
+                reasons      : []
+            });
+            expect(second.summary).toContain('already merged');
+            expect(second.summary).toContain(`@${laterApprover.login}`);
+            expect(second.summary).not.toContain('left open');
+            expect(calls.filter(c => c.method === 'DELETE')).toHaveLength(1);
+        }
+    });
 });

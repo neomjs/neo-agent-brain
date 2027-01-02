@@ -1,6 +1,6 @@
 /**
  * @module ai/services/github-workflow/shared/approverMerge
- * @summary Decides whether the seat whose approval counts may merge this very commit, or names what stands in the way.
+ * @summary Decides whether any seat holding a standing cross-family approval on this commit may merge it, or names what stands in the way.
  *
  * Strict readiness (`validateMergeReady`) speaks to somebody who looks once more before a merge, so an approval of an older
  * commit only advises there. This verdict is for a step that acts on an approval without another look. Nothing is left to
@@ -93,26 +93,86 @@ async function readChangedPaths(rest, path, expected) {
 }
 
 /**
- * @summary Finds the approval that counts, or says why none does.
+ * @summary Compares two ISO-8601 timestamps numerically when parseable, falling back to lexical order.
+ * @param {String} left First timestamp.
+ * @param {String} right Second timestamp.
+ * @returns {Number} Negative when `left < right`, zero when equal, positive when `left > right`.
+ */
+function compareTimestamps(left, right) {
+    const leftTime  = Date.parse(left),
+          rightTime = Date.parse(right);
+
+    return Number.isFinite(leftTime) && Number.isFinite(rightTime)
+        ? leftTime - rightTime
+        : left.localeCompare(right);
+}
+
+/**
+ * @summary Whether a reviewer later submitted a state-revoking review (`CHANGES_REQUESTED` or `DISMISSED`).
+ * @param {Object} entry Approval record `{login, submittedAt}`.
+ * @param {Object[]} reviewSubmissions Normalized review submissions `{login, state, submittedAt}`.
+ * @returns {Boolean}
+ */
+function isApprovalSuperseded(entry, reviewSubmissions) {
+    const login = typeof entry?.login === 'string' ? entry.login.toLowerCase() : '';
+
+    if (!login || typeof entry?.submittedAt !== 'string' || !Array.isArray(reviewSubmissions)) {
+        return false;
+    }
+
+    return reviewSubmissions.some(sub =>
+        typeof sub?.login === 'string' &&
+        sub.login.toLowerCase() === login &&
+        (sub.state === 'CHANGES_REQUESTED' || sub.state === 'DISMISSED') &&
+        typeof sub.submittedAt === 'string' &&
+        compareTimestamps(sub.submittedAt, entry.submittedAt) >= 0
+    );
+}
+
+/**
+ * @summary Finds all standing post-force-push cross-family approvals on head (newest as `review`, all deduplicated in `qualifyingLogins`), or says why none counts.
  * @param {Object} snapshot The normalized readiness snapshot.
  * @param {Object[]} onHead Approvals of another family that name the head, oldest first.
- * @returns {{review: Object|undefined, reason: Object|undefined}}
+ * @returns {{review: Object|undefined, qualifyingLogins: String[], reason: Object|undefined}}
  */
-function findApproval({approverFacts: {forcePushedAt}, approvals, headRefOid: head}, onHead) {
+function findApproval({approverFacts: {forcePushedAt}, approvals, headRefOid: head, reviewSubmissions = []}, onHead) {
     if (forcePushedAt === undefined) {
-        return {reason: {code: 'FORCE_PUSHES_UNREAD', message: 'It was not read whether the branch was rewritten after the approval.'}}
+        return {qualifyingLogins: [], reason: {code: 'FORCE_PUSHES_UNREAD', message: 'It was not read whether the branch was rewritten after the approval.'}}
     }
 
     // After a rewrite GitHub may name the new commit for an older approval. Its reviewer never saw that commit.
-    const review = onHead.findLast(({submittedAt}) => !forcePushedAt || submittedAt > forcePushedAt);
+    const standing   = onHead.filter(entry => typeof entry?.login === 'string' && entry.login.length > 0 && !isApprovalSuperseded(entry, reviewSubmissions)),
+          qualifying = standing.filter(({submittedAt}) => !forcePushedAt || (typeof submittedAt === 'string' && compareTimestamps(submittedAt, forcePushedAt) > 0));
 
-    if (review) return {review: {...review, commit: head}};
+    if (qualifying.length) {
+        const byLogin = new Map();
 
-    return {reason: onHead.length
-        ? {code: 'APPROVAL_BEFORE_FORCE_PUSH', message: `The approval of ${onHead.at(-1).login} is older than the last force-push (${forcePushedAt}).`}
-        : approvals.nodes.some(({oid}) => oid === head)
-            ? {code: 'APPROVAL_SAME_FAMILY', message: `No seat of another model family approved ${head}.`}
-            : {code: 'APPROVAL_NOT_ON_HEAD', message: `No approval names ${head}, the newest names ${approvals.nodes.at(-1)?.oid ?? 'nothing'}.`}
+        for (const item of qualifying) {
+            const key = item.login.toLowerCase();
+
+            byLogin.delete(key);
+            byLogin.set(key, {...item, commit: head});
+        }
+
+        const unique = [...byLogin.values()];
+
+        return {
+            review          : unique.at(-1),
+            qualifyingLogins: unique.map(({login}) => login)
+        }
+    }
+
+    const standingApprovals = approvals.nodes.filter(node =>
+        !isApprovalSuperseded({login: node?.author?.login, submittedAt: node?.submittedAt}, reviewSubmissions)
+    );
+
+    return {
+        qualifyingLogins: [],
+        reason          : standing.length
+            ? {code: 'APPROVAL_BEFORE_FORCE_PUSH', message: `The approval of ${standing.at(-1).login} is older than the last force-push (${forcePushedAt}).`}
+            : standingApprovals.some(({oid}) => oid === head)
+                ? {code: 'APPROVAL_SAME_FAMILY', message: `No seat of another model family approved ${head}.`}
+                : {code: 'APPROVAL_NOT_ON_HEAD', message: `No standing approval names ${head}, the newest names ${standingApprovals.at(-1)?.oid ?? 'nothing'}.`}
     }
 }
 
@@ -146,14 +206,16 @@ function findStops({approvals, approverFacts: {stops, talkComplete}}) {
  * @param {Function} args.rest `(method, path)` of the captured operation. The changed files are read only when nothing else refuses.
  * @param {Function} args.readSnapshot Reads the snapshot once more. The count of the files comes from `snapshot`, and pages that
  *     were read one after another belong to it only if nothing moved meanwhile.
- * @returns {Promise<{allowed: Boolean, head: String, review: Object|null, reasons: Object[]}>} `review` is the approval that
- *     counts, `{login, family, submittedAt, commit}`: that seat may merge, bound to `head`. Each reason is `{code, message}`.
+ * @returns {Promise<{allowed: Boolean, head: String, review: Object|null, qualifyingLogins: String[], reasons: Object[]}>}
+ *     `review` is the newest standing post-force-push cross-family approval (`{login, family, submittedAt, commit}`),
+ *     `qualifyingLogins` lists every admitted standing cross-family approver on `head` (oldest to newest, deduplicated),
+ *     and each reason is `{code, message}`.
  */
 export async function resolveApproverMerge({repo, snapshot, familyVerdict, ready, rest, readSnapshot}) {
     const {approverFacts: {changedFiles, defaultBranch}, baseRefName, checks, headRefOid: head, number} = snapshot,
-          {review, reason} = findApproval(snapshot, familyVerdict?.headApprovals ?? []),
-          reasons          = [...(reason ? [reason] : []), ...findStops(snapshot)],
-          running          = checks.nodes.filter(({state}) => state === 'pending').map(({name}) => name);
+          {review, qualifyingLogins, reason} = findApproval(snapshot, familyVerdict?.headApprovals ?? []),
+          reasons                            = [...(reason ? [reason] : []), ...findStops(snapshot)],
+          running                            = checks.nodes.filter(({state}) => state === 'pending').map(({name}) => name);
 
     if (!ready) {
         reasons.unshift({code: 'NOT_READY', message: 'Strict readiness does not hold, see `blockers`.'})
@@ -178,7 +240,7 @@ export async function resolveApproverMerge({repo, snapshot, familyVerdict, ready
         }
     }
 
-    return {allowed: !reasons.length, head, review: review ?? null, reasons}
+    return {allowed: !reasons.length, head, review: review ?? null, qualifyingLogins, reasons}
 }
 
 export default resolveApproverMerge;
