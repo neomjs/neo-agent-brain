@@ -222,25 +222,46 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
             expect(neoProvenance.sourceTrustTier).toBe(TRUST_TIERS.UNCLASSIFIED);
             expect(neoProvenance.unclassifiedSourceCount).toBe(2);
 
-            // 3. WakeSubscriptionService.whoIsOnline({verbose: true}) -> IdentityPublicationClient -> authorTrustClassifier
+            // 3. WakeSubscriptionService.whoIsOnline({verbose: true}) -> IdentityTrustClient -> authorTrustClassifier & maintainer logins
             const verbosePayload = await WakeSubscriptionService.whoIsOnline({verbose: true});
             const alphaRow       = verbosePayload.agents.find(a => a.identity === '@acme-alpha');
             const ownerRow       = verbosePayload.agents.find(a => a.identity === '@acme-owner');
 
-            expect(alphaRow).toMatchObject({githubLogin: '@acme-alpha', trustTier: TRUST_TIERS.PEER_TRUSTED});
-            expect(ownerRow).toMatchObject({githubLogin: 'acme-owner', trustTier: TRUST_TIERS.OWNER});
+            expect(alphaRow).toMatchObject({
+                accountType : 'agent',
+                githubLogin : '@acme-alpha',
+                formerLogins: ['@acme-old'],
+                trustTier   : TRUST_TIERS.PEER_TRUSTED
+            });
+            expect(ownerRow).toMatchObject({
+                accountType : 'human',
+                githubLogin : 'acme-owner',
+                formerLogins: [],
+                trustTier   : TRUST_TIERS.OWNER
+            });
             // Non-member accountType 'system' is excluded by WakeSubscriptionService._listAgentIdentityNodes
             expect(verbosePayload.agents.find(a => a.identity === '@acme-sys')).toBeUndefined();
             // Terse mode remains unchanged (no agents array)
             const tersePayload = await WakeSubscriptionService.whoIsOnline({verbose: false});
             expect(tersePayload.agents).toBeUndefined();
 
-            const client = createVerboseClient({
-                whoIsOnline: () => WakeSubscriptionService.whoIsOnline({verbose: true})
+            let   whoIsOnlineCalls = 0;
+            const client           = createVerboseClient({
+                whoIsOnline: () => {
+                    whoIsOnlineCalls++;
+                    return WakeSubscriptionService.whoIsOnline({verbose: true});
+                }
             });
 
             try {
-                const mcTrustByLogin = await client.readIdentityTrustByLogin();
+                const mcTrustByLogin     = await client.readIdentityTrustByLogin();
+                const mcMaintainerLogins = await client.readMaintainerLogins();
+
+                // Both projections share one verboseAgentsCache RPC within TTL.
+                expect(whoIsOnlineCalls).toBe(1);
+                expect([...mcMaintainerLogins].sort()).toEqual(['acme-alpha', 'acme-old']);
+                expect(mcMaintainerLogins.has('acme-owner')).toBe(false);
+                expect(mcMaintainerLogins.has('neo-gemini-julia')).toBe(false);
 
                 expect(mcTrustByLogin).toEqual(new Map([
                     ['acme-alpha', TRUST_TIERS.PEER_TRUSTED],
@@ -600,6 +621,80 @@ test.describe('ai/graph/agentIdentityTrust — graph-backed trust-tier resolutio
             StorageRouter.getMemoryCollection    = origMem;
             MemoryService._getMiniSummariesByIds = origMiniSum;
             db.close();
+        }
+    });
+
+    test('IdentityTrustClient#readMaintainerLogins shares verboseAgentsCache, distinguishes empty rosters, and fails closed uncached on pre-restart rows', async () => {
+        // 1. Reverse call order (readMaintainerLogins first, then readIdentityTrustByLogin) shares 1 RPC within TTL
+        let rpcCount = 0;
+        let payload  = {
+            agents: [
+                {identity: '@acme-alpha', accountType: 'agent', githubLogin: '@Acme-Alpha', formerLogins: ['@Acme-Old'], trustTier: TRUST_TIERS.PEER_TRUSTED},
+                {identity: '@acme-owner', accountType: 'human', githubLogin: 'acme-owner', formerLogins: [], trustTier: TRUST_TIERS.OWNER}
+            ]
+        };
+
+        const client = createVerboseClient({
+            whoIsOnline: () => {
+                rpcCount++;
+                return payload;
+            }
+        });
+
+        try {
+            const logins = await client.readMaintainerLogins({maxAgeMs: 15000});
+            const trust  = await client.readIdentityTrustByLogin({maxAgeMs: 15000});
+
+            expect(rpcCount).toBe(1);
+            expect([...logins].sort()).toEqual(['acme-alpha', 'acme-old']);
+            expect(trust).toEqual(new Map([
+                ['acme-alpha', TRUST_TIERS.PEER_TRUSTED],
+                ['acme-owner', TRUST_TIERS.OWNER]
+            ]));
+
+            // Mutating the returned Set must not mutate internal cached state
+            logins.add('injected-login');
+            const cachedAgain = await client.readMaintainerLogins({maxAgeMs: 15000});
+            expect(rpcCount).toBe(1);
+            expect(cachedAgain.has('injected-login')).toBe(false);
+
+            // 2. Genuinely empty roster (`agents: []`) returns an empty Set (not null)
+            payload = {agents: []};
+            const emptySet = await client.readMaintainerLogins({maxAgeMs: 0});
+            expect(emptySet).toBeInstanceOf(Set);
+            expect(emptySet.size).toBe(0);
+
+            // 3. Pre-restart MC rows missing or blank `accountType` return null WITHOUT caching
+            payload = {
+                agents: [
+                    {identity: '@acme-alpha', githubLogin: '@acme-alpha', trustTier: TRUST_TIERS.PEER_TRUSTED}
+                ]
+            };
+            expect(await client.readMaintainerLogins({maxAgeMs: 0})).toBeNull();
+
+            payload = {
+                agents: [
+                    {identity: '@acme-alpha', accountType: '   ', githubLogin: '@acme-alpha', trustTier: TRUST_TIERS.PEER_TRUSTED}
+                ]
+            };
+            expect(await client.readMaintainerLogins({maxAgeMs: 15000})).toBeNull();
+
+            // 4. Immediately after MC restarts with `accountType`, the very next read succeeds (was not cached!)
+            payload = {
+                agents: [
+                    {identity: '@acme-alpha', accountType: 'agent', githubLogin: '@acme-alpha', formerLogins: ['@acme-old'], trustTier: TRUST_TIERS.PEER_TRUSTED},
+                    {identity: '@acme-late',  accountType: 'agent', githubLogin: 'acme-late', formerLogins: [], trustTier: TRUST_TIERS.INTERNAL_AUTHORED}
+                ]
+            };
+            const recovered = await client.readMaintainerLogins({maxAgeMs: 15000});
+            expect([...recovered].sort()).toEqual(['acme-alpha', 'acme-late', 'acme-old']);
+
+            // 5. Malformed response returns null without corrupting recovery
+            payload = {agents: 'not-an-array'};
+            expect(await client.readMaintainerLogins({maxAgeMs: 0})).toBeNull();
+        } finally {
+            await client.close();
+            client.destroy();
         }
     });
 });

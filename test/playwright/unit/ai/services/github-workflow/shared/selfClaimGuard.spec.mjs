@@ -1,19 +1,36 @@
+import fs             from 'node:fs';
+import path           from 'node:path';
 import {test, expect} from '@playwright/test';
+import * as guardMod  from '../../../../../../../ai/services/github-workflow/shared/selfClaimGuard.mjs';
 import {
-    CANONICAL_MAINTAINER_LOGINS,
     SELF_CLAIM_REASON_CATEGORIES,
     appendSelfClaimReasonFooter,
     evaluatePublicSelfClaim,
+    evaluatePublicSelfClaimWithRoster,
     findMaintainerAssignees,
+    findNewAssignees,
     formatSelfClaimAuditComment,
-    getCanonicalMaintainerLogins,
     isEpicLabelSet,
     normalizeLogin,
     persistSelfClaimAuditComment,
     validateSelfClaimReason
 } from '../../../../../../../ai/services/github-workflow/shared/selfClaimGuard.mjs';
 
-test.describe('ai/services/github-workflow/shared/selfClaimGuard (#3089)', () => {
+const REPO_ROOT     = path.resolve(import.meta.dirname, '../../../../../../..');
+const SAMPLE_ROSTER = new Set(['acme-alpha', 'acme-old', 'acme-beta']);
+
+test.describe('ai/services/github-workflow/shared/selfClaimGuard', () => {
+    test('does not import identityRoots.mjs or export a static CANONICAL_MAINTAINER_LOGINS roster', () => {
+        const source = fs.readFileSync(
+            path.join(REPO_ROOT, 'ai/services/github-workflow/shared/selfClaimGuard.mjs'),
+            'utf8'
+        );
+
+        expect(source).not.toMatch(/from\s+['"][^'"]*identityRoots(?:\.mjs)?['"]/);
+        expect(source).not.toMatch(/\bIDENTITIES\b/);
+        expect('CANONICAL_MAINTAINER_LOGINS' in guardMod).toBe(false);
+    });
+
     test('exposes exact E.1 selfClaimReason categories', () => {
         expect(SELF_CLAIM_REASON_CATEGORIES).toEqual([
             'live-blocker',
@@ -23,21 +40,27 @@ test.describe('ai/services/github-workflow/shared/selfClaimGuard (#3089)', () =>
         ]);
     });
 
-    test('derives canonical maintainer logins strictly from agent IDENTITIES (no neo-* prefix)', () => {
-        expect(CANONICAL_MAINTAINER_LOGINS.has('neo-gemini-julia')).toBe(true);
-        expect(CANONICAL_MAINTAINER_LOGINS.has('neo-opus-grace')).toBe(true);
-        expect(CANONICAL_MAINTAINER_LOGINS.has('neo-opus-4-7')).toBe(true); // formerLogin
-        expect(CANONICAL_MAINTAINER_LOGINS.has('neo-gpt')).toBe(true);      // formerLogin
-        expect(CANONICAL_MAINTAINER_LOGINS.has('tobiu')).toBe(false);       // human owner
-        expect(CANONICAL_MAINTAINER_LOGINS.has('system')).toBe(false);
-        expect(CANONICAL_MAINTAINER_LOGINS.has('neo-external-contributor')).toBe(false);
-        expect(normalizeLogin('  @Neo-Gemini-Julia ')).toBe('neo-gemini-julia');
+    test('normalizes logins, extracts new assignees, and matches only against the supplied plane roster', () => {
+        expect(normalizeLogin('  @Acme-Alpha ')).toBe('acme-alpha');
+        expect(findNewAssignees(['@Acme-Alpha', 'acme-alpha', 'rodrigoDearo'], {
+            existingAssignees: ['acme-alpha']
+        })).toEqual(['rodrigoDearo']);
 
-        const custom = getCanonicalMaintainerLogins([
-            {properties: {accountType: 'agent', githubLogin: '@Seat-A', formerLogins: ['@Legacy-A']}},
-            {properties: {accountType: 'human', githubLogin: '@Operator'}}
-        ]);
-        expect([...custom].sort()).toEqual(['legacy-a', 'seat-a']);
+        expect(findMaintainerAssignees(['@Acme-Alpha', 'acme-old', 'acme-owner', 'neo-gemini-julia'], {
+            maintainerLogins: SAMPLE_ROSTER
+        })).toEqual(['@Acme-Alpha', 'acme-old']);
+
+        expect(findMaintainerAssignees(['acme-alpha'], {
+            existingAssignees: ['acme-alpha'],
+            maintainerLogins : SAMPLE_ROSTER
+        })).toEqual([]);
+
+        expect(findMaintainerAssignees(['acme-alpha', 'acme-beta'], {
+            existingAssignees: ['acme-alpha'],
+            maintainerLogins : SAMPLE_ROSTER
+        })).toEqual(['acme-beta']);
+
+        expect(findMaintainerAssignees(['acme-alpha'], {maintainerLogins: null})).toEqual([]);
     });
 
     test('validates structured selfClaimReason and rejects blanket or invalid shapes', () => {
@@ -69,30 +92,34 @@ test.describe('ai/services/github-workflow/shared/selfClaimGuard (#3089)', () =>
 
     test('evaluates public, private, epic, outsider, unknown-visibility, and prospective cutover rules', () => {
         expect(evaluatePublicSelfClaim({
-            assignees: ['rodrigoDearo', 'neo-outside-contributor', 'tobiu'],
-            isPrivate: false,
-            repo     : 'neomjs/neo'
+            assignees       : ['rodrigoDearo', 'acme-owner', 'neo-gemini-julia'],
+            isPrivate       : false,
+            repo            : 'acme/app',
+            maintainerLogins: SAMPLE_ROSTER
         })).toMatchObject({allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee'});
 
         expect(evaluatePublicSelfClaim({
-            assignees: ['neo-gemini-julia'],
-            labels   : ['epic'],
-            isPrivate: false,
-            repo     : 'neomjs/neo'
+            assignees       : ['acme-alpha'],
+            labels          : ['epic'],
+            isPrivate       : false,
+            repo            : 'acme/app',
+            maintainerLogins: SAMPLE_ROSTER
         })).toMatchObject({allowed: true, persist: false, exemptReason: 'epic'});
 
         expect(evaluatePublicSelfClaim({
-            assignees: ['neo-gemini-julia'],
-            labels   : ['bug'],
-            isPrivate: true,
-            repo     : 'neomjs/neo-stage'
+            assignees       : ['acme-alpha'],
+            labels          : ['bug'],
+            isPrivate       : true,
+            repo            : 'acme/private-app',
+            maintainerLogins: SAMPLE_ROSTER
         })).toMatchObject({allowed: true, persist: false, exemptReason: 'private-repo'});
 
         const publicRefusal = evaluatePublicSelfClaim({
-            assignees: ['neo-gemini-julia'],
-            labels   : ['bug'],
-            isPrivate: false,
-            repo     : 'neomjs/neo'
+            assignees       : ['acme-alpha'],
+            labels          : ['bug'],
+            isPrivate       : false,
+            repo            : 'acme/app',
+            maintainerLogins: SAMPLE_ROSTER
         });
         expect(publicRefusal.allowed).toBe(false);
         expect(publicRefusal.code).toBe('SELF_CLAIM_REASON_REQUIRED');
@@ -102,52 +129,137 @@ test.describe('ai/services/github-workflow/shared/selfClaimGuard (#3089)', () =>
         expect(publicRefusal.message).toContain('operator-directed');
 
         const unknownRefusal = evaluatePublicSelfClaim({
-            assignees: ['neo-gemini-julia'],
-            labels   : ['bug'],
-            isPrivate: null,
-            repo     : 'neomjs/neo'
+            assignees       : ['acme-old'],
+            labels          : ['bug'],
+            isPrivate       : null,
+            repo            : 'acme/app',
+            maintainerLogins: SAMPLE_ROSTER
         });
         expect(unknownRefusal.allowed).toBe(false);
         expect(unknownRefusal.code).toBe('REPO_VISIBILITY_UNKNOWN');
 
         const unknownWithReason = evaluatePublicSelfClaim({
-            assignees      : ['neo-gemini-julia'],
-            labels         : ['bug'],
-            isPrivate      : null,
-            selfClaimReason: {category: 'live-blocker', detail: 'CI red on dev'},
-            repo           : 'neomjs/neo'
+            assignees       : ['acme-alpha'],
+            labels          : ['bug'],
+            isPrivate       : null,
+            selfClaimReason : {category: 'live-blocker', detail: 'CI red on dev'},
+            repo            : 'acme/app',
+            maintainerLogins: SAMPLE_ROSTER
         });
         expect(unknownWithReason).toMatchObject({
             allowed        : true,
             persist        : true,
             selfClaimReason: {category: 'live-blocker', detail: 'CI red on dev'}
         });
+    });
 
-        // Prospective cutover: pre-existing seat stays exempt; newly added seat triggers guard.
-        expect(findMaintainerAssignees(['neo-gemini-julia', 'external'], {
-            existingAssignees: ['neo-gemini-julia']
-        })).toEqual([]);
-        expect(findMaintainerAssignees(['neo-gemini-julia', 'neo-opus-grace'], {
-            existingAssignees: ['neo-gemini-julia']
-        })).toEqual(['neo-opus-grace']);
+    test('evaluatePublicSelfClaimWithRoster short-circuits exempt paths with zero roster reads and handles outages symmetrically', async () => {
+        let   reads                = 0;
+        const readMaintainerLogins = async () => {
+            reads++;
+            return SAMPLE_ROSTER;
+        };
+
+        // 1. Short-circuits before roster read: invalid reason, empty assignees, pre-existing only, epic, private
+        const invalidRes = await evaluatePublicSelfClaimWithRoster({
+            assignees      : ['acme-alpha'],
+            isPrivate      : false,
+            selfClaimReason: {category: 'invalid', detail: 'nope'}
+        }, {readMaintainerLogins});
+        expect(invalidRes.code).toBe('INVALID_SELF_CLAIM_REASON');
+
+        const emptyRes = await evaluatePublicSelfClaimWithRoster({
+            assignees: [],
+            isPrivate: false
+        }, {readMaintainerLogins});
+        expect(emptyRes).toMatchObject({allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee'});
+
+        const existingOnlyRes = await evaluatePublicSelfClaimWithRoster({
+            assignees        : ['acme-alpha'],
+            existingAssignees: ['acme-alpha'],
+            isPrivate        : false
+        }, {readMaintainerLogins});
+        expect(existingOnlyRes).toMatchObject({allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee'});
+
+        const epicRes = await evaluatePublicSelfClaimWithRoster({
+            assignees: ['acme-alpha'],
+            labels   : ['epic'],
+            isPrivate: false
+        }, {readMaintainerLogins});
+        expect(epicRes).toMatchObject({allowed: true, persist: false, exemptReason: 'epic'});
+
+        const privateRes = await evaluatePublicSelfClaimWithRoster({
+            assignees: ['acme-alpha'],
+            labels   : ['bug'],
+            isPrivate: true
+        }, {readMaintainerLogins});
+        expect(privateRes).toMatchObject({allowed: true, persist: false, exemptReason: 'private-repo'});
+
+        expect(reads).toBe(0);
+
+        // 2. Public non-epic with new assignees calls readMaintainerLogins and guards roster seats
+        const guardedRes = await evaluatePublicSelfClaimWithRoster({
+            assignees: ['acme-alpha'],
+            labels   : ['bug'],
+            isPrivate: false,
+            repo     : 'acme/app'
+        }, {readMaintainerLogins});
+        expect(guardedRes.code).toBe('SELF_CLAIM_REASON_REQUIRED');
+        expect(reads).toBe(1);
+
+        // 3. Unavailable roster (missing, throwing, null, non-Set) refuses unreasoned and admits reasoned claims
+        for (const deps of [
+            {},
+            {readMaintainerLogins: async () => null},
+            {readMaintainerLogins: async () => { throw new Error('MC offline'); }},
+            {readMaintainerLogins: async () => ['acme-alpha']}
+        ]) {
+            const refused = await evaluatePublicSelfClaimWithRoster({
+                assignees       : ['acme-alpha'],
+                labels          : ['bug'],
+                isPrivate       : false,
+                repo            : 'acme/app',
+                maintainerLogins: new Set() // Caller-supplied option must never bypass internal dependency seam
+            }, deps);
+            expect(refused).toMatchObject({
+                allowed: false,
+                error  : 'Maintainer Roster Unavailable',
+                code   : 'MAINTAINER_ROSTER_UNAVAILABLE'
+            });
+
+            const admitted = await evaluatePublicSelfClaimWithRoster({
+                assignees      : ['acme-alpha'],
+                labels         : ['bug'],
+                isPrivate      : false,
+                repo           : 'acme/app',
+                selfClaimReason: {category: 'live-blocker', detail: 'Memory Core offline during incident'}
+            }, deps);
+            expect(admitted).toMatchObject({
+                allowed           : true,
+                persist           : true,
+                rosterUnavailable : true,
+                matchedMaintainers: ['acme-alpha'],
+                selfClaimReason   : {category: 'live-blocker', detail: 'Memory Core offline during incident'}
+            });
+        }
     });
 
     test('formats visible GitHub body footer and audit comment without internal shorthand', () => {
         const footer = appendSelfClaimReasonFooter('Issue body.', {
             category: 'maintainer-only-surface',
             detail  : 'MCP github-workflow server contract'
-        }, ['neo-gemini-julia']);
+        }, ['acme-alpha']);
 
-        expect(footer).toContain('Issue body.\n\nSelf-claim reason: `maintainer-only-surface` — MCP github-workflow server contract (assignees: `@neo-gemini-julia`)');
+        expect(footer).toContain('Issue body.\n\nSelf-claim reason: `maintainer-only-surface` — MCP github-workflow server contract (assignees: `@acme-alpha`)');
         expect(footer).not.toContain('E.1');
 
-        const comment = formatSelfClaimAuditComment(['neo-opus-grace'], {
+        const comment = formatSelfClaimAuditComment(['acme-beta'], {
             category: 'live-blocker',
             detail  : 'dev workflow broken'
         });
         expect(comment).toContain('`[self-claim-reason]`');
         expect(comment).not.toContain('E.1');
-        expect(comment).toContain('`@neo-opus-grace`');
+        expect(comment).toContain('`@acme-beta`');
         expect(comment).toContain('`live-blocker`');
         expect(comment).toContain('dev workflow broken');
     });
@@ -155,9 +267,9 @@ test.describe('ai/services/github-workflow/shared/selfClaimGuard (#3089)', () =>
     test('persistSelfClaimAuditComment reports persisted state and returns manual-post warning on failure', async () => {
         const base = {
             issueNumber       : 1,
-            matchedMaintainers: ['neo-gemini-julia'],
+            matchedMaintainers: ['acme-alpha'],
             selfClaimReason   : {category: 'blocks-wave', detail: 'why'},
-            repoFullName      : 'neomjs/neo',
+            repoFullName      : 'acme/app',
             issueNodeId       : 'I_1'
         };
 
