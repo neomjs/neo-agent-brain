@@ -50,8 +50,8 @@ import {BASE_PROCESS_RECORD, SEAT_LEASE_FILE, UNSUPERVISED_EXIT, adoptLeasedSeat
 import {writeFileAtomicSync}                                          from '../shared/atomicFileWrite.mjs';
 import {createResidentMcpInputOwner, createBridgeTokenOwner}          from './launchCredentialOwners.mjs';
 import {spawnEnvForLaunchAdmission}                                   from './launchProfileCustody.mjs';
-import {probeAntigravityRuntime}                                      from './probeAntigravityRuntime.mjs';
-import {captureSeatWindow, projectWindowPlacement, restoreSeatWindow} from './seatWindowRect.mjs';
+import {probeAntigravityRuntime} from './probeAntigravityRuntime.mjs';
+import * as seatWindowTarget      from './seatWindowTarget.mjs';
 
 export {SEAT_LEASE_FILE};
 
@@ -421,6 +421,13 @@ class FleetLifecycleService extends Base {
      * @member {Function|null} windowRectPlaceFn=null
      */
     windowRectPlaceFn = null
+
+    /**
+     * Enumerates live host displays and work areas: `() => Promise<{supported, displays, degraded?, reason?}>`.
+     * Defaults to zero-TCC AppKit `NSScreen` enumeration on macOS; injectable so unit specs never query host displays.
+     * @member {Function|null} hostDisplaysReadFn=null
+     */
+    hostDisplaysReadFn = null
 
     /**
      * The platform the window adapter is chosen for. Plain-field test seam; defaults to this process's.
@@ -998,13 +1005,9 @@ class FleetLifecycleService extends Base {
                 fail(`${record.failureReason} — agent '${id}'.`)
             }
 
-            // The window returns to where the operator left it once the harness has one. The harness's
-            // own restoration stays the first word: a window already at the recorded frame is kept.
-            record.windowRestore = restoreSeatWindow({
-                record, keepsWindow: this.keepsWindowRect(record), readFn: this.windowRectReadFn, placeFn: this.windowRectPlaceFn,
-                platform : this.windowPlatform, timeoutMs: this.windowRestoreTimeoutMs, pollMs: this.windowRestorePollMs,
-                isRunning: () => this.isTrackedRunningRecord(record)
-            });
+            // The window returns to its explicit target (display-validated) or where the operator left it once
+            // the harness has one. The harness's own restoration stays the first word when no target is set.
+            record.windowRestore = seatWindowTarget.restoreSeatWindowForRecord(this, record);
         }
 
         try {
@@ -1178,7 +1181,7 @@ class FleetLifecycleService extends Base {
      * checks marker presence or listener auth failures only). Includes process state/timing, curated
      * launch/auth paths, `binaryVersion`, bounded `failureReason`, `cleanupUnresolved`, projected
      * `wakeRoute` / `rotationRoute`, `repos`, `dependencies`, `sessionFolder`, `exitReason`,
-     * `gitIdentity`, `seatModel`, `launchAdmission`, `harnessGeneration`, `windowPlacement`, and
+     * `gitIdentity`, `seatModel`, `launchAdmission`, `harnessGeneration`, `windowPlacement`, `windowTarget`, and
      * (when a process record exists) `runtimeGeneration`.
      * @param {String} id
      * @returns {Object}
@@ -1224,7 +1227,7 @@ class FleetLifecycleService extends Base {
             launchAdmission  : this.launchAdmissionOf(id, record ?? null),
             ...(record ? {runtimeGeneration: this.runtimeGenerationOf(record)} : null),
             harnessGeneration: running && record.harnessGeneration ? {...record.harnessGeneration} : null,
-            windowPlacement  : projectWindowPlacement(record)
+            ...seatWindowTarget.projectSeatWindowFields(this, id, record)
         };
     }
 
@@ -1992,10 +1995,36 @@ class FleetLifecycleService extends Base {
         return Boolean(record?.instanceHome) && SURVIVING_HARNESS_TYPES.has(record.harnessType)
     }
 
-    /** @summary Delegates pre-stop window rectangle capture to {@link captureSeatWindow}. @private */
-    captureSeatWindow(record) {
-        return captureSeatWindow({record, keepsWindow: this.keepsWindowRect(record), readFn: this.windowRectReadFn, platform: this.windowPlatform})
-    }
+    /** @summary Delegates pre-stop window rectangle capture (preserving any explicit target). @private */
+    captureSeatWindow(record) { return seatWindowTarget.captureSeatWindowForRecord(this, record) }
+
+    /**
+     * @summary Reads a GUI seat's display catalog, persisted target, last captured rect, and placement.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    getSeatWindowState(params) { return seatWindowTarget.getSeatWindowStateForFleet(this, params) }
+
+    /**
+     * @summary Sets or clears a GUI seat's explicit window target without erasing `lastCaptured`.
+     * @param {Object} params `{agentId, target}`.
+     * @returns {Promise<Object>}
+     */
+    setSeatWindowTarget(params) { return seatWindowTarget.setSeatWindowTargetForFleet(this, params) }
+
+    /**
+     * @summary Adopts the running seat's current native window bounds and display as its explicit target.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    adoptSeatWindowTarget(params) { return seatWindowTarget.adoptSeatWindowTargetForFleet(this, params) }
+
+    /**
+     * @summary Applies a GUI seat's saved explicit target to its exact running PID/window with display validation.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    applySeatWindowTarget(params) { return seatWindowTarget.applySeatWindowTargetForFleet(this, params) }
 
     /**
      * @summary Publish a safe, non-running `unavailable` record when Codex Desktop's installed

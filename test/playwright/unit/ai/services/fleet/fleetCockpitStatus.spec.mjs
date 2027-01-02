@@ -1010,4 +1010,101 @@ test.describe('fleetCockpitStatus - Body-side cockpit DTO contract', () => {
 
         expect(createFleetCockpitStatus({agents: [{id: 'ada'}]}).rows[0].sleep).toBeNull()
     });
+
+    test('projects sanitized windowPlacement and windowTarget onto seat rows with zero leaked pid or filesystem paths (including paths with spaces)', () => {
+        const
+            secretPid        = 987654,
+            displayUuid      = 'CD0777E9-12A6-4060-A69A-A0721A04AD24',
+            secretPath       = '/Users/operator/.neo-ai/agents/maryam/harness/antigravity/.neo-fleet-window.json',
+            secretSpacePath  = '/Users/operator/Library/Application Support/NeoFleet/agents/julia/.neo-fleet-window.json',
+            desktopRect      = {x: 2056, y: 25, width: 960, height: 1067},
+            relativeRect     = {x: 0, y: 0, width: 960, height: 1067},
+            snapshot         = createFleetCockpitStatus({
+                agents       : [{id: 'maryam'}, {id: 'julia'}, {id: 'unwired'}],
+                runtimeStatus: [
+                    {
+                        agentId        : 'maryam',
+                        state          : 'running',
+                        running        : true,
+                        confidence     : 'observed',
+                        windowPlacement: {
+                            state          : 'applied',
+                            reason         : null,
+                            source         : 'target',
+                            rect           : desktopRect,
+                            at             : '2026-12-26T09:15:00.000Z',
+                            displayUuid,
+                            pid            : secretPid,
+                            instanceHome   : secretPath,
+                            expectedProcess: {pid: secretPid}
+                        },
+                        windowTarget: {
+                            displayUuid,
+                            rect        : relativeRect,
+                            setAt       : '2026-12-26T09:00:00.000Z',
+                            pid         : secretPid,
+                            instanceHome: secretPath
+                        }
+                    },
+                    {
+                        agentId        : 'julia',
+                        state          : 'running',
+                        running        : true,
+                        confidence     : 'observed',
+                        windowPlacement: {
+                            state     : 'refused',
+                            reason    : `failed reading ${secretSpacePath} for display`,
+                            source    : 'target',
+                            observed  : null,
+                            at        : '2026-12-26T09:16:00.000Z',
+                            displayUuid,
+                            pid       : secretPid,
+                            recordPath: secretSpacePath
+                        },
+                        windowTarget: {
+                            displayUuid,
+                            rect : relativeRect,
+                            setAt: '2026-12-26T09:00:00.000Z'
+                        }
+                    }
+                ]
+            });
+
+        expect(snapshot.rows[0].windowPlacement).toEqual({
+            state      : 'applied',
+            reason     : null,
+            source     : 'target',
+            rect       : desktopRect,
+            at         : '2026-12-26T09:15:00.000Z',
+            displayUuid
+        });
+        expect(snapshot.rows[0].windowTarget).toEqual({
+            displayUuid,
+            rect : relativeRect,
+            setAt: '2026-12-26T09:00:00.000Z'
+        });
+        expect(snapshot.rows[1].windowPlacement).toEqual({
+            state      : 'refused',
+            reason     : 'failed reading [path] for display',
+            source     : 'target',
+            rect       : null,
+            at         : '2026-12-26T09:16:00.000Z',
+            displayUuid
+        });
+        expect(snapshot.rows[2].windowPlacement).toBeNull();
+        expect(snapshot.rows[2].windowTarget).toBeNull();
+
+        // Explicit negative assertions: zero raw pid and zero filesystem path fragments (including space-bearing tails)
+        for (const row of snapshot.rows) {
+            const serialized = JSON.stringify({windowPlacement: row.windowPlacement, windowTarget: row.windowTarget});
+            expect(serialized).not.toContain(String(secretPid));
+            expect(serialized).not.toContain('/Users/operator');
+            expect(serialized).not.toContain('Support');
+            expect(serialized).not.toContain('NeoFleet');
+            expect(serialized).not.toContain('.neo-fleet-window.json');
+            expect(serialized).not.toContain('instanceHome');
+            expect(serialized).not.toContain('recordPath');
+            expect(serialized).not.toContain('"pid"')
+        }
+    });
 })

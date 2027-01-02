@@ -1191,7 +1191,7 @@ class FleetManager extends Base {
 
             if (status.cleanupUnresolved) row.cleanupUnresolved = true;
             for (const key of ['failureReason', 'repos', 'dependencies', 'sessionFolder', 'windowPlacement',
-                'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'runtimeGeneration']) {
+                'windowTarget', 'exitReason', 'gitIdentity', 'seatModel', 'launchAdmission', 'runtimeGeneration']) {
                 if (status[key] != null) row[key] = status[key]
             }
             projectSeatHarness(row, agent, status);
@@ -1268,6 +1268,44 @@ class FleetManager extends Base {
     skipAgentDependencies(agentId) {
         return this.getLifecycleService().skipDependencies(agentId);
     }
+
+    /**
+     * @summary Serializes a per-seat window write through {@link withSeatHome} when `params.agentId`
+     * names a seat, or invokes `fn` directly so invalid params reach the lifecycle validator.
+     * @param {Object} params
+     * @param {Function} fn
+     * @returns {Promise<Object>}
+     * @private
+     */
+    withSeatWindowHome(params, fn) { const id = typeof params?.agentId === 'string' ? params.agentId.trim() : ''; return id ? this.withSeatHome(id, fn) : fn() }
+
+    /**
+     * @summary Reads a GUI seat's display catalog, explicit target, last captured rect, and placement.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    getSeatWindowState(params) { return this.getLifecycleService().getSeatWindowState(params) }
+
+    /**
+     * @summary Persists or clears a GUI seat's explicit window target, serialized per seat home.
+     * @param {Object} params `{agentId, target}`.
+     * @returns {Promise<Object>}
+     */
+    setSeatWindowTarget(params) { return this.withSeatWindowHome(params, () => this.getLifecycleService().setSeatWindowTarget(params)) }
+
+    /**
+     * @summary Adopts a running GUI seat's current native bounds and matched display as its target.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    adoptSeatWindowTarget(params) { return this.withSeatWindowHome(params, () => this.getLifecycleService().adoptSeatWindowTarget(params)) }
+
+    /**
+     * @summary Applies a GUI seat's saved target to its exact running PID/window with display validation.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    applySeatWindowTarget(params) { return this.withSeatWindowHome(params, () => this.getLifecycleService().applySeatWindowTarget(params)) }
 
     /**
      * @summary Turnkey throttle-state observability: the per-agent throttle axis of the S2 telltale

@@ -7,7 +7,7 @@ import {carrySeatSessions, rehomePath}                                          
 import {deriveAgentInstanceHome}                                                         from './deriveAgentInstanceHome.mjs';
 import {assertSeatSegment}                                                               from './deriveAgentRepoPath.mjs';
 import {copyTree, leaseEvidence, leaseFileEvidence, lstatOrNull, sameTree, stagingPaths} from './moveSeatHomes.mjs';
-import {readSeatWindowRecord, writeSeatWindowRecord}                                     from './seatWindowRect.mjs';
+import {readSeatWindowRecord, writeSeatWindowRecord, writeSeatWindowTarget} from './seatWindowRect.mjs';
 
 const execFile = promisify(execFileCb);
 
@@ -430,7 +430,17 @@ function rekeyWindowRecord({instanceHome, to, dryRun = false}) {
     if (record.agentId === to) return 'current';
     if (dryRun)              return 'renamed';
 
-    return writeSeatWindowRecord({instanceHome, agentId: to, harnessType: record.harnessType, rect: record.rect, capturedAt: record.capturedAt}) ?? 'renamed'
+    if (record.rect) {
+        return writeSeatWindowRecord({instanceHome, agentId: to, harnessType: record.harnessType, rect: record.rect, capturedAt: record.capturedAt}) ?? 'renamed'
+    }
+
+    return writeSeatWindowTarget({
+        instanceHome,
+        agentId    : to,
+        harnessType: record.harnessType,
+        target     : {displayUuid: record.target.displayUuid, rect: record.target.rect},
+        setAt      : record.target.setAt ?? undefined
+    }).error ?? 'renamed'
 }
 
 /** @private */

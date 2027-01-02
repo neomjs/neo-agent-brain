@@ -9,9 +9,19 @@ import {
     PRIVILEGE_VIOLATION_REFUSAL_REASON,
     SEAT_WINDOW_FILE,
     assistiveAccessRefusal,
+    convertNsScreenRectToTopLeft,
+    desktopRectToDisplayRelative,
+    formatHostWindowError,
     isAssistiveAccessError,
     isWindowRect,
     isWindowRefusal,
+    listHostDisplays,
+    listHostDisplaysArgs,
+    matchDisplayForRect,
+    normalizeDisplayId,
+    normalizeDisplayUuid,
+    normalizeWindowTarget,
+    parseHostDisplays,
     parseWindowRect,
     placeDevToolsWindowRect,
     placeSeatWindow,
@@ -19,16 +29,23 @@ import {
     readSeatWindowRecord,
     readSeatWindowRect,
     readWindowRectArgs,
+    resolveTargetRectOnDisplay,
     sameWindowRect,
+    settleSeatWindowPlacement,
     waitForSeatWindowRect,
     windowRefusalRemedy,
-    writeSeatWindowRecord
+    writeSeatWindowRecord,
+    writeSeatWindowTarget
 } from '../../../../../../ai/services/fleet/seatWindowRect.mjs';
 
 const
-    RECT  = {x: 2056, y: 30, width: 892, height: 1055},
-    OTHER = {x: 79, y: 39, width: 1280, height: 820},
-    OWNER = {pid: 4242, startedAt: '2026-10-29T10:00:00.000Z'};
+    RECT         = {x: 2056, y: 30, width: 892, height: 1055},
+    OTHER        = {x: 79, y: 39, width: 1280, height: 820},
+    REL_RECT     = {x: 960, y: 0, width: 960, height: 1067},
+    LAPTOP_UUID  = '37D8832A-2D66-02CA-B9F7-8F30A301B230',
+    BENQ_UUID    = 'CD0777E9-12A6-4060-A69A-A0721A04AD24',
+    OVERHEAD_UUID = '9B2E6C10-55AF-44B1-81D2-77B8E9F10003',
+    OWNER        = {pid: 4242, startedAt: '2026-10-29T10:00:00.000Z'};
 
 test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and start', () => {
     test('a rectangle is four finite numbers with a positive size; sameness is to the point', () => {
@@ -51,10 +68,18 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
         expect(read).not.toContain('System Events');
         expect(read).not.toContain('set position');
 
-        const place = placeWindowRectArgs(71976, {x: 2056.4, y: 30, width: 892, height: 1055}).join('\n');
+        const place = placeWindowRectArgs(71976, {x: 2056.4, y: 30, width: 892, height: 1055}, OTHER).join('\n');
 
-        expect(place).toContain('set position of window 1 to {2056, 30}');
-        expect(place).toContain('set size of window 1 to {892, 1055}');
+        expect(place).toContain('first window whose position is {79, 39} and size is {1280, 820}');
+        expect(place).toContain('set position of targetWin to {2056, 30}');
+        expect(place).toContain('set size of targetWin to {892, 1055}');
+        expect(place).not.toContain('window 1');
+
+        const placeWithoutCurrent = placeWindowRectArgs(71976, {x: 2056.4, y: 30, width: 892, height: 1055}).join('\n');
+        expect(placeWithoutCurrent).toContain('repeat with w in windows');
+        expect(placeWithoutCurrent).toContain('set position of targetWin to {2056, 30}');
+        expect(placeWithoutCurrent).not.toContain('window 1');
+
         expect(() => readWindowRectArgs(0)).toThrow(/positive integer pid/);
         expect(() => placeWindowRectArgs('71976; rm', RECT)).toThrow(/positive integer pid/);
 
@@ -261,13 +286,16 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
             instanceHome   : home,
             harnessType    : 'claude-desktop',
             expectedProcess: OWNER,
+            currentRect    : OTHER,
             placeDevToolsFn: async () => { cdpCalled = true; return true }
         });
 
         expect(nonAgObserved).toEqual(RECT);
         expect(cdpCalled).toBe(false);
         expect(nonAgCalls).toHaveLength(2);
-        expect(nonAgCalls[0][1].join('\n')).toContain('set position of window 1 to {2056, 30}');
+        expect(nonAgCalls[0][1].join('\n')).toContain('first window whose position is {79, 39} and size is {1280, 820}');
+        expect(nonAgCalls[0][1].join('\n')).toContain('set position of targetWin to {2056, 30}');
+        expect(nonAgCalls[0][1].join('\n')).not.toContain('window 1');
 
         // 6. Antigravity seat where CDP fails falls back to System Events placement and succeeds
         const fallbackCalls = [];
@@ -278,6 +306,7 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
             instanceHome   : home,
             harnessType    : 'antigravity',
             expectedProcess: OWNER,
+            currentRect    : OTHER,
             pollMs         : 1,
             placeDevToolsFn: async (rect, opts) => placeDevToolsWindowRect(rect, {
                 ...opts,
@@ -288,7 +317,8 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
 
         expect(fallbackObserved).toEqual(RECT);
         expect(fallbackCalls).toHaveLength(2);
-        expect(fallbackCalls[0][1].join('\n')).toContain('set position of window 1 to {2056, 30}');
+        expect(fallbackCalls[0][1].join('\n')).toContain('first window whose position is {79, 39} and size is {1280, 820}');
+        expect(fallbackCalls[0][1].join('\n')).toContain('set position of targetWin to {2056, 30}');
         expect(fallbackCalls[1][1].join('\n')).toContain('CGWindowListCopyWindowInfo');
     });
 
@@ -302,9 +332,10 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
         expect(await readSeatWindowRect(4242, {execFileFn, platform: 'darwin'})).toEqual(RECT);
         expect(calls[0][0]).toBe('osascript');
 
-        expect(await placeSeatWindow(4242, RECT, {execFileFn, platform: 'darwin'})).toEqual(RECT);
+        expect(await placeSeatWindow(4242, RECT, {execFileFn, platform: 'darwin', currentRect: OTHER})).toEqual(RECT);
         expect(calls).toHaveLength(3);
-        expect(calls[1][1].join('\n')).toContain('set position of window 1 to {2056, 30}');
+        expect(calls[1][1].join('\n')).toContain('set position of targetWin to {2056, 30}');
+        expect(calls[1][1].join('\n')).not.toContain('window 1');
 
         const missingWindow = async () => { throw new Error('System Events got an error: Can’t get window 1 of process 1. Invalid index. (-1719)') };
         expect(isAssistiveAccessError(new Error('Can’t get window 1. Invalid index. (-1719)'))).toBe(false);
@@ -413,5 +444,362 @@ test.describe('seatWindowRect — a GUI seat\'s window rectangle across stop and
 
         fs.writeFileSync(path.join(home, 'file-as-dir'), '');
         expect(writeSeatWindowRecord({instanceHome: path.join(home, 'file-as-dir', 'deeper'), agentId: 'seat', harnessType: 'antigravity', rect: RECT})).toMatch(/ENOTDIR|not a directory|EEXIST/i);
+    });
+
+    test('NSScreen bottom-left Y-up to CoreGraphics top-left Y-down conversion works across primary and above/below/left/right secondary displays', async () => {
+        // Primary display 2056x1329 (25px menu bar top, 75px dock left)
+        const primaryHeight = 1329;
+        expect(convertNsScreenRectToTopLeft({x: 0, y: 0, width: 2056, height: 1329}, primaryHeight))
+            .toEqual({x: 0, y: 0, width: 2056, height: 1329});
+        expect(convertNsScreenRectToTopLeft({x: 75, y: 0, width: 1981, height: 1304}, primaryHeight))
+            .toEqual({x: 75, y: 25, width: 1981, height: 1304});
+
+        // External display RIGHT of primary (3840x2160, top-aligned at yTop = 0 -> Cocoa y = 1329 - 2160 = -831)
+        expect(convertNsScreenRectToTopLeft({x: 2056, y: -831, width: 3840, height: 2160}, primaryHeight))
+            .toEqual({x: 2056, y: 0, width: 3840, height: 2160});
+        // External RIGHT workArea (25px menu bar -> Cocoa visibleFrame height 2135 at y = -831)
+        expect(convertNsScreenRectToTopLeft({x: 2056, y: -831, width: 3840, height: 2135}, primaryHeight))
+            .toEqual({x: 2056, y: 25, width: 3840, height: 2135});
+
+        // External display ABOVE primary (2560x1440 -> Cocoa y = 1329 -> yTop = 1329 - (1329 + 1440) = -1440)
+        expect(convertNsScreenRectToTopLeft({x: 0, y: 1329, width: 2560, height: 1440}, primaryHeight))
+            .toEqual({x: 0, y: -1440, width: 2560, height: 1440});
+        expect(convertNsScreenRectToTopLeft({x: 0, y: 1329, width: 2560, height: 1415}, primaryHeight))
+            .toEqual({x: 0, y: -1415, width: 2560, height: 1415});
+
+        // External display BELOW primary (1920x1080 -> Cocoa y = -1080 -> yTop = 1329 - (-1080 + 1080) = 1329)
+        expect(convertNsScreenRectToTopLeft({x: 0, y: -1080, width: 1920, height: 1080}, primaryHeight))
+            .toEqual({x: 0, y: 1329, width: 1920, height: 1080});
+
+        // External display LEFT of primary, bottom-aligned (2560x1440 -> Cocoa x = -2560, y = 0 -> yTop = 1329 - 1440 = -111)
+        expect(convertNsScreenRectToTopLeft({x: -2560, y: 0, width: 2560, height: 1440}, primaryHeight))
+            .toEqual({x: -2560, y: -111, width: 2560, height: 1440});
+
+        // JXA argv uses AppKit NSScreen + CGMainDisplayID + CGDisplayCreateUUIDFromDisplayID with zero System Events / TCC calls
+        const args = listHostDisplaysArgs().join('\n');
+        expect(args).toContain('AppKit');
+        expect(args).toContain('CoreFoundation');
+        expect(args).toContain('NSScreen');
+        expect(args).toContain('CGMainDisplayID');
+        expect(args).toContain('CGDisplayCreateUUIDFromDisplayID');
+        expect(args).toContain('CFUUIDCreateString');
+        expect(args).not.toContain('System Events');
+
+        const rawCocoaPayload = JSON.stringify({
+            coordinateSpace: 'nsscreen',
+            primaryHeight,
+            displays       : [
+                {
+                    displayUuid : LAPTOP_UUID,
+                    displayId   : 1,
+                    name        : 'Built-in Retina Display',
+                    isPrimary   : true,
+                    frame       : {x: 0, y: 0, width: 2056, height: 1329},
+                    visibleFrame: {x: 75, y: 0, width: 1981, height: 1304}
+                },
+                {
+                    displayUuid : BENQ_UUID,
+                    displayId   : 69734406,
+                    name        : 'Studio Display',
+                    isPrimary   : false,
+                    frame       : {x: 2056, y: -831, width: 3840, height: 2160},
+                    visibleFrame: {x: 2056, y: -831, width: 3840, height: 2135}
+                },
+                {
+                    displayUuid : OVERHEAD_UUID,
+                    displayId   : 3,
+                    name        : 'Overhead Monitor',
+                    isPrimary   : false,
+                    frame       : {x: 0, y: 1329, width: 2560, height: 1440},
+                    visibleFrame: {x: 0, y: 1329, width: 2560, height: 1415}
+                }
+            ]
+        });
+
+        let execCalls = 0;
+        const execResult = await listHostDisplays({
+            platform  : 'darwin',
+            execFileFn: async (file, argv) => {
+                execCalls += 1;
+                expect(file).toBe('osascript');
+                expect(argv.join('\n')).toContain('CGDisplayCreateUUIDFromDisplayID');
+                return {stdout: rawCocoaPayload}
+            }
+        });
+
+        expect(execCalls).toBe(1);
+        expect(execResult).toEqual({
+            supported: true,
+            displays : [
+                {
+                    displayUuid: LAPTOP_UUID,
+                    displayId  : '1',
+                    name       : 'Built-in Retina Display',
+                    isPrimary  : true,
+                    bounds     : {x: 0, y: 0, width: 2056, height: 1329},
+                    workArea   : {x: 75, y: 25, width: 1981, height: 1304}
+                },
+                {
+                    displayUuid: BENQ_UUID,
+                    displayId  : '69734406',
+                    name       : 'Studio Display',
+                    isPrimary  : false,
+                    bounds     : {x: 2056, y: 0, width: 3840, height: 2160},
+                    workArea   : {x: 2056, y: 25, width: 3840, height: 2135}
+                },
+                {
+                    displayUuid: OVERHEAD_UUID,
+                    displayId  : '3',
+                    name       : 'Overhead Monitor',
+                    isPrimary  : false,
+                    bounds     : {x: 0, y: -1440, width: 2560, height: 1440},
+                    workArea   : {x: 0, y: -1415, width: 2560, height: 1415}
+                }
+            ]
+        });
+
+        // Missing displayUuid fails closed (never silently emits UUID-less display entries)
+        expect(parseHostDisplays(JSON.stringify({
+            coordinateSpace: 'nsscreen',
+            primaryHeight,
+            displays       : [{displayId: 1, name: 'No UUID', isPrimary: true, frame: {x: 0, y: 0, width: 2056, height: 1329}}]
+        }))).toBeNull();
+
+        // Also supports injectable runJxa runner
+        let jxaCalls = 0;
+        const result = await listHostDisplays({
+            platform: 'darwin',
+            runJxa  : async () => { jxaCalls += 1; return rawCocoaPayload }
+        });
+        expect(jxaCalls).toBe(1);
+        expect(result).toEqual(execResult);
+
+        // Non-darwin returns honest unsupported without invoking execFileFn or runJxa
+        let linuxCalled = false;
+        expect(await listHostDisplays({
+            platform  : 'linux',
+            execFileFn: async () => { linuxCalled = true; return {stdout: rawCocoaPayload} }
+        })).toEqual({supported: false, reason: 'Window placement is not supported on linux.', displays: []});
+        expect(linuxCalled).toBe(false);
+
+        // JXA failure maps numeric osascript exit status (e.g. code 1) to plain English and redacts paths with spaces
+        const exitOne = await listHostDisplays({
+            platform  : 'darwin',
+            execFileFn: async () => {
+                const err = new Error('Command failed: osascript -l JavaScript -e ObjC.import("AppKit")');
+                err.code  = 1;
+                throw err
+            }
+        });
+        expect(exitOne).toEqual({supported: true, degraded: true, reason: 'Host display list is unavailable.', displays: []});
+        expect(exitOne.reason).not.toBe('1');
+
+        const timedOut = await listHostDisplays({
+            platform  : 'darwin',
+            execFileFn: async () => {
+                const err  = new Error('Command failed: osascript ...');
+                err.killed = true;
+                err.signal = 'SIGTERM';
+                throw err
+            }
+        });
+        expect(timedOut).toEqual({supported: true, degraded: true, reason: 'Timed out waiting for macOS window scripting.', displays: []});
+
+        const failed = await listHostDisplays({
+            platform: 'darwin',
+            runJxa  : async () => { throw new Error('osascript failed at /Users/secret/Library/Application Support/NeoFleet/agents/seat-1') }
+        });
+        expect(failed).toMatchObject({supported: true, degraded: true, displays: []});
+        expect(failed.reason).not.toContain('/Users/secret');
+        expect(failed.reason).not.toContain('Support');
+        expect(failed.reason).not.toContain('NeoFleet');
+        expect(failed.reason).not.toContain('seat-1');
+
+        expect(formatHostWindowError(Object.assign(new Error(''), {code: 1}), 'Host display list is unavailable.'))
+            .toBe('Host display list is unavailable.');
+
+        expect(await listHostDisplays({
+            platform: 'darwin',
+            runJxa  : async () => '{corrupt'
+        })).toEqual({supported: true, degraded: true, reason: 'Host display list could not be read.', displays: []});
+
+        // matchDisplayForRect chooses largest intersection area (and null when off-screen)
+        expect(matchDisplayForRect({x: 2100, y: 40, width: 900, height: 1000}, result.displays)?.displayUuid).toBe(BENQ_UUID);
+        expect(matchDisplayForRect({x: 1900, y: 40, width: 1000, height: 800}, result.displays)?.displayUuid).toBe(BENQ_UUID);
+        expect(matchDisplayForRect({x: 100, y: -1200, width: 800, height: 600}, result.displays)?.displayUuid).toBe(OVERHEAD_UUID);
+        expect(matchDisplayForRect({x: 9000, y: 9000, width: 400, height: 400}, result.displays)).toBeNull();
+        expect(parseHostDisplays('[]')).toEqual([])
+    });
+
+    test('one saved monitor-relative target resolves to exact desktop coordinates when the monitor is right of laptop, left of laptop, or alone (lid closed), and clamps to live workArea', async () => {
+        const
+            savedTarget = {displayUuid: BENQ_UUID, rect: {x: 960, y: 0, width: 960, height: 1067}},
+            benqRight   = {displayUuid: BENQ_UUID, displayId: '4', name: 'BenQ MA270U', isPrimary: false, bounds: {x: 2056, y: 0, width: 3840, height: 2160}, workArea: {x: 2056, y: 25, width: 3840, height: 2135}},
+            benqLeft    = {displayUuid: BENQ_UUID, displayId: '7', name: 'BenQ MA270U', isPrimary: false, bounds: {x: -3840, y: 0, width: 3840, height: 2160}, workArea: {x: -3840, y: 25, width: 3840, height: 2135}},
+            benqAlone   = {displayUuid: BENQ_UUID, displayId: '1', name: 'BenQ MA270U', isPrimary: true,  bounds: {x: 0, y: 0, width: 3840, height: 2160}, workArea: {x: 0, y: 25, width: 3840, height: 2135}},
+            benqCompact = {displayUuid: BENQ_UUID, displayId: '1', name: 'BenQ MA270U', isPrimary: true,  bounds: {x: 0, y: 0, width: 1920, height: 1080}, workArea: {x: 75, y: 25, width: 1845, height: 1055}};
+
+        // Round-trip desktop -> monitor-relative -> desktop
+        expect(desktopRectToDisplayRelative({x: 3016, y: 25, width: 960, height: 1067}, benqRight)).toEqual(savedTarget.rect);
+
+        // (a) Right of laptop
+        expect(resolveTargetRectOnDisplay(savedTarget.rect, benqRight)).toEqual({x: 3016, y: 25, width: 960, height: 1067});
+        // (b) Left of laptop (even when CGDirectDisplayID changed from 4 -> 7)
+        expect(resolveTargetRectOnDisplay(savedTarget.rect, benqLeft)).toEqual({x: -2880, y: 25, width: 960, height: 1067});
+        // (c) Alone / laptop lid closed (origin 0,0; CGDirectDisplayID changed to 1)
+        expect(resolveTargetRectOnDisplay(savedTarget.rect, benqAlone)).toEqual({x: 960, y: 25, width: 960, height: 1067});
+        // (d) Scaled / docked workArea clamps cleanly without mutating the saved target
+        expect(resolveTargetRectOnDisplay({x: 2880, y: 1067, width: 960, height: 1067}, benqCompact)).toEqual({x: 960, y: 25, width: 960, height: 1055});
+
+        // Verify through the unified settleSeatWindowPlacement across all three topologies
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-window-topology-'));
+        try {
+            writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: savedTarget});
+
+            for (const [label, display, expectedDesktop] of [
+                ['right-of-laptop', benqRight, {x: 3016, y: 25, width: 960, height: 1067}],
+                ['left-of-laptop',  benqLeft,  {x: -2880, y: 25, width: 960, height: 1067}],
+                ['alone-lid-closed', benqAlone, {x: 960, y: 25, width: 960, height: 1067}]
+            ]) {
+                const placed = [];
+                const result = await settleSeatWindowPlacement({
+                    instanceHome     : home,
+                    record           : {id: 'maryam', pid: 4242, pidStartedAt: OWNER.startedAt, instanceHome: home, harnessType: 'antigravity'},
+                    readFn           : async () => OTHER,
+                    placeFn          : async (_pid, rect) => { placed.push(rect); return {...rect} },
+                    displaysReadFn   : async () => ({supported: true, displays: [display]}),
+                    platform         : 'darwin',
+                    waitForWindow    : false,
+                    allowLastCaptured: false
+                });
+                expect(result, label).toMatchObject({state: 'applied', source: 'target', displayUuid: BENQ_UUID, rect: expectedDesktop});
+                expect(placed, label).toEqual([expectedDesktop])
+            }
+        } finally {
+            fs.rmSync(home, {recursive: true, force: true})
+        }
+    });
+
+    test('v1 window record carries optional monitor-anchored target backward-compatibly: Stop capture preserves target and clearing target preserves lastCaptured and unrelated fields', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'seat-window-target-'));
+        const file = path.join(home, SEAT_WINDOW_FILE);
+
+        try {
+            // 1. Existing v1 file without target (plus an unrelated field) reloads with target: null
+            fs.writeFileSync(file, JSON.stringify({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : OTHER,
+                capturedAt : '2026-12-26T08:00:00.000Z',
+                customNote : 'keep-me'
+            }), {mode: 0o600});
+
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : OTHER,
+                capturedAt : '2026-12-26T08:00:00.000Z',
+                target     : null
+            });
+
+            // 2. Setting target validates monitor-relative inputs fail-closed, preserves existing rect/capturedAt/unrelated fields, writes mode 0600
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayUuid: BENQ_UUID, rect: {x: 0, y: 0, width: 0, height: 500}}}).error)
+                .toMatch(/positive width, height/);
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayUuid: '', rect: REL_RECT}}).error)
+                .toMatch(/displayUuid/);
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayUuid: BENQ_UUID, rect: {x: -10, y: 0, width: 960, height: 540}}}).error)
+                .toMatch(/non-negative/);
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: {displayId: '69734406', rect: REL_RECT}}).error)
+                .toMatch(/Unsupported/);
+            expect(normalizeDisplayId(69734406)).toEqual({valid: true, displayId: '69734406'});
+            expect(normalizeDisplayUuid(BENQ_UUID)).toEqual({valid: true, displayUuid: BENQ_UUID});
+            expect(normalizeWindowTarget({displayUuid: BENQ_UUID, rect: {x: 0, y: 120, width: 960, height: 540}}, {setAt: '2026-12-26T09:00:00.000Z'})).toEqual({
+                valid : true,
+                reason: null,
+                target: {displayUuid: BENQ_UUID, rect: {x: 0, y: 120, width: 960, height: 540}, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+
+            const setRes = writeSeatWindowTarget({
+                instanceHome: home,
+                agentId     : 'maryam',
+                harnessType : 'antigravity',
+                target      : {displayUuid: BENQ_UUID, rect: REL_RECT},
+                setAt       : '2026-12-26T09:00:00.000Z'
+            });
+            expect(setRes).toEqual({
+                error : null,
+                target: {displayUuid: BENQ_UUID, rect: REL_RECT, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+            expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+            expect(JSON.parse(fs.readFileSync(file, 'utf8')).customNote).toBe('keep-me');
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : OTHER,
+                capturedAt : '2026-12-26T08:00:00.000Z',
+                target     : {displayUuid: BENQ_UUID, rect: REL_RECT, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+
+            // 3. Stop capture updates rect/capturedAt while keeping target and unrelated fields untouched
+            const manualMove = {x: 120, y: 80, width: 1000, height: 700};
+            expect(writeSeatWindowRecord({
+                instanceHome: home,
+                agentId     : 'maryam',
+                harnessType : 'antigravity',
+                rect        : manualMove,
+                capturedAt  : '2026-12-26T09:30:00.000Z'
+            })).toBeNull();
+
+            expect(JSON.parse(fs.readFileSync(file, 'utf8')).customNote).toBe('keep-me');
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : manualMove,
+                capturedAt : '2026-12-26T09:30:00.000Z',
+                target     : {displayUuid: BENQ_UUID, rect: REL_RECT, setAt: '2026-12-26T09:00:00.000Z'}
+            });
+
+            // 4. Clearing target removes target without erasing lastCaptured or unrelated fields
+            expect(writeSeatWindowTarget({instanceHome: home, agentId: 'maryam', harnessType: 'antigravity', target: null}))
+                .toEqual({error: null, target: null});
+            const clearedDisk = JSON.parse(fs.readFileSync(file, 'utf8'));
+            expect(Object.hasOwn(clearedDisk, 'target')).toBe(false);
+            expect(clearedDisk.customNote).toBe('keep-me');
+            expect(readSeatWindowRecord(home)).toEqual({
+                version    : 1,
+                agentId    : 'maryam',
+                harnessType: 'antigravity',
+                rect       : manualMove,
+                capturedAt : '2026-12-26T09:30:00.000Z',
+                target     : null
+            });
+
+            // 5. Target-only seat (never stopped yet) creates instanceHome dir and removes file cleanly when cleared
+            const freshHome = path.join(home, 'brand-new-seat', 'harness', 'codex-desktop');
+            expect(writeSeatWindowTarget({
+                instanceHome: freshHome,
+                agentId     : 'brand-new-seat',
+                harnessType : 'codex-desktop',
+                target      : {displayUuid: LAPTOP_UUID, rect: REL_RECT},
+                setAt       : '2026-12-26T09:45:00.000Z'
+            })).toEqual({error: null, target: {displayUuid: LAPTOP_UUID, rect: REL_RECT, setAt: '2026-12-26T09:45:00.000Z'}});
+            expect(readSeatWindowRecord(freshHome)).toEqual({
+                version    : 1,
+                agentId    : 'brand-new-seat',
+                harnessType: 'codex-desktop',
+                rect       : null,
+                capturedAt : null,
+                target     : {displayUuid: LAPTOP_UUID, rect: REL_RECT, setAt: '2026-12-26T09:45:00.000Z'}
+            });
+            expect(writeSeatWindowTarget({instanceHome: freshHome, agentId: 'brand-new-seat', harnessType: 'codex-desktop', target: null}))
+                .toEqual({error: null, target: null});
+            expect(fs.existsSync(path.join(freshHome, SEAT_WINDOW_FILE))).toBe(false)
+        } finally {
+            fs.rmSync(home, {recursive: true, force: true})
+        }
     });
 });

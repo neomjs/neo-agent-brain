@@ -1136,6 +1136,34 @@ test.describe('Neo.ai.services.fleet.FleetControlBridge — capability allowlist
         expect(calls).toEqual([['fleetSeatModelCatalog', {id: 'sophie'}]]);
     });
 
+    test('seat window-target wire verbs route through dispatchFleetRequest -> FleetControlBridge -> FleetManager without unused listHostDisplays', async () => {
+        const
+            displayUuid = 'CD0777E9-12A6-4060-A69A-A0721A04AD24',
+            target      = {displayUuid, rect: {x: 0, y: 0, width: 960, height: 1067}, setAt: '2026-12-26T09:00:00.000Z'},
+            displays    = [{displayUuid, displayId: '69734406', name: 'Studio Display', isPrimary: false, bounds: {x: 2056, y: 0, width: 3840, height: 2160}, workArea: {x: 2056, y: 25, width: 3840, height: 2135}}];
+
+        managerStub.getSeatWindowState    = async p => { calls.push(['getSeatWindowState', p]); return {agentId: p.agentId, supported: true, displays, target, lastCaptured: null, windowPlacement: null} };
+        managerStub.setSeatWindowTarget   = async p => { calls.push(['setSeatWindowTarget', p]); return {status: 'accepted', agentId: p.agentId, target} };
+        managerStub.adoptSeatWindowTarget = async p => { calls.push(['adoptSeatWindowTarget', p]); return {status: 'adopted', agentId: p.agentId, target} };
+        managerStub.applySeatWindowTarget = async p => { calls.push(['applySeatWindowTarget', p]); return {state: 'applied', source: 'target', displayUuid, rect: {x: 2056, y: 25, width: 960, height: 1067}, target} };
+
+        expect(typeof FleetControlBridge.listHostDisplays).toBe('undefined');
+        expect(await dispatchFleetRequest(createFleetWireRequest('getSeatWindowState', {agentId: 'maryam'}), FleetControlBridge))
+            .toMatchObject({ok: true, state: FLEET_WIRE_RESPONSE_STATES.ok, result: {agentId: 'maryam', displays, target}});
+        expect(await dispatchFleetRequest(createFleetWireRequest('setSeatWindowTarget', {agentId: 'maryam', target: {displayUuid, rect: target.rect}}), FleetControlBridge))
+            .toMatchObject({ok: true, result: {status: 'accepted', target}});
+        expect(await dispatchFleetRequest(createFleetWireRequest('adoptSeatWindowTarget', {agentId: 'maryam'}), FleetControlBridge))
+            .toMatchObject({ok: true, result: {status: 'adopted', target}});
+        expect(await dispatchFleetRequest(createFleetWireRequest('applySeatWindowTarget', {agentId: 'maryam'}), FleetControlBridge))
+            .toMatchObject({ok: true, result: {state: 'applied', source: 'target', displayUuid, rect: {x: 2056, y: 25, width: 960, height: 1067}}});
+        expect(calls).toEqual([
+            ['getSeatWindowState', {agentId: 'maryam'}],
+            ['setSeatWindowTarget', {agentId: 'maryam', target: {displayUuid, rect: target.rect}}],
+            ['adoptSeatWindowTarget', {agentId: 'maryam'}],
+            ['applySeatWindowTarget', {agentId: 'maryam'}]
+        ])
+    });
+
     test('fleetRuntimeStatus delegates to the manager runtime aggregator', () => {
         managerStub.fleetRuntimeStatus = () => { calls.push(['fleetRuntimeStatus']); return [{agentId: 'alice', state: 'running', running: true, confidence: 'observed', source: 'fleet:runtimeStatus'}]; };
         expect(FleetControlBridge.fleetRuntimeStatus()).toEqual([{agentId: 'alice', state: 'running', running: true, confidence: 'observed', source: 'fleet:runtimeStatus'}]);

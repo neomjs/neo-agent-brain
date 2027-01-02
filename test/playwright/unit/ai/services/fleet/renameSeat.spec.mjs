@@ -27,7 +27,7 @@ import {SEAT_LEASE_FILE}                             from '../../../../../../ai/
 import {deriveAgentInstanceHome}                     from '../../../../../../ai/services/fleet/deriveAgentInstanceHome.mjs';
 import {renameSeat}                                  from '../../../../../../ai/services/fleet/renameSeat.mjs';
 import {claudeSlug}                                  from '../../../../../../ai/services/fleet/carrySeatSessions.mjs';
-import {readSeatWindowRecord, writeSeatWindowRecord} from '../../../../../../ai/services/fleet/seatWindowRect.mjs';
+import {readSeatWindowRecord, writeSeatWindowRecord, writeSeatWindowTarget} from '../../../../../../ai/services/fleet/seatWindowRect.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
 
@@ -508,4 +508,38 @@ test('a dry run reports the exact sessions, links, retiredSeatHome (-N sibling),
         plan : dry.plan
     });
     expect((await fs.readdir(projects)).sort()).toEqual([claudeSlug(newClone), claudeSlug(clioClone)].sort())
+});
+
+test('re-keys a target-only seat window record without losing explicit target metadata', async () => {
+    const
+        instanceHome = deriveAgentInstanceHome({instanceRoot: agents, agentId: 'neo-window-old', harnessType: 'antigravity'}),
+        displayUuid  = 'CD0777E9-12A6-4060-A69A-A0721A04AD24',
+        relativeRect = {x: 0, y: 0, width: 960, height: 1067},
+        target       = {displayUuid, rect: relativeRect};
+
+    FleetRegistryService.defineAgent({githubUsername: 'neo-window-old', id: 'neo-window-old', harnessType: 'antigravity', credential: PAT});
+    SeatOperatorRegistryService.claim({principal: OPERATOR, seatId: 'neo-window-old'});
+    await fs.mkdir(instanceHome, {recursive: true});
+    writeSeatWindowTarget({
+        instanceHome,
+        agentId    : 'neo-window-old',
+        harnessType: 'antigravity',
+        target,
+        setAt      : '2026-12-26T09:00:00.000Z'
+    });
+
+    const renamed = await rename('neo-window-old', 'neo-window-new');
+
+    expect(renamed.state).toBe('renamed');
+    expect(renamed.plan.windowRecord).toBe('renamed');
+
+    const newHome = deriveAgentInstanceHome({instanceRoot: agents, agentId: 'neo-window-new', harnessType: 'antigravity'});
+    expect(readSeatWindowRecord(newHome)).toEqual({
+        version    : 1,
+        agentId    : 'neo-window-new',
+        harnessType: 'antigravity',
+        rect       : null,
+        capturedAt : null,
+        target     : {displayUuid, rect: relativeRect, setAt: '2026-12-26T09:00:00.000Z'}
+    })
 });
