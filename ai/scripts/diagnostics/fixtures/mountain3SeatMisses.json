@@ -1,0 +1,607 @@
+{
+  "schemaVersion": 1,
+  "about": "Public-safe Mountain 3 recall corpus: audited real seat misses across orthogonal failure classes, non-gating calibration companions, and the 40-question public judged non-regression set.",
+  "targetGatingCount": 20,
+  "auditedGatingCount": 17,
+  "openSlotsRemaining": 3,
+  "seatMisses": [
+    {
+      "id": "miss-01-grace-json-app-registry",
+      "date": "2026-07-05",
+      "sourceSeat": "grace",
+      "missClass": "class-1-wrong-door",
+      "gating": true,
+      "question": "JSON app component registry ruling allowed component types",
+      "expectedKind": "adr",
+      "expectedRecordId": "neomjs/neo/learn/agentos/decisions/0050-an-app-is-data.md",
+      "secondaryExpectedRecords": [
+        {
+          "kind": "ticket",
+          "id": "neomjs/neo#14826"
+        }
+      ]
+    },
+    {
+      "id": "miss-02-maryam-writeguard-adr-0045",
+      "date": "2026-11-28",
+      "sourceSeat": "maryam",
+      "missClass": "class-1-wrong-door",
+      "gating": true,
+      "question": "InteractionService driveGesture WriteGuard writer lock gesture replay 22501 22407",
+      "expectedKind": "adr",
+      "expectedRecordId": "neomjs/neo/learn/agentos/decisions/0045-touch-gesture-events.md"
+    },
+    {
+      "id": "miss-03-maryam-publish-gate-adr-0042",
+      "date": "2026-11-14",
+      "sourceSeat": "maryam",
+      "missClass": "class-1-wrong-door",
+      "gating": true,
+      "question": "ADR 0042 requestPublish scheduledFor D-1 18:00 content-one-day-early",
+      "expectedKind": "adr",
+      "expectedRecordId": "neomjs/neo-agent-brain/learn/agentos/decisions/0042-fm-publish-gate.md",
+      "secondaryExpectedRecords": [
+        {
+          "kind": "memory",
+          "id": "e31a85ad-b6e9-4f63-b55d-7756833f733c"
+        }
+      ]
+    },
+    {
+      "id": "miss-04-maryam-container-aftersetmounted",
+      "date": "2026-11-27",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "PR 22381 22184 Container afterSetMounted M1 Ada review",
+      "expectedKind": "memory",
+      "expectedRecordId": "387a2a18-8347-46c5-989a-f46a60839812",
+      "governingKbPath": "neomjs/neo/learn/agentos/decisions/0043-vdom-diff-placement.md"
+    },
+    {
+      "id": "miss-05-maryam-theme-palette-contrast",
+      "date": "2026-11-27",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "check-theme-palette Global.css scale role conditional contrast command 22395",
+      "expectedKind": "memory",
+      "expectedRecordId": "f50e15ae-3c32-4b00-9237-077123abe6c1",
+      "governingKbPath": "neomjs/neo/learn/agentos/decisions/0044-design-system.md"
+    },
+    {
+      "id": "miss-06-maryam-pr-template-contributor",
+      "date": "2026-11-15",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "PULL_REQUEST_TEMPLATE.md external contributor PR body template neo-agent-skills-pr-body",
+      "expectedKind": "memory",
+      "expectedRecordId": "4e3a08aa-fc13-46c8-a2f2-813470686fe6",
+      "governingKbPath": "neomjs/neo/.github/PULL_REQUEST_TEMPLATE.md"
+    },
+    {
+      "id": "miss-07-maryam-cycle1-premise-preflight",
+      "date": "2026-11-25",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "cycle-1-premise-preflight Engine update path without guides and ADR 463 465",
+      "expectedKind": "memory",
+      "expectedRecordId": "fcc1e0fc-8a3e-4cd0-8605-e12302dccf96",
+      "governingKbPath": "neomjs/neo-agent-skills/.agents/skills/pr-review/audits/cycle-1-premise-preflight.md"
+    },
+    {
+      "id": "miss-08-maryam-curated-ticket-labels",
+      "date": "2026-11-12",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "good first issue help wanted curated tickets ticket-create §4 returning contributor #199 #19105",
+      "expectedKind": "memory",
+      "expectedRecordId": "520fdeab-2aaa-4f08-a577-96eed41cd4ec",
+      "governingKbPath": "neomjs/neo-agent-skills/.agents/skills/ticket-create/references/ticket-create-workflow.md"
+    },
+    {
+      "id": "miss-09-maryam-compact-tiles-reflection",
+      "date": "2026-11-24",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "compact example tiles reflection glint List.css preview-image 22122",
+      "expectedKind": "memory",
+      "expectedRecordId": "19363dc1-735a-4b24-b095-dcd2a616d450"
+    },
+    {
+      "id": "miss-10-maryam-amcharts-dark-theme",
+      "date": "2026-11-18",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "amCharts theme am4themes_dark unuseAllThemes AmChart recreate mount generation",
+      "expectedKind": "memory",
+      "expectedRecordId": "5e3d3240-eb28-42e5-89be-89f708ef10ac"
+    },
+    {
+      "id": "miss-11-maryam-board-sortzone-drag",
+      "date": "2026-11-21",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "21709 board SortZone multi-card drag stack ComboBox 21537 21694 21719",
+      "expectedKind": "memory",
+      "expectedRecordId": "d4c0d2b1-0126-4539-a7e0-22dc2a497209"
+    },
+    {
+      "id": "miss-12-maryam-agents-md-clean-filter",
+      "date": "2026-11-12",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "agents-md-pointer clean filter worktree without node_modules git cat-file blob :AGENTS.md",
+      "expectedKind": "memory",
+      "expectedRecordId": "4099da38-3fd0-4883-9f45-367727de38fd"
+    },
+    {
+      "id": "miss-13-maryam-calendar-year-day-click",
+      "date": "2026-11-22",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "calendar year view YearComponent day click 21889 21913 teamYear",
+      "expectedKind": "memory",
+      "expectedRecordId": "037f905f-2df9-43a9-85dd-66204f07827f"
+    },
+    {
+      "id": "miss-14-maryam-pages-cover-review",
+      "date": "2026-11-21",
+      "sourceSeat": "maryam",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "pages cover review planning examples board bigData #21613 #151",
+      "expectedKind": "memory",
+      "expectedRecordId": "2eb6b55d-b8e6-4d9a-b236-3cf795165581"
+    },
+    {
+      "id": "miss-15-grace-community-admission-authority",
+      "date": "2026-10-27",
+      "sourceSeat": "grace",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "CommunityActivityService admission authority steward shadow observer leaf-only gating tenant scope",
+      "expectedKind": "memory",
+      "expectedRecordId": "ff3eeded-754a-46f6-9f11-7a418d2a39aa"
+    },
+    {
+      "id": "miss-16-grace-consent-carryover-keyless",
+      "date": "2026-11-26",
+      "sourceSeat": "grace",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "Mnemosyne design questions consent carry-over keyless receipts Clio answer",
+      "expectedKind": "memory",
+      "expectedRecordId": "956ec1d7-33c7-498f-8659-4d772fc2c11f"
+    },
+    {
+      "id": "miss-17-grace-night-restart-operator-decision",
+      "date": "2026-12-11",
+      "sourceSeat": "grace",
+      "missClass": "class-2-free-form",
+      "gating": true,
+      "question": "night with Clio restart recovered task list but lost the decision waiting on the operator",
+      "expectedKind": "memory",
+      "expectedRecordId": "b9f79aae-7dd1-42bb-9f42-44cd5d167cdd"
+    }
+  ],
+  "companions": [
+    {
+      "id": "companion-sophie-codex-3103",
+      "date": "2027-01-02",
+      "sourceSeat": "sophie",
+      "missClass": "class-2-explicit-ticket",
+      "gating": false,
+      "calibrationOnly": true,
+      "observedK": 3,
+      "question": "Brain 3103 first ordinary post compaction control action record D25464 active session #3148 before work correction",
+      "expectedKind": "memory",
+      "expectedRecordId": "91903ea9-2477-41f8-9fd0-b4d27731a3f3",
+      "publicPermalink": "https://github.com/neomjs/neo-agent-brain/issues/3103#issuecomment-8307715034"
+    },
+    {
+      "id": "companion-sophie-open-landing",
+      "date": "2026-12-28",
+      "sourceSeat": "sophie",
+      "missClass": "class-1-missed-invocation",
+      "gating": false,
+      "calibrationOnly": true,
+      "companionRole": "missed-invocation-calibration",
+      "question": "Open-landing missed trigger four-class calibration post-correction replay",
+      "expectedKind": "discussion",
+      "expectedRecordId": "discussion:neomjs/neo-agent-brain#2828"
+    },
+    {
+      "id": "companion-vega-d22630",
+      "date": "2026-12-28",
+      "sourceSeat": "vega",
+      "missClass": "class-1-wrong-door",
+      "gating": false,
+      "calibrationOnly": true,
+      "companionRole": "newest-source-vs-search",
+      "question": "newest source lookup versus semantic search recall comparison",
+      "expectedKind": "discussion",
+      "expectedRecordId": "discussion:neomjs/neo#22630"
+    },
+    {
+      "id": "companion-emmy-pr-13617",
+      "date": "2026-12-28",
+      "sourceSeat": "emmy",
+      "missClass": "class-2-free-form",
+      "gating": false,
+      "calibrationOnly": true,
+      "companionRole": "dated-supersession",
+      "question": "dated supersession earlier evidence summary status retention governing disposition by cutoff date",
+      "expectedKind": "pull",
+      "expectedRecordId": "neomjs/neo#13617"
+    }
+  ],
+  "fourTypeJudgedQuestions": {
+    "about": "Questions that went to Memory Core alone, drawn at random from one seat, each judged against the five best tickets of the Knowledge Base.",
+    "judged": "2027-01-02",
+    "bar": 12,
+    "verdicts": {
+      "no": "None of the five tickets helps with the need.",
+      "partly": "One helps and leaves a part of the need open.",
+      "yes": "One tells the asker what was needed, without another search."
+    },
+    "fields": {
+      "rank": "The place of the record among the results.",
+      "record": "The ticket the verdict is about.",
+      "younger": "The ticket was written after the question. It counts for the search and not for the day it was asked."
+    },
+    "leftOut": "20 of 60, because they are about private repositories or private words. None of them had an answer.",
+    "questions": [
+      {
+        "n": 1,
+        "asked": "2027-01-01",
+        "question": "selfClaimReason guard create_issue manage_issue_assignees public repository maintainer seat E.1 reasons design",
+        "need": "How the selfClaimReason guard on create_issue and manage_issue_assignees is designed: when a maintainer seat on a public repository needs an E.1 reason, and which reasons count.",
+        "verdict": "no"
+      },
+      {
+        "n": 3,
+        "asked": "2026-11-03",
+        "question": "GoogleMaps wrapper markerStore markers out of sync record update addMarker removeMarker before map created",
+        "need": "How the GoogleMaps wrapper keeps its markers in step with markerStore (record updates, add, remove), including changes that arrive before the map exists, and whether that was decided before.",
+        "verdict": "partly",
+        "record": "neomjs/neo#4955",
+        "rank": 4
+      },
+      {
+        "n": 4,
+        "asked": "2026-10-18",
+        "question": "ADR-0019 B4 test isolation named exception snapshotAiConfig mutate restore ladder UNIT_TEST_MODE worker-scope env",
+        "need": "What ADR-0019 B4 allows in test isolation: whether snapshotAiConfig mutate-and-restore is a named exception and which options come before it.",
+        "verdict": "partly",
+        "record": "neomjs/neo#12435",
+        "rank": 1
+      },
+      {
+        "n": 5,
+        "asked": "2026-11-14",
+        "question": "grid bulkUpdateRecords hydrates every record per tick live data colors finance demo",
+        "need": "Whether the containers' bulkUpdateRecords, which hydrates every record on each live-data tick (colors, finance), is already tracked or decided.",
+        "verdict": "no"
+      },
+      {
+        "n": 7,
+        "asked": "2026-10-13",
+        "question": "open-work wake ledger admitted not delivered ambiguous send never replayed producer pulse cadence",
+        "need": "The delivery rule of the open-work wake ledger: what 'admitted' proves, whether an ambiguous send is ever sent again, and how often the producer pulses.",
+        "verdict": "partly",
+        "record": "neomjs/neo-agent-brain#759",
+        "rank": 3
+      },
+      {
+        "n": 8,
+        "asked": "2026-11-17",
+        "question": "Ada #21163 git push refspec refused permission denied plain retry classifier",
+        "need": "What happened, and why, when Ada's push on #21163 was refused, including the plain retry.",
+        "verdict": "partly",
+        "record": "neomjs/neo#14415",
+        "rank": 5,
+        "younger": true
+      },
+      {
+        "n": 9,
+        "asked": "2026-12-13",
+        "question": "external contributor PR non-idiomatic Neo code approved merged refactoring follow-up ticket review budget",
+        "need": "What to do when an outside contributor's non-idiomatic Neo code has been approved and merged: refactor under a follow-up ticket or not, and how that fits the review budget.",
+        "verdict": "partly",
+        "record": "neomjs/neo-agent-brain#34",
+        "rank": 2
+      },
+      {
+        "n": 10,
+        "asked": "2026-12-07",
+        "question": "release-notes skill workflow header block cut-readiness checklist",
+        "need": "What the release-notes skill's workflow requires for the note's header block and its cut-readiness checklist.",
+        "verdict": "partly",
+        "record": "neomjs/neo#21033",
+        "rank": 5
+      },
+      {
+        "n": 12,
+        "asked": "2026-12-21",
+        "question": "TypeScript definitions for Neo.mjs decision, d.ts files, why plain JavaScript",
+        "need": "What was decided about TypeScript definitions (d.ts) for Neo.mjs and why the engine is plain JavaScript.",
+        "verdict": "yes",
+        "record": "neomjs/neo#1100",
+        "rank": 1
+      },
+      {
+        "n": 15,
+        "asked": "2026-12-05",
+        "question": "e2e engine shard timed out after 6 minutes, refresh durations and recount FULL_SHARDS",
+        "need": "How to handle an engine e2e shard that hits the six-minute timeout: refresh the durations table and recount FULL_SHARDS.",
+        "verdict": "yes",
+        "record": "neomjs/neo#22362",
+        "rank": 5
+      },
+      {
+        "n": 16,
+        "asked": "2026-12-12",
+        "question": "skill payload compressed to pass lint-skill-corpus size, rewording changed graduated protocol meaning",
+        "need": "Whether a skill payload may be reworded to fit the size lint when that changes what graduated protocol steps mean.",
+        "verdict": "partly",
+        "record": "neomjs/neo#13540",
+        "rank": 2
+      },
+      {
+        "n": 18,
+        "asked": "2026-11-26",
+        "question": "ADR 0041 bootstrap record §2.6 §2.7 amendment #812 consent arm input keyed effects",
+        "need": "What the ADR 0041 §2.6 and §2.7 amendment (#812) says about input-keyed effects and consent changes.",
+        "verdict": "yes",
+        "record": "neomjs/neo-agent-brain#810",
+        "rank": 1
+      },
+      {
+        "n": 19,
+        "asked": "2026-11-12",
+        "question": "buildWakeDigest formatLocalWakeDigest two renderers must move together parity spec",
+        "need": "Whether the two wake-digest renderers (buildWakeDigest and formatLocalWakeDigest) must change together, and which spec enforces it.",
+        "verdict": "partly",
+        "record": "neomjs/neo#16541",
+        "rank": 3
+      },
+      {
+        "n": 20,
+        "asked": "2026-10-20",
+        "question": "13.3.0 cut-prep #19784 re-stamp counts at the cut head release notes folds",
+        "need": "Where the v13.3.0 cut-prep #19784 stands and what a re-stamp has to redo: counts at the cut head and what is folded into the release notes.",
+        "verdict": "yes",
+        "record": "neomjs/neo#19652",
+        "rank": 4
+      },
+      {
+        "n": 21,
+        "asked": "2026-12-12",
+        "question": "UsingTheseTopics visible topics count TreeList spec fails when a learn/tree.json leaf is added",
+        "need": "Which documented topic count a spec checks against learn/tree.json, so it can be updated after neo#24144 added a leaf.",
+        "verdict": "partly",
+        "record": "neomjs/neo#20526",
+        "rank": 3
+      },
+      {
+        "n": 23,
+        "asked": "2026-11-16",
+        "question": "no reusable web desktop window manager taskbar launcher in the engine, apps must build their own desktop shell",
+        "need": "Before filing an epic: whether the engine already has, or an earlier record decided about, a reusable desktop shell (window manager, taskbar, launcher).",
+        "verdict": "no"
+      },
+      {
+        "n": 25,
+        "asked": "2026-11-14",
+        "question": "dist/esm static package closure second Engine graph emitted CoreBase package classes #20863",
+        "need": "What #20863 says the second-Engine-graph defect in dist/esm is and what its fix has to cover, while reviewing #20956.",
+        "verdict": "yes",
+        "record": "neomjs/neo#20863",
+        "rank": 3
+      },
+      {
+        "n": 27,
+        "asked": "2026-10-13",
+        "question": "peer seat went dark night shift harness closed unexpectedly peers confused no reason Claude desktop update",
+        "need": "Which FM v1 row or existing ticket owns 'a seat stopped, and why', after seats went dark from a Claude desktop update.",
+        "verdict": "no"
+      },
+      {
+        "n": 28,
+        "asked": "2026-10-31",
+        "question": "grid header button menu wrapper neo-grid-menu-wrapper columnheader aria-sort getVdomRoot wrapColumnMenuRoot",
+        "need": "How the grid header's column-menu wrapper, columnheader role, ARIA attributes and getVdomRoot fit together, to review PR #20190.",
+        "verdict": "partly",
+        "record": "neomjs/neo#19757",
+        "rank": 4
+      },
+      {
+        "n": 30,
+        "asked": "2026-12-23",
+        "question": "release notes 14.3.0 review: what a reader would share, undersell, verdict CONVERTS",
+        "need": "The bar and verdict format for reviewing the 14.3.0 release notes (would a reader share them, what they undersell, CONVERTS).",
+        "verdict": "partly",
+        "record": "neomjs/neo#24030",
+        "rank": 1
+      },
+      {
+        "n": 31,
+        "asked": "2026-12-24",
+        "question": "check-shorthand pre-commit hook fails on Windows find ai No such file contributor no-verify",
+        "need": "Whether the check-shorthand hook failing on the missing ai/ folder, which pushes contributors to --no-verify, is already known or filed.",
+        "verdict": "no"
+      },
+      {
+        "n": 32,
+        "asked": "2026-10-14",
+        "question": "all-agent-idle detection primitive TAGGED_CONCEPT message transit compaction taxonomy ADR 0007",
+        "need": "Whether Julia's old Gemini turns on these topics can still be found in Memory Core and are tied to her identity.",
+        "verdict": "no"
+      },
+      {
+        "n": 33,
+        "asked": "2026-11-29",
+        "question": "Knowledge Base shared core corpus extraction profile new extractor deltaSafe review, pinned Engine revision reader",
+        "need": "The rules a new extractor in the shared core-corpus profile must meet (deltaSafe, profile, pinned Engine revision reader), to review Brain#1987.",
+        "verdict": "partly",
+        "record": "neomjs/neo-agent-brain#262",
+        "rank": 3
+      },
+      {
+        "n": 35,
+        "asked": "2026-12-25",
+        "question": "canvas example on a phone: finger drag does nothing, touch-action, touch support in SharedCanvas",
+        "need": "Why a finger drag does nothing on a canvas example on a phone, and how touch-action and touch support work for SharedCanvas.",
+        "verdict": "partly",
+        "record": "neomjs/neo#22820",
+        "rank": 5
+      },
+      {
+        "n": 36,
+        "asked": "2026-12-04",
+        "question": "theme Grace Moth Light selectable in the Portal appearance menu, portal variable files",
+        "need": "What makes a theme selectable in the Portal appearance menu and where its Portal variable files go, to file and build the Grace theme leaf.",
+        "verdict": "yes",
+        "record": "neomjs/neo#23322",
+        "rank": 2,
+        "younger": true
+      },
+      {
+        "n": 38,
+        "asked": "2027-01-01",
+        "question": "Workstation late toolbar resize test fails held resize was captured received 0 ResizeObserver frame CI flake",
+        "need": "Whether the late toolbar resize test failing with 'held resize was captured, received 0' is a known flake, and why it happens.",
+        "verdict": "yes",
+        "record": "neomjs/neo#24968",
+        "rank": 1,
+        "younger": true
+      },
+      {
+        "n": 41,
+        "asked": "2026-11-11",
+        "question": "open-work wakes switched off in the installed Fleet; NEO_FLEET_OPEN_WORK_WAKES harness packaged env",
+        "need": "Why open-work wakes are off in the installed Fleet and where the harness must set NEO_FLEET_OPEN_WORK_WAKES for the packaged app.",
+        "verdict": "partly",
+        "record": "neomjs/neo-agent-brain#759",
+        "rank": 1
+      },
+      {
+        "n": 42,
+        "asked": "2026-10-20",
+        "question": "examples render nothing and throw on load: calendar weekview, date selectorContainer, layout form, menu panel, popover, tablePerformance, openStreetMaps",
+        "need": "Whether the examples that render nothing and throw on load are already reported or decided, before filing a bundled ticket.",
+        "verdict": "no"
+      },
+      {
+        "n": 43,
+        "asked": "2026-10-27",
+        "question": "brain#1313 community-activity authority chain end-to-end e2e spec #98 Maryam",
+        "need": "What #98 requires of the community-activity authority-chain e2e spec, and its history, to review Maryam's brain#1313.",
+        "verdict": "yes",
+        "record": "neomjs/neo-agent-brain#98",
+        "rank": 3
+      },
+      {
+        "n": 44,
+        "asked": "2027-01-02",
+        "question": "state.Provider record mirror one Config per field cost, binding a record to a form, memory per record",
+        "need": "What mirroring a record into state.Provider costs (one Config per field, memory per record), including when the record is bound to a form.",
+        "verdict": "yes",
+        "record": "neomjs/neo#25728",
+        "rank": 5
+      },
+      {
+        "n": 45,
+        "asked": "2026-11-27",
+        "question": "file-size guard charges inherited dev growth to a pull request stale event base DomAccess.mjs #22111",
+        "need": "Whether the file-size guard charging dev's inherited growth to a pull request through a stale event base is a known, filed or fixed defect.",
+        "verdict": "no"
+      },
+      {
+        "n": 49,
+        "asked": "2026-12-25",
+        "question": "skills repo tests take long, parallel test files interfere, test writes into the repository, flaky corpus lint test",
+        "need": "Whether the slow and interfering skills-repo tests (a test writing into the repository, a flaky corpus lint test) are already known or ticketed.",
+        "verdict": "no"
+      },
+      {
+        "n": 50,
+        "asked": "2026-12-22",
+        "question": "configs without a description in the API reference, empty text beside a config name on a class page, missing JSDoc sentence",
+        "need": "Whether an earlier decision or ticket covers configs that show no description in the API reference, before filing one.",
+        "verdict": "no"
+      },
+      {
+        "n": 51,
+        "asked": "2026-10-24",
+        "question": "stop hook deference phrase false positive when the phrase is negated or quoted, your call matched in a sentence that rejects deference",
+        "need": "Whether the stop hook's false positive on a negated or quoted \"your call\" is already tracked, and where to record this new case.",
+        "verdict": "yes",
+        "record": "neomjs/neo-agent-brain#124",
+        "rank": 1
+      },
+      {
+        "n": 52,
+        "asked": "2026-11-28",
+        "question": "Time picker field closes on select focus returns to input, TimeField picker keyboard Enter selection #22687",
+        "need": "How a Time field's list should close on a pick or Enter and give focus back to the input (#22687), with any prior art, while reviewing its pull request.",
+        "verdict": "yes",
+        "record": "neomjs/neo#22687",
+        "rank": 4
+      },
+      {
+        "n": 54,
+        "asked": "2026-11-02",
+        "question": "AGENTS.md compaction deleted rule trigger sentence compress-to-trigger substrate PR review byte budget",
+        "need": "What the compaction rules say about deleting a turn-loaded rule's defining sentence under a byte budget, to judge a pull request that does so.",
+        "verdict": "partly",
+        "record": "neomjs/neo#10735",
+        "rank": 2
+      },
+      {
+        "n": 56,
+        "asked": "2026-11-22",
+        "question": "Range field showResultInLabel value in label unit spec #19145",
+        "need": "Any history on the Range showResultInLabel spec (#19145) and how the team treats a contributor pull request that breaks the house style, before the verdict.",
+        "verdict": "partly",
+        "record": "neomjs/neo#19145",
+        "rank": 1
+      },
+      {
+        "n": 58,
+        "asked": "2026-10-09",
+        "question": "placement history setup e2e fix 19459 native viewport emulated viewport screen availWidth popup",
+        "need": "What is known about an emulated against a native viewport (screen.availWidth) for placing popups in e2e, to judge the #19459 history-setup fix and its review.",
+        "verdict": "yes",
+        "record": "neomjs/neo#18532",
+        "rank": 3
+      },
+      {
+        "n": 59,
+        "asked": "2026-12-29",
+        "question": "saved calendar MainContainer toConfig currentDate string moved event lost eventStoreConfig state provider",
+        "need": "Whether an earlier decision covers saving a calendar MainContainer with toConfig (currentDate as a string, moved events lost to eventStoreConfig), before filing.",
+        "verdict": "partly",
+        "record": "neomjs/neo#25342",
+        "rank": 5,
+        "younger": true
+      },
+      {
+        "n": 60,
+        "asked": "2026-11-01",
+        "question": "operator comment cap on an issue: how many comments before new ticket or append in place",
+        "need": "How many comments an issue may hold under the operator's cap, and whether to append in place or open a new ticket beyond it.",
+        "verdict": "no"
+      }
+    ]
+  }
+}

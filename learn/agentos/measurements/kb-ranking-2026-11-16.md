@@ -27,7 +27,13 @@
 
 ### Reproducing Commands
 
+> **Archived instrument (`547e844eaf76dd50d1c8a17b3c0527043730cac4`):** `ai/scripts/diagnostics/measureKbRanking.mjs` and `ai/scripts/diagnostics/fixtures/kbRankingQuestions.json` were retired in favor of `ai/scripts/diagnostics/measureMountain3Recall.mjs`. To reproduce this November 2026 measurement verbatim, check out the last runnable revision in a detached worktree first:
+
 ```bash
+# Check out the last runnable revision containing the archived runner and fixture
+git worktree add ../neo-agent-brain-kb-ranking 547e844eaf76dd50d1c8a17b3c0527043730cac4
+cd ../neo-agent-brain-kb-ranking
+
 # Primary pre-registered balanced 40-question benchmark + 10 judged ask_knowledge_base runs
 node ai/scripts/diagnostics/measureKbRanking.mjs --neo-root ../neo --with-ask
 
