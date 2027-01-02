@@ -26,6 +26,7 @@ import {createFleetCockpitStatus, createFleetRosterCapabilities, createNotWiredC
 import {sameOperatorPresence, writeOperatorPresenceRecord}                                                                                     from './operatorPresenceRecord.mjs';
 import {invokeSeatSleep}                                                                                                                       from './seatSleepControl.mjs';
 import {createAdmittedPublishFamilyResolver, createPublishExecutor, createPublishSwitchStore}                                                  from './publishExecutor.mjs';
+import {approvePublishRevisionWithConfirmation, setPublishSwitchWithConfirmation}                                                              from './publishConfirmation.mjs';
 import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery, relayManualFamilyAct, seatFamilyDetailUnavailable, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {createNotApplicableModelLaneState, refuseUnwiredModelLaneSet}                                                                          from './modelLaneService.mjs';
 import {FLEET_COCKPIT_SOURCES}                                                                                                                 from '../../../src/fleet/contract/cockpit.mjs';
@@ -2035,25 +2036,23 @@ class FleetControlBridge extends Base {
     /**
      * @summary WRITE: record operator approval of a `requestPublish` revision digest via
      * `MailboxService#approvePublishRevision` under the transport-stamped operator identity.
-     * @param {Object} params
-     * @param {String} [params.taskId]
-     * @param {String} [params.messageId]
-     * @param {String} params.revisionDigest
-     * @param {Number} [params.revisionNumber]
+     * Refuses missing requests or digest mismatches before prompting; without `confirmed: true`,
+     * leaves storage untouched and returns the shared `confirmation-required` envelope built
+     * strictly from the stored revision matching `revisionDigest`.
+     * @param {Object}  params
+     * @param {String}  [params.taskId]
+     * @param {String}  [params.messageId]
+     * @param {String}  params.revisionDigest
+     * @param {Number}  [params.revisionNumber]
+     * @param {Boolean} [params.confirmed=false] Explicit person confirmation required before persisting approval.
      * @returns {Promise<Object>|Object}
      */
     approvePublishRevision(params = {}) {
-        return runPublishWrite(this.composeWriter, {
-            op             : 'approvePublishRevision',
-            unwiredLabel   : 'approval',
+        return approvePublishRevisionWithConfirmation({
+            writer       : this.composeWriter,
             params,
-            refusedFallback: 'approval refused',
-            buildPayload   : ({revisionDigest, revisionNumber}) => !isNonEmptyString(revisionDigest)
-                ? {status: 'rejected', reason: 'approvePublishRevision: revisionDigest must be a non-empty string'}
-                : {
-                    revisionDigest: revisionDigest.trim(),
-                    ...(revisionNumber !== undefined ? {revisionNumber} : {})
-                }
+            resolveViewer: () => this.resolveViewerIdentity(),
+            onApproved   : () => { questionsCacheEpoch++ }
         })
     }
 
@@ -2106,35 +2105,24 @@ class FleetControlBridge extends Base {
     /**
      * @summary WRITE: update a `(peer, channel)` outbound publish switch with `expectedFrom`
      * optimistic concurrency, mandatory non-empty `reason` on promotion, and append-only audit
-     * attribution under the server-stamped viewer identity.
-     * @param {Object} params
-     * @param {String} params.peer
-     * @param {String} params.channel
-     * @param {String} params.to
-     * @param {String} params.expectedFrom
-     * @param {String} [params.reason]
+     * attribution under the server-stamped viewer identity. Moving to a looser state than the
+     * currently stored state (by `SWITCH_STATE_RANK`) requires `confirmed: true`, returning the
+     * shared `confirmation-required` envelope without mutating storage otherwise; stricter or
+     * equal moves never ask for confirmation.
+     * @param {Object}  params
+     * @param {String}  params.peer
+     * @param {String}  params.channel
+     * @param {String}  params.to
+     * @param {String}  params.expectedFrom
+     * @param {String}  [params.reason]
+     * @param {Boolean} [params.confirmed=false] Explicit person confirmation required for upward moves.
      * @returns {Promise<Object>|Object}
      */
     setPublishSwitch(params = {}) {
-        const store = this.getPublishSwitchStore();
-
-        if (typeof store?.setSwitch !== 'function') {
-            return {status: 'not-wired', reason: 'fleet: publish switch store not wired'}
-        }
-
-        const viewer = this.resolveViewerIdentity();
-
-        if (!viewer?.ok) return viewer;
-
-        const {peer, channel, to, expectedFrom, reason} = params ?? {};
-
-        return store.setSwitch({
-            peer,
-            channel,
-            to,
-            expectedFrom,
-            reason,
-            who: viewer.agentIdentityNodeId
+        return setPublishSwitchWithConfirmation({
+            store        : this.getPublishSwitchStore(),
+            resolveViewer: () => this.resolveViewerIdentity(),
+            params
         })
     }
 

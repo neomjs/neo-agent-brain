@@ -8,6 +8,7 @@ import SeatService, {
     isPlainObject
 }                                 from './SeatService.mjs';
 import {
+    buildConfirmationRequiredResponse,
     formatPermissionPrompt,
     normalizePermissionOptions,
     pickRejectionOption
@@ -230,16 +231,14 @@ class PermissionService extends SeatService {
                 : matchingOptions[0];
 
         if ((isDuplicateOptionId || option.kind !== 'reject_once') && confirmed !== true) {
-            return {
-                asked               : pendingEntry.request.asked,
-                ok                  : false,
-                option,
-                reason              : 'confirmation-required',
-                requestId           : id,
-                requiresConfirmation: true,
-                seatId,
-                status              : 'confirmation-required'
-            }
+            return buildConfirmationRequiredResponse({
+                asked: pendingEntry.request.asked,
+                extra: {
+                    option,
+                    requestId: id,
+                    seatId
+                }
+            })
         }
 
         const settled = me.settlePending(id, {

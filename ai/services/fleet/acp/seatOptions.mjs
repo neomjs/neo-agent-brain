@@ -26,6 +26,7 @@ import {
     saveSeatOptions
 } from './optionStore.mjs';
 import {
+    buildConfirmationRequiredResponse,
     formatOptionConfirmationPrompt,
     normalizePermissionOptions
 } from './permissionFormatting.mjs';
@@ -272,19 +273,18 @@ function buildOptionConfirmation(seat, {choice=null, option, value}) {
 function buildConfirmationRequiredReply(seat, {choice=null, option, optionId, value}) {
     const {asked, option: formattedOption} = buildOptionConfirmation(seat, {choice, option, value});
 
-    return {
+    return buildConfirmationRequiredResponse({
         asked,
-        configOptions       : seat.configOptions,
-        ok                  : false,
-        option              : formattedOption,
-        optionId,
-        optionState         : seat.optionState,
-        reason              : 'oversight-confirmation-required',
-        requiresConfirmation: true,
-        seatId              : seat.agentId ?? null,
-        status              : 'confirmation-required',
-        value
-    }
+        reason: 'oversight-confirmation-required',
+        extra : {
+            configOptions: seat.configOptions,
+            option       : formattedOption,
+            optionId,
+            optionState  : seat.optionState,
+            seatId       : seat.agentId ?? null,
+            value
+        }
+    })
 }
 
 /**

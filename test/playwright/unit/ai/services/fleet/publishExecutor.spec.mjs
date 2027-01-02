@@ -2288,6 +2288,28 @@ test.describe('publishExecutor (#979)', () => {
 
             FleetControlBridge.composeWriter = wireOperatorComposeWriter({
                 addMessage: async () => ({}),
+                async getMessage({messageId}) {
+                    if (messageId !== REQ_ID) {
+                        throw new Error(`Task not found: ${messageId}`);
+                    }
+                    return {
+                        messageId     : REQ_ID,
+                        to            : '@tobiu',
+                        requestPublish: currentPayload,
+                        revision      : {
+                            revisionNumber: currentRevNumber,
+                            revisionDigest: currentDigest,
+                            payload       : currentPayload,
+                            approval      : null,
+                            attestation   : null
+                        },
+                        publication   : {
+                            state                : PUBLICATION_STATES.queued,
+                            currentRevisionNumber: currentRevNumber,
+                            currentRevisionDigest: currentDigest
+                        }
+                    };
+                },
                 async editPublishRequest(args) {
                     capturedEditArgs = args;
                     if (args.patch?.text === 'THROW_STATE') {
@@ -2402,11 +2424,26 @@ test.describe('publishExecutor (#979)', () => {
                 code   : 'refused: digest-mismatch'
             });
 
-            // Approve against revision 2 digest succeeds
-            const okApprove = await FleetControlBridge.approvePublishRevision({
+            // Approve against revision 2 digest without confirmed returns confirmation-required and writes nothing
+            const unconfirmedApprove = await FleetControlBridge.approvePublishRevision({
                 taskId        : REQ_ID,
                 revisionDigest: editRes.revisionDigest,
                 revisionNumber: 2
+            });
+            expect(unconfirmedApprove).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required'
+            });
+            expect(capturedApproveArgs).toBeNull();
+
+            // Approve against revision 2 digest with confirmed: true succeeds
+            const okApprove = await FleetControlBridge.approvePublishRevision({
+                taskId        : REQ_ID,
+                revisionDigest: editRes.revisionDigest,
+                revisionNumber: 2,
+                confirmed     : true
             });
             expect(capturedApproveArgs).toEqual({
                 taskId        : REQ_ID,
@@ -2431,6 +2468,22 @@ test.describe('publishExecutor (#979)', () => {
                 code   : 'refused: state'
             });
 
+            // Upward switch move without confirmed returns confirmation-required without writing
+            const unconfirmedSwitch = await FleetControlBridge.setPublishSwitch({
+                peer        : PEER_ID,
+                channel     : 'linkedin',
+                to          : SWITCH_STATES.approveBatch,
+                expectedFrom: SWITCH_STATES.approveEach,
+                reason      : 'Batch release approved for v13.2',
+                who         : '@attacker-spoof'
+            });
+            expect(unconfirmedSwitch).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required'
+            });
+
             // Switch store read/set via FleetControlBridge uses viewerIdentitySource and ignores caller-supplied `who`
             const setRes = await FleetControlBridge.setPublishSwitch({
                 peer        : PEER_ID,
@@ -2438,7 +2491,8 @@ test.describe('publishExecutor (#979)', () => {
                 to          : SWITCH_STATES.approveBatch,
                 expectedFrom: SWITCH_STATES.approveEach,
                 reason      : 'Batch release approved for v13.2',
-                who         : '@attacker-spoof'
+                who         : '@attacker-spoof',
+                confirmed   : true
             });
             expect(setRes.ok).toBe(true);
             expect(setRes.switch.updatedBy).toBe('@tobiu');

@@ -605,6 +605,28 @@ export function formatOptionConfirmationPrompt({
 }
 
 /**
+ * @summary Builds the canonical Fleet `confirmation-required` reply envelope shared across
+ * permission answers, seat option changes, model-lane writes, and publish-gate confirmations.
+ * Canonical envelope keys always win over `extra` so no caller field can overwrite `ok`,
+ * `status`, `reason`, `requiresConfirmation`, or `asked`.
+ * @param {Object} params
+ * @param {Object} params.asked Canonical frozen `asked` prompt built via {@link formatPermissionPrompt}.
+ * @param {Object} [params.extra={}] Additional domain-specific fields merged into the reply.
+ * @param {String} [params.reason='confirmation-required'] Confirmation reason tag.
+ * @returns {Object}
+ */
+export function buildConfirmationRequiredResponse({asked, extra = {}, reason = 'confirmation-required'} = {}) {
+    return {
+        ...extra,
+        asked,
+        ok                  : false,
+        reason,
+        requiresConfirmation: true,
+        status              : 'confirmation-required'
+    }
+}
+
+/**
  * @summary Normalizes offered ACP permission options for wire and transcript persistence, making any
  * invisible or bidi-control characters in option labels visible.
  * @param {Object[]|null} options
