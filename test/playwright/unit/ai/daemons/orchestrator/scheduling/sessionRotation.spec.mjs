@@ -408,6 +408,21 @@ test.describe('session-rotation lane (#1383)', () => {
         expect(JSON.stringify(logs)).not.toContain('walks')
     });
 
+    test('an open P0 is named as one, without a date, and no log line carries its text', async () => {
+        const
+            db    = createGraph(),
+            plain = buildRotationPrompt({agentIdentity: SEAT, receiptMessageId: 'MESSAGE:receipt', operatorPresence: {mode: 'present', until: null}});
+
+        insertRoute(db);
+        insertSelfMessage(db, 'MESSAGE:receipt', 10);
+
+        const {sent, logs} = await runLane(db, {readNextPromise: () => ({id: 'p0-fire', item: 'the fire\n   in the hall', kind: 'p0'})}),
+              sentence     = ' Before its other steps stands an open P0: the fire in the hall (row p0-fire). Nothing else comes before it, and only the operator closes it.';
+
+        expect(sent[0].envelope.payload.prompt).toBe(plain.replace(' The operator is present.', `${sentence} The operator is present.`));
+        expect(JSON.stringify(logs)).not.toContain('fire in')
+    });
+
     test('a seat without a dated promise gets the prompt as it was', async () => {
         const db = createGraph();
 

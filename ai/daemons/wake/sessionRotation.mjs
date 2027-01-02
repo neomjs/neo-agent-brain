@@ -829,8 +829,9 @@ export function isAsleep(read, now, options = {}) {
  * @param {String} options.agentIdentity The seat, `@<identity>`.
  * @param {String} options.receiptMessageId The sunset handover the session continues from.
  * @param {Object} options.operatorPresence `{mode, until}` from the plane's operator record.
- * @param {Object|null} [options.promise] The seat's next row of the dated register, `{id, item, due}`. It is named
- *   as an act before the handover's other steps, because the handover puts what its writer avoids last.
+ * @param {Object|null} [options.promise] The seat's next row of the dated register, `{id, item, due, kind}`. It is named
+ *   as an act before the handover's other steps, because the handover puts what its writer avoids last. A row of
+ *   kind `p0` may lack `due`.
  * @param {String|null} [options.wakeAt] The handover's wake time.
  * @param {String} [options.wokenBy] The id of the message that woke the seat before it.
  * @returns {String}
@@ -840,7 +841,10 @@ export function buildRotationPrompt({agentIdentity, receiptMessageId, operatorPr
           when  = wakeAt ? `${wokenBy ? 'before' : 'at'} the wake time (${wakeAt}) of` : 'after',
           first = wokenBy ? `the unread high-priority ${wokenBy} woke you, so read the handover first, then that message` : 'read it first',
           // the prompt is typed into a window, where a line break would send it half written
-          act   = promise ? ` Before its other steps, move your next dated promise: ${String(promise.item).replace(/\s+/g, ' ').trim()} (row ${promise.id}, due ${promise.due}). It leaves with its receipt.` : '';
+          item  = String(promise?.item).replace(/\s+/g, ' ').trim(),
+          act   = !promise ? '' : promise.kind === 'p0'
+              ? ` Before its other steps stands an open P0: ${item} (row ${promise.id}). Nothing else comes before it, and only the operator closes it.`
+              : ` Before its other steps, move your next dated promise: ${item} (row ${promise.id}, due ${promise.due}). It leaves with its receipt.`;
 
     return `/context-recovery Fresh session for ${agentIdentity}, opened by the plane ${when} your sunset handover ${receiptMessageId}: ${first}, then send the quiet [sunset successor] self-DM tagged ${SUNSET_SUCCESSOR_TAG} with inReplyTo ${receiptMessageId}.${act} The operator is ${operatorPresence.mode}${until}.`
 }

@@ -39,6 +39,12 @@ export const DATED_ITEMS_NEXT_LIMIT = 3;
 export const LOOK_BACK_KIND = 'look-back';
 
 /**
+ * `kind` of an open P0, which only the operator closes. It needs no date, and its `seats` name whom it binds.
+ * @type {String}
+ */
+export const P0_KIND = 'p0';
+
+/**
  * How many days ahead of its date a row already is its owner's next promise.
  * @type {Number}
  */
@@ -124,7 +130,8 @@ export function parseDatedItems(text) {
  * @param {Object} [options={}]
  * @param {String} [options.sourcePath=''] Resolved `datedItemsSourcePath` leaf value.
  * @param {Date|String|Number} [options.now=new Date()] Current time used to derive the UTC calendar date.
- * @param {String} [options.owner] Handle without `@`; only this owner's rows are read, and `next` holds all of them.
+ * @param {String} [options.owner] Handle without `@`; only rows whose `owner` or `seats` name it are read, and `next`
+ *   holds all of them.
  * @param {Function} [options.readFile=fs.readFileSync] Injectable file reader (`(path, 'utf8') => string`).
  * @returns {{
  *   status: ('unconfigured'|'unreadable'|'ok'),
@@ -181,7 +188,7 @@ export function readDatedItems({
           missing        = [];
 
     register.rows.forEach((row, index) => {
-        if (!row || typeof row !== 'object' || (owner && row.owner !== owner)) {
+        if (!row || typeof row !== 'object' || (owner && row.owner !== owner && !(Array.isArray(row.seats) && row.seats.includes(owner)))) {
             return;
         }
 
@@ -219,9 +226,24 @@ export function readDatedItems({
     };
 }
 
+/** @summary Picks the open P0 out of one {@link readDatedItems} answer, or `null`. */
+const findOpenP0 = ({overdue, next, missing}) => [...overdue, ...next, ...missing].find(row => row.kind === P0_KIND) ?? null;
+
 /**
- * @summary Returns the one row a seat has to move first: its look back once it is due, else its open row with the
- * earliest date, overdue or due within {@link NEXT_PROMISE_DAYS}.
+ * @summary Returns the open P0 that binds a seat, dated or not, or `null`.
+ * @param {Object} options
+ * @param {String} options.identity The seat, `@<handle>`.
+ * @param {String} [options.sourcePath] As in {@link readDatedItems}.
+ * @param {Function} [options.readFile] As in {@link readDatedItems}.
+ * @returns {Object|null}
+ */
+export function readOpenP0({identity, readFile, sourcePath}) {
+    return findOpenP0(readDatedItems({owner: identity.replace(/^@/, ''), readFile, sourcePath}));
+}
+
+/**
+ * @summary Returns the one row a seat has to move first: an open P0 ({@link readOpenP0}), then its look back once it is
+ * due, else its open row with the earliest date, overdue or due within {@link NEXT_PROMISE_DAYS}.
  *
  * The look back comes before an older missed row, because it decides what becomes of that one. A row whose date
  * was moved is still found here, while `overdue` loses it.
@@ -233,11 +255,12 @@ export function readDatedItems({
  * @returns {Object|null} The register row, `null` without one or without a readable register.
  */
 export function readNextPromise({identity, now = new Date(), readFile, sourcePath}) {
-    const {overdue, next, today} = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
+    const items                  = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
+          {overdue, next, today} = items,
           lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS),
           isLookBackDue          = row => row.kind === LOOK_BACK_KIND && row.due <= today;
 
-    return [...overdue, ...next]
+    return findOpenP0(items) ?? [...overdue, ...next]
         .filter(row => row.due <= lastDay)
         .sort((a, b) => isLookBackDue(b) - isLookBackDue(a) || a.due.localeCompare(b.due))[0] ?? null;
 }
