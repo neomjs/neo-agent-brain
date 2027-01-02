@@ -2698,4 +2698,61 @@ test.describe('publishExecutor (#979)', () => {
             refused: REFUSAL_CODES.scheduledFor
         });
     });
+
+    test('RA-1 (#3135): switch store rejects non-string states and publishExecutor fails closed on unknown or coerced switch states', async () => {
+        const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-switch-ra1-'));
+
+        try {
+            const store = createPublishSwitchStore({custodyDir: tempRoot});
+
+            expect(await store.setSwitch({
+                peer        : PEER_ID,
+                channel     : 'x',
+                to          : [SWITCH_STATES.approveEach],
+                expectedFrom: SWITCH_STATES.approveEach,
+                reason      : '',
+                who         : '@tobiu'
+            })).toMatchObject({ok: false, refused: REFUSAL_CODES.state, code: REFUSAL_CODES.state});
+
+            expect(await store.setSwitch({
+                peer        : PEER_ID,
+                channel     : 'x',
+                to          : SWITCH_STATES.approveEach,
+                expectedFrom: [SWITCH_STATES.approveEach],
+                who         : '@tobiu'
+            })).toMatchObject({ok: false, refused: REFUSAL_CODES.expectedFrom, code: REFUSAL_CODES.expectedFrom});
+
+            // Manually corrupting disk storage with a non-string array state falls back to 'approve each'
+            await fs.writeFile(
+                path.join(tempRoot, 'publish-switches.json'),
+                JSON.stringify({[`${PEER_ID}:x`]: {peer: PEER_ID, channel: 'x', state: [SWITCH_STATES.approveEach]}}, null, 2)
+            );
+            expect(await store.getSwitchState({peer: PEER_ID, channel: 'x'})).toBe(SWITCH_STATES.approveEach);
+
+            let platformCalls = 0;
+
+            for (const [idx, badSwitchState] of [[SWITCH_STATES.approveEach], 'unrecognized-state', null, {}].entries()) {
+                const req = seedApprovedRequest({
+                    requestId: `MESSAGE:31350000-0000-4000-8000-00000000000${idx}`,
+                    approved : false
+                });
+                const res = await publish(req.requestId, req.currentRevision.revisionDigest, {
+                    mailbox    : createInMemoryMailbox({[req.requestId]: req}),
+                    credentials: {'x:@neomjs': {accessToken: SECRET}},
+                    switchStore: {getSwitchState: async () => badSwitchState},
+                    platform   : {
+                        async publishPost() {
+                            platformCalls++;
+                            return {providerId: 'must-never-publish'};
+                        }
+                    }
+                });
+                expect(res).toMatchObject({ok: false, state: PUBLICATION_STATES.refused, refused: REFUSAL_CODES.switch});
+            }
+
+            expect(platformCalls).toBe(0);
+        } finally {
+            await fs.rm(tempRoot, {recursive: true, force: true});
+        }
+    });
 });

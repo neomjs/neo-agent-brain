@@ -1,5 +1,6 @@
 import crypto                                                   from 'node:crypto';
 import {canonicalizeDeterministicJsonValue}                     from '../../shared/canonicalJson.mjs';
+import {EXPIRABLE_TASK_STATES}                                  from '../taskAssignmentContract.mjs';
 import {isNonEmptyString, isPlainObject, resolvePrincipalClass} from './mailboxReadStateClassifier.mjs';
 
 export {canonicalizeDeterministicJsonValue} from '../../shared/canonicalJson.mjs';
@@ -529,6 +530,21 @@ export function assemblePublishRevisionBundle(validated, {
         task                                                             = baseTask ? {...baseTask, ...taskFields} : null;
 
     return {publishFields, revisionDigest, revision, revisions, publication, nodeFields, taskFields, task};
+}
+
+/**
+ * @summary Asserts that a `requestPublish` Task is still queued and non-terminal before
+ * editing or approving it.
+ * @param {Object} storedState Stored mutable Task/publication state.
+ * @param {String} targetId MESSAGE node id.
+ * @param {String} verb Action verb (`'edit'` or `'approve'`).
+ * @throws {Error} With `code: 'refused: state'`.
+ */
+export function assertPublishRequestActionable(storedState, targetId, verb) {
+    const currentPubState  = storedState?.publication?.state || 'queued';
+    const currentTaskState = storedState?.task?.state || 'Submitted';
+    assertPublish(currentPubState === 'queued', 'refused: state', `Cannot ${verb} requestPublish ${targetId} while publication state is '${currentPubState}' (must be 'queued').`);
+    assertPublish(EXPIRABLE_TASK_STATES.includes(currentTaskState), 'refused: state', `Cannot ${verb} requestPublish ${targetId} while Task state is '${currentTaskState}'.`);
 }
 
 /**

@@ -4287,11 +4287,7 @@ class MailboxService extends Base {
             this._loadPublishRequestContext(targetId, 'editPublishRequest');
 
         publishDigest.assertPublish(isAssignee || isOriginator, 'refused: unauthorized', `Caller '${me}' is neither assignee nor originator for ${targetId}.`);
-
-        const currentPubState  = storedState.publication?.state || 'queued';
-        const currentTaskState = storedState.task?.state || 'Submitted';
-        publishDigest.assertPublish(currentPubState === 'queued', 'refused: state', `Cannot edit requestPublish ${targetId} while publication state is '${currentPubState}' (must be 'queued').`);
-        publishDigest.assertPublish(taskContract.EXPIRABLE_TASK_STATES.includes(currentTaskState), 'refused: state', `Cannot edit requestPublish ${targetId} while Task state is '${currentTaskState}'.`);
+        publishDigest.assertPublishRequestActionable(storedState, targetId, 'edit');
 
         const rawUpdates = isPlainObject(patch) ? patch : inlinePatch;
         publishDigest.assertNoForbiddenPublishSecretKey(rawUpdates, 'in editPublishRequest');
@@ -4398,6 +4394,7 @@ class MailboxService extends Base {
             this._loadPublishRequestContext(targetId, 'approvePublishRevision');
 
         publishDigest.assertHumanPublishAssignee(db, me, isAssignee, 'approve a requestPublish revision');
+        publishDigest.assertPublishRequestActionable(storedState, targetId, 'approve');
 
         const currentRevision = publishDigest.requireActivePublishRevision(storedState, targetId, 'approve');
         publishDigest.assertPublishDigestMatches(revisionDigest, currentRevision.revisionDigest, currentRevision.revisionNumber, {

@@ -9634,6 +9634,15 @@ test.describe('Neo.ai.services.memory-core.MailboxService — TTL Sweeper (#1033
                 )
             ).rejects.toMatchObject({code: 'refused: task-terminal'});
 
+            await expect(
+                RequestContextService.run({agentIdentityNodeId: '@tobiu'}, () =>
+                    MailboxService.approvePublishRevision({
+                        taskId        : terminalTaskCandidate.messageId,
+                        revisionDigest: terminalTaskCandidate.revisionDigest
+                    })
+                )
+            ).rejects.toMatchObject({code: 'refused: state'});
+
             // The TTL sweeper expires a queued requestPublish Task and writes publication.state = 'refused' (`refused: expired`), while excluding in-flight ('publishing') tasks
             const expiredCandidate = await RequestContextService.run({agentIdentityNodeId: '@neo-gemini-maryam'}, async () => {
                 return await MailboxService.addMessage({

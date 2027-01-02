@@ -37,6 +37,7 @@ import {
     PUBLISH_CHANNELS,
     SWITCH_STATES,
     SWITCH_STATE_RANK,
+    isValidSwitchState,
     REFUSAL_CODES,
     LINKEDIN_TOKEN_MAX_AGE_MS,
     X_REFRESH_MARGIN_MS,
@@ -57,6 +58,7 @@ export {
     PUBLISH_CHANNELS,
     SWITCH_STATES,
     SWITCH_STATE_RANK,
+    isValidSwitchState,
     REFUSAL_CODES,
     LINKEDIN_TOKEN_MAX_AGE_MS,
     X_REFRESH_MARGIN_MS,
@@ -517,7 +519,7 @@ async function evaluateSwitchAndApproval({
     readFamilySource = null,
     nowMs            = Date.now()
 }) {
-    if (!Object.hasOwn(SWITCH_STATE_RANK, switchState)) {
+    if (!isValidSwitchState(switchState)) {
         return refuse(REFUSAL_CODES.switch, `unknown or disabled publish switch state '${String(switchState)}'`);
     }
 
@@ -539,7 +541,7 @@ async function evaluateSwitchAndApproval({
     // 2. If the queued request recorded a required releaseState and the switch read at publish
     //    time was downgraded below that releaseState without an explicit operator approval for this
     //    digest, refuse with `refused: switch`.
-    if (releaseState && Object.hasOwn(SWITCH_STATE_RANK, releaseState)) {
+    if (isValidSwitchState(releaseState)) {
         if (SWITCH_STATE_RANK[switchState] < SWITCH_STATE_RANK[releaseState] && !approval) {
             return refuse(REFUSAL_CODES.switch, `switch for ${requester ?? 'peer'} × ${currentRevision.payload?.channel ?? 'channel'} is '${switchState}' at publish time, below queued release state '${releaseState}'`);
         }
@@ -625,8 +627,11 @@ async function evaluateSwitchAndApproval({
         return {ok: true};
     }
 
-    // switchState === SWITCH_STATES.autoApprove
-    return {ok: true};
+    if (switchState === SWITCH_STATES.autoApprove) {
+        return {ok: true};
+    }
+
+    return refuse(REFUSAL_CODES.switch, `unknown or disabled publish switch state '${String(switchState)}'`);
 }
 
 /**

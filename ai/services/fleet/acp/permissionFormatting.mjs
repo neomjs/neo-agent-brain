@@ -34,6 +34,9 @@ const
         0x1D159 // MUSICAL SYMBOL NULL NOTEHEAD
     ]),
     UNICODE_HIDDEN_RE    = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
+    EMOJI_KEYCAP_BASE_RE = /[0-9#*]/,
+    EXTENDED_PICT_RE     = /\p{Extended_Pictographic}/u,
+    EMOJI_MODIFIER_RE    = /\p{Emoji_Modifier}/u,
     PLAIN_SUMMARY_KEY_RE = /^[A-Za-z0-9_.-]{1,40}$/,
     COMMAND_KEYS         = Object.freeze(['command', 'cmd', 'script']),
     PATH_SCALAR_KEYS  = Object.freeze([
@@ -80,26 +83,62 @@ function formatCodePoint(cp) {
 }
 
 /**
+ * @summary Reports whether one hidden code point is a normal prose line break (`\n`) or part of a
+ * valid emoji presentation/ZWJ sequence (`❤️`, `👨‍👩‍👧`, `1️⃣`) rather than invisible obfuscation.
+ * @param {String[]} chars Unicode scalar sequence of the full text.
+ * @param {Number}   index Current index in `chars`.
+ * @param {Number}   cp    Numeric Unicode code point at `index`.
+ * @returns {Boolean}
+ * @private
+ */
+function isProseAllowedCodePoint(chars, index, cp) {
+    if (cp === 0x0A) return true;
+
+    const prev = index > 0 ? chars[index - 1] : '',
+          next = index + 1 < chars.length ? chars[index + 1] : '';
+
+    if (cp === 0xFE0E || cp === 0xFE0F) {
+        return EXTENDED_PICT_RE.test(prev) || (EMOJI_KEYCAP_BASE_RE.test(prev) && next === '\u20E3')
+    }
+
+    if (cp === 0x200D) {
+        const joinedPrev = EXTENDED_PICT_RE.test(prev)
+            || EMOJI_MODIFIER_RE.test(prev)
+            || (prev === '\uFE0F' && index >= 2 && EXTENDED_PICT_RE.test(chars[index - 2]));
+
+        return joinedPrev && EXTENDED_PICT_RE.test(next)
+    }
+
+    return false
+}
+
+/**
  * @summary Replaces every invisible, control, format, bidi-override/isolate, and non-ASCII space
  * character in `input` with an explicit `[U+XXXX]` marker so hidden command/path obfuscation is
  * immediately visible to a reviewer. Ordinary printable ASCII and standard space (`U+0020`) pass
- * through unchanged.
- * @param {*} input
+ * through unchanged. When `prose` is `true`, real `\n` line breaks and valid emoji variation/ZWJ
+ * sequences pass through unchanged while genuinely hidden characters are still revealed.
+ * @param {*}       input
+ * @param {Object}  [options={}]
+ * @param {Boolean} [options.prose=false]
  * @returns {{hiddenCodePoints: String[], text: String}}
  */
-export function revealInvisibleCharacters(input) {
+export function revealInvisibleCharacters(input, {prose = false} = {}) {
     if (typeof input !== 'string' || !input.length) {
         return {hiddenCodePoints: [], text: ''}
     }
 
     const
+        chars = [...input],
         found = new Set(),
         parts = [];
 
-    for (const char of input) {
-        const cp = char.codePointAt(0);
+    for (let i = 0; i < chars.length; i++) {
+        const
+            char = chars[i],
+            cp   = char.codePointAt(0);
 
-        if (isHiddenCodePoint(char, cp)) {
+        if (isHiddenCodePoint(char, cp) && !(prose && isProseAllowedCodePoint(chars, i, cp))) {
             const label = formatCodePoint(cp);
 
             found.add(label);

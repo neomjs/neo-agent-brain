@@ -26,7 +26,7 @@ import {createFleetCockpitStatus, createFleetRosterCapabilities, createNotWiredC
 import {sameOperatorPresence, writeOperatorPresenceRecord}                                                                                     from './operatorPresenceRecord.mjs';
 import {invokeSeatSleep}                                                                                                                       from './seatSleepControl.mjs';
 import {createAdmittedPublishFamilyResolver, createPublishExecutor, createPublishSwitchStore}                                                  from './publishExecutor.mjs';
-import {approvePublishRevisionWithConfirmation, setPublishSwitchWithConfirmation}                                                              from './publishConfirmation.mjs';
+import {askPublishApprovalConfirmation, askPublishSwitchConfirmation}                                                                          from './publishConfirmation.mjs';
 import {isSeatFamilyIdentifier, parseSeatFamilyDetailQuery, relayManualFamilyAct, seatFamilyDetailUnavailable, unwiredManualFamilyActResponse} from './familyManualAct.mjs';
 import {createNotApplicableModelLaneState, refuseUnwiredModelLaneSet}                                                                          from './modelLaneService.mjs';
 import {FLEET_COCKPIT_SOURCES}                                                                                                                 from '../../../src/fleet/contract/cockpit.mjs';
@@ -2048,11 +2048,18 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     approvePublishRevision(params = {}) {
-        return approvePublishRevisionWithConfirmation({
-            writer       : this.composeWriter,
+        const confirmed = isPlainObject(params) ? params.confirmed : undefined;
+        if (confirmed !== undefined && typeof confirmed !== 'boolean') return {status: 'rejected', reason: 'approvePublishRevision: confirmed must be a boolean'};
+        if (confirmed !== true) return askPublishApprovalConfirmation({writer: this.composeWriter, params, resolveViewer: () => this.resolveViewerIdentity()});
+
+        return runPublishWrite(this.composeWriter, {
+            op             : 'approvePublishRevision',
+            unwiredLabel   : 'approval',
             params,
-            resolveViewer: () => this.resolveViewerIdentity(),
-            onApproved   : () => { questionsCacheEpoch++ }
+            refusedFallback: 'approval refused',
+            buildPayload   : ({revisionDigest, revisionNumber}) => !isNonEmptyString(revisionDigest)
+                ? {status: 'rejected', reason: 'approvePublishRevision: revisionDigest must be a non-empty string'}
+                : {revisionDigest: revisionDigest.trim(), ...(revisionNumber !== undefined ? {revisionNumber} : {})}
         })
     }
 
@@ -2119,11 +2126,15 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>|Object}
      */
     setPublishSwitch(params = {}) {
-        return setPublishSwitchWithConfirmation({
-            store        : this.getPublishSwitchStore(),
-            resolveViewer: () => this.resolveViewerIdentity(),
-            params
-        })
+        const store = this.getPublishSwitchStore();
+        if (typeof store?.setSwitch !== 'function') return {status: 'not-wired', reason: 'fleet: publish switch store not wired'};
+        const viewer = this.resolveViewerIdentity();
+        if (!viewer?.ok) return viewer;
+        const {peer, channel, to, expectedFrom, reason, confirmed} = isPlainObject(params) ? params : {};
+        if (confirmed !== undefined && typeof confirmed !== 'boolean') return {status: 'rejected', reason: 'setPublishSwitch: confirmed must be a boolean'};
+        const apply = () => store.setSwitch({peer, channel, to, expectedFrom, reason, who: viewer.agentIdentityNodeId});
+
+        return confirmed === true ? apply() : askPublishSwitchConfirmation({store, peer, channel, to, expectedFrom, reason, apply})
     }
 
     /**
