@@ -2627,8 +2627,8 @@ paths:
         meaning: `gravityWell` (1 marks a strategic anchor), `strategicWeight` and `lastActivityAt` (epoch ms), read
         from the field `activitySources` names for the node's kind. A null `lastActivityAt` means the kind has no
         source when `activitySources` omits it, and otherwise that the node lacks a readable field. `counts.unlinked`
-        names the answered nodes with no visible relation. A budget keeps the best-connected nodes, and `truncated`
-        reports only a budget cut.
+        names the answered nodes with no visible relation. A budget cuts messages and other ephemeral nodes first, then
+        the least connected, and `truncated` reports only a budget cut.
       tags: [Graph]
       requestBody:
         required: false
@@ -2639,7 +2639,7 @@ paths:
               properties:
                 maxNodes:
                   type: integer
-                  description: Node budget; a cut keeps the best-connected nodes.
+                  description: Node budget; a cut drops ephemeral kinds first, then the least connected.
                   default: 250000
                 maxEdges:
                   type: integer

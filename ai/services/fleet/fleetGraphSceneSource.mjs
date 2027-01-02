@@ -36,7 +36,7 @@ import {logAndFormatReadFailure} from './fleetReadModelPrimitives.mjs';
  *
  * ## Bounds
  *
- * The node and edge budgets are the graph read's, and its cut keeps the best-connected nodes. The byte budget
+ * The node and edge budgets are the graph read's, and its cut keeps mail behind everything else. The byte budget
  * is this source's, for the hop to the cockpit. v1 declares no continuation token: a read is whole or declared
  * truncated, and the `snapshotId` is the identity a resumable read would bind.
  */

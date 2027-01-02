@@ -26,6 +26,7 @@ import path                          from 'path';
 import Ajv                           from 'ajv';
 import * as yaml                     from 'js-yaml';
 import {createFleetGraphSceneSource} from '../../../../../../ai/services/fleet/fleetGraphSceneSource.mjs';
+import {toSceneColumns}              from '../../../../../../ai/services/memory-core/helpers/sceneColumns.mjs';
 
 /**
  * `GraphService.readSceneGraph` over a real SQLite store: the SQL RLS clause and the `isRlsVisible` recheck
@@ -845,4 +846,120 @@ test.describe('GraphService.readSceneGraph — paged across a large graph', () =
             for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix);
         }
     });
+
+    test.describe('a store whose rows lie in any order', () => {
+        /**
+         * @summary Reads a graph from a store of its own, whose rows lie in the order they're handed over.
+         * @param {Object[]} nodes
+         * @param {Object[]} edges
+         * @param {Object} [budget]
+         * @returns {Promise<Object>} The columnar answer.
+         */
+        async function readStored(nodes, edges, budget) {
+            const
+                GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default,
+                originalDb   = GraphService.db,
+                dbPath       = path.join(os.tmpdir(), `graph-scene-order-${globalThis.crypto.randomUUID()}.sqlite`),
+                storage      = Neo.create(SQLite, {dbPath});
+
+            try {
+                await storage.ready();
+                storage.RequestContextService = {getUserId: () => null};
+                storage.addNodes(nodes);
+                storage.addEdges(edges);
+                GraphService.db = {storage};
+
+                return await GraphService.readSceneGraph(budget)
+            } finally {
+                GraphService.db = originalDb;
+                if (storage.db?.open) storage.db.close();
+                for (const suffix of ['', '-wal', '-shm']) fs.removeSync(dbPath + suffix)
+            }
+        }
+
+        test('the answer is the same, with its nodes and relations in the order of their texts', async () => {
+            const
+                nodes = ['b', 'd', 'B', 'a', 'c'].map(id => node(id)),
+                edges = [
+                    edge('e-1', 'c', 'a', 'RESOLVES'),
+                    edge('e-2', 'a', 'b', 'RESOLVES'),
+                    edge('e-3', 'a', 'b', 'MENTIONS'),
+                    edge('e-4', 'c', 'a', 'RESOLVES'), // the same relation a second time
+                    edge('e-5', 'B', 'c', 'MENTIONS'),
+                    edge('e-6', 'b', 'a', 'MENTIONS')
+                ],
+                answer   = await readStored(nodes, edges),
+                reversed = await readStored(nodes.toReversed(), edges.toReversed());
+
+            expect(rowsOf(answer)).toEqual({
+                nodes: ['B', 'a', 'b', 'c', 'd'],
+                edges: ['B -MENTIONS-> c', 'a -MENTIONS-> b', 'a -RESOLVES-> b', 'b -MENTIONS-> a', 'c -RESOLVES-> a']
+            });
+            expect(answer.counts).toEqual({nodes: 5, edges: 5, unlinked: 1});
+            expect(JSON.stringify(reversed)).toBe(JSON.stringify(answer))
+        });
+
+        test('a node budget cuts the messages before any work, however well connected they are', async () => {
+            const
+                work     = ['issue-1', 'issue-2', 'pr-3'].map(id => node(id)),
+                messages = [1, 2, 3].map(index => node(`MESSAGE:${index}`, {kind: 'MESSAGE'})),
+                edges    = [
+                    edge('w-1', 'pr-3', 'issue-1', 'RESOLVES'),
+                    // the third message names everything, the first two name each other
+                    ...['issue-1', 'pr-3', 'MESSAGE:1', 'MESSAGE:2'].map(id => edge(`m-3-${id}`, 'MESSAGE:3', id, 'REFERENCES')),
+                    edge('m-1-2', 'MESSAGE:1', 'MESSAGE:2', 'IN_REPLY_TO')
+                ],
+                roomForOne  = await readStored([...messages, ...work], edges, {maxNodes: 4}),
+                roomForNone = await readStored([...messages, ...work], edges, {maxNodes: 2});
+
+            expect(roomForOne.nodes.ids, 'issue-2 has no relation and stays; of the messages the best connected does').toEqual(['MESSAGE:3', 'issue-1', 'issue-2', 'pr-3']);
+            expect(roomForOne.truncated.nodes).toBe(true);
+            expect(roomForNone.nodes.ids, 'among work the degree decides').toEqual(['issue-1', 'pr-3'])
+        });
+
+        test('a whole answer has its nodes in the order of SQLite, relations and ties go by the code units', async () => {
+            const
+                // SQLite puts U+E000 first. In code units U+10000 comes first, as a pair that begins with U+D800.
+                [near, far] = ['node:\u{e000}', 'node:\u{10000}'],
+                nodes       = ['z', far, 'a', near].map(id => node(id)),
+                edges       = [edge('e-1', near, 'a'), edge('e-2', far, 'a')],
+                db          = Neo.create(SQLite, {dbPath: ':memory:'});
+
+            await db.ready();
+            db.addNodes(nodes);
+
+            const
+                whole = await readStored(nodes, edges),
+                cut   = await readStored(nodes, edges, {maxNodes: 2});
+
+            expect(whole.nodes.ids).toEqual(db.db.prepare('SELECT id FROM Nodes ORDER BY id').pluck().all());
+            expect(whole.nodes.ids).toEqual(['a', near, far, 'z']);
+            expect(whole.edges, 'from the far one, then from the near one').toEqual([2, 0, 0, 1, 0, 0]);
+            expect(cut.nodes.ids, 'both have one relation, and there is room for one').toEqual(['a', far]);
+            expect(cut.edges).toEqual([1, 0, 0]);
+
+            db.db.close()
+        })
+    });
+
+    test('no relation is lost where nodes times nodes times types is more than a double can count', async () => {
+        const
+            types    = Array.from({length: 2 ** 13}, (item, index) => `TYPE_${String(index).padStart(4, '0')}`),
+            row      = id => ({id, kind: 'ISSUE', label: id, authoredBy: null, assignedTo: null, memoryOf: null, state: null, gravityWell: 0, strategicWeight: null, lastActivityAt: null}),
+            unlinked = row('a');
+
+        // the last two nodes are linked by one relation of each type, and by the first and the last type twice
+        for (const count of [2 ** 20, 2 ** 20 + 1]) {
+            const
+                nodes     = new Array(count - 2).fill(unlinked).concat(row('y'), row('z')),
+                relations = [0, ...types.keys(), types.length - 1].flatMap(type => [count - 1, count - 2, type]),
+                answer    = await toSceneColumns({budget: {maxNodes: 2, maxEdges: 10000}, nodes, relations, sources: {}, types, yieldThread: async () => {}});
+
+            expect(answer.nodes.ids).toEqual(['y', 'z']);
+            expect(answer.types, `${count} nodes`).toEqual(types);
+            expect(answer.edges).toEqual(types.flatMap((type, index) => [1, 0, index]));
+            expect(answer.counts).toEqual({nodes: 2, edges: types.length, unlinked: 0});
+            expect(answer.truncated).toEqual({nodes: true, edges: false})
+        }
+    })
 });
