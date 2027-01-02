@@ -496,6 +496,24 @@ test.describe('RemDigestion.executeRemCycle typed outcome contract', () => {
         expect(outcome.remBatchSaturated).toBe(false);
     });
 
+    test('operator-paused chat lane skips executeRemCycle quietly before readiness probe or session extraction', async () => {
+        const {writeModelLaneDecision} = await import('../../../../../ai/services/graph/lmsModelLaneStore.mjs');
+        const laneRecordPath           = path.join(tmpDir, 'lms-model-lanes.json');
+
+        await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'chat', enabled: false, by: 'owner:github:1'});
+
+        let readinessCalls = 0, processCalls = 0;
+        RemDigestion.checkProviderReadiness    = async () => { readinessCalls++; return {ready: true}; };
+        RemDigestion.processUndigestedSessions = async () => { processCalls++; return {}; };
+
+        const outcome = await executeRemCycle({reason: 'unit-test-chat-paused', includeDecay: false, laneRecordPath});
+
+        expect(outcome.status).toBe('skipped');
+        expect(outcome.reasonCode).toBe('chat-lane-paused');
+        expect(readinessCalls).toBe(0);
+        expect(processCalls).toBe(0);
+    });
+
     test('spec has zero shared-config mutations under the B4 lint gate (#1098)', async () => {
         const source = await readFile(__filename, 'utf8');
         expect(findSharedConfigMutations(source)).toEqual([]);

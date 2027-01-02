@@ -194,7 +194,6 @@ function applyConfiguredLmsTask(tasks, {ensureLmsModelsLoadedFn, taskLog}) {
                 contextLengths          : preloadConfig.contextLengths,
                 parallels               : preloadConfig.parallels,
                 roleByModel,
-                modelLaneStateDir       : AiConfig.orchestrator.dataDir,
                 allowPartial            : true,
                 attempts                : AiConfig.orchestrator.providerReadiness.attempts,
                 delayMs                 : AiConfig.orchestrator.providerReadiness.delayMs,

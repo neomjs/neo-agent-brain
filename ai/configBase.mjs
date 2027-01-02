@@ -3008,9 +3008,22 @@ class ConfigBase extends ConfigProvider {
                  * @type {Object}
                  */
                 lms: {
-                    enabled           : leaf(false, 'NEO_ORCHESTRATOR_LMS_ENABLED', 'boolean'),
-                    model             : leaf('qwen3-embedding-8b', 'NEO_ORCHESTRATOR_LMS_MODEL', 'string'),
-                    port              : leaf('1234', 'NEO_ORCHESTRATOR_LMS_PORT', 'string'),
+                    enabled: leaf(false, 'NEO_ORCHESTRATOR_LMS_ENABLED', 'boolean'),
+                    model  : leaf('qwen3-embedding-8b', 'NEO_ORCHESTRATOR_LMS_MODEL', 'string'),
+                    port   : leaf('1234', 'NEO_ORCHESTRATOR_LMS_PORT', 'string'),
+                    /**
+                     * Absolute path to the host-edge LM Studio operator lane-switch record
+                     * (`lms-model-lanes.json`), as this process sees it. The host-edge posture binds
+                     * this to `<host-edge stateDir>/lms-model-lanes.json`; the local container-plane
+                     * overlay binds the host-edge state directory read-only and points `orchestrator`
+                     * and `mc-server` at `/app/host-edge/lms-model-lanes.json`. Empty means no
+                     * lane-switch record is declared (cloud, Ollama, or unconfigured deployments: both
+                     * lanes stay enabled by default and the Fleet control answers `not-applicable`).
+                     * Not a plane member: host-edge consumer config outside the plane data root, like
+                     * `focusV1ProjectionPath` and `fleet.wakeReceiverRecordsDir`.
+                     * @type {string}
+                     */
+                    laneRecordPath    : leaf('', 'NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH', 'string'),
                     loadFailureCircuit: {
                         maxEquivalentFailures: leaf(3, 'NEO_ORCHESTRATOR_LMS_LOAD_FAILURE_MAX_EQUIVALENT', 'number'),
                         halfOpenAfterMs      : leaf(15 * 60 * 1000, 'NEO_ORCHESTRATOR_LMS_LOAD_FAILURE_HALF_OPEN_MS', 'number')

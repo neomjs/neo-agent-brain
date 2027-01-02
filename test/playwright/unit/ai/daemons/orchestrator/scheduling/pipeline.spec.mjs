@@ -2347,4 +2347,85 @@ test.describe('orchestrator/scheduling/pipeline — kbSync cascade authorization
             }
         });
     });
+
+    test('buildOrchestratorSchedulingOptions forwards embedDrainLivenessWatchdogLaneRecordPath into the live watchdog pipeline', async () => {
+        const {appendWalMemory}                         = await import('../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs');
+        const {writeModelLaneDecision}                  = await import('../../../../../../../ai/services/graph/lmsModelLaneStore.mjs');
+        const {clearEmbeddingLaneWatchdogFallbackCache} = await import('../../../../../../../ai/daemons/orchestrator/scheduling/embedDrainLivenessWatchdog.mjs');
+
+        const tmpDir         = await fs.mkdtemp(path.join(os.tmpdir(), 'neo-pipeline-lane-record-wire-'));
+        const walDir         = path.join(tmpDir, 'wal');
+        const laneRecordPath = path.join(tmpDir, 'lms-model-lanes.json');
+
+        try {
+            clearEmbeddingLaneWatchdogFallbackCache();
+            await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'embedding', enabled: false, by: 'owner:github:1', reason: 'Pause embedding'});
+            await appendWalMemory({
+                id       : 'm-stale-wire',
+                timestamp: Date.now() - 8 * 60 * 60 * 1000,
+                metadata : {prompt: 'p', response: 'r', thought: 't'},
+                document : 'doc'
+            }, {dir: walDir, planeId: 'test-memory-plane'});
+
+            const outcomes         = [];
+            const alarmCalls       = [];
+            const taskState        = {'embed-drain-liveness-watchdog': {running: false, lastRunAt: 0}};
+            const taskStateService = {
+                getState()      { return taskState; },
+                getTaskState(n) { return taskState[n]; },
+                markStarted(n)  { taskState[n].running = true; taskState[n].lastRunAt = Date.now(); },
+                markCompleted(n){ taskState[n].running = false; },
+                markFailed(n)   { taskState[n].running = false; }
+            };
+
+            const orchestrator = makeOrchestratorAdapterFixture({
+                taskStateService,
+                embedDrainLivenessWatchdogWalDir        : walDir,
+                embedDrainLivenessWatchdogThresholdMs   : 6 * 60 * 60 * 1000,
+                embedDrainLivenessWatchdogLaneRecordPath: laneRecordPath,
+                embedDrainLivenessWatchdogGetDueTask    : () => ({
+                    taskName: 'embed-drain-liveness-watchdog',
+                    source  : 'periodic-health-check',
+                    reason  : 'periodic-health-check:1'
+                }),
+                embedDrainLivenessAlarmDispatcher: async payload => { alarmCalls.push(payload); },
+                healthService                    : {
+                    recordTaskOutcome(taskName, status, details) { outcomes.push({taskName, status, details}); }
+                },
+                maintenanceBackpressureService: {
+                    getActiveHeavyMaintenanceTask() { return null; },
+                    isHeavyMaintenanceTask()        { return false; },
+                    isHeavyMaintenanceConflict()    { return false; },
+                    recordDeferral()                {}
+                }
+            });
+
+            const registry = [TASK_REGISTRY.find(d => d.taskName === 'embed-drain-liveness-watchdog')];
+            const options  = buildOrchestratorSchedulingOptions({
+                orchestrator,
+                config: makeAdapterConfig(),
+                now   : Date.now(),
+                registry
+            });
+
+            // Key assertion: buildOrchestratorSchedulingOptions must wire the laneRecordPath key into runtime.
+            expect(options.runtime.embedDrainLivenessWatchdogLaneRecordPath).toBe(laneRecordPath);
+
+            runSchedulingPipeline(options);
+
+            const deadline = Date.now() + 2000;
+            while (Date.now() < deadline && (taskState['embed-drain-liveness-watchdog'].running || !outcomes.some(o => o.status === 'completed' || o.status === 'failed'))) {
+                await new Promise(resolve => setTimeout(resolve, 10));
+            }
+
+            expect(alarmCalls).toHaveLength(0);
+            expect(outcomes.some(o => o.status === 'failed')).toBe(false);
+            const completed = outcomes.find(o => o.status === 'completed');
+            expect(completed).toBeTruthy();
+            expect(completed.details.intentionallyPaused).toBe(true);
+        } finally {
+            clearEmbeddingLaneWatchdogFallbackCache();
+            await fs.remove(tmpDir);
+        }
+    });
 });

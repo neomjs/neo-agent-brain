@@ -6,6 +6,7 @@ import path                  from 'path';
 import Neo                   from 'neo.mjs/src/Neo.mjs';
 import * as core             from 'neo.mjs/src/core/_export.mjs';
 import AiConfig              from '../../../../../../ai/config.template.mjs';
+import {snapshotAiConfig}    from '../../services/memory-core/util.mjs';
 import {Orchestrator}        from '../../../../../../ai/daemons/orchestrator/Orchestrator.mjs';
 import MailboxService        from '../../../../../../ai/services/memory-core/MailboxService.mjs';
 import RequestContextService from '../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs';
@@ -3532,6 +3533,24 @@ test.describe('#1756 — Orchestrator defect-note publisher and DiskPressureDefe
             orchestrator.destroy();
             fs.removeSync(tmpDir);
             fs.removeSync(relocatedDir);
+        }
+    });
+
+    test('embedDrainLivenessWatchdogLaneRecordPath getter reads AiConfig.orchestrator.lms.laneRecordPath on a real Orchestrator instance', () => {
+        const tmpDir         = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-orch-lane-record-getter-')),
+              laneRecordPath = path.join(tmpDir, 'lms-model-lanes.json'),
+              orchestrator   = Neo.create(Orchestrator, {
+                  dataDir      : tmpDir,
+                  healthService: {recordTaskOutcome() {}}
+              }),
+              restore        = snapshotAiConfig(AiConfig, {'orchestrator.lms.laneRecordPath': laneRecordPath});
+
+        try {
+            expect(orchestrator.embedDrainLivenessWatchdogLaneRecordPath).toBe(laneRecordPath);
+        } finally {
+            restore();
+            orchestrator.destroy();
+            fs.removeSync(tmpDir);
         }
     });
 });

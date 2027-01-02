@@ -98,6 +98,7 @@ export function buildHostEdgeEnv({stateDir = resolveHostEdgeStateDir()} = {}) {
         NEO_AI_ORCHESTRATOR_AUTHORITY_PROFILE: 'host-edge',
         [HOST_EDGE_STATE_DIR_ENV]            : stateDir,
         NEO_FOCUS_V1_PROJECTION_PATH         : path.join(stateDir, 'focus-v1-projection.json'),
+        NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH: path.join(stateDir, 'lms-model-lanes.json'),
 
         // 3. Lane closure — the two elected host-edge lanes: LM Studio supervision, and the Neural
         // Link bridge (`taskDefinitions.mjs` `neuralLinkBridge`, on the Neural Link provider's port).

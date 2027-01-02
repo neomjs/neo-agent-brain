@@ -4,202 +4,161 @@ import {mkdtemp, rm}  from 'node:fs/promises';
 import os             from 'node:os';
 import path           from 'node:path';
 import {
-    createLmsModelLaneStore,
-    LMS_MODEL_LANE_DECISIONS_FILENAME,
-    LMS_MODEL_LANE_OBSERVED_FILENAME,
-    partitionLmsModelsByLaneDecision
+    partitionLmsModelsByLaneDecision,
+    readModelLaneRecordSync,
+    writeModelLaneDecision
 } from '../../../../../../ai/services/graph/lmsModelLaneStore.mjs';
 
-test.describe('lmsModelLaneStore — durable host-edge operator lane decisions and residency snapshot', () => {
-    let stateDir;
+test.describe('lmsModelLaneStore — single atomic lane record and model role partitioning', () => {
+    let tmpDir, recordPath;
 
     test.beforeEach(async () => {
-        stateDir = await mkdtemp(path.join(os.tmpdir(), 'neo-lms-model-lane-store-'));
+        tmpDir     = await mkdtemp(path.join(os.tmpdir(), 'neo-lms-model-lane-store-'));
+        recordPath = path.join(tmpDir, 'lms-model-lanes.json');
     });
 
     test.afterEach(async () => {
-        await rm(stateDir, {recursive: true, force: true});
+        await rm(tmpDir, {recursive: true, force: true});
     });
 
-    test('AC-3: missing record means both lanes are on with revision 0 and healthy record status', async () => {
-        const store = createLmsModelLaneStore({stateDir});
-        const sync  = store.readDecisionsSync();
-        const async = await store.readDecisions();
+    test('AC-3: missing or empty record path defaults to both lanes enabled and healthy', () => {
+        for (const target of [recordPath, '', null]) {
+            const read = readModelLaneRecordSync(target);
 
-        for (const result of [sync, async]) {
-            expect(result.ok).toBe(true);
-            expect(result.exists).toBe(false);
-            expect(result.brokenRecord).toBe(false);
-            expect(result.recordError).toBeNull();
-            expect(result.recordHealth).toEqual({status: 'ok', error: null});
-            expect(result.revision).toBe(0);
-            expect(result.lanes.embedding).toEqual({enabled: true, updatedBy: null, updatedAt: null, reason: null, revision: 0});
-            expect(result.lanes.chat).toEqual({enabled: true, updatedBy: null, updatedAt: null, reason: null, revision: 0});
-            expect(result.history).toEqual([]);
+            expect(read).toEqual({
+                ok          : true,
+                exists      : false,
+                brokenRecord: false,
+                recordError : null,
+                lanes       : {
+                    embedding: {enabled: true, since: null, by: null, reason: null},
+                    chat     : {enabled: true, since: null, by: null, reason: null}
+                }
+            });
         }
     });
 
-    test('atomic write persists decisions across restarts with monotonic CAS revision and append-only history', async () => {
-        let   tick  = Date.UTC(2026, 11, 18, 14, 18, 0);
-        const store = createLmsModelLaneStore({stateDir, now: () => tick});
+    test('atomic temp+rename write persists `{embedding, chat}` cleanly and repeating the same state does not move `since`', async () => {
+        let tick = Date.UTC(2026, 11, 18, 14, 18, 0);
 
-        const first = await store.setLane({
-            lane            : 'chat',
-            enabled         : false,
-            updatedBy       : 'owner:github:42',
-            reason          : 'Drawing film frames',
-            expectedRevision: 0
+        const firstOff = await writeModelLaneDecision({
+            recordPath,
+            lane   : 'chat',
+            enabled: false,
+            by     : 'owner:github:42',
+            reason : 'Drawing film frames',
+            now    : () => tick
         });
 
-        expect(first.ok).toBe(true);
-        expect(first.changed).toBe(true);
-        expect(first.revision).toBe(1);
-        expect(first.entry).toEqual({
-            enabled  : false,
-            updatedBy: 'owner:github:42',
-            updatedAt: '2026-12-18T14:18:00.000Z',
-            reason   : 'Drawing film frames',
-            revision : 1
+        expect(firstOff.ok).toBe(true);
+        expect(firstOff.changed).toBe(true);
+        expect(firstOff.lanes.chat).toEqual({
+            enabled: false,
+            since  : '2026-12-18T14:18:00.000Z',
+            by     : 'owner:github:42',
+            reason : 'Drawing film frames'
         });
 
-        // Stale CAS expectedRevision is refused without mutating disk state.
-        const conflict = await store.setLane({
-            lane            : 'embedding',
-            enabled         : false,
-            updatedBy       : 'owner:github:42',
-            expectedRevision: 0
+        // Saying "off" a second time later must be idempotent and MUST NOT move `since`.
+        tick += 5 * 60 * 1000;
+        const repeatOff = await writeModelLaneDecision({
+            recordPath,
+            lane   : 'chat',
+            enabled: false,
+            by     : 'owner:github:42',
+            reason : 'Second click',
+            now    : () => tick
         });
 
-        expect(conflict).toMatchObject({
-            ok              : false,
-            status          : 'conflict',
-            refused         : 'revision-conflict',
-            code            : 'revision-conflict',
-            currentRevision : 1,
-            expectedRevision: 0
+        expect(repeatOff.ok).toBe(true);
+        expect(repeatOff.changed).toBe(false);
+        expect(repeatOff.lanes.chat.since).toBe('2026-12-18T14:18:00.000Z');
+        expect(repeatOff.lanes.chat.reason).toBe('Drawing film frames');
+
+        // Switching back on advances `since`; repeating "on" does not move it.
+        tick += 8 * 60 * 1000;
+        const backOn = await writeModelLaneDecision({
+            recordPath,
+            lane   : 'chat',
+            enabled: true,
+            by     : 'owner:github:42',
+            reason : 'Renders complete',
+            now    : () => tick
         });
 
-        tick += 13 * 60 * 1000;
-        const second = await store.setLane({
-            lane            : 'chat',
-            enabled         : true,
-            updatedBy       : 'owner:github:42',
-            reason          : 'Renders complete',
-            expectedRevision: 1
+        expect(backOn.ok).toBe(true);
+        expect(backOn.changed).toBe(true);
+        expect(backOn.lanes.chat.since).toBe('2026-12-18T14:31:00.000Z');
+
+        tick += 2 * 60 * 1000;
+        const repeatOn = await writeModelLaneDecision({
+            recordPath,
+            lane   : 'chat',
+            enabled: true,
+            by     : 'owner:github:42',
+            now    : () => tick
         });
 
-        expect(second.ok).toBe(true);
-        expect(second.changed).toBe(true);
-        expect(second.revision).toBe(2);
-        expect(second.history).toHaveLength(2);
-        expect(second.history[0]).toMatchObject({revision: 1, lane: 'chat', from: true, to: false, updatedBy: 'owner:github:42', reason: 'Drawing film frames'});
-        expect(second.history[1]).toMatchObject({revision: 2, lane: 'chat', from: false, to: true, updatedBy: 'owner:github:42', reason: 'Renders complete'});
+        expect(repeatOn.ok).toBe(true);
+        expect(repeatOn.changed).toBe(false);
+        expect(repeatOn.lanes.chat.since).toBe('2026-12-18T14:31:00.000Z');
 
-        // Fresh store instance (simulated restart) reads persisted file cleanly, with no leftover .tmp files.
-        const restarted = createLmsModelLaneStore({stateDir});
-        const persisted = restarted.readDecisionsSync();
-
-        expect(persisted.ok).toBe(true);
-        expect(persisted.exists).toBe(true);
-        expect(persisted.revision).toBe(2);
-        expect(persisted.lanes.chat.enabled).toBe(true);
-        expect(persisted.lanes.chat.updatedBy).toBe('owner:github:42');
-        expect(persisted.lanes.embedding.enabled).toBe(true);
-        expect(persisted.history).toHaveLength(2);
-
-        const files = fs.readdirSync(stateDir);
-        expect(files).toEqual([LMS_MODEL_LANE_DECISIONS_FILENAME]);
+        // Only the single record file exists on disk — no second residency file or .tmp residue.
+        expect(fs.readdirSync(tmpDir)).toEqual(['lms-model-lanes.json']);
+        const onDisk = JSON.parse(fs.readFileSync(recordPath, 'utf8'));
+        expect(Object.keys(onDisk).sort()).toEqual(['chat', 'embedding']);
     });
 
-    test('AC-3: corrupt or schema-invalid decision record leaves last known effective state in place and reports brokenRecord', async () => {
-        const store = createLmsModelLaneStore({stateDir});
+    test('AC-3: corrupt or schema-invalid record preserves fallback state, reports brokenRecord, and blocks clobbering writes', async () => {
+        const written = await writeModelLaneDecision({
+            recordPath,
+            lane   : 'chat',
+            enabled: false,
+            by     : 'owner:github:7',
+            reason : 'Hold chat off'
+        });
 
-        await store.setLane({lane: 'chat', enabled: false, updatedBy: 'owner:github:7', reason: 'Hold chat off'});
-        expect(store.readDecisionsSync().lanes.chat.enabled).toBe(false);
+        expect(written.ok).toBe(true);
+        const lastValid = written.lanes;
 
         // Corrupt the JSON on disk.
-        fs.writeFileSync(path.join(stateDir, LMS_MODEL_LANE_DECISIONS_FILENAME), '{torn json', 'utf8');
+        fs.writeFileSync(recordPath, '{torn json', 'utf8');
 
-        const afterCorrupt = store.readDecisionsSync();
+        const afterCorrupt = readModelLaneRecordSync(recordPath, {fallback: lastValid});
         expect(afterCorrupt.ok).toBe(false);
         expect(afterCorrupt.brokenRecord).toBe(true);
-        expect(afterCorrupt.recordHealth.status).toBe('broken');
         expect(afterCorrupt.recordError).toContain('invalid JSON');
-        // Last known effective state (`chat: off, embedding: on`) stays intact!
         expect(afterCorrupt.lanes.chat.enabled).toBe(false);
         expect(afterCorrupt.lanes.embedding.enabled).toBe(true);
 
-        // A write against a broken record refuses cleanly without clobbering the corrupt file.
-        const writeBlocked = await store.setLane({lane: 'embedding', enabled: false, updatedBy: 'owner:github:7'});
-        expect(writeBlocked).toMatchObject({ok: false, status: 'refused', code: 'broken-record'});
-        expect(fs.readFileSync(path.join(stateDir, LMS_MODEL_LANE_DECISIONS_FILENAME), 'utf8')).toBe('{torn json');
+        // Write against a broken record refuses cleanly without overwriting the corrupt file.
+        const blocked = await writeModelLaneDecision({
+            recordPath,
+            lane   : 'embedding',
+            enabled: false,
+            by     : 'owner:github:7'
+        });
+        expect(blocked).toMatchObject({ok: false, status: 'refused', code: 'broken-record'});
+        expect(fs.readFileSync(recordPath, 'utf8')).toBe('{torn json');
 
-        // Cold start against a schema-invalid record does not crash and surfaces brokenRecord.
+        // Schema-invalid record with no fallback does not crash and surfaces brokenRecord.
         fs.writeFileSync(
-            path.join(stateDir, LMS_MODEL_LANE_DECISIONS_FILENAME),
-            JSON.stringify({schemaVersion: 1, revision: 1, lanes: {embedding: {enabled: 'yes'}, chat: {enabled: true}}, history: []}),
+            recordPath,
+            JSON.stringify({embedding: {enabled: 'yes', since: null, by: null}, chat: {enabled: true, since: null, by: null}}),
             'utf8'
         );
 
-        const coldStore = createLmsModelLaneStore({stateDir});
-        const coldRead  = coldStore.readDecisionsSync();
+        const coldRead = readModelLaneRecordSync(recordPath);
         expect(coldRead.ok).toBe(false);
         expect(coldRead.brokenRecord).toBe(true);
-        expect(coldRead.recordHealth.status).toBe('broken');
         expect(coldRead.recordError).toContain('enabled flag must be a boolean');
         expect(coldRead.lanes.embedding.enabled).toBe(true);
         expect(coldRead.lanes.chat.enabled).toBe(true);
     });
 
-    test('observed residency file writes atomically, reads cleanly, and flags corrupt snapshots', async () => {
-        const store    = createLmsModelLaneStore({stateDir});
-        const snapshot = {
-            schemaVersion: 1,
-            applicable   : true,
-            host         : 'http://127.0.0.1:1234',
-            observedAt   : '2026-12-18T14:20:00.000Z',
-            lanes        : {
-                embedding: {
-                    model                : 'text-embedding-qwen3-embedding-8b',
-                    models               : ['text-embedding-qwen3-embedding-8b'],
-                    loaded               : true,
-                    memoryBytes          : 4680000000,
-                    contextLength        : 32768,
-                    observedAt           : '2026-12-18T14:20:00.000Z',
-                    loadedAgainstDecision: false
-                },
-                chat: {
-                    model                : 'google/gemma-4-26b-a4b',
-                    models               : ['google/gemma-4-26b-a4b'],
-                    loaded               : true,
-                    memoryBytes          : 15641352350,
-                    contextLength        : 131072,
-                    observedAt           : '2026-12-18T14:20:00.000Z',
-                    loadedAgainstDecision: true
-                }
-            }
-        };
-
-        expect(store.readObservationSync()).toMatchObject({ok: true, exists: false, observation: null, health: {status: 'missing'}});
-
-        store.writeObservationSync(snapshot);
-        const readBack = store.readObservationSync();
-
-        expect(readBack.ok).toBe(true);
-        expect(readBack.exists).toBe(true);
-        expect(readBack.brokenObservation).toBe(false);
-        expect(readBack.observation).toEqual(snapshot);
-
-        fs.writeFileSync(path.join(stateDir, LMS_MODEL_LANE_OBSERVED_FILENAME), 'not-json', 'utf8');
-        const broken = await store.readObservation();
-        expect(broken.ok).toBe(false);
-        expect(broken.brokenObservation).toBe(true);
-        expect(broken.health.status).toBe('broken');
-    });
-
     test('partitionLmsModelsByLaneDecision handles distinct lanes, shared chat+embedding models, and unmapped ids', () => {
-        const chatOff = {lanes: {embedding: {enabled: true}, chat: {enabled: false}}};
-        const bothOff = {lanes: {embedding: {enabled: false}, chat: {enabled: false}}};
+        const chatOff = {embedding: {enabled: true}, chat: {enabled: false}};
+        const bothOff = {embedding: {enabled: false}, chat: {enabled: false}};
 
         const distinct = partitionLmsModelsByLaneDecision({
             models     : ['chat-m', 'embed-m', 'extra-unmapped'],

@@ -1,568 +1,306 @@
 /**
  * @module ai/services/fleet/modelLaneService
- * @summary Fleet wire service for reading and setting host-edge LM Studio model-lane switches
+ * @summary Fleet wire service for reading and setting LM Studio model-lane switches
  * (`getModelLaneState` and `setModelLaneState`).
  *
- * Enforces:
- * - **Read-observe honesty:** reports each lane's decision (`enabled`, `updatedBy`, `updatedAt`,
- *   `reason`, `revision`), observed residency (`model`, `loaded`, `memoryBytes`, `observedAt`,
- *   `loadedAgainstDecision`), record health (`recordHealth`, `brokenRecord`, `recordError`), and
- *   host applicability (`applicable: false, reason: 'not-applicable'` on hosts without the `lms`
- *   task).
- * - **Operator-only writes:** stamps actor provenance strictly from Fleet transport admission
- *   (`admission.ownerPrincipal` or verified non-seat local custody), rejects caller-supplied
- *   provenance/spoof keys, and refuses seats, seat tokens, and unstamped viewers before touching
- *   applicability or disk state.
+ * Reads the single decision record at `AiConfig.orchestrator.lms.laneRecordPath` and queries
+ * LM Studio live via `lms ps --json` on every read. Admission enforces server-stamped Fleet
+ * provenance and refuses seat tokens, registered seat identities, unstamped callers, and
+ * caller-supplied provenance fields; interactive human-confirmation gating is not enforced here.
  */
 import fs                               from 'node:fs';
-import path                             from 'node:path';
+import fsPromises                       from 'node:fs/promises';
+import AiConfig                         from '../../config.mjs';
 import {isOwnerPrincipal}               from './SeatOperatorRegistryService.mjs';
 import {describeOperatorSeatConflation} from './operatorSeatConflation.mjs';
+import {fetchLmsLoadedModels}           from '../graph/providerReadinessHelper.mjs';
 import {
-    createLmsModelLaneStore,
     isValidModelLane,
     LMS_MODEL_LANES,
-    normalizeLaneReason
+    matchesConfiguredModelId,
+    normalizeLaneReason,
+    readModelLaneRecordSync,
+    writeModelLaneDecision
 } from '../graph/lmsModelLaneStore.mjs';
 
 /**
- * Caller-supplied provenance/identity keys refused on `setModelLaneState`; operator identity comes
- * strictly from server-stamped Fleet admission.
+ * Caller-supplied provenance/identity keys refused on `setModelLaneState`.
  * @type {ReadonlySet<String>}
  */
 export const FORGED_MODEL_LANE_PROVENANCE_KEYS = Object.freeze(new Set([
-    'actor', 'admittedPrincipal', 'decidedAt', 'decidedBy', 'from',
+    'actor', 'admittedPrincipal', 'by', 'decidedAt', 'decidedBy', 'from',
     'operator', 'operatorPrincipal', 'ownerPrincipal', 'principal',
-    'provenance', 'subject', 'updatedAt', 'updatedBy',
+    'provenance', 'since', 'subject', 'updatedAt', 'updatedBy',
     'viewer', 'viewerIdentity', 'who'
 ]));
 
-const ALLOWED_SET_KEYS = new Set(['lane', 'enabled', 'expectedRevision', 'reason']);
+const
+    ALLOWED_SET_KEYS                = new Set(['lane', 'enabled', 'reason']),
+    DEFAULT_UNLOAD_SETTLE_WINDOW_MS = 30_000,
+    isPlainObject                   = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v) &&
+        [Object.prototype, null].includes(Object.getPrototypeOf(v));
 
-/**
- * @summary Checks whether `value` is a plain JSON object.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value) &&
-        [Object.prototype, null].includes(Object.getPrototypeOf(value));
-}
+const extractRowMemoryBytes = row => {
+    for (const key of ['sizeBytes', 'memoryBytes', 'size']) {
+        if (typeof row?.[key] === 'number' && Number.isFinite(row[key]) && row[key] >= 0) return row[key];
+    }
+    return null;
+};
 
-/**
- * @summary Checks whether `value` is a safe non-negative integer.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isNonNegInt(value) {
-    return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
-}
+const sanitizeProbeError = err => (typeof err === 'string' ? err : (err?.message || String(err || 'lms ps probe failed')))
+    .replace(/\s+/g, ' ').trim().slice(0, 240);
 
 /**
  * @summary Checks whether `params` carries any forged caller-supplied provenance key.
  * @param {*} params
  * @returns {Boolean}
  */
-export function hasForgedModelLaneProvenanceKey(params) {
-    return isPlainObject(params) && Object.keys(params).some(key => FORGED_MODEL_LANE_PROVENANCE_KEYS.has(key));
-}
+export const hasForgedModelLaneProvenanceKey = params =>
+    isPlainObject(params) && Object.keys(params).some(key => FORGED_MODEL_LANE_PROVENANCE_KEYS.has(key));
+
+const buildEmptyLaneView = lane => ({
+    lane, enabled: true, since: null, by: null, reason: null, model: null,
+    loaded       : null, memoryBytes: null, contextLength: null, observedAt: null,
+    pendingUnload: false, loadedAgainstDecision: false
+});
 
 /**
- * @summary Builds the canonical closed lane-entry envelope when no observation is available or the
- * control does not apply on this host.
- * @param {String} lane
- * @returns {Object}
- * @private
- */
-function buildEmptyLaneView(lane) {
-    return {
-        lane,
-        enabled              : true,
-        updatedBy            : null,
-        updatedAt            : null,
-        reason               : null,
-        revision             : 0,
-        model                : null,
-        loaded               : null,
-        memoryBytes          : null,
-        contextLength        : null,
-        observedAt           : null,
-        loadedAgainstDecision: false
-    };
-}
-
-/**
- * @summary Returns the honest `not-applicable` envelope for hosts without an LM Studio (`lms`) task
- * (Ollama, cloud, or container-only deployments).
+ * @summary Returns the honest `not-applicable` envelope for hosts without a declared LM Studio lane record.
  * @param {Object} [options={}]
  * @param {String} [options.reason='not-applicable']
  * @returns {Object}
  */
 export function createNotApplicableModelLaneState({reason = 'not-applicable'} = {}) {
     return {
-        applicable       : false,
-        reason,
-        revision         : 0,
-        recordHealth     : {status: 'ok', error: null},
-        brokenRecord     : false,
-        recordError      : null,
-        observationHealth: {status: 'missing', error: null},
-        host             : null,
-        observedAt       : null,
-        lanes            : {
-            embedding: buildEmptyLaneView('embedding'),
-            chat     : buildEmptyLaneView('chat')
-        }
+        applicable  : false, reason,
+        recordHealth: {status: 'ok', error: null}, brokenRecord: false, recordError: null,
+        lmsReachable: null, lmsError: null, host: null, observedAt: null,
+        lanes       : {embedding: buildEmptyLaneView('embedding'), chat: buildEmptyLaneView('chat')}
     };
 }
 
 /**
- * @summary Validates operator-only admission for `setModelLaneState`.
- *
- * Accepts either:
- * - A forge-resolved plane `ownerPrincipal` (`owner:<connectionId>:<providerUserId>`), or
- * - A host-local authenticated cockpit admission (`{local: true, viewer}`) whose `viewer` does NOT
- *   collide with any registered seat identity.
- *
- * Refuses missing/unstamped admissions, seat tokens, registered seat identities, and any caller
- * rejected by an optional `isOperator` predicate.
- *
- * @param {Object|null} admission Server-stamped Fleet admission object.
+ * @summary Validates Fleet transport admission for `setModelLaneState` (refuses seats, unstamped
+ * callers, and non-operators; interactive human-confirmation gating is not enforced here).
+ * @param {Object|null} admission
  * @param {Object} [options={}]
- * @param {Function|null} [options.listRegisteredSeatIds=null] Returns registered seat ids for seat-conflation checks.
- * @param {Function|null} [options.isOperator=null] Optional `(actor, admission) => Boolean` operator oracle.
  * @returns {{ok: true, actor: String}|{ok: false, code: String, reason: String}}
  */
-export function resolveModelLaneOperatorActor(admission, {
-    listRegisteredSeatIds = null,
-    isOperator            = null
-} = {}) {
+export function resolveModelLaneOperatorActor(admission, {listRegisteredSeatIds = null, isOperator = null} = {}) {
     if (!isPlainObject(admission)) {
-        return {
-            ok    : false,
-            code  : 'no-principal',
-            reason: 'Operator admission is required to change model lanes.'
-        };
+        return {ok: false, code: 'no-principal', reason: 'Operator admission is required to change model lanes.'};
     }
-
     if (admission.source === 'seat-token' || admission.authSource === 'seat-token' || admission.isSeatCredential === true) {
-        return {
-            ok    : false,
-            code  : 'seat-credential-refused',
-            reason: 'A seat credential cannot change model lanes; only the operator may.'
-        };
+        return {ok: false, code: 'seat-credential-refused', reason: 'A seat credential cannot change model lanes.'};
     }
-
     if (isOwnerPrincipal(admission.ownerPrincipal)) {
-        if (typeof isOperator === 'function' && isOperator(admission.ownerPrincipal, admission) !== true) {
-            return {
-                ok    : false,
-                code  : 'not-operator',
-                reason: 'Only the operator can set a model lane.'
-            };
-        }
-
-        return {ok: true, actor: admission.ownerPrincipal};
+        return typeof isOperator === 'function' && isOperator(admission.ownerPrincipal, admission) !== true
+            ? {ok: false, code: 'not-operator', reason: 'Caller is not admitted to change model lanes.'}
+            : {ok: true, actor: admission.ownerPrincipal};
     }
-
     if (admission.local === true && typeof admission.viewer === 'string' && admission.viewer.trim().length > 0) {
         const
-            viewer        = admission.viewer.trim(),
-            registeredIds = typeof listRegisteredSeatIds === 'function' ? listRegisteredSeatIds() : [],
-            conflation    = describeOperatorSeatConflation({viewerIdentity: viewer, registeredIds});
+            viewer     = admission.viewer.trim(),
+            conflation = describeOperatorSeatConflation({
+                viewerIdentity: viewer,
+                registeredIds : typeof listRegisteredSeatIds === 'function' ? listRegisteredSeatIds() : []
+            });
 
         if (conflation?.conflated === true) {
-            return {
-                ok    : false,
-                code  : 'seat-identity-refused',
-                reason: `Registered seat '${conflation.seatIdentity}' cannot change model lanes; only the operator may.`
-            };
+            return {ok: false, code: 'seat-identity-refused', reason: `Registered seat '${conflation.seatIdentity}' cannot change model lanes.`};
         }
-
         if (typeof isOperator === 'function' && isOperator(viewer, admission) !== true) {
-            return {
-                ok    : false,
-                code  : 'not-operator',
-                reason: 'Only the operator can set a model lane.'
-            };
+            return {ok: false, code: 'not-operator', reason: 'Caller is not admitted to change model lanes.'};
         }
-
         return {ok: true, actor: `local:${viewer}`};
     }
-
-    return {
-        ok    : false,
-        code  : 'no-principal',
-        reason: 'Operator admission is required to change model lanes.'
-    };
+    return {ok: false, code: 'no-principal', reason: 'Operator admission is required to change model lanes.'};
 }
 
 /**
- * @summary Validates `setModelLaneState` parameters against its closed schema without checking
- * admission or disk state.
+ * @summary Validates `setModelLaneState` parameters (`lane`, `enabled`, optional `reason`).
  * @param {*} params
- * @returns {{ok: true, lane: String, enabled: Boolean, expectedRevision: (Number|undefined), reason: (String|null)}|{ok: false, status: String, code: String, reason: String}}
+ * @returns {Object}
  */
 export function validateSetModelLaneParams(params) {
-    if (!isPlainObject(params)) {
-        return {
-            ok    : false,
-            status: 'rejected',
-            code  : 'invalid-input',
-            reason: 'setModelLaneState requires a plain object payload.'
-        };
-    }
-
+    if (!isPlainObject(params)) return {ok: false, status: 'rejected', code: 'invalid-input', reason: 'setModelLaneState requires a plain object payload.'};
     if (hasForgedModelLaneProvenanceKey(params)) {
-        return {
-            ok    : false,
-            status: 'refused',
-            code  : 'forged-provenance',
-            reason: 'Caller-supplied identity or provenance fields are refused; operator identity comes strictly from admission.'
-        };
+        return {ok: false, status: 'refused', code: 'forged-provenance', reason: 'Caller-supplied identity or provenance fields are refused; actor identity comes strictly from admission.'};
     }
-
     for (const key of Object.keys(params)) {
-        if (!ALLOWED_SET_KEYS.has(key)) {
-            return {
-                ok    : false,
-                status: 'rejected',
-                code  : 'invalid-input',
-                reason: `Unknown setModelLaneState parameter '${key}'.`
-            };
-        }
+        if (!ALLOWED_SET_KEYS.has(key)) return {ok: false, status: 'rejected', code: 'invalid-input', reason: `Unknown setModelLaneState parameter '${key}'.`};
     }
-
-    if (!isValidModelLane(params.lane)) {
-        return {
-            ok    : false,
-            status: 'rejected',
-            code  : 'invalid-lane',
-            reason: `Invalid lane '${String(params.lane)}'; expected 'embedding' or 'chat'.`
-        };
-    }
-
-    if (typeof params.enabled !== 'boolean') {
-        return {
-            ok    : false,
-            status: 'rejected',
-            code  : 'invalid-enabled',
-            reason: 'enabled must be a boolean.'
-        };
-    }
-
-    if (params.expectedRevision !== undefined && !isNonNegInt(params.expectedRevision)) {
-        return {
-            ok    : false,
-            status: 'rejected',
-            code  : 'invalid-expected-revision',
-            reason: 'expectedRevision must be a non-negative integer.'
-        };
-    }
-
+    if (!isValidModelLane(params.lane)) return {ok: false, status: 'rejected', code: 'invalid-lane', reason: `Invalid lane '${String(params.lane)}'; expected 'embedding' or 'chat'.`};
+    if (typeof params.enabled !== 'boolean') return {ok: false, status: 'rejected', code: 'invalid-enabled', reason: 'enabled must be a boolean.'};
     const checkedReason = normalizeLaneReason(params.reason);
-
-    if (!checkedReason.ok) {
-        return {
-            ok    : false,
-            status: 'rejected',
-            code  : 'invalid-reason',
-            reason: checkedReason.error
-        };
-    }
-
-    return {
-        ok              : true,
-        lane            : params.lane,
-        enabled         : params.enabled,
-        expectedRevision: params.expectedRevision,
-        reason          : checkedReason.value
-    };
+    if (!checkedReason.ok) return {ok: false, status: 'rejected', code: 'invalid-reason', reason: checkedReason.error};
+    return {ok: true, lane: params.lane, enabled: params.enabled, reason: checkedReason.value};
 }
 
 /**
- * @summary Handles `setModelLaneState` when no host-edge model-lane service is wired (e.g. cloud
- * or container-only Fleet servers): enforces forged-provenance and operator admission first, then
- * reports `not-applicable`.
+ * @summary Shared fail-closed gate for `setModelLaneState` (provenance -> admission -> params).
+ * @param {*} params
+ * @param {Object|null} admission
+ * @param {Object} options
+ * @returns {Object}
+ * @private
+ */
+function admitModelLaneWrite(params, admission, {listRegisteredSeatIds = null, isOperator = null} = {}) {
+    if (hasForgedModelLaneProvenanceKey(params)) {
+        return {ok: false, status: 'refused', code: 'forged-provenance', reason: 'Caller-supplied identity or provenance fields are refused; actor identity comes strictly from admission.'};
+    }
+    const auth = resolveModelLaneOperatorActor(admission, {listRegisteredSeatIds, isOperator});
+    if (!auth.ok) return {ok: false, status: 'refused', code: auth.code, reason: auth.reason};
+    const checked = validateSetModelLaneParams(params);
+    return checked.ok ? {ok: true, actor: auth.actor, ...checked} : checked;
+}
+
+/**
+ * @summary Handles `setModelLaneState` on an unwired bridge: enforces admission first, then `not-applicable`.
  * @param {*} params
  * @param {Object|null} [admission=null]
  * @param {Object} [options={}]
  * @returns {Object}
  */
-export function refuseUnwiredModelLaneSet(params, admission = null, {
-    listRegisteredSeatIds = null,
-    isOperator            = null
-} = {}) {
-    if (hasForgedModelLaneProvenanceKey(params)) {
-        return {
-            ok    : false,
-            status: 'refused',
-            code  : 'forged-provenance',
-            reason: 'Caller-supplied identity or provenance fields are refused; operator identity comes strictly from admission.'
-        };
-    }
-
-    const auth = resolveModelLaneOperatorActor(admission, {listRegisteredSeatIds, isOperator});
-
-    if (!auth.ok) {
-        return {ok: false, status: 'refused', code: auth.code, reason: auth.reason};
-    }
-
-    const checked = validateSetModelLaneParams(params);
-
-    if (!checked.ok) {
-        return checked;
-    }
-
-    return {
-        ok    : false,
-        status: 'refused',
-        code  : 'not-applicable',
-        reason: 'Model lane control does not apply on this host (no LM Studio task).'
-    };
-}
-
-/**
- * @summary Determines whether the host has an active LM Studio (`lms`) task from resolved config
- * and host-edge state directory witnesses.
- * @param {Object} [options={}]
- * @param {String|null} [options.stateDir=null] Host-edge state directory.
- * @param {Boolean} [options.lmsEnabled=false] Whether `orchestrator.lms.enabled` is true in this process.
- * @param {Object|null} [options.store=null] Active lane store.
- * @param {Object} [options.fsModule=fs] Sync fs seam for tests.
- * @returns {Boolean}
- */
-export function isHostLmsApplicable({
-    stateDir   = null,
-    lmsEnabled = false,
-    store      = null,
-    fsModule   = fs
-} = {}) {
-    if (lmsEnabled === true) {
-        return true;
-    }
-
-    if (store && typeof store.readObservationSync === 'function') {
-        const obs = store.readObservationSync();
-
-        if (obs.exists && obs.ok && obs.observation?.applicable === true) {
-            return true;
-        }
-    }
-
-    if (typeof stateDir === 'string' && stateDir.trim()) {
-        try {
-            const
-                statePath = path.join(stateDir.trim(), 'orchestrator-state.json'),
-                parsed    = JSON.parse(fsModule.readFileSync(statePath, 'utf8'));
-
-            if (isPlainObject(parsed) && Object.hasOwn(parsed, 'lms')) {
-                return true;
-            }
-        } catch {
-            // Absent or unreadable host-edge state file means no verified `lms` task.
-        }
-    }
-
-    return false;
+export function refuseUnwiredModelLaneSet(params, admission = null, options = {}) {
+    const admitted = admitModelLaneWrite(params, admission, options);
+    return admitted.ok
+        ? {ok: false, status: 'refused', code: 'not-applicable', reason: 'Model lane control does not apply on this host (no LM Studio lane record declared).'}
+        : admitted;
 }
 
 /**
  * @summary Creates the Fleet model-lane service backing `getModelLaneState` and `setModelLaneState`.
+ * Reads `AiConfig.orchestrator.lms.laneRecordPath` and queries LM Studio live via `lms ps --json`.
  * @param {Object} [options={}]
- * @param {String|null} [options.stateDir=null] Host-edge state directory.
- * @param {Object|null} [options.store=null] Pre-constructed `lmsModelLaneStore` (overrides `stateDir`).
- * @param {Boolean} [options.lmsEnabled=false] Whether `orchestrator.lms.enabled` is true in this process.
- * @param {Object} [options.configuredModels={}] Optional fallback `{embedding, chat}` model ids before first observation.
- * @param {String|null} [options.host=null] Optional fallback LM Studio host URL.
- * @param {Boolean} [options.applicable] Optional static applicability override (tests/deployments).
- * @param {Function|null} [options.isApplicable=null] Optional dynamic applicability predicate.
- * @param {Function|null} [options.listRegisteredSeatIds=null] Registered seat id reader for operator checks.
- * @param {Function|null} [options.isOperator=null] Optional operator identity predicate.
- * @param {Function|null} [options.onDecisionChanged=null] Optional best-effort hook after a persisted change.
- * @param {Object} [options.fsModule=fs] Sync fs seam for applicability checks.
- * @param {Function} [options.now=Date.now] Clock seam.
- * @returns {{getModelLaneState: Function, setModelLaneState: Function, store: Object}}
+ * @returns {{getModelLaneState: Function, setModelLaneState: Function}}
  */
 export function createModelLaneService({
-    stateDir              = null,
-    store                 = null,
-    lmsEnabled            = false,
-    configuredModels      = {},
-    host                  = null,
-    applicable            = undefined,
-    isApplicable          = null,
-    listRegisteredSeatIds = null,
-    isOperator            = null,
-    onDecisionChanged     = null,
-    fsModule              = fs,
-    now                   = () => Date.now()
+    laneRecordPath, configuredModels = null, host = null, applicable = undefined,
+    fetchLoadedModels = null, execFileFn = null, listRegisteredSeatIds = null, isOperator = null,
+    onDecisionChanged = null, fsModule = fs, fsPromisesModule = fsPromises,
+    unloadSettleWindowMs = DEFAULT_UNLOAD_SETTLE_WINDOW_MS, now = () => Date.now()
 } = {}) {
-    const activeStore = store || createLmsModelLaneStore({stateDir, syncFsModule: fsModule, now});
+    let lastValidLanes = null;
 
-    /**
-     * @summary Evaluates whether model-lane controls apply on this host.
-     * @returns {Boolean}
-     * @private
-     */
-    function checkApplicable() {
-        if (typeof isApplicable === 'function') return Boolean(isApplicable());
-        if (typeof applicable === 'boolean')    return applicable;
+    const resolveRecordPath = () => {
+        const raw = laneRecordPath === undefined ? AiConfig.orchestrator.lms.laneRecordPath : laneRecordPath;
+        return typeof raw === 'string' ? raw.trim() : '';
+    };
+    const checkApplicable = recordPath => typeof applicable === 'boolean' ? applicable : recordPath.length > 0;
 
-        return isHostLmsApplicable({stateDir, lmsEnabled, store: activeStore, fsModule});
+    async function queryLiveLmsResidency() {
+        try {
+            const rows = typeof fetchLoadedModels === 'function'
+                ? await fetchLoadedModels()
+                : await fetchLmsLoadedModels({
+                    timeoutMs: AiConfig.orchestrator.providerReadiness.timeoutMs,
+                    freshness: 'force', unshared: true,
+                    ...(execFileFn ? {execFileFn} : {})
+                });
+            return {reachable: true, rows: Array.isArray(rows) ? rows : [], observedAt: new Date(now()).toISOString(), error: null};
+        } catch (error) {
+            return {reachable: false, rows: [], observedAt: null, error: sanitizeProbeError(error)};
+        }
     }
 
     /**
-     * @summary Reads the combined operator decision and observed residency snapshot for both lanes.
-     * @returns {Object}
+     * @summary Reads the decision record and asks LM Studio live for current residency and held memory.
+     * @returns {Promise<Object>}
      */
-    function getModelLaneState() {
-        if (!checkApplicable()) {
-            return createNotApplicableModelLaneState();
-        }
+    async function getModelLaneState() {
+        const recordPath = resolveRecordPath();
+        if (!checkApplicable(recordPath)) return createNotApplicableModelLaneState();
+
+        const decisionRead = readModelLaneRecordSync(recordPath, {fallback: lastValidLanes, fsModule});
+        if (decisionRead.ok) lastValidLanes = structuredClone(decisionRead.lanes);
 
         const
-            decisions = activeStore.readDecisionsSync(),
-            obsState  = activeStore.readObservationSync(),
-            observed  = obsState.observation,
-            lanes     = {};
+            live         = await queryLiveLmsResidency(),
+            nowMs        = now(),
+            modelsByLane = {
+                embedding: configuredModels?.embedding ?? AiConfig.openAiCompatible.embeddingModel,
+                chat     : configuredModels?.chat      ?? AiConfig.openAiCompatible.model
+            },
+            resolvedHost = host ?? AiConfig.openAiCompatible.host,
+            lanes        = {};
 
         for (const lane of LMS_MODEL_LANES) {
             const
-                decisionLane = decisions.lanes[lane],
-                obsLane      = observed?.lanes?.[lane] ?? null,
-                loaded       = obsLane ? obsLane.loaded : null;
+                decisionLane  = decisionRead.lanes[lane],
+                laneModel     = typeof modelsByLane[lane] === 'string' && modelsByLane[lane].trim() ? modelsByLane[lane].trim() : null,
+                matchedRows   = live.reachable && laneModel ? live.rows.filter(row => matchesConfiguredModelId(row?.id, laneModel)) : [],
+                loaded        = live.reachable ? matchedRows.length > 0 : null,
+                sizes         = matchedRows.map(extractRowMemoryBytes).filter(v => v !== null),
+                memoryBytes   = !live.reachable ? null : (!loaded ? 0 : (sizes.length > 0 ? sizes.reduce((sum, b) => sum + b, 0) : null)),
+                contextRow    = matchedRows.find(row => Number.isFinite(row?.contextLength) && row.contextLength > 0),
+                sinceMs       = decisionLane.since ? Date.parse(decisionLane.since) : NaN,
+                decisionAgeMs = Number.isFinite(sinceMs) ? Math.max(0, nowMs - sinceMs) : Infinity,
+                pendingUnload = Boolean(loaded === true && decisionLane.enabled === false && decisionAgeMs < unloadSettleWindowMs);
 
             lanes[lane] = {
-                lane,
-                enabled              : decisionLane.enabled,
-                updatedBy            : decisionLane.updatedBy,
-                updatedAt            : decisionLane.updatedAt,
-                reason               : decisionLane.reason,
-                revision             : decisionLane.revision,
-                model                : obsLane?.model ?? configuredModels?.[lane] ?? null,
-                loaded,
-                memoryBytes          : obsLane ? obsLane.memoryBytes : null,
-                contextLength        : obsLane ? obsLane.contextLength : null,
-                observedAt           : obsLane ? obsLane.observedAt : null,
-                loadedAgainstDecision: Boolean(loaded === true && decisionLane.enabled === false)
+                lane, enabled: decisionLane.enabled, since: decisionLane.since, by: decisionLane.by,
+                reason               : decisionLane.reason, model: laneModel, loaded, memoryBytes,
+                contextLength        : contextRow ? contextRow.contextLength : null,
+                observedAt           : live.observedAt, pendingUnload,
+                loadedAgainstDecision: Boolean(loaded === true && decisionLane.enabled === false && !pendingUnload)
             };
         }
 
         return {
-            applicable       : true,
-            reason           : null,
-            revision         : decisions.revision,
-            recordHealth     : decisions.recordHealth,
-            brokenRecord     : decisions.brokenRecord,
-            recordError      : decisions.recordError,
-            observationHealth: obsState.health,
-            host             : observed?.host ?? host ?? null,
-            observedAt       : observed?.observedAt ?? null,
-            lanes
+            applicable  : true, reason: null,
+            recordHealth: {status: decisionRead.brokenRecord ? 'broken' : 'ok', error: decisionRead.recordError},
+            brokenRecord: decisionRead.brokenRecord, recordError: decisionRead.recordError,
+            lmsReachable: live.reachable, lmsError: live.error,
+            host        : typeof resolvedHost === 'string' && resolvedHost.trim() ? resolvedHost.trim() : null,
+            observedAt  : live.observedAt, lanes
         };
     }
 
     /**
-     * @summary Validates operator admission and input, persists one lane decision atomically with
-     * optional CAS `expectedRevision`, triggers any reconcile hook, and returns the updated state.
+     * @summary Persists one lane switch atomically (idempotent repeat preserves `since`) and returns live state.
      * @param {Object} [params={}]
-     * @param {Object|null} [admission=null] Server-stamped Fleet admission.
+     * @param {Object|null} [admission=null]
      * @returns {Promise<Object>}
      */
     async function setModelLaneState(params = {}, admission = null) {
-        if (hasForgedModelLaneProvenanceKey(params)) {
-            return {
-                ok    : false,
-                status: 'refused',
-                code  : 'forged-provenance',
-                reason: 'Caller-supplied identity or provenance fields are refused; operator identity comes strictly from admission.'
-            };
+        const admitted = admitModelLaneWrite(params, admission, {listRegisteredSeatIds, isOperator});
+        if (!admitted.ok) return admitted;
+
+        const recordPath = resolveRecordPath();
+        if (!checkApplicable(recordPath)) {
+            return {ok: false, status: 'refused', code: 'not-applicable', reason: 'Model lane control does not apply on this host (no LM Studio lane record declared).'};
         }
 
-        const auth = resolveModelLaneOperatorActor(admission, {listRegisteredSeatIds, isOperator});
-
-        if (!auth.ok) {
-            return {ok: false, status: 'refused', code: auth.code, reason: auth.reason};
-        }
-
-        const checked = validateSetModelLaneParams(params);
-
-        if (!checked.ok) {
-            return checked;
-        }
-
-        if (!checkApplicable()) {
-            return {
-                ok    : false,
-                status: 'refused',
-                code  : 'not-applicable',
-                reason: 'Model lane control does not apply on this host (no LM Studio task).'
-            };
-        }
-
-        const writeResult = await activeStore.setLane({
-            lane            : checked.lane,
-            enabled         : checked.enabled,
-            updatedBy       : auth.actor,
-            reason          : checked.reason,
-            expectedRevision: checked.expectedRevision
+        const writeResult = await writeModelLaneDecision({
+            recordPath, lane: admitted.lane, enabled: admitted.enabled, by: admitted.actor,
+            reason: admitted.reason, now, fsModule: fsPromisesModule, syncFsModule: fsModule
         });
-
         if (!writeResult.ok) {
             return {
-                ok    : false,
-                status: writeResult.status ?? 'refused',
-                code  : writeResult.code,
-                reason: writeResult.reason,
-                ...(writeResult.currentRevision !== undefined ? {currentRevision: writeResult.currentRevision} : {}),
+                ok: false, status: writeResult.status ?? 'refused', code: writeResult.code, reason: writeResult.reason,
                 ...(writeResult.recordError ? {recordError: writeResult.recordError} : {})
             };
         }
 
-        if (typeof onDecisionChanged === 'function') {
-            try {
-                await onDecisionChanged({
-                    lane     : checked.lane,
-                    enabled  : checked.enabled,
-                    revision : writeResult.revision,
-                    updatedBy: auth.actor
-                });
-            } catch {
-                // Best-effort reconcile trigger never undoes a persisted operator decision.
-            }
+        lastValidLanes = structuredClone(writeResult.lanes);
+        if (writeResult.changed && typeof onDecisionChanged === 'function') {
+            try { await onDecisionChanged({lane: admitted.lane, enabled: admitted.enabled, by: admitted.actor, since: writeResult.lanes[admitted.lane].since}); } catch {}
         }
 
-        return {
-            ok     : true,
-            status : 'ok',
-            changed: writeResult.changed,
-            lane   : checked.lane,
-            enabled: checked.enabled,
-            ...getModelLaneState()
-        };
+        return {ok: true, status: 'ok', changed: writeResult.changed, lane: admitted.lane, enabled: admitted.enabled, ...(await getModelLaneState())};
     }
 
-    return {
-        getModelLaneState,
-        setModelLaneState,
-        store: activeStore
-    };
+    return {getModelLaneState, setModelLaneState};
 }
 
 /**
- * @summary Wires a model-lane service onto `FleetControlBridge` (or a bridge stub in tests).
- * @param {Object} options Service options plus optional `bridge`.
- * @returns {Object} The wired model-lane service instance.
+ * @summary Wires a model-lane service onto `FleetControlBridge`.
+ * @param {Object} options
+ * @returns {Object}
  */
 export function wireModelLaneService({bridge, ...options} = {}) {
     const service = createModelLaneService(options);
-
-    if (bridge) {
-        bridge.modelLaneService = service;
-    }
-
+    if (bridge) bridge.modelLaneService = service;
     return service;
 }

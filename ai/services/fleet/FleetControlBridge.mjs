@@ -2505,18 +2505,19 @@ class FleetControlBridge extends Base {
     getAcpRegistryIcon(params = {}) { return (this.galleryService ?? GalleryService).getCleanedIcon(params) }
 
     /**
-     * @summary READ-OBSERVE: returns operator decisions, observed residency (loaded flag, memory
-     * held, JIT against-decision marker), record health, and host applicability for the embedding
-     * and chat model lanes.
-     * @returns {Object}
+     * @summary READ-OBSERVE: returns lane decisions from `orchestrator.lms.laneRecordPath`, live
+     * LM Studio residency (`lms ps --json`: loaded flag, held memory, unload/against-decision
+     * status), record health, and host applicability for the embedding and chat lanes.
+     * @returns {Promise<Object>|Object}
      */
     getModelLaneState() { return this.modelLaneService ? this.modelLaneService.getModelLaneState() : createNotApplicableModelLaneState() }
 
     /**
      * @summary LIFECYCLE-WRITE: updates one LM Studio model lane (`'embedding'` or `'chat'`) under
-     * server-stamped operator admission, refusing seats, unstamped viewers, and forged provenance.
+     * server-stamped Fleet admission, refusing seats, unstamped callers, and forged provenance
+     * (does not enforce interactive human confirmation yet).
      * @param {Object}      [params={}]
-     * @param {Object|null} [admission=null] Server-stamped operator admission from Fleet transport.
+     * @param {Object|null} [admission=null] Server-stamped admission from Fleet transport.
      * @returns {Promise<Object>|Object}
      */
     setModelLaneState(params = {}, admission = null) { return this.modelLaneService ? this.modelLaneService.setModelLaneState(params, admission) : refuseUnwiredModelLaneSet(params, admission, {listRegisteredSeatIds: () => this.getRegistry().listAgents().map(entry => entry.id)}) }

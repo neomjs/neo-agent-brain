@@ -17,6 +17,8 @@ import {test, expect}                    from '@playwright/test';
 import Neo                               from 'neo.mjs/src/Neo.mjs';
 import * as core                         from 'neo.mjs/src/core/_export.mjs';
 import fs                                from 'fs';
+import os                                from 'os';
+import path                              from 'path';
 import {fileURLToPath}                   from 'url';
 import {computeSessionTurnInputRevision} from '../../../../../ai/services/memory-core/helpers/turnDocumentText.mjs';
 import {NL_ACTION_TELEMETRY_NODE_TYPE}   from '../../../../../ai/services/memory-core/helpers/nlActionTelemetryStore.mjs';
@@ -2471,6 +2473,112 @@ test.describe('Neo.brain.evolution.RemDigestion', () => {
             expect(lastMessage.content).toContain('failed internal schema validation');
         } finally {
             OpenAiCompatible.prototype.generate = baseGenerate;
+        }
+    });
+
+    test('operator-paused chat lane skips REM extraction and mid-extraction pause never consumes the 3 digestAttempts', async () => {
+        const {writeModelLaneDecision} = await import('../../../../../ai/services/graph/lmsModelLaneStore.mjs');
+        const AdrIngestor              = (await import('../../../../../ai/services/ingestion/AdrIngestor.mjs')).default;
+        const ConceptIngestor          = (await import('../../../../../ai/services/ingestion/ConceptIngestor.mjs')).default;
+        const FileSystemIngestor       = (await import('../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
+        const TopologyInferenceEngine  = (await import('../../../../../ai/services/graph/TopologyInferenceEngine.mjs')).default;
+
+        const laneDir        = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-rem-chat-lane-pause-'));
+        const laneRecordPath = path.join(laneDir, 'lms-model-lanes.json');
+        const mockSession    = {
+            id      : 'chroma-summary-chat-paused',
+            document: 'session history',
+            meta    : {sessionId: 'agent-session-chat-paused', title: 'Chat pause session', digestAttempts: 2}
+        };
+
+        const sessionUpdatePayloads = [];
+        let   triVectorCalls        = 0;
+        const orig                  = {
+            findUndigested    : RemDigestion.findUndigestedSessions,
+            sessionsCollection: RemDigestion.sessionsCollection,
+            inferTest         : RemDigestion.inferTestGapsFromSession,
+            inferConcept      : RemDigestion.inferConceptGraphGaps,
+            runGarbageCol     : RemDigestion.runGarbageCollection,
+            triVector         : SemanticGraphExtractor.executeTriVectorExtraction,
+            syncSession       : MemorySessionIngestor.syncSessionToGraph,
+            syncAdrs          : AdrIngestor.syncAdrsToGraph,
+            syncConcepts      : ConceptIngestor.syncConceptsToGraph,
+            syncFs            : FileSystemIngestor.syncWorkspaceToGraph,
+            extractTopo       : TopologyInferenceEngine.extractTopology,
+            getMemory         : StorageRouter.getMemoryCollection,
+            isProcessing      : RemDigestion.isProcessing
+        };
+
+        const restoreGraphProvider = snapshotAiConfig(aiConfig, {graphProvider: 'openAiCompatible'});
+
+        try {
+            RemDigestion.isProcessing             = false;
+            RemDigestion.findUndigestedSessions   = async () => [mockSession];
+            RemDigestion.sessionsCollection       = {update: async payload => { sessionUpdatePayloads.push(payload); }};
+            RemDigestion.inferTestGapsFromSession = async () => {};
+            RemDigestion.inferConceptGraphGaps    = async () => {};
+            RemDigestion.runGarbageCollection     = async () => {};
+
+            MemorySessionIngestor.syncSessionToGraph = async () => ({errors: [], memoriesSkipped: 0, memoriesUpserted: 1});
+            AdrIngestor.syncAdrsToGraph              = async () => ({});
+            ConceptIngestor.syncConceptsToGraph      = async () => ({});
+            FileSystemIngestor.syncWorkspaceToGraph  = async () => {};
+            TopologyInferenceEngine.extractTopology  = async () => {};
+            StorageRouter.getMemoryCollection        = async () => null;
+
+            // 1. Pre-paused chat lane: repeated REM passes skip cleanly and burn 0 attempts.
+            await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'chat', enabled: false, by: 'owner:github:1'});
+            SemanticGraphExtractor.executeTriVectorExtraction = async () => {
+                triVectorCalls++;
+                return {ok: false, deferReason: 'provider-unavailable', terminalForCadence: true};
+            };
+
+            for (let i = 0; i < 4; i++) {
+                const res = await RemDigestion.processUndigestedSessions({
+                    fetchProviderModelIds: async () => [],
+                    laneRecordPath
+                });
+                expect(res.skipped).toBe(true);
+                expect(res.reasonCode).toBe('chat-lane-paused');
+            }
+            expect(triVectorCalls).toBe(0);
+            expect(sessionUpdatePayloads).toHaveLength(0);
+
+            // 2. Chat lane switched OFF mid-extraction: extractor fails during unload, yet digestAttempts stays at 2 (not 3 / undigestible).
+            await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'chat', enabled: true, by: 'owner:github:1'});
+            SemanticGraphExtractor.executeTriVectorExtraction = async () => {
+                triVectorCalls++;
+                await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'chat', enabled: false, by: 'owner:github:1'});
+                return {ok: false, deferReason: 'under-band-choke', terminalForCadence: true, evidence: {attempts: 1, note: 'model unloaded'}};
+            };
+
+            const midPauseRes = await RemDigestion.processUndigestedSessions({
+                fetchProviderModelIds: async () => [],
+                laneRecordPath
+            });
+            expect(triVectorCalls).toBe(1);
+            expect(sessionUpdatePayloads).toHaveLength(0);
+            expect(midPauseRes.perSessionStates[0]).toMatchObject({
+                digestState   : 'undigested',
+                deferReason   : 'chat-lane-paused',
+                digestAttempts: 2
+            });
+        } finally {
+            restoreGraphProvider();
+            RemDigestion.findUndigestedSessions               = orig.findUndigested;
+            RemDigestion.sessionsCollection                   = orig.sessionsCollection;
+            RemDigestion.inferTestGapsFromSession             = orig.inferTest;
+            RemDigestion.inferConceptGraphGaps                = orig.inferConcept;
+            RemDigestion.runGarbageCollection                 = orig.runGarbageCol;
+            SemanticGraphExtractor.executeTriVectorExtraction = orig.triVector;
+            MemorySessionIngestor.syncSessionToGraph          = orig.syncSession;
+            AdrIngestor.syncAdrsToGraph                       = orig.syncAdrs;
+            ConceptIngestor.syncConceptsToGraph               = orig.syncConcepts;
+            FileSystemIngestor.syncWorkspaceToGraph           = orig.syncFs;
+            TopologyInferenceEngine.extractTopology           = orig.extractTopo;
+            StorageRouter.getMemoryCollection                 = orig.getMemory;
+            RemDigestion.isProcessing                         = orig.isProcessing;
+            fs.rmSync(laneDir, {recursive: true, force: true});
         }
     });
 

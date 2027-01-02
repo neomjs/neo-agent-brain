@@ -23,9 +23,25 @@ import {
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
 import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
+import {readModelLaneRecordSync}                  from '../../ai/services/graph/lmsModelLaneStore.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname  = path.dirname(__filename);
+
+/**
+ * @summary Returns true when the configured OpenAI-compatible graph provider's LM Studio chat lane
+ * is intentionally switched off in the single operator lane record.
+ * @param {String} [laneRecordPath=AiConfig.orchestrator.lms.laneRecordPath]
+ * @returns {Boolean}
+ * @private
+ */
+function isChatLaneOperatorPaused(laneRecordPath = AiConfig.orchestrator.lms.laneRecordPath) {
+    if (AiConfig.graphProvider !== 'openAiCompatible') {
+        return false;
+    }
+
+    return readModelLaneRecordSync(laneRecordPath).lanes.chat.enabled === false;
+}
 
 function estimatePayloadTokens(payload) {
     const text = payload === undefined || payload === null ? '' : String(payload);
@@ -455,11 +471,13 @@ class RemDigestion extends Base {
      * session is always digested per cycle. The caller owns the budget; omission/`0` disables it.
      * @param {Function} [options.nowFn=Date.now] Clock seam for the budget arithmetic; fixtures inject a
      * stepping clock while production defaults to `Date.now`.
+     * @param {String} [options.laneRecordPath] Optional lane-record path override for tests.
      */
     async processUndigestedSessions({
         fetchProviderModelIds = this.providerReadiness.fetchOpenAiCompatibleModelIds,
         cycleBudgetMs         = 0,
-        nowFn                 = this.nowFn
+        nowFn                 = this.nowFn,
+        laneRecordPath
     } = {}) {
         if (this.isProcessing) {
             this.logger.debug('[RemDigestion] REM pipeline is already running. Skipping trigger.');
@@ -468,6 +486,18 @@ class RemDigestion extends Base {
                 perSessionStates : [],
                 sessionsProcessed: 0,
                 sessionsDeferred : 0
+            };
+        }
+
+        if (isChatLaneOperatorPaused(laneRecordPath)) {
+            this.logger.info('[RemDigestion] LM Studio chat lane is operator-paused; skipping REM extraction without consuming session retry attempts.');
+            return {
+                perPhaseStates   : [this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'})],
+                perSessionStates : [],
+                sessionsProcessed: 0,
+                sessionsDeferred : 0,
+                skipped          : true,
+                reasonCode       : 'chat-lane-paused'
             };
         }
 
@@ -871,11 +901,21 @@ class RemDigestion extends Base {
                         // Digest failed (typed extractor failure OR memory-ingestion errors). Bound the
                         // re-serve immediately for provider-size failures; ingestion errors and legacy
                         // bare-null returns stay retryable so a storage/transient failure never removes
-                        // a digestible session from the steady cadence.
+                        // a digestible session from the steady cadence. An operator chat-lane pause
+                        // never consumes the session's retry attempts.
                         const priorDigestAttempts = selectedDreamInputRevision &&
                             session.meta.dreamStateRevision !== selectedDreamInputRevision
                             ? 0
                             : Number(session.meta.digestAttempts) || 0;
+
+                        if (ingestErrors === 0 && isChatLaneOperatorPaused(laneRecordPath)) {
+                            sessionState.digestState    = 'undigested';
+                            sessionState.deferReason    = 'chat-lane-paused';
+                            sessionState.digestAttempts = priorDigestAttempts;
+                            this.logger.info(`[RemDigestion] Session ${session.meta.sessionId} extraction paused by operator chat-lane switch; preserving digestAttempts=${priorDigestAttempts}.`);
+                            continue;
+                        }
+
                         const digestAttempts    = priorDigestAttempts + 1;
                         const maxDigestAttempts = EvolutionConfig.maxDigestAttempts;
                         if (!Number.isFinite(maxDigestAttempts)) {
@@ -1005,6 +1045,7 @@ class RemDigestion extends Base {
      * @param {Number}  options.configuredCadenceMs Caller-owned scheduler cadence for run-state evidence.
      * @param {Number}  options.overflowThreshold   Caller-owned cadence-overflow ratio.
      * @param {Function} [options.nowFn]            Clock seam for the budget arithmetic, forwarded to `processUndigestedSessions`.
+     * @param {String}   [options.laneRecordPath]   Optional lane-record path override for tests.
      * @returns {Promise<Object>} typed outcome envelope (see status semantics above).
      */
     async executeRemCycle({
@@ -1015,7 +1056,8 @@ class RemDigestion extends Base {
         cycleBudgetMs = 0,
         configuredCadenceMs,
         overflowThreshold,
-        nowFn
+        nowFn,
+        laneRecordPath
     } = {}) {
         const startedAtMs      = this.nowFn();
         const startedAt        = new Date(startedAtMs);
@@ -1083,6 +1125,17 @@ class RemDigestion extends Base {
 
             return outcome;
         };
+
+        // Operator chat-lane pause gate: skip quietly before readiness probes or session
+        // extraction so pausing the local chat model neither logs false provider failures nor
+        // burns session retry attempts.
+        if (isChatLaneOperatorPaused(laneRecordPath)) {
+            perPhaseStates.push(this.finishPhase('chatLaneGate', this.nowFn(), 'skipped', {reasonCode: 'chat-lane-paused'}));
+            return await finalize('skipped', {
+                reasonCode: 'chat-lane-paused',
+                skipReason: 'LM Studio chat lane is operator-paused'
+            });
+        }
 
         // Provider gate: abort with rich diagnostic when the configured graph provider
         // is unsupported or unreachable. Downstream pipeline calls would silently no-op
@@ -1191,7 +1244,7 @@ class RemDigestion extends Base {
         // under the same lease window the caller already holds.
         try {
             const processStart  = this.nowFn();
-            const processResult = await this.processUndigestedSessions({cycleBudgetMs, nowFn});
+            const processResult = await this.processUndigestedSessions({cycleBudgetMs, nowFn, laneRecordPath});
             if (Array.isArray(processResult?.perPhaseStates)) {
                 perPhaseStates.push(...processResult.perPhaseStates);
             }

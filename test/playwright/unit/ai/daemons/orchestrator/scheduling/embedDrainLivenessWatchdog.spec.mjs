@@ -9,15 +9,14 @@ import {
     classifyMemoryWalDrain
 } from '../../../../../../../ai/services/memory-core/helpers/memoryWalStore.mjs';
 import {
-    clearEmbeddingLaneWatchdogStoreCache,
+    clearEmbeddingLaneWatchdogFallbackCache,
     evaluateStallAlarm,
     getDueTask,
     getEmbedDrainPendingAge,
-    readEmbeddingLanePauseState
+    readEmbeddingLaneState
 }                       from '../../../../../../../ai/daemons/orchestrator/scheduling/embedDrainLivenessWatchdog.mjs';
 import {
-    createLmsModelLaneStore,
-    resolveHostEdgeModelLaneStateDir
+    writeModelLaneDecision
 }                       from '../../../../../../../ai/services/graph/lmsModelLaneStore.mjs';
 import {drainWalOnce}   from '../../../../../../../ai/daemons/embed/drainCycle.mjs';
 import {
@@ -470,18 +469,19 @@ test.describe('orchestrator/scheduling/embedDrainLivenessWatchdog — pipeline i
     });
 
     test('AC-6: embedding lane off suppresses stall alarm while add_memory WAL writes succeed, drains once back on, and still alarms on real stalls', async () => {
-        const laneStateDir = await mkdtemp(path.join(os.tmpdir(), 'neo-embed-drain-lane-switch-'));
+        const laneDir        = await mkdtemp(path.join(os.tmpdir(), 'neo-embed-drain-lane-switch-'));
+        const laneRecordPath = path.join(laneDir, 'lms-model-lanes.json');
 
         try {
-            clearEmbeddingLaneWatchdogStoreCache();
-            const laneStore = createLmsModelLaneStore({stateDir: laneStateDir});
+            clearEmbeddingLaneWatchdogFallbackCache();
 
             // 1. Operator switches the embedding lane off.
-            const offRes = await laneStore.setLane({
-                lane     : 'embedding',
-                enabled  : false,
-                updatedBy: 'owner:github:1',
-                reason   : 'Free host RAM for rendering'
+            const offRes = await writeModelLaneDecision({
+                recordPath: laneRecordPath,
+                lane      : 'embedding',
+                enabled   : false,
+                by        : 'owner:github:1',
+                reason    : 'Free host RAM for rendering'
             });
             expect(offRes.ok).toBe(true);
 
@@ -523,7 +523,7 @@ test.describe('orchestrator/scheduling/embedDrainLivenessWatchdog — pipeline i
             const alarmCalls       = [];
             const dispatcher       = async payload => { alarmCalls.push(payload); };
             const taskStateService = makeTaskStateService();
-            const runtime          = makeRuntime({embedDrainLivenessWatchdogModelLaneStateDir: laneStateDir});
+            const runtime          = makeRuntime({embedDrainLivenessWatchdogLaneRecordPath: laneRecordPath});
 
             await runWatchdogOnce({taskStateService, outcomes, dispatcher, runtime});
 
@@ -535,11 +535,11 @@ test.describe('orchestrator/scheduling/embedDrainLivenessWatchdog — pipeline i
             expect(pausedOutcome.details.pauseReason).toBe('Free host RAM for rendering');
 
             // 5. Operator switches embedding back on and model reloads -> backlog drains cleanly.
-            const onRes = await laneStore.setLane({
-                lane            : 'embedding',
-                enabled         : true,
-                updatedBy       : 'owner:github:1',
-                expectedRevision: offRes.revision
+            const onRes = await writeModelLaneDecision({
+                recordPath: laneRecordPath,
+                lane      : 'embedding',
+                enabled   : true,
+                by        : 'owner:github:1'
             });
             expect(onRes.ok).toBe(true);
             modelLoaded = true;
@@ -558,7 +558,21 @@ test.describe('orchestrator/scheduling/embedDrainLivenessWatchdog — pipeline i
             const afterDrain = await getEmbedDrainPendingAge({walDir, now: Date.now()});
             expect(afterDrain.pendingCount).toBe(0);
 
-            // 6. After embedding is back on, a REAL stall past threshold still fires the stall alarm.
+            // 6. After embedding is back on (with `since` older than the new entry), a REAL stall past threshold still fires the stall alarm.
+            await writeModelLaneDecision({
+                recordPath: laneRecordPath,
+                lane      : 'embedding',
+                enabled   : false,
+                by        : 'owner:github:1',
+                now       : () => Date.now() - 10 * HOUR_MS
+            });
+            await writeModelLaneDecision({
+                recordPath: laneRecordPath,
+                lane      : 'embedding',
+                enabled   : true,
+                by        : 'owner:github:1',
+                now       : () => Date.now() - 9 * HOUR_MS
+            });
             await appendWalMemory(
                 record('m-real-stall', Date.now() - 8 * HOUR_MS),
                 {dir: walDir, planeId: 'test-memory-plane'}
@@ -571,23 +585,83 @@ test.describe('orchestrator/scheduling/embedDrainLivenessWatchdog — pipeline i
             expect(alarmCalls).toHaveLength(1);
             expect(alarmCalls[0].pendingCount).toBe(1);
         } finally {
-            clearEmbeddingLaneWatchdogStoreCache();
-            await rm(laneStateDir, {recursive: true, force: true});
+            clearEmbeddingLaneWatchdogFallbackCache();
+            await rm(laneDir, {recursive: true, force: true});
         }
     });
 
-    test('readEmbeddingLanePauseState resolves container /app/host-edge path from focusV1ProjectionPath and fails soft when absent', () => {
-        expect(resolveHostEdgeModelLaneStateDir({
-            focusV1ProjectionPath: '/app/host-edge/focus-v1-projection.json',
-            orchestratorDataDir  : '/app/.neo-ai-data/orchestrator-daemon',
-            authorityProfile     : 'container-plane',
-            lmsEnabled           : false
-        })).toBe('/app/host-edge');
+    test('7-hour embedding pause with one waiting add_memory does NOT false-stall immediately on resume (stall clock starts at since)', async () => {
+        const laneDir        = await mkdtemp(path.join(os.tmpdir(), 'neo-embed-drain-resume-clock-'));
+        const laneRecordPath = path.join(laneDir, 'lms-model-lanes.json');
 
-        expect(readEmbeddingLanePauseState({modelLaneStateDir: null})).toEqual({
+        try {
+            clearEmbeddingLaneWatchdogFallbackCache();
+
+            const nowMs      = Date.now();
+            const pausedAtMs = nowMs - 7 * HOUR_MS;
+            const entryAtMs  = pausedAtMs + 60_000;   // Written 1 min into the 7h pause (~7h old)
+            const resumedMs  = nowMs - 60_000;        // Resumed 1 min ago, before first drain pass
+
+            await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'embedding', enabled: false, by: 'owner:github:1', now: () => pausedAtMs});
+            await appendWalMemory(record('m-7h-waiting', entryAtMs), {dir: walDir, planeId: 'test-memory-plane'});
+            await writeModelLaneDecision({recordPath: laneRecordPath, lane: 'embedding', enabled: true,  by: 'owner:github:1', now: () => resumedMs});
+
+            // Pure stall-clock check: max(entryAtMs, resumedMs) = resumedMs -> age ~1m << 6h threshold.
+            const pureJustResumed = evaluateStallAlarm({
+                oldestAgeMs         : nowMs - entryAtMs,
+                oldestTimestamp     : entryAtMs,
+                now                 : nowMs,
+                pendingCount        : 1,
+                thresholdMs         : 6 * HOUR_MS,
+                alarmState          : null,
+                embeddingLanePaused : false,
+                embeddingLaneSinceMs: resumedMs
+            });
+            expect(pureJustResumed.stalled).toBe(false);
+            expect(pureJustResumed.shouldAlarm).toBe(false);
+            expect(pureJustResumed.effectiveAgeMs).toBe(60_000);
+
+            // Pure check >6h AFTER resume -> real stall DOES fire.
+            const pureStalledAfterResume = evaluateStallAlarm({
+                oldestAgeMs         : (resumedMs + 6 * HOUR_MS + 60_000) - entryAtMs,
+                oldestTimestamp     : entryAtMs,
+                now                 : resumedMs + 6 * HOUR_MS + 60_000,
+                pendingCount        : 1,
+                thresholdMs         : 6 * HOUR_MS,
+                alarmState          : null,
+                embeddingLanePaused : false,
+                embeddingLaneSinceMs: resumedMs
+            });
+            expect(pureStalledAfterResume.stalled).toBe(true);
+            expect(pureStalledAfterResume.shouldAlarm).toBe(true);
+            expect(pureStalledAfterResume.effectiveAgeMs).toBe(6 * HOUR_MS + 60_000);
+
+            // Full pipeline check right after resume (before first drain pass finishes) -> quiet, zero alarm!
+            const outcomes         = [];
+            const alarmCalls       = [];
+            const dispatcher       = async payload => { alarmCalls.push(payload); };
+            const taskStateService = makeTaskStateService();
+            const runtime          = makeRuntime({embedDrainLivenessWatchdogLaneRecordPath: laneRecordPath});
+
+            await runWatchdogOnce({taskStateService, outcomes, dispatcher, runtime});
+
+            expect(alarmCalls).toHaveLength(0);
+            expect(outcomes.some(o => o.status === 'failed')).toBe(false);
+            const completedOutcome = outcomes.find(o => o.status === 'completed');
+            expect(completedOutcome).toBeTruthy();
+            expect(completedOutcome.details.ageMs).toBeLessThan(5 * 60_000);
+        } finally {
+            clearEmbeddingLaneWatchdogFallbackCache();
+            await rm(laneDir, {recursive: true, force: true});
+        }
+    });
+
+    test('readEmbeddingLaneState fails soft when laneRecordPath is absent', () => {
+        expect(readEmbeddingLaneState({laneRecordPath: null})).toEqual({
             paused      : false,
-            updatedBy   : null,
-            updatedAt   : null,
+            since       : null,
+            sinceMs     : null,
+            by          : null,
             reason      : null,
             brokenRecord: false
         });

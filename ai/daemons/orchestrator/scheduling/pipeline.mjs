@@ -4,7 +4,7 @@ import {runDatedItemsOverdue} from './datedItemsOverdue.mjs';
 import {
     evaluateStallAlarm,
     getEmbedDrainPendingAge,
-    readEmbeddingLanePauseState
+    readEmbeddingLaneState
 }                                                              from './embedDrainLivenessWatchdog.mjs';
 import {evaluateConsolidationStallAlarm, getRemCycleStaleness} from './remConsolidationLivenessWatchdog.mjs';
 import {classifyBootFreshness}                                 from '../services/bootIdentityFreshness.mjs';
@@ -221,23 +221,23 @@ export function buildOrchestratorSchedulingOptions({orchestrator, config, now, r
             // `kbSyncEnabled` (resolveCloudOnlyEnabled) and NOT `primaryDevSyncEnabled`
             // (resolveDeploymentEnabled) — the latter is the ergonomic reach here, type-checks,
             // and would re-open the hole while looking gated.
-            kbSyncEnabled                              : orchestrator.kbSyncEnabled,
-            tenantRepoSyncGlobalCadenceMs              : config.orchestrator.intervals.tenantRepoSyncMs,
-            tenantRepoSyncJitterRatio                  : config.orchestrator.tenantRepoSync.jitterRatio,
-            embedDrainLivenessWatchdogWalDir           : orchestrator.embedDrainLivenessWatchdogWalDir,
-            embedDrainLivenessWatchdogThresholdMs      : orchestrator.embedDrainLivenessWatchdogThresholdMs,
-            embedDrainLivenessWatchdogAlarmEnabled     : orchestrator.embedDaemonEnabled,
-            embedDrainLivenessWatchdogModelLaneStateDir: orchestrator.embedDrainLivenessWatchdogModelLaneStateDir,
-            remConsolidationWatchdogRunStateDir        : orchestrator.remConsolidationWatchdogRunStateDir,
-            remConsolidationWatchdogThresholdMs        : orchestrator.remConsolidationWatchdogThresholdMs,
-            remConsolidationWatchdogAlarmEnabled       : config.orchestrator.intervals.dreamMs > 0,
-            remCycleBudgetMs                           : config.orchestrator.intervals.dreamCycleBudgetMs,
-            remConfiguredCadenceMs                     : config.orchestrator.intervals.dreamMs,
-            remOverflowThreshold                       : config.orchestrator.intervals.dreamOverflowThreshold,
-            heavyMaintenanceStarvationDegradeAfterMs   : orchestrator.heavyMaintenanceStarvationDegradeAfterMs,
-            datedItemsSourcePath                       : orchestrator.datedItemsSourcePath,
-            db                                         : orchestrator.db,
-            writeLog                                   : orchestrator.writeLog.bind(orchestrator)
+            kbSyncEnabled                           : orchestrator.kbSyncEnabled,
+            tenantRepoSyncGlobalCadenceMs           : config.orchestrator.intervals.tenantRepoSyncMs,
+            tenantRepoSyncJitterRatio               : config.orchestrator.tenantRepoSync.jitterRatio,
+            embedDrainLivenessWatchdogWalDir        : orchestrator.embedDrainLivenessWatchdogWalDir,
+            embedDrainLivenessWatchdogThresholdMs   : orchestrator.embedDrainLivenessWatchdogThresholdMs,
+            embedDrainLivenessWatchdogAlarmEnabled  : orchestrator.embedDaemonEnabled,
+            embedDrainLivenessWatchdogLaneRecordPath: orchestrator.embedDrainLivenessWatchdogLaneRecordPath,
+            remConsolidationWatchdogRunStateDir     : orchestrator.remConsolidationWatchdogRunStateDir,
+            remConsolidationWatchdogThresholdMs     : orchestrator.remConsolidationWatchdogThresholdMs,
+            remConsolidationWatchdogAlarmEnabled    : config.orchestrator.intervals.dreamMs > 0,
+            remCycleBudgetMs                        : config.orchestrator.intervals.dreamCycleBudgetMs,
+            remConfiguredCadenceMs                  : config.orchestrator.intervals.dreamMs,
+            remOverflowThreshold                    : config.orchestrator.intervals.dreamOverflowThreshold,
+            heavyMaintenanceStarvationDegradeAfterMs: orchestrator.heavyMaintenanceStarvationDegradeAfterMs,
+            datedItemsSourcePath                    : orchestrator.datedItemsSourcePath,
+            db                                      : orchestrator.db,
+            writeLog                                : orchestrator.writeLog.bind(orchestrator)
         }
     };
 }
@@ -1090,20 +1090,23 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
         now
     });
 
-    const state              = services.taskStateService.getTaskState(taskName);
-    const alarmState         = state?.embedDrainAlarm ?? null;
-    const thresholdMs        = runtime.embedDrainLivenessWatchdogThresholdMs;
-    const embeddingLanePause = readEmbeddingLanePauseState({
-        modelLaneStateDir: runtime.embedDrainLivenessWatchdogModelLaneStateDir,
-        readLaneDecisions: runtime.embedDrainLivenessWatchdogReadLaneDecisions
+    const state         = services.taskStateService.getTaskState(taskName);
+    const alarmState    = state?.embedDrainAlarm ?? null;
+    const thresholdMs   = runtime.embedDrainLivenessWatchdogThresholdMs;
+    const embeddingLane = readEmbeddingLaneState({
+        laneRecordPath: runtime.embedDrainLivenessWatchdogLaneRecordPath,
+        readLaneRecord: runtime.embedDrainLivenessWatchdogReadLaneRecord
     });
 
-    const {stalled, shouldAlarm, intentionallyPaused, nextAlarmState} = evaluateStallAlarm({
+    const {stalled, shouldAlarm, intentionallyPaused, effectiveAgeMs, nextAlarmState} = evaluateStallAlarm({
         oldestAgeMs,
+        oldestTimestamp     : oldestTimestamp,
+        now,
         pendingCount,
         thresholdMs,
         alarmState,
-        embeddingLanePaused: embeddingLanePause.paused
+        embeddingLanePaused : embeddingLane.paused,
+        embeddingLaneSinceMs: embeddingLane.sinceMs
     });
 
     // Stamp the stall-onset timestamp (the clock-free evaluator leaves it null on the latching
@@ -1113,15 +1116,15 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
 
     const details = {
         reason,
-        ageMs    : oldestAgeMs,
+        ageMs    : effectiveAgeMs,
         pendingCount,
         thresholdMs,
         checkedAt: new Date(now).toISOString(),
         ...(intentionallyPaused ? {
             intentionallyPaused: true,
-            pausedBy           : embeddingLanePause.updatedBy,
-            pausedAt           : embeddingLanePause.updatedAt,
-            pauseReason        : embeddingLanePause.reason
+            pausedBy           : embeddingLane.by,
+            pausedSince        : embeddingLane.since,
+            pauseReason        : embeddingLane.reason
         } : {})
     };
 
@@ -1137,7 +1140,7 @@ async function runEmbedDrainLivenessWatchdogTask({taskName, reason, services, ru
                 dispatcher: services.embedDrainLivenessAlarmDispatcher,
                 label     : 'embed-drain',
                 writeLog  : runtime.writeLog,
-                payload   : {ageMs: oldestAgeMs, pendingCount, thresholdMs, stalledSince}
+                payload   : {ageMs: effectiveAgeMs, pendingCount, thresholdMs, stalledSince}
             });
         }
     } else {

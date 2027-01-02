@@ -1,72 +1,67 @@
 import path                                                                      from 'node:path';
 import {classifyMemoryWalDrain, findOldestWalTimestampMs, readPendingWalRecords} from '../../../services/memory-core/helpers/memoryWalStore.mjs';
-import {createLmsModelLaneStore}                                                 from '../../../services/graph/lmsModelLaneStore.mjs';
+import {readModelLaneRecordSync}                                                 from '../../../services/graph/lmsModelLaneStore.mjs';
 
-const laneStoresByDir = new Map();
+const lastValidLanesByPath = new Map();
 
 /**
- * @summary Clears the cached per-directory model-lane readers (used by tests to isolate runs).
+ * @summary Clears the per-path last-valid lane fallback cache (used by tests to isolate runs).
  * @returns {void}
  */
-export function clearEmbeddingLaneWatchdogStoreCache() {
-    laneStoresByDir.clear();
+export function clearEmbeddingLaneWatchdogFallbackCache() {
+    lastValidLanesByPath.clear();
 }
 
 /**
- * @summary Reads whether the operator intentionally switched the LM Studio `'embedding'` lane off.
+ * @summary Reads the LM Studio `'embedding'` lane state from the single operator lane record.
  *
- * Read-only and never-fail: missing directory or missing file resolves to `{paused: false}` (normal
- * stall detection); corrupt decision records preserve the last known effective state inside the
- * cached per-directory store and never throw into the scheduling loop.
+ * Read-only and never-fail: missing path or missing file resolves to `{paused: false, sinceMs: null}`;
+ * corrupt records keep the last valid state in place and never throw into the scheduling loop.
  *
  * @param {Object} [options={}]
- * @param {String|null} [options.modelLaneStateDir=null] Host-edge state directory (or container read-only bind).
- * @param {Function|null} [options.readLaneDecisions=null] Optional test seam returning a lane decision snapshot.
- * @returns {{paused: Boolean, updatedBy: (String|null), updatedAt: (String|null), reason: (String|null), brokenRecord: Boolean}}
+ * @param {String|null} [options.laneRecordPath=null] Absolute path from `orchestrator.lms.laneRecordPath`.
+ * @param {Function|null} [options.readLaneRecord=null] Optional test seam returning a lane record read envelope.
+ * @returns {{paused: Boolean, since: (String|null), sinceMs: (Number|null), by: (String|null), reason: (String|null), brokenRecord: Boolean}}
  */
-export function readEmbeddingLanePauseState({
-    modelLaneStateDir = null,
-    readLaneDecisions = null
+export function readEmbeddingLaneState({
+    laneRecordPath = null,
+    readLaneRecord = null
 } = {}) {
     try {
-        let decisions = null;
+        let record = null;
 
-        if (typeof readLaneDecisions === 'function') {
-            decisions = readLaneDecisions();
-        } else if (typeof modelLaneStateDir === 'string' && modelLaneStateDir.trim()) {
-            const key = path.resolve(modelLaneStateDir.trim());
+        if (typeof readLaneRecord === 'function') {
+            record = readLaneRecord();
+        } else if (typeof laneRecordPath === 'string' && laneRecordPath.trim()) {
+            const key = path.resolve(laneRecordPath.trim());
 
-            if (!laneStoresByDir.has(key)) {
-                laneStoresByDir.set(key, createLmsModelLaneStore({stateDir: key}));
+            record = readModelLaneRecordSync(key, {fallback: lastValidLanesByPath.get(key) ?? null});
+
+            if (record.ok) {
+                lastValidLanesByPath.set(key, structuredClone(record.lanes));
             }
-
-            decisions = laneStoresByDir.get(key).readDecisionsSync();
         }
 
-        const entry = decisions?.lanes?.embedding;
-
-        if (entry?.enabled === false) {
-            return {
-                paused      : true,
-                updatedBy   : entry.updatedBy ?? null,
-                updatedAt   : entry.updatedAt ?? null,
-                reason      : entry.reason ?? null,
-                brokenRecord: Boolean(decisions?.brokenRecord)
-            };
-        }
+        const
+            entry   = record?.lanes?.embedding,
+            since   = typeof entry?.since === 'string' ? entry.since : null,
+            parsed  = since ? Date.parse(since) : NaN,
+            sinceMs = Number.isFinite(parsed) ? parsed : null;
 
         return {
-            paused      : false,
-            updatedBy   : null,
-            updatedAt   : null,
-            reason      : null,
-            brokenRecord: Boolean(decisions?.brokenRecord)
+            paused      : entry?.enabled === false,
+            since,
+            sinceMs,
+            by          : entry?.by ?? null,
+            reason      : entry?.reason ?? null,
+            brokenRecord: Boolean(record?.brokenRecord)
         };
     } catch {
         return {
             paused      : false,
-            updatedBy   : null,
-            updatedAt   : null,
+            since       : null,
+            sinceMs     : null,
+            by          : null,
             reason      : null,
             brokenRecord: false
         };
@@ -161,27 +156,50 @@ export async function getEmbedDrainPendingAge({walDir, now, readPending = readPe
  *
  * @param {Object} options
  * @param {Number} options.oldestAgeMs Age of the oldest pending record (from {@link getEmbedDrainPendingAge}).
+ * @param {Number|null} [options.oldestTimestamp=null] Epoch ms of the oldest pending record.
+ * @param {Number|null} [options.now=null] Current epoch ms used with `embeddingLaneSinceMs`.
  * @param {Number} options.pendingCount Pending record count.
  * @param {Number} options.thresholdMs Stall threshold; `<= 0` disables alarming (never stalled).
  * @param {Object} [options.alarmState] Prior latch state `{alarmed, stalledSince}` from task state.
- * @param {Boolean} [options.embeddingLanePaused=false] True when the operator intentionally switched the embedding lane off.
- * @returns {{stalled: Boolean, shouldAlarm: Boolean, intentionallyPaused: Boolean, nextAlarmState: {alarmed: Boolean, stalledSince: (Number|null)}}}
+ * @param {Boolean} [options.embeddingLanePaused=false] True when the operator switched the embedding lane off.
+ * @param {Number|null} [options.embeddingLaneSinceMs=null] Epoch ms when the embedding lane last resumed, anchoring the stall clock at `max(oldestTimestamp, embeddingLaneSinceMs)`.
+ * @returns {{stalled: Boolean, shouldAlarm: Boolean, intentionallyPaused: Boolean, effectiveAgeMs: Number, nextAlarmState: {alarmed: Boolean, stalledSince: (Number|null)}}}
  */
-export function evaluateStallAlarm({oldestAgeMs, pendingCount, thresholdMs, alarmState, embeddingLanePaused = false} = {}) {
+export function evaluateStallAlarm({
+    oldestAgeMs,
+    oldestTimestamp      = null,
+    now                  = null,
+    pendingCount,
+    thresholdMs,
+    alarmState,
+    embeddingLanePaused  = false,
+    embeddingLaneSinceMs = null
+} = {}) {
     if (embeddingLanePaused === true) {
         return {
             stalled            : false,
             shouldAlarm        : false,
             intentionallyPaused: true,
+            effectiveAgeMs     : 0,
             nextAlarmState     : {alarmed: false, stalledSince: null}
         };
+    }
+
+    let effectiveAgeMs = oldestAgeMs;
+
+    if (Number.isFinite(embeddingLaneSinceMs) && Number.isFinite(now)) {
+        if (Number.isFinite(oldestTimestamp)) {
+            effectiveAgeMs = Math.max(0, now - Math.max(oldestTimestamp, embeddingLaneSinceMs));
+        } else if (Number.isFinite(oldestAgeMs)) {
+            effectiveAgeMs = Math.min(oldestAgeMs, Math.max(0, now - embeddingLaneSinceMs));
+        }
     }
 
     const alreadyAlarmed = !!alarmState?.alarmed;
     const stalled        = classifyMemoryWalDrain({
         observable        : true,
         pendingDrainDepth : pendingCount,
-        oldestPendingAgeMs: oldestAgeMs,
+        oldestPendingAgeMs: effectiveAgeMs,
         stallThresholdMs  : thresholdMs
     }) === 'stalled';
 
@@ -191,6 +209,7 @@ export function evaluateStallAlarm({oldestAgeMs, pendingCount, thresholdMs, alar
             stalled            : false,
             shouldAlarm        : false,
             intentionallyPaused: false,
+            effectiveAgeMs,
             nextAlarmState     : {alarmed: false, stalledSince: null}
         };
     }
@@ -202,6 +221,7 @@ export function evaluateStallAlarm({oldestAgeMs, pendingCount, thresholdMs, alar
         stalled            : true,
         shouldAlarm,
         intentionallyPaused: false,
+        effectiveAgeMs,
         nextAlarmState     : {alarmed: true, stalledSince}
     };
 }
