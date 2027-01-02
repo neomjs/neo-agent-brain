@@ -537,7 +537,30 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
         expect(Object.isFrozen(chatOffNoReason.asked.paths)).toBe(true);
         expect(Object.isFrozen(chatOffNoReason.asked.hiddenCodePoints)).toBe(true);
 
-        // 2. Chat On -> Off with reason carrying unredacted prose words + hidden bidi character.
+        // 2. Chat On -> Off with plain-prose reason containing redaction keywords ("digest for") must stay verbatim without redaction.
+        const chatOffPlainProse = await service.setModelLaneState(
+            {lane: 'chat', enabled: false, reason: 'Pause digest for render'},
+            admission
+        );
+        expect(chatOffPlainProse.asked).toEqual({
+            agentTitle: null,
+            command   : null,
+            details   : [
+                `Chat model (${CHAT_MODEL}): On -> Off`,
+                'When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.',
+                '',
+                'Reason:',
+                'Pause digest for render'
+            ].join('\n'),
+            hasHiddenCharacters: false,
+            hiddenCodePoints   : [],
+            kind               : 'model_lane',
+            paths              : [],
+            summary            : `Chat model (${CHAT_MODEL}): On -> Off — When off: Knowledge Base answers and session summaries using this LM Studio model wait or fail until it is on again.`
+        });
+        expect(chatOffPlainProse.asked.summary).not.toContain('Pause digest');
+
+        // 2b. Chat On -> Off with reason carrying unredacted prose words + hidden bidi character.
         const chatOffWithReason = await service.setModelLaneState(
             {lane: 'chat', enabled: false, reason: 'Pause digest\u202Efor render'},
             admission

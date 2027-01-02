@@ -16,7 +16,6 @@ import {
     buildConfirmationRequiredResponse,
     revealInvisibleCharacters
 }                                         from './acp/permissionFormatting.mjs';
-import {redactValue}                    from './acp/transcriptParts.mjs';
 import {isOwnerPrincipal}               from './SeatOperatorRegistryService.mjs';
 import {describeOperatorSeatConflation} from './operatorSeatConflation.mjs';
 import {fetchLmsLoadedModels}           from '../graph/providerReadinessHelper.mjs';
@@ -72,7 +71,7 @@ const buildModelLaneConfirmationPrompt = ({lane, model = null, enabled, currentE
         impact        = laneImpactLines[lane][enabled ? 'on' : 'off'],
         cleanHeadline = revealInvisibleCharacters(headline),
         cleanImpact   = revealInvisibleCharacters(impact),
-        trimmedReason = typeof reason === 'string' && reason.trim().length > 0 ? redactValue(reason.trim()) : null,
+        trimmedReason = typeof reason === 'string' && reason.trim().length > 0 ? reason.trim() : null,
         cleanReason   = trimmedReason ? revealInvisibleCharacters(trimmedReason) : null,
         hidden        = [...new Set([
             ...cleanHeadline.hiddenCodePoints,
