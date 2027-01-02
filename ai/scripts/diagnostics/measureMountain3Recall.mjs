@@ -335,8 +335,53 @@ export function validateFixture(fixture) {
 }
 
 /**
+ * @summary Normalizes an optional source revision identifier, treating empty strings as absent.
+ * @param {*} value Raw source revision or version tag.
+ * @returns {String|null}
+ */
+function normalizeSourceVersion(value) {
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/**
+ * @summary Checks whether a retrieved hit carries a valid typed record reference and passes version freshness.
+ * @param {Object} hit Retrieved candidate carrying `{kind, ref, stalePassageVersion?, sourceVersion?}`.
+ * @param {String|null} [expectedSourceVersion=null] Optional required source revision/version.
+ * @returns {{valid: Boolean, staleVersionRejected: Boolean, record: Object|null}}
+ */
+function inspectReturnedHit(hit, expectedSourceVersion = null) {
+    if (!hit || typeof hit !== 'object' || !ALLOWED_RECORD_KINDS.includes(hit.kind) || typeof hit.ref !== 'string') {
+        return {valid: false, staleVersionRejected: false, record: null};
+    }
+
+    if (!isValidExpectedRecordId(hit.kind, hit.ref)) {
+        return {valid: false, staleVersionRejected: false, record: null};
+    }
+
+    const
+        requiredVersion = normalizeSourceVersion(expectedSourceVersion),
+        hitVersion      = normalizeSourceVersion(hit.sourceVersion),
+        staleByFlag     = hit.stalePassageVersion === true,
+        staleByVersion  = Boolean(requiredVersion && (!hitVersion || hitVersion !== requiredVersion));
+
+    if (staleByFlag || staleByVersion) {
+        return {valid: false, staleVersionRejected: true, record: null};
+    }
+
+    return {
+        valid               : true,
+        staleVersionRejected: false,
+        record              : {
+            kind         : hit.kind,
+            ref          : normalizeRecordRef(hit.kind, hit.ref),
+            sourceVersion: hitVersion
+        }
+    };
+}
+
+/**
  * @summary Checks whether a retrieved hit matches an expected typed record without cross-kind collision
- * or stale passage version contamination.
+ * or stale/missing passage version contamination.
  * @param {Object} hit Retrieved candidate carrying `{kind, ref, stalePassageVersion?, sourceVersion?}`.
  * @param {String} expectedKind Required record kind.
  * @param {String} expectedRecordId Required canonical identifier for `expectedKind`.
@@ -356,8 +401,11 @@ export function matchesExpectedRecord(hit, expectedKind, expectedRecordId, expec
         return {matched: false, staleVersionRejected: false};
     }
 
-    const staleByFlag    = hit.stalePassageVersion === true;
-    const staleByVersion = Boolean(expectedSourceVersion && hit.sourceVersion && hit.sourceVersion !== expectedSourceVersion);
+    const
+        requiredVersion = normalizeSourceVersion(expectedSourceVersion),
+        hitVersion      = normalizeSourceVersion(hit.sourceVersion),
+        staleByFlag     = hit.stalePassageVersion === true,
+        staleByVersion  = Boolean(requiredVersion && (!hitVersion || hitVersion !== requiredVersion));
 
     if (staleByFlag || staleByVersion) {
         return {matched: false, staleVersionRejected: true};
@@ -396,6 +444,7 @@ function evaluateCase(entry, rawHits, defaultK) {
 
     let firstRank            = null,
         matchedVia           = null,
+        matchedRecord        = null,
         staleVersionRejected = false;
 
     for (let idx = 0; idx < topHits.length; idx += 1) {
@@ -409,8 +458,13 @@ function evaluateCase(entry, rawHits, defaultK) {
             }
 
             if (check.matched) {
-                firstRank  = idx + 1;
-                matchedVia = target.source;
+                firstRank     = idx + 1;
+                matchedVia    = target.source;
+                matchedRecord = {
+                    kind         : hit.kind,
+                    ref          : normalizeRecordRef(hit.kind, hit.ref),
+                    sourceVersion: normalizeSourceVersion(hit.sourceVersion)
+                };
                 break;
             }
         }
@@ -430,6 +484,7 @@ function evaluateCase(entry, rawHits, defaultK) {
         hit                 : firstRank !== null,
         firstRank,
         matchedVia,
+        matchedRecord,
         staleVersionRejected: firstRank === null && staleVersionRejected,
         ...(entry.companionRole ? {companionRole: entry.companionRole} : {}),
         ...(entry.calibrationOnly ? {calibrationOnly: true} : {})
@@ -482,31 +537,145 @@ export function evaluateRecallSnapshot(fixture, snapshot, {k = 5} = {}) {
         const
             key             = String(q.n),
             topHits         = Array.isArray(judgedHits[key]) ? judgedHits[key].slice(0, k) : [],
-            explicitVerdict = judgedVerdicts[key];
+            rawVerdictEntry = judgedVerdicts[key],
+            explicitVerdict = typeof rawVerdictEntry === 'string' ? rawVerdictEntry : rawVerdictEntry?.verdict,
+            explicitTarget  = rawVerdictEntry && typeof rawVerdictEntry === 'object' ? rawVerdictEntry : null,
+            expectedKind    = q.expectedKind ?? 'ticket',
+            expectedVersion = q.expectedSourceVersion ?? null;
 
         let firstRank            = null,
+            matchedRecord        = null,
             staleVersionRejected = false;
 
         if (q.record) {
             for (let idx = 0; idx < topHits.length; idx += 1) {
-                const check = matchesExpectedRecord(topHits[idx], q.expectedKind ?? 'ticket', q.record, q.expectedSourceVersion ?? null);
+                const
+                    hit   = topHits[idx],
+                    check = matchesExpectedRecord(hit, expectedKind, q.record, expectedVersion);
 
                 if (check.staleVersionRejected) {
                     staleVersionRejected = true;
                 }
 
                 if (check.matched) {
-                    firstRank = idx + 1;
+                    firstRank     = idx + 1;
+                    matchedRecord = {
+                        kind         : hit.kind,
+                        ref          : normalizeRecordRef(hit.kind, hit.ref),
+                        sourceVersion: normalizeSourceVersion(hit.sourceVersion)
+                    };
                     break;
                 }
             }
         }
 
-        const
-            hasFreshYesHit = topHits.some(hit => hit?.verdict === 'yes' && hit.stalePassageVersion !== true),
-            answered       = q.verdict === 'yes'
-                ? (explicitVerdict !== undefined ? explicitVerdict === 'yes' : firstRank !== null)
-                : (explicitVerdict === 'yes' || hasFreshYesHit);
+        let answered = false;
+
+        if (q.verdict === 'yes') {
+            answered = firstRank !== null && (explicitVerdict === undefined || explicitVerdict === 'yes');
+        } else {
+            let supportRank   = null,
+                supportRecord = null;
+
+            const selectTargetHit = (targetKind, targetRef) => {
+                for (let idx = 0; idx < topHits.length; idx += 1) {
+                    const
+                        hit   = topHits[idx],
+                        check = matchesExpectedRecord(hit, targetKind, targetRef, expectedVersion);
+
+                    if (check.staleVersionRejected) {
+                        staleVersionRejected = true;
+                    }
+
+                    if (check.matched) {
+                        return {
+                            rank  : idx + 1,
+                            record: {
+                                kind         : hit.kind,
+                                ref          : normalizeRecordRef(hit.kind, hit.ref),
+                                sourceVersion: normalizeSourceVersion(hit.sourceVersion)
+                            }
+                        };
+                    }
+                }
+
+                return null;
+            };
+
+            if (explicitVerdict === 'yes') {
+                if (explicitTarget?.kind && explicitTarget?.ref) {
+                    const match = selectTargetHit(explicitTarget.kind, explicitTarget.ref);
+
+                    if (match) {
+                        supportRank   = match.rank;
+                        supportRecord = match.record;
+                    }
+                } else {
+                    for (let idx = 0; idx < topHits.length; idx += 1) {
+                        const hit = topHits[idx];
+
+                        if (hit?.verdict === 'yes') {
+                            const inspected = inspectReturnedHit(hit, expectedVersion);
+
+                            if (inspected.staleVersionRejected) {
+                                staleVersionRejected = true;
+                            }
+
+                            if (inspected.valid) {
+                                supportRank   = idx + 1;
+                                supportRecord = inspected.record;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (supportRank === null && firstRank !== null && matchedRecord) {
+                        supportRank   = firstRank;
+                        supportRecord = matchedRecord;
+                    }
+
+                    if (supportRank === null) {
+                        for (let idx = 0; idx < topHits.length; idx += 1) {
+                            const inspected = inspectReturnedHit(topHits[idx], expectedVersion);
+
+                            if (inspected.staleVersionRejected) {
+                                staleVersionRejected = true;
+                            }
+
+                            if (inspected.valid) {
+                                supportRank   = idx + 1;
+                                supportRecord = inspected.record;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else if (explicitVerdict === undefined) {
+                for (let idx = 0; idx < topHits.length; idx += 1) {
+                    const hit = topHits[idx];
+
+                    if (hit?.verdict === 'yes') {
+                        const inspected = inspectReturnedHit(hit, expectedVersion);
+
+                        if (inspected.staleVersionRejected) {
+                            staleVersionRejected = true;
+                        }
+
+                        if (inspected.valid) {
+                            supportRank   = idx + 1;
+                            supportRecord = inspected.record;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (supportRank !== null) {
+                answered      = true;
+                firstRank     = supportRank;
+                matchedRecord = supportRecord;
+            }
+        }
 
         return {
             n                   : q.n,
@@ -515,6 +684,7 @@ export function evaluateRecallSnapshot(fixture, snapshot, {k = 5} = {}) {
             younger             : q.younger === true,
             answered,
             firstRank,
+            matchedRecord,
             staleVersionRejected: firstRank === null && staleVersionRejected
         };
     });
@@ -567,8 +737,30 @@ export function evaluateRecallSnapshot(fixture, snapshot, {k = 5} = {}) {
 }
 
 /**
+ * @summary Checks whether baseline and candidate matched the same typed record with mismatched or asymmetric source revisions.
+ * @param {Object|null} baseRecord Matched record metadata from the baseline arm.
+ * @param {Object|null} candRecord Matched record metadata from the candidate arm.
+ * @returns {Boolean}
+ */
+function hasCrossArmSourceVersionMismatch(baseRecord, candRecord) {
+    if (!baseRecord || !candRecord) {
+        return false;
+    }
+
+    if (baseRecord.kind !== candRecord.kind || baseRecord.ref !== candRecord.ref) {
+        return false;
+    }
+
+    const
+        baseVersion = normalizeSourceVersion(baseRecord.sourceVersion),
+        candVersion = normalizeSourceVersion(candRecord.sourceVersion);
+
+    return (baseVersion !== null || candVersion !== null) && baseVersion !== candVersion;
+}
+
+/**
  * @summary Compares baseline and candidate recall snapshots, enforcing same-corpus parity,
- * passage-version integrity, per-question non-regression, and the 40-question judged bar.
+ * cross-arm source-revision integrity, per-question non-regression, and the 40-question judged bar.
  * @param {Object} fixture Validated recall fixture.
  * @param {Object} baselineSnapshot Baseline retrieval snapshot.
  * @param {Object} candidateSnapshot Candidate retrieval snapshot.
@@ -578,17 +770,24 @@ export function evaluateRecallSnapshot(fixture, snapshot, {k = 5} = {}) {
  */
 export function compareRecallRuns(fixture, baselineSnapshot, candidateSnapshot, {k = 5} = {}) {
     const
-        baseline             = evaluateRecallSnapshot(fixture, baselineSnapshot, {k}),
-        candidate            = evaluateRecallSnapshot(fixture, candidateSnapshot, {k}),
-        baseSeatById         = new Map(baseline.seatMisses.perCase.map(item => [item.id, item])),
-        baseCompById         = new Map(baseline.companions.perCase.map(item => [item.id, item])),
-        baseJudgedByNum      = new Map(baseline.fourTypeJudgedQuestions.perQuestion.map(item => [item.n, item])),
-        flippedSeatMissIds   = [],
-        regressedSeatMissIds = [],
-        flippedByClass       = Object.fromEntries(ALLOWED_MISS_CLASSES.map(cls => [cls, {flipped: 0, regressed: 0, netFlipped: 0}]));
+        baseline                 = evaluateRecallSnapshot(fixture, baselineSnapshot, {k}),
+        candidate                = evaluateRecallSnapshot(fixture, candidateSnapshot, {k}),
+        baseSeatById             = new Map(baseline.seatMisses.perCase.map(item => [item.id, item])),
+        baseCompById             = new Map(baseline.companions.perCase.map(item => [item.id, item])),
+        baseJudgedByNum          = new Map(baseline.fourTypeJudgedQuestions.perQuestion.map(item => [item.n, item])),
+        flippedSeatMissIds       = [],
+        regressedSeatMissIds     = [],
+        sourceMismatchSeatIds    = [],
+        sourceMismatchCompIds    = [],
+        sourceMismatchJudgedNums = [],
+        flippedByClass           = Object.fromEntries(ALLOWED_MISS_CLASSES.map(cls => [cls, {flipped: 0, regressed: 0, netFlipped: 0}]));
 
     for (const candCase of candidate.seatMisses.perCase) {
         const baseCase = baseSeatById.get(candCase.id);
+
+        if (hasCrossArmSourceVersionMismatch(baseCase?.matchedRecord, candCase.matchedRecord)) {
+            sourceMismatchSeatIds.push(candCase.id);
+        }
 
         if (!baseCase?.hit && candCase.hit) {
             flippedSeatMissIds.push(candCase.id);
@@ -608,10 +807,22 @@ export function compareRecallRuns(fixture, baselineSnapshot, candidateSnapshot, 
     for (const candQ of candidate.fourTypeJudgedQuestions.perQuestion) {
         const baseQ = baseJudgedByNum.get(candQ.n);
 
+        if (hasCrossArmSourceVersionMismatch(baseQ?.matchedRecord, candQ.matchedRecord)) {
+            sourceMismatchJudgedNums.push(candQ.n);
+        }
+
         if (!baseQ?.answered && candQ.answered) {
             gainedJudgedQuestionNumbers.push(candQ.n);
         } else if (baseQ?.answered && !candQ.answered) {
             regressedJudgedQuestionNumbers.push(candQ.n);
+        }
+    }
+
+    for (const candComp of candidate.companions.perCase) {
+        const baseComp = baseCompById.get(candComp.id);
+
+        if (hasCrossArmSourceVersionMismatch(baseComp?.matchedRecord, candComp.matchedRecord)) {
+            sourceMismatchCompIds.push(candComp.id);
         }
     }
 
@@ -620,20 +831,32 @@ export function compareRecallRuns(fixture, baselineSnapshot, candidateSnapshot, 
         regressedIds: candidate.companions.perCase.filter(item => baseCompById.get(item.id)?.hit && !item.hit).map(item => item.id)
     };
 
+    const sourceVersionMismatches = {
+        count                : sourceMismatchSeatIds.length + sourceMismatchCompIds.length + sourceMismatchJudgedNums.length,
+        seatMissIds          : sourceMismatchSeatIds,
+        companionIds         : sourceMismatchCompIds,
+        judgedQuestionNumbers: sourceMismatchJudgedNums
+    };
+
     const
-        sameCorpusVerified = Boolean(baseline.corpusVersion && candidate.corpusVersion && baseline.corpusVersion === candidate.corpusVersion),
-        hasStaleVersion    = baseline.staleVersionRejections.count > 0 || candidate.staleVersionRejections.count > 0,
-        hasRegression      = regressedSeatMissIds.length > 0 || regressedJudgedQuestionNumbers.length > 0,
-        meetsJudgedBar     = candidate.fourTypeJudgedQuestions.meetsBar;
+        corpusVersionMatched     = Boolean(baseline.corpusVersion && candidate.corpusVersion && baseline.corpusVersion === candidate.corpusVersion),
+        hasStaleVersion          = baseline.staleVersionRejections.count > 0 || candidate.staleVersionRejections.count > 0,
+        hasSourceVersionMismatch = sourceVersionMismatches.count > 0,
+        sameCorpusVerified       = corpusVersionMatched && !hasStaleVersion && !hasSourceVersionMismatch,
+        hasRegression            = regressedSeatMissIds.length > 0 || regressedJudgedQuestionNumbers.length > 0,
+        meetsJudgedBar           = candidate.fourTypeJudgedQuestions.meetsBar;
 
     let verdict, reason;
 
-    if (!sameCorpusVerified) {
+    if (!corpusVersionMatched) {
         verdict = 'inconclusive';
         reason  = 'corpus-version-mismatch';
     } else if (hasStaleVersion) {
         verdict = 'inconclusive';
         reason  = 'stale-passage-version';
+    } else if (hasSourceVersionMismatch) {
+        verdict = 'inconclusive';
+        reason  = 'source-version-mismatch';
     } else if (hasRegression) {
         verdict = 'regressed';
         reason  = 'per-question-regression';
@@ -654,6 +877,7 @@ export function compareRecallRuns(fixture, baselineSnapshot, candidateSnapshot, 
         verdict,
         reason,
         sameCorpusVerified,
+        sourceVersionMismatches,
         meetsJudgedBar,
         hasRegression,
         flippedSeatMissIds,
