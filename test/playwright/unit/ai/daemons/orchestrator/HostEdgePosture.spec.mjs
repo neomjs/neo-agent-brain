@@ -580,6 +580,14 @@ test.describe('#61 — host-edge is graphless: zero container-plane modules or a
             expect(disabledLine, 'default host-edge posture must elect lms').not.toMatch(/\blms\b/);
             expect(disabledLine, 'default host-edge posture must elect neuralLinkBridge').not.toMatch(/\bneuralLinkBridge\b/);
 
+            // #3077: the host edge leaves its process start record, naming the commit it started from.
+            const startRecord = JSON.parse(fs.readFileSync(path.join(stateDir, 'process-start.json'), 'utf8'));
+            expect(startRecord).toMatchObject({component: 'host-edge', pid: child.pid});
+            expect(startRecord.revision, 'the checkout HEAD captured once at start').toBe(
+                spawnSync('git', ['rev-parse', 'HEAD'], {encoding: 'utf8'}).stdout.trim()
+            );
+            expect(fs.statSync(path.join(stateDir, 'process-start.json')).mode & 0o777).toBe(0o600);
+
             // Inspect OS-level FDs and mapped binaries AFTER first elected poll while child is LIVE.
             const osHandles = inspectProcessOsHandles(child.pid);
 

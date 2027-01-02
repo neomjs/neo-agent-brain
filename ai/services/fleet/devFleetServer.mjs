@@ -121,6 +121,8 @@ import net                                               from 'node:net';
 import path                                              from 'node:path';
 import {fileURLToPath}                                   from 'node:url';
 import {isEntryModule}                                   from '../shared/isEntryModule.mjs';
+import {readProcessStartRevision}                        from '../shared/processStartRecord.mjs';
+import {resolveHostEdgeStateDir}                          from '../../../src/composition/orchestrator/hostEdgeProfile.mjs';
 
 export const FLEET_BOOT_PHASES = Object.freeze([
     'runtime bind',
@@ -1107,6 +1109,14 @@ async function boot() {
             store         : fileStore(path.join(FleetRegistryService.getDataDir(), 'deployment-update-episode.json'), {fsync: true}),
             readDeployment: () => deploymentStateSource?.produceDeploymentState(),
             readGeneration: () => runtime.verified,
+            // The two host processes each recorded the commit they started from in their own state
+            // dir; neither is the checkout's HEAD, and an absent record answers unknown.
+            readProcessStart: component => readProcessStartRevision({
+                stateDir: component === 'wake-receiver'
+                    ? AiConfig.fleet.wakeReceiverStateDir
+                    : process.env.NEO_AI_ORCHESTRATOR_DIR || resolveHostEdgeStateDir(),
+                component
+            }),
             listAgents    : () => FleetRegistryService.listAgents(),
             readPresence,
             isEnabled     : () => AiConfig.fleet.openWorkWakes,

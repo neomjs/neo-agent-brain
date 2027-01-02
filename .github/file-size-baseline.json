@@ -1,6 +1,7 @@
 {
     "ai/daemons/orchestrator/services/DeploymentStateBridgeService.mjs": 1386,
     "ai/daemons/orchestrator/services/TenantRepoSyncService.mjs": 1404,
+    "ai/daemons/wake/receiver.mjs": 1005,
     "ai/scripts/lint/lint-config-template-ssot.mjs": 1381,
     "ai/scripts/maintenance/restore.mjs": 1004,
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1747,

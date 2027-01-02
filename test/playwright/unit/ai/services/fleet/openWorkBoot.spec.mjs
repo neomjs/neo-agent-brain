@@ -21,6 +21,7 @@ function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:
         end     = source.indexOf('        // AWAITED plane teardown', begin);
     if (begin < 0 || end < 0) throw new Error('Fleet boot statement anchors changed');
     let wakeOptions, replyOptions, hostDiskOptions, acquireOptions, onPulse, deploymentOptions, updatePulses = 0;
+    const startReads = [];
     const events = [], pulses = [], topics = [], round = state => { pulses.push(['wake', state]) },
         seams    = {
             AcpWakeService        : {beginShutdown() {}, createHttpHandler: () => null, resolveRoute: null, stopping: false},
@@ -37,7 +38,7 @@ function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:
                 events.push(['native-pump',manifestPath,stateDir]);
                 return {stop() {}}
             },
-            AiConfig   : {fleet: {openWorkWakes: enabled, bearerHandshake: false, harnessGenerations: {checkIntervalHours: 6}}},
+            AiConfig   : {fleet: {openWorkWakes: enabled, bearerHandshake: false, wakeReceiverStateDir: '/fixture/receiver/state', harnessGenerations: {checkIntervalHours: 6}}},
             planeClient: plane ? {
                 addMessage() { events.push('send') },
                 callTool: async (name, args) => { pulses.push([name, args]); return {messageId: 'MESSAGE:fixture-reply'} }
@@ -52,6 +53,8 @@ function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:
             planeBase, normalizeLoopbackPlaneBase,
             runtime                : {verified: {identity: ['installed']}},
             deploymentStateSource  : {produceDeploymentState: () => ({state: 'ok'})},
+            readProcessStartRevision: args => { startReads.push(args); return 'c'.repeat(40) },
+            resolveHostEdgeStateDir: () => '/fixture/host-edge',
             DeploymentUpdateService: 'update',
             Neo                    : {create(type, options) {
                 expect(type).toBe('update');
@@ -96,7 +99,7 @@ function bootSlice({enabled = true, plane = true, planeBase = 'http://127.0.0.1:
         run = new Function(...Object.keys(seams), `return (async () => { let server, wakeRound, openWork, harnessAcquisition, hostAxesRound, hostDiskPressureRound, deploymentUpdate, nativeWakePump; ${source.slice(begin, end)} })()`);
     return {events, pulses, topics, manager: seams.FleetManager, config: seams.AiConfig, wakeOptions: () => wakeOptions,
         replyOptions: () => replyOptions, hostDiskOptions: () => hostDiskOptions, acquireOptions: () => acquireOptions,
-        update      : () => deploymentOptions, updatePulses: () => updatePulses,
+        update      : () => deploymentOptions, updatePulses: () => updatePulses, startReads: () => startReads,
         pulse       : state => onPulse(state), run: () => run(...Object.values(seams))}
 }
 
@@ -187,6 +190,13 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         expect(update.store).toEqual({file: path.join('/fixture/fleet', 'deployment-update-episode.json'), options: {fsync: true}});
         expect(update.readGeneration()).toEqual({identity: ['installed']});
         expect(update.readDeployment()).toEqual({state: 'ok'});
+        // Each host component reads its start record from its own state directory, never a shared guess.
+        expect(update.readProcessStart('wake-receiver')).toBe('c'.repeat(40));
+        expect(update.readProcessStart('host-edge')).toBe('c'.repeat(40));
+        expect(local.startReads()).toEqual([
+            {stateDir: '/fixture/receiver/state', component: 'wake-receiver'},
+            {stateDir: process.env.NEO_AI_ORCHESTRATOR_DIR || '/fixture/host-edge', component: 'host-edge'}
+        ]);
         await update.readDelivery(['MESSAGE:1']);
         expect(local.pulses.at(-1)).toEqual(['read_open_work_wake_delivery', {messageIds: ['MESSAGE:1']}])
     });

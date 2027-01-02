@@ -304,7 +304,7 @@ function validEpisode({repo, number, head, kind, episode, unblocks}) {
 }
 
 /** @summary Only measured local components may appear in an update reminder. */
-export const UPDATE_COMPONENTS = Object.freeze(['mc-server', 'kb-server', 'fm-brain', 'fm-product']);
+export const UPDATE_COMPONENTS = Object.freeze(['mc-server', 'kb-server', 'fm-brain', 'fm-product', 'wake-receiver', 'host-edge']);
 
 /**
  * @summary Bind an admission and its read receipt to the same intended peer and daily reminder.

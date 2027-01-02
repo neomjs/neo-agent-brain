@@ -50,6 +50,7 @@ import {
     seatHolderKey
 } from './sessionRotation.mjs';
 import {isEntryModule}                                                        from '../../services/shared/isEntryModule.mjs';
+import {recordProcessStart, resolveProcessStartRevision}                      from '../../services/shared/processStartRecord.mjs';
 import {
     buildNativePendingTransition,
     hasPrimaryRotationCreatedAttempt,
@@ -1245,6 +1246,19 @@ export async function startWakeReceiver({
     const state    = new WakeReceiverState({stateDir});
 
     await state.init();
+
+    // One record for the update reminder: the commit this process was started from, captured now so
+    // a later checkout move never changes what this running process reports.
+    try {
+        await recordProcessStart({
+            stateDir,
+            component: 'wake-receiver',
+            revision : resolveProcessStartRevision()
+        });
+    } catch (error) {
+        logger.warn?.(`[Wake Receiver] start record write failed: ${error.message}`);
+    }
+
     const unknownCount = await state.recoverInterrupted();
     if (unknownCount > 0) {
         logger.warn?.(`[Wake Receiver] terminalized ${unknownCount} interrupted dispatch(es) as unknown; mailbox remains authoritative.`);

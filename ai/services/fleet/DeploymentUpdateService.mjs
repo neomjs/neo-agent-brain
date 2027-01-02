@@ -8,6 +8,8 @@ import {isReservedRoutineSeat}                              from './openWorkHold
 import {pickRotationSeat}                                   from './openWorkWakes.mjs';
 
 const HOUR = 3600000, DAY = 24 * HOUR, SHA = /^[0-9a-f]{40}$/, MESSAGE = /^MESSAGE:[\w-]{1,100}$/;
+/** @summary Host processes measured by the commit each recorded at its own start, not by a package receipt. */
+const HOST_PROCESS_COMPONENTS = new Set(['wake-receiver', 'host-edge']);
 
 /**
  * @summary Treat a missing observation as unknown, independently of other live components.
@@ -77,6 +79,8 @@ class DeploymentUpdateService extends Base {
         readDeployment: null,
         /** @member {Function} readGeneration Read the package verified by this Fleet process. */
         readGeneration: null,
+        /** @member {Function} readProcessStart Read the commit a host process recorded at its start; null answers unknown. */
+        readProcessStart: component => null,
         /** @member {Function} readPresence Read the current verbose roster with capacity and sleep. */
         readPresence: null,
         /** @member {Object} store Atomic host ledger with synchronous load and fsynced save. */
@@ -113,8 +117,11 @@ class DeploymentUpdateService extends Base {
     }
 
     /**
-     * @summary Check the verified package against dev. A changed, still-behind revision starts a new clock
-     * only after proving both its lineage and forward progress from the last baseline.
+     * @summary Check one component's running commit against dev. A package component is read from the
+     * verified package or a fresh plane reading; a host process (`wake-receiver`, `host-edge`) from the
+     * commit it recorded at its own start, unknown when that record is absent or its process is gone.
+     * A changed, still-behind revision starts a new clock only after proving both its lineage and
+     * forward progress from the last baseline.
      * @param {String} component
      * @param {Object} snapshot
      * @param {Object} prior
@@ -122,11 +129,13 @@ class DeploymentUpdateService extends Base {
      * @returns {Promise<Object|null>}
      */
     async measure(component, snapshot, prior, now) {
-        const product = component === 'fm-product',
-              repo    = product ? 'neomjs/neo-agent-institution' : 'neomjs/neo-agent-brain',
-              host    = component.startsWith('fm-'),
-              plane   = host ? null : planeReading(snapshot, component, now),
-              head    = host ? this.readGeneration()?.identity?.[product ? 0 : 1] : plane?.revision;
+        const product   = component === 'fm-product',
+              repo      = product ? 'neomjs/neo-agent-institution' : 'neomjs/neo-agent-brain',
+              process   = HOST_PROCESS_COMPONENTS.has(component),
+              host      = process || component.startsWith('fm-'),
+              plane     = host ? null : planeReading(snapshot, component, now),
+              head      = process ? this.readProcessStart(component)
+                  : host ? this.readGeneration()?.identity?.[product ? 0 : 1] : plane?.revision;
         if (typeof head !== 'string' || !SHA.test(head)) return null;
 
         const changed  = prior && prior.revision !== head;

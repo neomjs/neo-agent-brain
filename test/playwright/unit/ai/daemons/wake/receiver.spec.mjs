@@ -296,6 +296,41 @@ test.describe('ai/daemons/wake/receiver', () => {
         }
     });
 
+    test('a started receiver leaves its process start record with the commit it started from (#3077)', async () => {
+        const manifestPath = path.join(stateDir, 'routes.json');
+        await fs.writeFile(manifestPath, JSON.stringify(manifest), {mode: 0o600});
+
+        const started = await startWakeReceiver({
+            manifestPath,
+            stateDir           : path.join(stateDir, 'record-state'),
+            host               : '127.0.0.1',
+            port               : await (async () => {
+                const probe = net.createServer();
+                await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+                const {port} = probe.address();
+                await new Promise(resolve => probe.close(resolve));
+                return port
+            })(),
+            logger             : {error() {}, warn() {}, log() {}},
+            reconcileIntervalMs: 40
+        });
+
+        try {
+            const recordPath = path.join(stateDir, 'record-state', 'process-start.json');
+
+            // The record is written once at start; the reload pass leaves it as it was.
+            const before = JSON.parse(await fs.readFile(recordPath, 'utf8'));
+            expect(before).toMatchObject({component: 'wake-receiver', pid: process.pid});
+            expect(before.revision).toMatch(/^[0-9a-f]{40}$/);
+            expect((await fs.stat(recordPath)).mode & 0o777).toBe(0o600);
+            await new Promise(resolve => setTimeout(resolve, 120));
+            expect(JSON.parse(await fs.readFile(recordPath, 'utf8'))).toEqual(before)
+        } finally {
+            await started.stopWatchingManifest?.();
+            await new Promise(resolve => started.server.close(resolve))
+        }
+    });
+
     test('loadWakeReceiverManifest and startWakeReceiver omit retired osascript wake and adapterless routes with warnings and serve good routes (#1735)', async () => {
         const file          = path.join(stateDir, 'mixed-retired-manifest.json');
         const goodId        = 'WAKE_SUB:good-route';

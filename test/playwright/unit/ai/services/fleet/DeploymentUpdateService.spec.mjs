@@ -17,7 +17,8 @@ function fixture(info) {
           seat  = (identity, rest = {}) => ({identity, state: 'idle', participationStatus: 'active', wake: {state: 'reachable'}, ...rest}),
           f     = {
               store, seat, sends: [], enabled: true, now: START, state: 'ok', drift: {'mc-server': [A, 2]},
-              agents: [seat('@one')], deliveries: {}, versions: {}, progress: 'ahead', warnings: []
+              agents: [seat('@one')], deliveries: {}, versions: {}, progress: 'ahead', warnings: [],
+              processStarts: {}
           };
     const options = {
         store,
@@ -27,6 +28,7 @@ function fixture(info) {
         warn          : message => f.warnings.push(message),
         readPresence  : async () => ({agents: f.agents, asleep: f.asleep, pools: f.pools}),
         readGeneration: () => f.generation,
+        readProcessStart: component => f.processStarts[component] ?? null,
         readDeployment: async () => ({
             state   : f.state, generatedAt: f.now, ageMs: 0,
             services: Object.entries(f.drift).map(([serviceKey, [revision, behindBy]]) => ({
@@ -279,6 +281,65 @@ test.describe('Fleet deployment reminders', () => {
         gate.resolve({state: 'unavailable'});
         await drained;
         expect(f.store.load().checkedAt).toBe(START);
+        expect(f.sends).toHaveLength(0)
+    });
+
+    test('the wake receiver and host edge are measured from the commit each started from, and current clears only its own clock', async () => {
+        f.drift = {'kb-server': [A, 2]};
+        f.versions = {[A]: 4, [B]: 0};
+        f.processStarts = {'wake-receiver': A, 'host-edge': B};
+        await f.tick(0);
+        await f.tick(24);
+        expect(f.sends).toHaveLength(1);
+        expect(f.sends[0].args.updates.map(u => u.component)).toEqual(['kb-server', 'wake-receiver']);
+        expect(f.sends[0].args.updates[1]).toEqual({component: 'wake-receiver', revision: A, behindBy: 4, ageHours: 24});
+
+        // The receiver catches up while the knowledge base stays behind: only its own clock clears.
+        f.versions[A] = 0;
+        f.processStarts['wake-receiver'] = B;
+        const state = await f.tick(25);
+        expect(Object.keys(state.clocks)).toEqual(['kb-server']);
+        expect(state.readings['wake-receiver']).toEqual({revision: B, behindBy: 0});
+        expect(state.readings['host-edge']).toEqual({revision: B, behindBy: 0})
+    });
+
+    for (const component of ['wake-receiver', 'host-edge']) {
+        test(`${component}: an absent record, a record without a commit and a dead process all read unknown, starting no clock and clearing none`, async () => {
+            f.drift = {};
+            f.versions = {[A]: 3};
+            await f.tick(0);
+            // Unknown at cold start: no clock opened.
+            expect((await f.tick(1)).clocks).toEqual({});
+
+            f.processStarts = {[component]: A};
+            const started = await f.tick(2);
+            expect(started.clocks[component]).toEqual({revision: A, since: f.now});
+
+            // Unknown readings: an absent record (empty), a record without a commit. Neither prompts
+            // nor clears the measured clock, so the reminder still fires after 24 h from the start.
+            f.processStarts = {};
+            expect((await f.tick(3)).clocks[component]).toEqual(started.clocks[component]);
+            f.processStarts = {[component]: null};
+            expect((await f.tick(4)).clocks[component]).toEqual(started.clocks[component]);
+            expect(f.sends).toHaveLength(0);
+            await f.tick(25);
+            expect(f.sends).toHaveLength(0);
+
+            // Current clears only its own component.
+            f.processStarts = {[component]: A};
+            f.versions[A] = 0;
+            const cleared = await f.tick(26);
+            expect(cleared.clocks[component]).toBeUndefined();
+            expect(cleared.readings[component]).toEqual({revision: A, behindBy: 0})
+        })
+    }
+
+    test('a cold start with an unknown host reading opens no clock', async () => {
+        f.drift = {};
+        f.versions = {[A]: 3};
+        await f.tick(0);
+        expect((await f.tick(1)).clocks).toEqual({});
+        await f.tick(24);
         expect(f.sends).toHaveLength(0)
     })
 });
