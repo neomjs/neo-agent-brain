@@ -180,7 +180,7 @@ export async function captureHostConditions({
         capturedAt   : new Date().toISOString(),
         platform,
         arch         : process.arch,
-        hostMemoryGib: Number((os.totalmem() / (1024 ** 3)).toFixed(2)),
+        hostMemoryGib: Number((os.totalmem() / (1024 * 1024 * 1024)).toFixed(2)),
         cpuCount     : os.cpus().length,
         swap,
         vmAllocation,

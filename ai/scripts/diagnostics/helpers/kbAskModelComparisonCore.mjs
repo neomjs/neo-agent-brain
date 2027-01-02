@@ -191,7 +191,7 @@ export function parseDockerMemTotal(stdout) {
     if (!Number.isFinite(bytes) || bytes <= 0) {
         return {status: 'unavailable', source: 'docker:info', reason: 'docker MemTotal was empty or non-numeric'};
     }
-    return {status: 'captured', source: 'docker:info', bytes, gib: Number((bytes / (1024 ** 3)).toFixed(2))};
+    return {status: 'captured', source: 'docker:info', bytes, gib: Number((bytes / (1024 * 1024 * 1024)).toFixed(2))};
 }
 
 /**
