@@ -185,7 +185,11 @@ export function projectProbeCoverage(result) {
  * @param {Function} options.embedText Explicit embedding call seam.
  * @param {String} options.input Probe text.
  * @param {String} options.operationLabel Bounded diagnostic label.
+ * @param {String} [options.operationStage] Optional provider-activity operation stage forwarded to `embedText`.
  * @param {Function} [options.now=Date.now] Time source for deterministic tests.
+ * @param {Object|null} [options.probeSize=null] Optional `buildEmbeddingProbeInput` coverage descriptor.
+ * @param {Object} [options.providerActivityRecorder] Optional service-specific activity recorder forwarded to `embedText`.
+ * @param {String} [options.service] Optional owning service identifier forwarded to `embedText`.
  * @param {Number} options.timeoutMs Max time to wait for the provider.
  * @returns {Promise<{status: String, provider: String, dimensions: Number|null,
  *     expectedDimensions: Number|null, durationMs: Number, error: String|undefined,
@@ -196,8 +200,11 @@ export async function buildEmbeddingProbeBlock({
     embedText,
     input,
     operationLabel,
+    operationStage,
     now = Date.now,
     probeSize = null,
+    providerActivityRecorder,
+    service,
     timeoutMs
 } = {}) {
     if (!cfg || typeof cfg !== 'object') {
@@ -243,12 +250,16 @@ export async function buildEmbeddingProbeBlock({
                       controller.abort(timeoutError);
                   }, timeoutMs);
               }),
+              embedOptions = {
+                  deadlineMs: timeoutMs,
+                  signal    : controller.signal,
+                  operationLabel,
+                  ...(operationStage !== undefined ? {operationStage} : {}),
+                  ...(providerActivityRecorder !== undefined ? {providerActivityRecorder} : {}),
+                  ...(service !== undefined ? {service} : {})
+              },
               embedding    = await Promise.race([
-                  Promise.resolve(embedText(input, provider, {
-                      deadlineMs: timeoutMs,
-                      signal    : controller.signal,
-                      operationLabel
-                  })),
+                  Promise.resolve(embedText(input, provider, embedOptions)),
                   deadline
               ]),
               dimensions = Array.isArray(embedding) ? embedding.length : null,
@@ -312,23 +323,19 @@ export async function buildEmbeddingProbeBlock({
  * @param {Function} [options.now=Date.now] Time source for deterministic tests.
  * @param {Number} options.timeoutMs Max time to wait for the provider.
  * @param {String} options.operationLabel Bounded diagnostic label.
+ * @param {Object|null} [options.probeSize=null] Optional `buildEmbeddingProbeInput` coverage descriptor.
  * @param {Object} options.providerActivityRecorder Service-specific activity recorder.
  * @param {String} options.service Owning service identifier.
  * @returns {Promise<Object>} Health-safe embedding observation.
  */
 export function runAttributedEmbeddingProbe({
-    cfg, embedText, input, now = Date.now, timeoutMs, operationLabel, providerActivityRecorder, service
+    cfg, embedText, input, now = Date.now, timeoutMs, operationLabel, probeSize = null, providerActivityRecorder, service
 } = {}) {
     return buildEmbeddingProbeBlock({
-        cfg, input, now, operationLabel, timeoutMs,
-        embedText: typeof embedText === 'function'
-            ? (text, explicitProvider, options) => embedText(text, explicitProvider, {
-                ...options,
-                operationStage: 'embedding-canary',
-                providerActivityRecorder,
-                service
-            })
-            : embedText
+        cfg, embedText, input, now, operationLabel, probeSize, timeoutMs,
+        operationStage: 'embedding-canary',
+        providerActivityRecorder,
+        service
     });
 }
 

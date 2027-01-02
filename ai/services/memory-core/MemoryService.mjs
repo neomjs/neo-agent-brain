@@ -44,6 +44,7 @@ import {redactReadFailure}                                                      
 import {CORPUS_GRAPH_ORIGIN, CORPUS_PROJECTION_CONSUMER, resolveCorpusProjectionAdmission} from '../graph/corpusProjectionContract.mjs';
 import {readCorpusProjectionReceipt}                                                     from '../graph/corpusProjectionReceiptStore.mjs';
 import {writerStamp}                                                                     from '../../daemons/wake/sunsetReceipt.mjs';
+import {runWithProviderActivityContext}                                                  from '../shared/providerActivityLedger.mjs';
 
 const CONTEXT_FRONTIER_PROJECTION_CACHE_MAX = 64;
 const contextFrontierProjectionCache        = new Map();
@@ -2458,11 +2459,10 @@ class MemoryService extends Base {
 
             const where = buildMemoryQueryWhere({sessionId, tenantScope, authorVariants, facetFilter, includeBoilerplate});
 
-            if (where) {
-                queryArgs.where = where;
-            }
+            if (where) queryArgs.where = where;
 
-            const searchResult = await collection.query(queryArgs);
+            const searchResult = await runWithProviderActivityContext({operationStage: 'mc-query-embedding', service: 'memory-core'}, () =>
+                collection.query(queryArgs));
 
             // The re-ranker stays non-throwing on a corrupt/unqueryable collection but stamps a
             // `_degraded` marker. Surface it as an explicit degraded envelope so a failed query path

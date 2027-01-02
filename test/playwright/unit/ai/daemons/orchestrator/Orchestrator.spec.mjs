@@ -531,7 +531,11 @@ test.describe('Neo.ai.daemons.Orchestrator (#11009)', () => {
         expect(captured).toMatchObject({
             texts   : ['__freeze-reprobe-health-canary__'],
             provider: AiConfig.embeddingProvider,
-            options : {operationLabel: 'Orchestrator freeze re-probe'}
+            options : {
+                operationLabel: 'Orchestrator freeze re-probe',
+                operationStage: 'embedding-canary',
+                service       : 'orchestrator'
+            }
         });
         expect(captured.options.signal).toBeInstanceOf(AbortSignal);
 

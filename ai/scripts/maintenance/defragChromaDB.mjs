@@ -1622,7 +1622,7 @@ async function defragChromaDB(options = createDefragCommand().parse().opts()) {
                 collections      : config.collections,
                 snapshotPath     : path.join(backupPath, 'chroma.sqlite3'),
                 persistDir       : backupPath,
-                embedFn          : docs => TextEmbeddingService.embedTexts(docs.map(doc => truncateToEmbedTokenBudget(doc, embedBudgetTokens)), config.embeddingProvider),
+                embedFn          : docs => TextEmbeddingService.embedTexts(docs.map(doc => truncateToEmbedTokenBudget(doc, embedBudgetTokens)), config.embeddingProvider, {operationLabel: 'vector maintenance full-enumeration re-embed', operationStage: 'vector-maintenance-embedding', service: 'memory-core'}),
                 embeddingFunction: dummyEf,
                 statePath,
                 stateBase        : {targetName},

@@ -43,6 +43,7 @@ import {createTenantFamilyResolver, readTenantFamilyRosterSource} from '../graph
 import {getMissingMemoryWalLeaves}                                from './helpers/memoryWalStore.mjs';
 import {sunsetProperties, writerStamp}                            from '../../daemons/wake/sunsetReceipt.mjs';
 import * as readStateClassifier                                   from './helpers/mailboxReadStateClassifier.mjs';
+import {runWithProviderActivityContext}                           from '../shared/providerActivityLedger.mjs';
 import {execFile}                                                 from 'child_process';
 import {promisify}                                                from 'util';
 import crypto                                                     from 'crypto';
@@ -3487,12 +3488,11 @@ class MailboxService extends Base {
         const {default: StorageRouter} = await import('./managers/StorageRouter.mjs');
 
         const collection = await StorageRouter.getMessageCollection(),
-              result     = await collection.query({
-                  queryTexts: [query],
-                  nResults,
+              result     = await runWithProviderActivityContext({operationStage: 'mc-query-embedding', service: 'memory-core'}, () => collection.query({
+                  queryTexts: [query], nResults,
                   where     : filters.length === 1 ? filters[0] : {$and: filters},
                   include   : ['distances']
-              }),
+              })),
               distances  = result.distances?.[0] ?? [],
               db         = GraphService.requireDb('MailboxService.queryMessages'),
               messages   = [];

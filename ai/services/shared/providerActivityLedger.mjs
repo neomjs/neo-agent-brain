@@ -9,15 +9,24 @@ const providerActivityContext = new AsyncLocalStorage();
  * @type {ReadonlyArray<String>}
  */
 export const PROVIDER_ACTIVITY_STAGES = Object.freeze([
+    'adr-migration-embedding',
     'embedding-canary',
+    'graph-ingestion-embedding',
     'kb-ask-synthesis',
     'kb-query-embedding',
+    'kb-stale-embedding-repair',
     'kb-tenant-ingestion-embedding',
+    'mc-import-reembed',
+    'mc-message-backfill-embedding',
     'mc-mini-summary',
+    'mc-query-embedding',
     'mc-session-summary',
+    'mc-summary-embedding',
     'mc-wal-drain-embedding',
+    'orchestrator-recovery-embedding',
     'rem-topology',
     'rem-tri-vector',
+    'vector-maintenance-embedding',
     'unknown'
 ]);
 

@@ -628,12 +628,12 @@ class TenantRepoSyncService extends Base {
      */
     createEmbeddingProbeFn({operationLabel, probeSize, timeoutMs}) {
         return () => buildEmbeddingProbeBlock({
-            cfg      : AiConfig,
-            embedText: (text, explicitProvider, options) =>
-                TextEmbeddingService.embedText(text, explicitProvider, options),
-            input: probeSize.input,
+            cfg           : AiConfig,
+            embedText     : (text, explicitProvider, options) => TextEmbeddingService.embedText(text, explicitProvider, options),
+            input         : probeSize.input,
             operationLabel,
-            now  : this.embeddingRecoveryClock,
+            operationStage: 'embedding-canary', service: 'orchestrator',
+            now           : this.embeddingRecoveryClock,
             probeSize,
             timeoutMs
         })

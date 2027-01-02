@@ -854,7 +854,11 @@ class GoldenPathSynthesizer extends Base {
                       (recent?.documents?.length > 0 ? recent.documents.join('\n\n') : 'Initialization and Stabilization.');
 
             logger.debug('[GoldenPathSynthesizer] Computing Frontier Baseline Vector...');
-            frontierEmbedding = await TextEmbeddingService.embedText(frontierText, aiConfig.embeddingProvider);
+            frontierEmbedding = await TextEmbeddingService.embedText(frontierText, aiConfig.embeddingProvider, {
+                operationLabel: 'golden path frontier baseline embedding',
+                operationStage: 'rem-tri-vector',
+                service       : 'dream-pipeline'
+            });
         } catch (e) {
             return abortUnavailable('frontier-embedding-failed', e, '[GoldenPathSynthesizer] Failed to generate Frontier Baseline Vector. Aborting Hybrid route.', e);
         }

@@ -1,8 +1,9 @@
-import {Command}                     from 'commander';
-import Database                      from 'better-sqlite3';
-import path                          from 'node:path';
-import {SQLITE_IN_CLAUSE_BATCH_SIZE} from '../../graph/storage/constants.mjs';
-import {isEntryModule}               from '../../services/shared/isEntryModule.mjs';
+import {Command}                        from 'commander';
+import Database                         from 'better-sqlite3';
+import path                             from 'node:path';
+import {SQLITE_IN_CLAUSE_BATCH_SIZE}    from '../../graph/storage/constants.mjs';
+import {isEntryModule}                  from '../../services/shared/isEntryModule.mjs';
+import {runWithProviderActivityContext} from '../../services/shared/providerActivityLedger.mjs';
 import {
     toMessageEmbedDocument,
     toMessageEmbedMetadata
@@ -165,7 +166,14 @@ export async function backfillMessageEmbeddings({db, collection, apply = false, 
                   batchIds = batch.map(record => record.id);
 
             try {
-                await collection.upsert({ids: batchIds, documents: batch.map(record => record.document), metadatas: batch.map(record => record.metadata)});
+                await runWithProviderActivityContext({
+                    operationStage: 'mc-message-backfill-embedding',
+                    service       : 'memory-core'
+                }, () => collection.upsert({
+                    ids      : batchIds,
+                    documents: batch.map(record => record.document),
+                    metadatas: batch.map(record => record.metadata)
+                }));
                 receipt.embedded += batch.length;
             } catch (error) {
                 receipt.failed += batch.length;
