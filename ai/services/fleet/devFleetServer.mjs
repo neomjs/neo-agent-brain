@@ -175,10 +175,10 @@ export function formatPlaneModeRefusedLine({planeBase, admission, credentialSour
 }
 
 const ROSTER_MUTATION_METHODS = new Set([
-    'adoptAgent', 'configureAgent', 'connectTenant', 'defineAgent', 'prepareRepos',
+    'adoptAgent', 'adoptSeatWindowTarget', 'applySeatWindowTarget', 'configureAgent', 'connectTenant', 'defineAgent', 'prepareRepos',
     'releaseAgent', 'removeAgent', 'removeRepoCheckout', 'replaceSeatCredential',
     'restartAgent', 'setAvatar', 'setPlaneCredential', 'setRepo', 'setRepos',
-    'setSeatSleep', 'skipAgentDependencies', 'startAgent', 'stopAgent'
+    'setSeatSleep', 'setSeatWindowTarget', 'skipAgentDependencies', 'startAgent', 'stopAgent'
 ]);
 
 const MAILBOX_MUTATION_METHODS = new Set([

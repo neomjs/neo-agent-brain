@@ -2442,6 +2442,40 @@ class FleetControlBridge extends Base {
     inspectAcpRegistryAgent(params = {}) { return (this.galleryService ?? GalleryService).inspectGalleryAgent(params) }
 
     /**
+     * @summary READ-OBSERVE: live host displays and usable work areas in top-left screen coordinates.
+     * @returns {Promise<Object>}
+     */
+    listHostDisplays() { return this.getManager().listHostDisplays() }
+
+    /**
+     * @summary READ-OBSERVE: a GUI seat's host display catalog, persisted target, last captured rect, and placement.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    getSeatWindowState(params) { return this.getManager().getSeatWindowState(params) }
+
+    /**
+     * @summary LIFECYCLE-WRITE: sets or clears a GUI seat's explicit window target without erasing `lastCaptured`.
+     * @param {Object} params `{agentId, target}`.
+     * @returns {Promise<Object>}
+     */
+    setSeatWindowTarget(params) { return this.getManager().setSeatWindowTarget(params) }
+
+    /**
+     * @summary LIFECYCLE-WRITE: adopts a running GUI seat's current native window bounds and display as its target.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    adoptSeatWindowTarget(params) { return this.getManager().adoptSeatWindowTarget(params) }
+
+    /**
+     * @summary LIFECYCLE-WRITE: applies a GUI seat's saved target to its exact running PID/window with display validation.
+     * @param {Object} params `{agentId}`.
+     * @returns {Promise<Object>}
+     */
+    applySeatWindowTarget(params) { return this.getManager().applySeatWindowTarget(params) }
+
+    /**
      * @summary READ-OBSERVE: fetches/serves and sanitizes one ACP registry agent SVG icon via the
      * SSRF-hardened on-disk cache proxy.
      * @param {Object|String} [params={}]
