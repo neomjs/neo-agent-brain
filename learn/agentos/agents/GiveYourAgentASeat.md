@@ -215,14 +215,20 @@ A coding agent is a foreign process running on your host machine. Neo treats tha
 
 ### Who is asked
 
-Every time an ACP agent sends `session/request_permission`, [`PermissionService`](../../../ai/services/fleet/acp/PermissionService.mjs) writes the pending question atomically to `acp-permissions.json` (mode `0o600`, redacted) and emits `requestOpen` for the cockpit. Only a viewer whom `FleetRegistryService#operatesSeat(principal, seatId)` recognizes — stamped by Fleet transport admission, never taken from caller-supplied identity fields — can list or answer that seat's questions. First answer wins synchronously; any second operator answering the same `requestId` learns what was decided and by whom (`already-answered`). An optional `ruleEvaluator` hook (empty by default) lets a deployment add deterministic policy rules ahead of the human queue later.
+Every time an ACP agent sends `session/request_permission`, [`PermissionService`](../../../ai/services/fleet/acp/PermissionService.mjs) writes the pending question atomically to `acp-permissions.json` (mode `0o600`, redacted) and emits `requestOpen` for the cockpit, which has no view for it yet (see section 2). Who can list and answer the question depends on the server it waits on:
+
+- **On the plane:** the seat's operator, as `FleetRegistryService#operatesSeat(principal, seatId)` recognizes them.
+- **On your own computer:** whoever holds the local Fleet server's bearer, while that server holds the agent process it started. The record then says `local:<viewer>`. That names the host's viewer and no verified person.
+
+Either way the server stamps who is asking. Identity fields in a request are refused. First answer wins synchronously; any second answer to the same `requestId` learns what was decided and by whom (`already-answered`). An optional `ruleEvaluator` hook (empty by default) lets a deployment add deterministic policy rules ahead of the human queue later.
 
 ### What a `no` means
 
-The default answer is **no**:
+Silence never allows anything, and it isn't a `no` either:
 
-- With no permission handler (or no operator decision), the seat refuses.
-- An unrecognized `optionId` is treated as a refusal.
+- **Without an answer the seat waits.** The Fleet installs a permission handler for every seat it starts. The question stays open and the turn waits with it, without a limit by default.
+- **A `no` is an answer.** The agent gets the reject option somebody chose and goes on without the tool.
+- **A seat without a permission handler refuses at once**, and so does one whose handler returns an `optionId` the agent never offered. That concerns a host that runs `Seat` by itself.
 - If a seat configures an optional `permissionTimeoutMs`, expiry automatically selects `reject_once` (falling back to `reject_always`, and **never** `allow_*`; if no rejection option was offered, the request cancels).
 - Open permissions live strictly for their running turn. If the turn cancels, the agent process exits, or the Fleet host restarts, any waiting question settles immediately as `cancelled` or `gone` (`reason: 'host-restarted'`) — a stale click from an older screen can never approve a new turn.
 
