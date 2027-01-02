@@ -833,8 +833,9 @@ class LoginService extends SeatService {
 
     /**
      * @summary Executes a `terminal`-type login by running the installed `seat.command` with the
-     * frozen `initialize` `terminalArgs` inside the seat's isolated home env, then reconnecting the
-     * seat while preserving queued prompts and wakes strictly when the attempt is still current.
+     * frozen base launch args followed by the `initialize` `terminalArgs` inside the seat's isolated
+     * home env, then reconnecting the seat while preserving queued prompts and wakes strictly when
+     * the attempt is still current.
      * @param {Neo.ai.services.fleet.acp.Seat} seat
      * @param {String}                         seatId
      * @param {Object}                         method
@@ -855,7 +856,7 @@ class LoginService extends SeatService {
                 seatEnv   : seat.env
             }),
             outcome  = await launcher({
-                args   : [...method.terminalArgs],
+                args   : [...(Array.isArray(seat.args) ? seat.args : []), ...method.terminalArgs],
                 command: seat.command,
                 cwd    : seat.cwd,
                 env,

@@ -111,5 +111,20 @@ test.describe('ai/services/fleet/acp/quirks/index', () => {
     test('leaves unrelated agents and empty agent ids untouched', () => {
         expect(applyAcpAgentQuirks({acpAgent: 'codex', env: {A: '1'}})).toEqual({A: '1'});
         expect(applyAcpAgentQuirks({acpAgent: null,    env: {A: '1'}})).toEqual({A: '1'})
+    });
+
+    test('kiro sets KIRO_HOME from the isolated XDG_CONFIG_HOME and preserves an explicit KIRO_HOME', () => {
+        const input  = {HOME: '/tmp/home', XDG_CONFIG_HOME: '/seats/kiro/harness/acp'},
+              result = applyAcpAgentQuirks({acpAgent: 'kiro', env: input});
+
+        expect(result).toEqual({...input, KIRO_HOME: '/seats/kiro/harness/acp'});
+        expect(input.KIRO_HOME).toBeUndefined();
+
+        expect(applyAcpAgentQuirks({
+            acpAgent: 'kiro',
+            env     : {XDG_CONFIG_HOME: '/seats/kiro/harness/acp', KIRO_HOME: '/explicit/kiro'}
+        }).KIRO_HOME).toBe('/explicit/kiro');
+
+        expect(applyAcpAgentQuirks({acpAgent: 'kiro', env: {HOME: '/tmp/home'}})).toEqual({HOME: '/tmp/home'})
     })
 });

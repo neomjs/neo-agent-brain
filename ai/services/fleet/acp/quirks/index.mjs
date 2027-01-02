@@ -5,6 +5,10 @@
  * scattering agent-name switches across Fleet lifecycle code.
  */
 
+import {applyKiroQuirks} from './kiro.mjs';
+
+export {applyKiroQuirks, KIRO_HOME_ENV_VAR} from './kiro.mjs';
+
 /**
  * Legacy Fleet-owned MCP server keys written into checkout `opencode.jsonc` files before the ACP
  * migration. Disabling them in `OPENCODE_CONFIG_CONTENT` prevents stale checkout rows from booting
@@ -111,6 +115,7 @@ function applyKimiCodeQuirks(env, {instanceHome = null} = {}) {
  */
 export const ACP_AGENT_QUIRKS = Object.freeze({
     'kimi-code': applyKimiCodeQuirks,
+    kiro       : applyKiroQuirks,
     opencode   : applyOpenCodeQuirks
 });
 
