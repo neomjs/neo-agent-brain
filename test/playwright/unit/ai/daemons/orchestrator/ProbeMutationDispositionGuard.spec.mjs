@@ -94,6 +94,11 @@ const
             deadlineSpellings: ['new AbortController()'],
             role             : 'OpenAI-compatible `generate()` / `stream()` request deadline cancellation.'
         },
+        'scripts/diagnostics/discussionLifecycleWatchdog.mjs': {
+            probeSurface     : false,
+            deadlineSpellings: ['AbortSignal.timeout()'],
+            role             : 'Scheduled discussion-lifecycle watchdog GitHub GraphQL/REST request timeouts.'
+        },
         'scripts/diagnostics/fleetHealthcheck.mjs': {
             probeSurface     : true,
             deadlineSpellings: ['AbortSignal.timeout()'],
