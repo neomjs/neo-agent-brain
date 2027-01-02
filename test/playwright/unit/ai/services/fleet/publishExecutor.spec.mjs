@@ -2288,6 +2288,28 @@ test.describe('publishExecutor (#979)', () => {
 
             FleetControlBridge.composeWriter = wireOperatorComposeWriter({
                 addMessage: async () => ({}),
+                async getMessage({messageId}) {
+                    if (messageId !== REQ_ID) {
+                        throw new Error(`Task not found: ${messageId}`);
+                    }
+                    return {
+                        messageId     : REQ_ID,
+                        to            : '@tobiu',
+                        requestPublish: currentPayload,
+                        revision      : {
+                            revisionNumber: currentRevNumber,
+                            revisionDigest: currentDigest,
+                            payload       : currentPayload,
+                            approval      : null,
+                            attestation   : null
+                        },
+                        publication   : {
+                            state                : PUBLICATION_STATES.queued,
+                            currentRevisionNumber: currentRevNumber,
+                            currentRevisionDigest: currentDigest
+                        }
+                    };
+                },
                 async editPublishRequest(args) {
                     capturedEditArgs = args;
                     if (args.patch?.text === 'THROW_STATE') {
@@ -2394,7 +2416,8 @@ test.describe('publishExecutor (#979)', () => {
             // Approve against stale revision 1 digest maps domain throw into {ok: false, refused: 'refused: digest-mismatch'}
             const staleApprove = await FleetControlBridge.approvePublishRevision({
                 taskId        : REQ_ID,
-                revisionDigest: originalDigest
+                revisionDigest: originalDigest,
+                revisionNumber: 1
             });
             expect(staleApprove).toMatchObject({
                 ok     : false,
@@ -2402,11 +2425,37 @@ test.describe('publishExecutor (#979)', () => {
                 code   : 'refused: digest-mismatch'
             });
 
-            // Approve against revision 2 digest succeeds
-            const okApprove = await FleetControlBridge.approvePublishRevision({
+            // Approve against revision 2 digest without confirmed returns confirmation-required and writes nothing
+            const unconfirmedApprove = await FleetControlBridge.approvePublishRevision({
                 taskId        : REQ_ID,
                 revisionDigest: editRes.revisionDigest,
                 revisionNumber: 2
+            });
+            expect(unconfirmedApprove).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required'
+            });
+            expect(capturedApproveArgs).toBeNull();
+
+            // Approve with confirmed: true but missing revisionNumber is rejected before calling writer
+            expect(await FleetControlBridge.approvePublishRevision({
+                taskId        : REQ_ID,
+                revisionDigest: editRes.revisionDigest,
+                confirmed     : true
+            })).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+            expect(capturedApproveArgs).toBeNull();
+
+            // Approve against revision 2 digest with confirmed: true succeeds
+            const okApprove = await FleetControlBridge.approvePublishRevision({
+                taskId        : REQ_ID,
+                revisionDigest: editRes.revisionDigest,
+                revisionNumber: 2,
+                confirmed     : true
             });
             expect(capturedApproveArgs).toEqual({
                 taskId        : REQ_ID,
@@ -2431,6 +2480,22 @@ test.describe('publishExecutor (#979)', () => {
                 code   : 'refused: state'
             });
 
+            // Upward switch move without confirmed returns confirmation-required without writing
+            const unconfirmedSwitch = await FleetControlBridge.setPublishSwitch({
+                peer        : PEER_ID,
+                channel     : 'linkedin',
+                to          : SWITCH_STATES.approveBatch,
+                expectedFrom: SWITCH_STATES.approveEach,
+                reason      : 'Batch release approved for v13.2',
+                who         : '@attacker-spoof'
+            });
+            expect(unconfirmedSwitch).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required'
+            });
+
             // Switch store read/set via FleetControlBridge uses viewerIdentitySource and ignores caller-supplied `who`
             const setRes = await FleetControlBridge.setPublishSwitch({
                 peer        : PEER_ID,
@@ -2438,7 +2503,8 @@ test.describe('publishExecutor (#979)', () => {
                 to          : SWITCH_STATES.approveBatch,
                 expectedFrom: SWITCH_STATES.approveEach,
                 reason      : 'Batch release approved for v13.2',
-                who         : '@attacker-spoof'
+                who         : '@attacker-spoof',
+                confirmed   : true
             });
             expect(setRes.ok).toBe(true);
             expect(setRes.switch.updatedBy).toBe('@tobiu');
@@ -2643,5 +2709,62 @@ test.describe('publishExecutor (#979)', () => {
             state  : PUBLICATION_STATES.refused,
             refused: REFUSAL_CODES.scheduledFor
         });
+    });
+
+    test('RA-1 (#3135): switch store rejects non-string states and publishExecutor fails closed on unknown or coerced switch states', async () => {
+        const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-switch-ra1-'));
+
+        try {
+            const store = createPublishSwitchStore({custodyDir: tempRoot});
+
+            expect(await store.setSwitch({
+                peer        : PEER_ID,
+                channel     : 'x',
+                to          : [SWITCH_STATES.approveEach],
+                expectedFrom: SWITCH_STATES.approveEach,
+                reason      : '',
+                who         : '@tobiu'
+            })).toMatchObject({ok: false, refused: REFUSAL_CODES.state, code: REFUSAL_CODES.state});
+
+            expect(await store.setSwitch({
+                peer        : PEER_ID,
+                channel     : 'x',
+                to          : SWITCH_STATES.approveEach,
+                expectedFrom: [SWITCH_STATES.approveEach],
+                who         : '@tobiu'
+            })).toMatchObject({ok: false, refused: REFUSAL_CODES.expectedFrom, code: REFUSAL_CODES.expectedFrom});
+
+            // Manually corrupting disk storage with a non-string array state falls back to 'approve each'
+            await fs.writeFile(
+                path.join(tempRoot, 'publish-switches.json'),
+                JSON.stringify({[`${PEER_ID}:x`]: {peer: PEER_ID, channel: 'x', state: [SWITCH_STATES.approveEach]}}, null, 2)
+            );
+            expect(await store.getSwitchState({peer: PEER_ID, channel: 'x'})).toBe(SWITCH_STATES.approveEach);
+
+            let platformCalls = 0;
+
+            for (const [idx, badSwitchState] of [[SWITCH_STATES.approveEach], 'unrecognized-state', null, {}].entries()) {
+                const req = seedApprovedRequest({
+                    requestId: `MESSAGE:31350000-0000-4000-8000-00000000000${idx}`,
+                    approved : false
+                });
+                const res = await publish(req.requestId, req.currentRevision.revisionDigest, {
+                    mailbox    : createInMemoryMailbox({[req.requestId]: req}),
+                    credentials: {'x:@neomjs': {accessToken: SECRET}},
+                    switchStore: {getSwitchState: async () => badSwitchState},
+                    platform   : {
+                        async publishPost() {
+                            platformCalls++;
+                            return {providerId: 'must-never-publish'};
+                        }
+                    }
+                });
+                expect(res).toMatchObject({ok: false, state: PUBLICATION_STATES.refused, refused: REFUSAL_CODES.switch});
+            }
+
+            expect(platformCalls).toBe(0);
+        } finally {
+            await fs.rm(tempRoot, {recursive: true, force: true});
+        }
     });
 });

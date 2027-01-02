@@ -33,7 +33,16 @@ const
         0xFFA0, // HALFWIDTH HANGUL FILLER
         0x1D159 // MUSICAL SYMBOL NULL NOTEHEAD
     ]),
-    UNICODE_HIDDEN_RE    = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
+    UNICODE_HIDDEN_RE          = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
+    UNICODE_SPACE_SEPARATOR_RE = /\p{Zs}/u,
+    PROSE_SUBDIVISION_FLAGS    = new Set([
+        '\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}', // gbeng (England)
+        '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}', // gbsct (Scotland)
+        '\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}'  // gbwls (Wales)
+    ]),
+    EMOJI_KEYCAP_BASE_RE       = /[0-9#*]/,
+    EXTENDED_PICT_RE     = /\p{Extended_Pictographic}/u,
+    EMOJI_MODIFIER_RE    = /\p{Emoji_Modifier}/u,
     PLAIN_SUMMARY_KEY_RE = /^[A-Za-z0-9_.-]{1,40}$/,
     COMMAND_KEYS         = Object.freeze(['command', 'cmd', 'script']),
     PATH_SCALAR_KEYS  = Object.freeze([
@@ -80,26 +89,77 @@ function formatCodePoint(cp) {
 }
 
 /**
+ * @summary Reports whether one hidden code point is a normal prose character (`\n`, `\r\n`,
+ * `\t`, or any Unicode `\p{Zs}` space separator) or part of a valid emoji presentation/ZWJ
+ * sequence (`❤️`, `👨‍👩‍👧`, `1️⃣`) rather than invisible obfuscation.
+ * @param {String[]} chars Unicode scalar sequence of the full text.
+ * @param {Number}   index Current index in `chars`.
+ * @param {Number}   cp    Numeric Unicode code point at `index`.
+ * @returns {Boolean}
+ * @private
+ */
+function isProseAllowedCodePoint(chars, index, cp) {
+    if (cp === 0x0A || cp === 0x09 || UNICODE_SPACE_SEPARATOR_RE.test(chars[index])) return true;
+
+    const prev = index > 0 ? chars[index - 1] : '',
+          next = index + 1 < chars.length ? chars[index + 1] : '';
+
+    if (cp === 0x0D) return next === '\n';
+
+    if (cp === 0xFE0E || cp === 0xFE0F) {
+        return EXTENDED_PICT_RE.test(prev) || (EMOJI_KEYCAP_BASE_RE.test(prev) && next === '\u20E3')
+    }
+
+    if (cp === 0x200D) {
+        const joinedPrev = EXTENDED_PICT_RE.test(prev)
+            || EMOJI_MODIFIER_RE.test(prev)
+            || (prev === '\uFE0F' && index >= 2 && EXTENDED_PICT_RE.test(chars[index - 2]));
+
+        return joinedPrev && EXTENDED_PICT_RE.test(next)
+    }
+
+    return false
+}
+
+/**
  * @summary Replaces every invisible, control, format, bidi-override/isolate, and non-ASCII space
  * character in `input` with an explicit `[U+XXXX]` marker so hidden command/path obfuscation is
  * immediately visible to a reviewer. Ordinary printable ASCII and standard space (`U+0020`) pass
- * through unchanged.
- * @param {*} input
+ * through unchanged. When `prose` is `true`, real `\n`/`\r\n` line breaks, `\t` tabs, Unicode
+ * `\p{Zs}` space separators, valid emoji variation/ZWJ sequences, and the three RGI subdivision
+ * flags (`gbeng`, `gbsct`, `gbwls`) pass through unchanged while genuinely hidden characters and
+ * arbitrary tag payloads are still revealed.
+ * @param {*}       input
+ * @param {Object}  [options={}]
+ * @param {Boolean} [options.prose=false]
  * @returns {{hiddenCodePoints: String[], text: String}}
  */
-export function revealInvisibleCharacters(input) {
+export function revealInvisibleCharacters(input, {prose = false} = {}) {
     if (typeof input !== 'string' || !input.length) {
         return {hiddenCodePoints: [], text: ''}
     }
 
     const
+        chars = [...input],
         found = new Set(),
         parts = [];
 
-    for (const char of input) {
-        const cp = char.codePointAt(0);
+    for (let i = 0; i < chars.length; i++) {
+        const
+            char = chars[i],
+            cp   = char.codePointAt(0);
 
-        if (isHiddenCodePoint(char, cp)) {
+        if (prose && cp === 0x1F3F4 && i + 6 < chars.length) {
+            const seq = chars.slice(i, i + 7).join('');
+
+            if (PROSE_SUBDIVISION_FLAGS.has(seq)) {
+                parts.push(seq);
+                i += 6;
+                continue
+            }
+        }
+
+        if (isHiddenCodePoint(char, cp) && !(prose && isProseAllowedCodePoint(chars, i, cp))) {
             const label = formatCodePoint(cp);
 
             found.add(label);
@@ -602,6 +662,28 @@ export function formatOptionConfirmationPrompt({
         kind    : 'config_option',
         rawInput: {command}
     }))
+}
+
+/**
+ * @summary Builds the canonical Fleet `confirmation-required` reply envelope shared across
+ * permission answers, seat option changes, model-lane writes, and publish-gate confirmations.
+ * Canonical envelope keys always win over `extra` so no caller field can overwrite `ok`,
+ * `status`, `reason`, `requiresConfirmation`, or `asked`.
+ * @param {Object} params
+ * @param {Object} params.asked Canonical frozen `asked` prompt built via {@link formatPermissionPrompt}.
+ * @param {Object} [params.extra={}] Additional domain-specific fields merged into the reply.
+ * @param {String} [params.reason='confirmation-required'] Confirmation reason tag.
+ * @returns {Object}
+ */
+export function buildConfirmationRequiredResponse({asked, extra = {}, reason = 'confirmation-required'} = {}) {
+    return {
+        ...extra,
+        asked,
+        ok                  : false,
+        reason,
+        requiresConfirmation: true,
+        status              : 'confirmation-required'
+    }
 }
 
 /**

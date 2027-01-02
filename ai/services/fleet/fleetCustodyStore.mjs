@@ -40,6 +40,15 @@ export const SWITCH_STATE_RANK = Object.freeze({
 });
 
 /**
+ * @summary Reports whether `value` is a canonical switch-state string in {@link SWITCH_STATE_RANK}.
+ * @param {*} value
+ * @returns {Boolean}
+ */
+export function isValidSwitchState(value) {
+    return typeof value === 'string' && Object.hasOwn(SWITCH_STATE_RANK, value);
+}
+
+/**
  * Named refusal codes emitted by the Fleet publish executor and custody store.
  * @type {Readonly<Record<String, String>>}
  */
@@ -524,9 +533,8 @@ export function createFleetCustodyStore({
  * @summary Canonicalizes a peer or operator identity to its `@<login>` form.
  * @param {*} value
  * @returns {String|null}
- * @private
  */
-function canonicalizePeerId(value) {
+export function canonicalizePeerId(value) {
     if (typeof value !== 'string') {
         return null;
     }
@@ -546,7 +554,7 @@ function canonicalizePeerId(value) {
  * @private
  */
 function normalizeSwitchRecord(raw, canonicalPeer, channel) {
-    if (typeof raw === 'string' && Object.hasOwn(SWITCH_STATE_RANK, raw)) {
+    if (isValidSwitchState(raw)) {
         return {
             peer     : canonicalPeer,
             channel,
@@ -559,7 +567,7 @@ function normalizeSwitchRecord(raw, canonicalPeer, channel) {
     }
 
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-        const state = Object.hasOwn(SWITCH_STATE_RANK, raw.state)
+        const state = isValidSwitchState(raw.state)
             ? raw.state
             : SWITCH_STATES.approveEach;
 
@@ -754,7 +762,7 @@ export function createPublishSwitchStore({
             };
         }
 
-        if (!Object.hasOwn(SWITCH_STATE_RANK, to)) {
+        if (!isValidSwitchState(to)) {
             return {
                 ok     : false,
                 refused: REFUSAL_CODES.state,
@@ -763,7 +771,7 @@ export function createPublishSwitchStore({
             };
         }
 
-        if (!Object.hasOwn(SWITCH_STATE_RANK, expectedFrom)) {
+        if (!isValidSwitchState(expectedFrom)) {
             return {
                 ok     : false,
                 refused: REFUSAL_CODES.expectedFrom,

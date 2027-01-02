@@ -9,10 +9,13 @@
  * caller-supplied provenance fields, and gates lane-changing writes behind `confirmed: true`
  * (`confirmation-required` carrying the canonical 6-key `asked` prompt).
  */
-import fs                               from 'node:fs';
-import fsPromises                       from 'node:fs/promises';
-import AiConfig                         from '../../config.mjs';
-import {formatPermissionPrompt}         from './acp/permissionFormatting.mjs';
+import fs         from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import AiConfig   from '../../config.mjs';
+import {
+    buildConfirmationRequiredResponse,
+    formatPermissionPrompt
+}                                         from './acp/permissionFormatting.mjs';
 import {redactValue}                    from './acp/transcriptParts.mjs';
 import {isOwnerPrincipal}               from './SeatOperatorRegistryService.mjs';
 import {describeOperatorSeatConflation} from './operatorSeatConflation.mjs';
@@ -292,20 +295,18 @@ export function createModelLaneService({
 
         const currentRead = readModelLaneRecordSync(recordPath, {fallback: lastValidLanes, fsModule});
         if (!currentRead.brokenRecord && currentRead.lanes[admitted.lane].enabled !== admitted.enabled && admitted.confirmed !== true) {
-            return {
-                ok                  : false,
-                requiresConfirmation: true,
-                status              : 'confirmation-required',
-                reason              : 'confirmation-required',
-                lane                : admitted.lane,
-                enabled             : admitted.enabled,
-                asked               : buildModelLaneConfirmationPrompt({
+            return buildConfirmationRequiredResponse({
+                asked: buildModelLaneConfirmationPrompt({
                     lane          : admitted.lane,
                     enabled       : admitted.enabled,
                     currentEnabled: currentRead.lanes[admitted.lane].enabled,
                     reason        : admitted.reason
-                })
-            };
+                }),
+                extra: {
+                    lane   : admitted.lane,
+                    enabled: admitted.enabled
+                }
+            });
         }
 
         const writeResult = await writeModelLaneDecision({

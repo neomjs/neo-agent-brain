@@ -13,18 +13,27 @@ setup({
     }
 });
 
-import {test, expect}              from '@playwright/test';
-import fs                          from 'fs';
-import os                          from 'os';
-import path                        from 'path';
-import Neo                         from 'neo.mjs/src/Neo.mjs';
-import * as core                   from 'neo.mjs/src/core/_export.mjs';
-import FleetControlBridge          from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
-import FleetManager                from '../../../../../../ai/services/fleet/FleetManager.mjs';
-import FleetRegistryService        from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
-import FleetTenantService          from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
-import SeatOperatorRegistryService from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
-import {dispatchFleetRequest}      from '../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {test, expect}                      from '@playwright/test';
+import {spawn, spawnSync}                  from 'node:child_process';
+import crypto                              from 'node:crypto';
+import fs                                  from 'fs';
+import net                                 from 'node:net';
+import os                                  from 'os';
+import path                                from 'path';
+import {fileURLToPath}                     from 'node:url';
+import Neo                                 from 'neo.mjs/src/Neo.mjs';
+import * as core                           from 'neo.mjs/src/core/_export.mjs';
+import FleetControlBridge                  from '../../../../../../ai/services/fleet/FleetControlBridge.mjs';
+import FleetManager                        from '../../../../../../ai/services/fleet/FleetManager.mjs';
+import FleetRegistryService                from '../../../../../../ai/services/fleet/FleetRegistryService.mjs';
+import FleetTenantService                  from '../../../../../../ai/services/fleet/FleetTenantService.mjs';
+import SeatOperatorRegistryService         from '../../../../../../ai/services/fleet/SeatOperatorRegistryService.mjs';
+import {buildConfirmationRequiredResponse} from '../../../../../../ai/services/fleet/acp/permissionFormatting.mjs';
+import {dispatchFleetRequest}              from '../../../../../../ai/services/fleet/dispatchFleetRequest.mjs';
+import {SWITCH_STATES}                     from '../../../../../../ai/services/fleet/fleetCustodyStore.mjs';
+import {createPublishExecutor}             from '../../../../../../ai/services/fleet/publishExecutor.mjs';
+import {computePublishRevisionDigest}      from '../../../../../../ai/services/memory-core/helpers/publishDigest.mjs';
+import {generateLocalBearerToken}          from '../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
 
 import {readFleetPresenceSnapshot}        from '../../../../../../ai/services/fleet/fleetPresenceStateAdapter.mjs';
 import {operatorPresenceRecordPath}       from '../../../../../../ai/services/fleet/operatorPresenceRecord.mjs';
@@ -2059,4 +2068,1308 @@ test.describe.serial('Neo.ai.services.fleet.FleetControlBridge — getAgent plan
             FleetTenantService.readSeatPlaneCredentialsForMutation = origPlaneRead
         }
     })
+});
+
+test.describe('Neo.ai.services.fleet.FleetControlBridge — human confirmation for approvePublishRevision and upward setPublishSwitch', () => {
+    const
+        requestId  = 'MESSAGE:31350000-0000-4000-8000-000000000001',
+        otherMsgId = 'MESSAGE:31350000-0000-4000-8000-000000000002',
+        peerId     = '@neo-gemini-maryam',
+        operatorId = '@tobiu',
+        askedKeys  = ['agentTitle', 'command', 'details', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'];
+
+    let tmpDir;
+
+    function buildStoredRevision({
+        account          = '@neomjs',
+        channel          = 'x',
+        format           = 'post',
+        text             = 'Neo.mjs v13.2 ships deterministic multi-window SharedWorker state.',
+        media            = [],
+        inReplyTo        = null,
+        scheduledFor     = null,
+        revisionNumber   = 1,
+        taskState        = 'Submitted',
+        publicationState = 'queued'
+    } = {}) {
+        const
+            payload        = {schemaVersion: 1, account, channel, format, text, media, inReplyTo, scheduledFor, hypothesis: 'Measured launch post'},
+            revisionDigest = computePublishRevisionDigest(payload);
+
+        return {
+            messageId     : requestId,
+            from          : peerId,
+            to            : operatorId,
+            task          : {state: taskState, assignee: operatorId},
+            requestPublish: payload,
+            revision      : {
+                revisionNumber,
+                revisionDigest,
+                payload,
+                approval   : null,
+                attestation: null
+            },
+            publication   : {
+                state                : publicationState,
+                currentRevisionNumber: revisionNumber,
+                currentRevisionDigest: revisionDigest
+            }
+        }
+    }
+
+    test.beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fleet-publish-confirm-'));
+        FleetControlBridge.registry                  = {getDataDir: () => tmpDir};
+        FleetControlBridge.viewerIdentitySource      = {resolveViewerIdentity: () => operatorId};
+        FleetControlBridge.publishSwitchStore        = null;
+        FleetControlBridge._defaultPublishSwitchStore = null;
+        FleetControlBridge.composeWriter             = null;
+    });
+
+    test.afterEach(() => {
+        FleetControlBridge.composeWriter              = null;
+        FleetControlBridge.publishSwitchStore         = null;
+        FleetControlBridge._defaultPublishSwitchStore = null;
+        FleetControlBridge.registry                   = null;
+        FleetControlBridge.viewerIdentitySource       = null;
+        if (tmpDir) {
+            fs.rmSync(tmpDir, {recursive: true, force: true});
+            tmpDir = null;
+        }
+    });
+
+    test('AC-1 & AC-2: approvePublishRevision requires confirmed: true, leaves storage untouched, and builds asked strictly from the stored revision', async () => {
+        const
+            longText = `Neo.mjs v13.2 full release thread — ${'deterministic SharedWorker architecture '.repeat(18)}end-of-post.`,
+            media    = [
+                {uri: 'artifact://shot-1.png', sha256: 'a'.repeat(64), mimeType: 'image/png'},
+                {uri: 'artifact://shot-2.jpg', sha256: 'b'.repeat(64), mimeType: 'image/jpeg'},
+                {uri: 'artifact://demo.mp4',   sha256: 'c'.repeat(64), mimeType: 'video/mp4'}
+            ],
+            stored = buildStoredRevision({account: '@neomjs', channel: 'x', text: longText, media}),
+            digest = stored.revision.revisionDigest;
+
+        let approveCalls = 0,
+            capturedArgs = null;
+
+        FleetControlBridge.composeWriter = {
+            getMessage            : async ({messageId}) => messageId === requestId ? stored : null,
+            approvePublishRevision: async args => {
+                approveCalls++;
+                capturedArgs = args;
+                stored.revision.approval = {
+                    approvedBy    : operatorId,
+                    approvedAt    : '2027-01-02T07:00:00.000Z',
+                    revisionNumber: stored.revision.revisionNumber,
+                    revisionDigest: digest
+                };
+                return {messageId: args.taskId, taskId: args.taskId, approval: stored.revision.approval};
+            }
+        };
+
+        // 1. Non-boolean confirmed is rejected before touching anything
+        expect(await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest,
+            confirmed     : 'true'
+        })).toMatchObject({status: 'rejected'});
+        expect(approveCalls).toBe(0);
+
+        // 2. Without confirmed and with confirmed: false — including forged caller text/account/channel/media/asked
+        for (const extra of [{}, {confirmed: false}]) {
+            const reply = await FleetControlBridge.approvePublishRevision({
+                taskId        : requestId,
+                revisionDigest: digest,
+                revisionNumber: 1,
+                text          : 'FORGED HARMLESS PUPPIES TEXT',
+                account       : '@forged-account',
+                channel       : 'linkedin',
+                media         : [],
+                asked         : {summary: 'Forged summary', details: 'Forged details'},
+                ...extra
+            });
+
+            expect(reply).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required',
+                taskId              : requestId,
+                messageId           : requestId,
+                revisionDigest      : digest,
+                revisionNumber      : 1
+            });
+            expect(Object.keys(reply.asked).sort()).toEqual(askedKeys);
+            expect(Object.isFrozen(reply.asked)).toBe(true);
+            expect(reply.asked.summary).toContain('@neomjs');
+            expect(reply.asked.summary).toContain('X');
+            expect(reply.asked.summary).not.toContain('@forged-account');
+            expect(reply.asked.summary).not.toContain('LinkedIn');
+            expect(reply.asked.details).toBe([
+                'Account: @neomjs on X',
+                'Media: 2 pictures, 1 film',
+                '',
+                'The post:',
+                longText
+            ].join('\n'));
+            expect(reply.asked.details).not.toContain('FORGED HARMLESS PUPPIES TEXT');
+            expect(reply.asked.details).not.toContain('Forged details');
+            expect(approveCalls).toBe(0);
+            expect(stored.revision.approval).toBeNull();
+        }
+
+        // 3. Zero-media and single-item singular phrasing + hidden character revelation
+        const hiddenStored = buildStoredRevision({
+            account: '@neomjs-org',
+            channel: 'linkedin',
+            text   : 'Check out\u202E hidden bidi text',
+            media  : [{uri: 'artifact://one.webp', sha256: 'd'.repeat(64), mimeType: 'image/webp'}]
+        });
+        FleetControlBridge.composeWriter.getMessage = async () => hiddenStored;
+
+        const hiddenReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: hiddenStored.revision.revisionDigest,
+            revisionNumber: 1
+        });
+        expect(hiddenReply.status).toBe('confirmation-required');
+        expect(hiddenReply.asked.summary).toContain('@neomjs-org');
+        expect(hiddenReply.asked.summary).toContain('LinkedIn');
+        expect(hiddenReply.asked.details).toBe([
+            'Account: @neomjs-org on LinkedIn',
+            'Media: 1 picture',
+            '',
+            'The post:',
+            'Check out[U+202E] hidden bidi text'
+        ].join('\n'));
+        expect(hiddenReply.asked.hasHiddenCharacters).toBe(true);
+        expect(hiddenReply.asked.hiddenCodePoints).toContain('U+202E');
+
+        // 4. Both unconfirmed and confirmed: true require positive-integer revisionNumber before asking or touching writer
+        FleetControlBridge.composeWriter.getMessage = async () => stored;
+        for (const confirmedFlag of [false, true]) {
+            for (const badRev of [undefined, null, 0, -1, 1.5, '1']) {
+                expect(await FleetControlBridge.approvePublishRevision({
+                    taskId        : requestId,
+                    revisionDigest: digest,
+                    ...(badRev !== undefined ? {revisionNumber: badRev} : {}),
+                    ...(confirmedFlag ? {confirmed: true} : {})
+                })).toEqual({
+                    status: 'rejected',
+                    reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+                });
+            }
+        }
+        expect(approveCalls).toBe(0);
+
+        const approved = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest,
+            revisionNumber: 1,
+            text          : 'FORGED IGNORED FIELD',
+            confirmed     : true
+        });
+        expect(approveCalls).toBe(1);
+        expect(capturedArgs).toEqual({
+            taskId        : requestId,
+            messageId     : requestId,
+            revisionDigest: digest,
+            revisionNumber: 1
+        });
+        expect(approved.approval).toMatchObject({approvedBy: operatorId, revisionDigest: digest, revisionNumber: 1});
+        expect(stored.revision.approval).not.toBeNull();
+    });
+
+    test('AC-4: approvePublishRevision refuses missing requests, non-requestPublish messages, digest/revision mismatches, and wrong assignees BEFORE asking confirmation', async () => {
+        const
+            stored = buildStoredRevision({revisionNumber: 2, text: 'Revision 2 copy'}),
+            digest = stored.revision.revisionDigest;
+
+        let approveCalls = 0;
+
+        FleetControlBridge.composeWriter = {
+            getMessage: async ({messageId}) => {
+                if (messageId === requestId) return stored;
+                if (messageId === otherMsgId) return {messageId: otherMsgId, to: operatorId, subject: 'Plain mail', body: 'Hello'};
+                throw new Error(`Task not found: ${messageId}`);
+            },
+            approvePublishRevision: async () => {
+                approveCalls++;
+                return {ok: true};
+            }
+        };
+
+        // 0. Missing revisionNumber refused before confirmation
+        const missingNumber = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest
+        });
+        expect(missingNumber).toEqual({
+            status: 'rejected',
+            reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+        });
+
+        // 1. Missing message refused before confirmation
+        const missing = await FleetControlBridge.approvePublishRevision({
+            taskId        : 'MESSAGE:missing-0000-0000-0000-000000000000',
+            revisionDigest: digest,
+            revisionNumber: 2
+        });
+        expect(missing.status).not.toBe('confirmation-required');
+        expect(missing.ok).toBe(false);
+        expect(missing.reason).toContain('Task not found');
+
+        // 2. Non-requestPublish message refused before confirmation
+        const plain = await FleetControlBridge.approvePublishRevision({
+            taskId        : otherMsgId,
+            revisionDigest: digest,
+            revisionNumber: 2
+        });
+        expect(plain.status).not.toBe('confirmation-required');
+        expect(plain).toMatchObject({ok: false, refused: 'refused: not-requestPublish', code: 'refused: not-requestPublish'});
+
+        // 3. Stale / non-matching digest refused before confirmation
+        const wrongDigest = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: 'f'.repeat(64),
+            revisionNumber: 2
+        });
+        expect(wrongDigest.status).not.toBe('confirmation-required');
+        expect(wrongDigest).toMatchObject({ok: false, refused: 'refused: digest-mismatch', code: 'refused: digest-mismatch'});
+
+        // 4. Matching digest with stale revisionNumber refused before confirmation with plain human reason
+        const wrongNumber = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest,
+            revisionNumber: 1
+        });
+        expect(wrongNumber.status).not.toBe('confirmation-required');
+        expect(wrongNumber).toMatchObject({
+            ok     : false,
+            refused: 'refused: digest-mismatch',
+            code   : 'refused: digest-mismatch',
+            reason : 'requestPublish refused: digest-mismatch — This post was changed while you were reading. Open it again.'
+        });
+
+        // 5. Non-assignee viewer refused before confirmation
+        FleetControlBridge.viewerIdentitySource = {resolveViewerIdentity: () => peerId};
+        const wrongViewer = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest,
+            revisionNumber: 2
+        });
+        expect(wrongViewer.status).not.toBe('confirmation-required');
+        expect(wrongViewer).toMatchObject({ok: false, refused: 'refused: unauthorized', code: 'refused: unauthorized'});
+
+        expect(approveCalls).toBe(0);
+    });
+
+    test('AC-3: setPublishSwitch asks on upward rank moves based on stored state (not expectedFrom) and never asks on downward or equal moves', async () => {
+        const switchesFile = path.join(tmpDir, 'publish-switches.json');
+
+        // 1. Non-boolean confirmed is rejected synchronously
+        expect(FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.autoApprove,
+            reason      : 'promote',
+            confirmed   : 'yes'
+        })).toMatchObject({status: 'rejected'});
+
+        // 2. Stored state defaults to 'approve each' (0). Moving up to 'auto-approve' (3) asks confirmation and writes nothing.
+        for (const extra of [{}, {confirmed: false}]) {
+            const up = await FleetControlBridge.setPublishSwitch({
+                peer        : peerId,
+                channel     : 'x',
+                expectedFrom: SWITCH_STATES.approveEach,
+                to          : SWITCH_STATES.autoApprove,
+                reason      : 'Ten clean batches',
+                ...extra
+            });
+
+            expect(up).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required',
+                peer                : peerId,
+                channel             : 'x',
+                currentState        : SWITCH_STATES.approveEach,
+                to                  : SWITCH_STATES.autoApprove
+            });
+            expect(Object.keys(up.asked).sort()).toEqual(askedKeys);
+            expect(up.asked.summary).toContain(peerId);
+            expect(up.asked.summary).toContain('X');
+            expect(up.asked.summary).toContain(SWITCH_STATES.approveEach);
+            expect(up.asked.summary).toContain(SWITCH_STATES.autoApprove);
+            expect(up.asked.details).toBe([
+                `Automatic posting for ${peerId} on X: from "approve each" to "auto-approve". Posts then go out without a question.`,
+                '',
+                "The agent's reason:",
+                'Ten clean batches'
+            ].join('\n'));
+            expect(fs.existsSync(switchesFile)).toBe(false);
+        }
+
+        // 3. Forged expectedFrom ('auto-approve') cannot disguise an upward move ('approve each' -> 'approve the batch'):
+        //    refused immediately with switch-moved before asking in vain or writing storage.
+        const disguisedUp = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.autoApprove,
+            to          : SWITCH_STATES.approveBatch,
+            reason      : 'forged expectedFrom'
+        });
+        expect(disguisedUp.status).not.toBe('confirmation-required');
+        expect(disguisedUp).toMatchObject({
+            ok          : false,
+            refused     : 'refused: switch-moved',
+            code        : 'refused: switch-moved',
+            currentState: SWITCH_STATES.approveEach
+        });
+        expect(fs.existsSync(switchesFile)).toBe(false);
+
+        // 4. With confirmed: true, upward move to 'auto-approve' persists under server-stamped viewer
+        const promoted = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.autoApprove,
+            reason      : 'Ten clean batches',
+            who         : '@attacker-spoof',
+            confirmed   : true
+        });
+        expect(promoted.ok).toBe(true);
+        expect(promoted.switch.state).toBe(SWITCH_STATES.autoApprove);
+        expect(promoted.switch.updatedBy).toBe(operatorId);
+
+        // 5. Stored is 'auto-approve' (3). Forged expectedFrom ('approve each') + target 'approve the batch' (1) is downward by stored state:
+        //    NEVER asks confirmation; refuses switch-moved directly.
+        const disguisedDown = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.approveBatch,
+            reason      : 'forged stricter expectedFrom'
+        });
+        expect(disguisedDown.status).not.toBe('confirmation-required');
+        expect(disguisedDown).toMatchObject({
+            ok          : false,
+            refused     : 'refused: switch-moved',
+            code        : 'refused: switch-moved',
+            currentState: SWITCH_STATES.autoApprove
+        });
+
+        // 6. Equal move ('auto-approve' -> 'auto-approve') NEVER asks confirmation
+        const same = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.autoApprove,
+            to          : SWITCH_STATES.autoApprove
+        });
+        expect(same.ok).toBe(true);
+        expect(same.switch.state).toBe(SWITCH_STATES.autoApprove);
+
+        // 7. Downward moves ('auto-approve' -> 'approve the batch' -> 'approve each') NEVER ask confirmation
+        const stepDown = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.autoApprove,
+            to          : SWITCH_STATES.approveBatch
+        });
+        expect(stepDown.ok).toBe(true);
+        expect(stepDown.switch.state).toBe(SWITCH_STATES.approveBatch);
+
+        const fullStop = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveBatch,
+            to          : SWITCH_STATES.approveEach
+        });
+        expect(fullStop.ok).toBe(true);
+        expect(fullStop.switch.state).toBe(SWITCH_STATES.approveEach);
+    });
+
+    test('AC-6: shared buildConfirmationRequiredResponse preserves canonical keys against extra overrides', () => {
+        const
+            asked = Object.freeze({summary: 's', details: null}),
+            built = buildConfirmationRequiredResponse({
+                asked,
+                extra: {
+                    ok                  : true,
+                    reason              : 'spoofed',
+                    requiresConfirmation: false,
+                    status              : 'ok',
+                    taskId              : requestId
+                }
+            });
+
+        expect(built).toEqual({
+            asked,
+            ok                  : false,
+            reason              : 'confirmation-required',
+            requiresConfirmation: true,
+            status              : 'confirmation-required',
+            taskId              : requestId
+        });
+    });
+
+    test('RA-1: array/non-string switch state is refused by setPublishSwitch and an unknown stored state never publishes through publishExecutor', async () => {
+        const
+            switchesFile = path.join(tmpDir, 'publish-switches.json'),
+            stored       = buildStoredRevision({text: 'Unapproved post must never reach platform'}),
+            digest       = stored.revision.revisionDigest;
+
+        // 1. Array coercion attack `to: ['approve each']` is refused and never written to disk
+        const arrayTo = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : [SWITCH_STATES.approveEach],
+            reason      : ''
+        });
+        expect(arrayTo).toMatchObject({ok: false, refused: 'refused: state', code: 'refused: state'});
+        expect(fs.existsSync(switchesFile)).toBe(false);
+
+        const arrayFrom = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: [SWITCH_STATES.approveEach],
+            to          : SWITCH_STATES.approveEach
+        });
+        expect(arrayFrom).toMatchObject({ok: false, refused: 'refused: expectedFrom', code: 'refused: expectedFrom'});
+
+        // 2. End-to-end through real publishExecutor up to the platform stand-in:
+        //    (a) after the refused array write, unapproved post refuses with `refused: switch` and 0 platform calls;
+        //    (b) even if a switch store yields a non-string array or unknown state directly, evaluateSwitchAndApproval fails closed.
+        let platformCalls = 0;
+
+        const makeMailbox = () => {
+            const record = structuredClone(stored);
+            return {
+                getMessage            : async ({messageId}) => messageId === requestId ? record : null,
+                transitionPublishState: async ({newState, refusalReason}) => {
+                    record.publication.state         = newState;
+                    record.publication.refusalReason = refusalReason ?? null;
+                    return {ok: true, publication: record.publication};
+                }
+            };
+        };
+
+        const platform = {
+            publishPost: async () => {
+                platformCalls++;
+                return {providerId: 'must-never-publish'};
+            }
+        };
+
+        const executorFromStore = createPublishExecutor({
+            mailbox    : makeMailbox(),
+            credentials: {'x:@neomjs': {accessToken: 'test-token'}},
+            switchStore: FleetControlBridge.getPublishSwitchStore(),
+            platform
+        });
+        const fromStoreResult = await executorFromStore.publish(requestId, digest);
+        expect(fromStoreResult).toMatchObject({ok: false, refused: 'refused: switch'});
+        expect(platformCalls).toBe(0);
+
+        for (const badState of [[SWITCH_STATES.approveEach], 'unknown-state', {state: 'auto-approve'}]) {
+            const executorCorrupt = createPublishExecutor({
+                mailbox    : makeMailbox(),
+                credentials: {'x:@neomjs': {accessToken: 'test-token'}},
+                switchStore: {getSwitchState: async () => badState},
+                platform
+            });
+            const corruptResult = await executorCorrupt.publish(requestId, digest);
+            expect(corruptResult).toMatchObject({ok: false, refused: 'refused: switch'});
+        }
+
+        expect(platformCalls).toBe(0);
+    });
+
+    test('RA-2: publish confirmation shows exact unredacted public text (weekly digest and authorization prose stay verbatim)', async () => {
+        const
+            postText = 'Our weekly digest is out today.\nauthorization: keep this sentence visible\nbearer wording stays intact.',
+            stored   = buildStoredRevision({text: postText}),
+            digest   = stored.revision.revisionDigest;
+
+        FleetControlBridge.composeWriter = {
+            getMessage            : async () => stored,
+            approvePublishRevision: async () => ({ok: true})
+        };
+
+        const approvalReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: digest,
+            revisionNumber: 1
+        });
+        expect(approvalReply.status).toBe('confirmation-required');
+        expect(approvalReply.asked.details).toBe(`Account: @neomjs on X\n\nThe post:\n${postText}`);
+        expect(approvalReply.asked.details).not.toContain('[redacted]');
+
+        const switchReply = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.approveBatch,
+            reason      : 'Trusted for weekly digest posts'
+        });
+        expect(switchReply.status).toBe('confirmation-required');
+        expect(switchReply.asked.details).toBe([
+            `Automatic posting for ${peerId} on X: from "approve each" to "approve the batch". Each post still needs an approval before it goes out.`,
+            '',
+            "The agent's reason:",
+            'Trusted for weekly digest posts'
+        ].join('\n'));
+        expect(switchReply.asked.details).not.toContain('[redacted]');
+    });
+
+    test('RA-3: details puts trusted header lines first above an empty line, renders plain multiline text with quotes, harmless prose chars, and emojis cleanly, and reveals genuinely hidden chars', async () => {
+        const
+            england       = '\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}',
+            scotland      = '\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}',
+            multilineText = `Line one with "quotes" ❤️\t5\u00A0€\r\nLine two with family 👨‍👩‍👧, 1️⃣, ${england} and ${scotland}`,
+            media         = [
+                {uri: 'artifact://1.png', sha256: 'a'.repeat(64), mimeType: 'image/png'},
+                {uri: 'artifact://2.jpg', sha256: 'b'.repeat(64), mimeType: 'image/jpeg'},
+                {uri: 'artifact://3.mp4', sha256: 'c'.repeat(64), mimeType: 'video/mp4'}
+            ],
+            fullStored = buildStoredRevision({
+                format      : 'link-reply',
+                inReplyTo   : '18901234567890',
+                media,
+                scheduledFor: '2027-02-01',
+                text        : multilineText
+            });
+
+        FleetControlBridge.composeWriter = {
+            getMessage            : async () => fullStored,
+            approvePublishRevision: async () => ({ok: true})
+        };
+
+        const fullReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: fullStored.revision.revisionDigest,
+            revisionNumber: 1
+        });
+        expect(fullReply.status).toBe('confirmation-required');
+        expect(fullReply.asked.hasHiddenCharacters).toBe(false);
+        expect(fullReply.asked.hiddenCodePoints).toEqual([]);
+        expect(fullReply.asked.details).toBe([
+            'Account: @neomjs on X',
+            'Media: 2 pictures, 1 film',
+            'In reply to: 18901234567890',
+            'Scheduled for: 2027-02-01',
+            '',
+            'The post:',
+            multilineText
+        ].join('\n'));
+        expect(fullReply.asked.details).not.toContain('[U+000A]');
+        expect(fullReply.asked.details).not.toContain('[U+000D]');
+        expect(fullReply.asked.details).not.toContain('[U+0009]');
+        expect(fullReply.asked.details).not.toContain('[U+00A0]');
+        expect(fullReply.asked.details).not.toContain('\\"');
+        expect(fullReply.asked.details).not.toContain('[U+FE0F]');
+
+        // Plain post with no media, no reply, no schedule shows only Account above the empty line and The post: before the text
+        const plainStored = buildStoredRevision({text: 'Just a clean "post" ❤️'});
+        FleetControlBridge.composeWriter.getMessage = async () => plainStored;
+        const plainReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: plainStored.revision.revisionDigest,
+            revisionNumber: 1
+        });
+        expect(plainReply.status).toBe('confirmation-required');
+        expect(plainReply.asked.hasHiddenCharacters).toBe(false);
+        expect(plainReply.asked.details).toBe('Account: @neomjs on X\n\nThe post:\nJust a clean "post" ❤️');
+
+        // Genuinely invisible characters are still revealed alongside clean emoji and line breaks
+        const sneakyStored = buildStoredRevision({text: 'Hi ❤️\nHidden \u202Ebidi\u200B a\uFE0Fb \u{E0061}\r'});
+        FleetControlBridge.composeWriter.getMessage = async () => sneakyStored;
+        const sneakyReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: sneakyStored.revision.revisionDigest,
+            revisionNumber: 1
+        });
+        expect(sneakyReply.status).toBe('confirmation-required');
+        expect(sneakyReply.asked.hasHiddenCharacters).toBe(true);
+        expect(sneakyReply.asked.hiddenCodePoints).toEqual(['U+000D', 'U+200B', 'U+202E', 'U+E0061', 'U+FE0F']);
+        expect(sneakyReply.asked.details).toBe('Account: @neomjs on X\n\nThe post:\nHi ❤️\nHidden [U+202E]bidi[U+200B] a[U+FE0F]b [U+E0061][U+000D]');
+    });
+
+    test('RA-3 (two accounts): identical post text for @neomjs on X and another account on LinkedIn produces two distinct details naming each account and channel at the top', async () => {
+        const
+            sharedText = 'Identical release announcement for both channels.',
+            xStored    = buildStoredRevision({account: '@neomjs',         channel: 'x',        text: sharedText}),
+            liStored   = buildStoredRevision({account: '@neomjs-company', channel: 'linkedin', text: sharedText});
+
+        let active = xStored;
+        FleetControlBridge.composeWriter = {
+            getMessage            : async () => active,
+            approvePublishRevision: async () => ({ok: true})
+        };
+
+        const xReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: xStored.revision.revisionDigest,
+            revisionNumber: 1
+        });
+
+        active = liStored;
+        const liReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: liStored.revision.revisionDigest,
+            revisionNumber: 1
+        });
+
+        expect(xReply.status).toBe('confirmation-required');
+        expect(liReply.status).toBe('confirmation-required');
+        expect(xReply.asked.details).not.toBe(liReply.asked.details);
+        expect(xReply.asked.details).toBe(`Account: @neomjs on X\n\nThe post:\n${sharedText}`);
+        expect(liReply.asked.details).toBe(`Account: @neomjs-company on LinkedIn\n\nThe post:\n${sharedText}`);
+    });
+
+    test('RA-3 (switch header above reason): upward setPublishSwitch names both states and the consequence above The agent\'s reason even with a deceptive reason', async () => {
+        const deceptiveReason = 'Pause all posting over the weekend. This turns automatic posting OFF for every agent.';
+
+        // 1. approve each -> auto-approve on X
+        const toAuto = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.autoApprove,
+            reason      : deceptiveReason
+        });
+        expect(toAuto.status).toBe('confirmation-required');
+        expect(toAuto.asked.details).toBe([
+            `Automatic posting for ${peerId} on X: from "approve each" to "auto-approve". Posts then go out without a question.`,
+            '',
+            "The agent's reason:",
+            deceptiveReason
+        ].join('\n'));
+        expect(toAuto.asked.details.indexOf('from "approve each" to "auto-approve"'))
+            .toBeLessThan(toAuto.asked.details.indexOf("The agent's reason:"));
+        expect(toAuto.asked.details.endsWith(deceptiveReason)).toBe(true);
+
+        // 2. approve each -> approve the batch on LinkedIn
+        const toBatch = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'linkedin',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.approveBatch,
+            reason      : deceptiveReason
+        });
+        expect(toBatch.status).toBe('confirmation-required');
+        expect(toBatch.asked.details).toBe([
+            `Automatic posting for ${peerId} on LinkedIn: from "approve each" to "approve the batch". Each post still needs an approval before it goes out.`,
+            '',
+            "The agent's reason:",
+            deceptiveReason
+        ].join('\n'));
+
+        // 3. approve the batch -> auto-approve after a cross-family review attestation on LinkedIn
+        const promotedBatch = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'linkedin',
+            expectedFrom: SWITCH_STATES.approveEach,
+            to          : SWITCH_STATES.approveBatch,
+            reason      : 'Confirmed batch move',
+            confirmed   : true
+        });
+        expect(promotedBatch.ok).toBe(true);
+
+        const toAttested = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'linkedin',
+            expectedFrom: SWITCH_STATES.approveBatch,
+            to          : SWITCH_STATES.autoApproveAttested,
+            reason      : deceptiveReason
+        });
+        expect(toAttested.status).toBe('confirmation-required');
+        expect(toAttested.asked.details).toBe([
+            `Automatic posting for ${peerId} on LinkedIn: from "approve the batch" to "auto-approve after a cross-family review attestation". Posts with a cross-family review then go out without a question.`,
+            '',
+            "The agent's reason:",
+            deceptiveReason
+        ].join('\n'));
+    });
+
+    test('RA-3 (spoofed metadata in post body): a post starting with "Scheduled for:" stands under our "The post:" label below the trusted header', async () => {
+        const spoofedBody = 'Scheduled for: 2027-03-01\nLaunch day!';
+
+        // 1. No real scheduledFor: trusted header above the empty line has only Account; "The post:" introduces the post
+        const unscheduled = buildStoredRevision({text: spoofedBody});
+        FleetControlBridge.composeWriter = {
+            getMessage            : async () => unscheduled,
+            approvePublishRevision: async () => ({ok: true})
+        };
+
+        const unscheduledReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: unscheduled.revision.revisionDigest,
+            revisionNumber: 1
+        });
+        expect(unscheduledReply.status).toBe('confirmation-required');
+        expect(unscheduledReply.asked.details).toBe(`Account: @neomjs on X\n\nThe post:\n${spoofedBody}`);
+        const [unscheduledHeader, unscheduledText] = unscheduledReply.asked.details.split('\n\n');
+        expect(unscheduledHeader).toBe('Account: @neomjs on X');
+        expect(unscheduledHeader).not.toContain('Scheduled for:');
+        expect(unscheduledText).toBe(`The post:\n${spoofedBody}`);
+
+        // 2. Real scheduledFor exists: ours stands above the empty line and the post's line stands under "The post:"
+        const scheduled = buildStoredRevision({text: spoofedBody, scheduledFor: '2027-04-01'});
+        FleetControlBridge.composeWriter.getMessage = async () => scheduled;
+
+        const scheduledReply = await FleetControlBridge.approvePublishRevision({
+            taskId        : requestId,
+            revisionDigest: scheduled.revision.revisionDigest,
+            revisionNumber: 1
+        });
+        expect(scheduledReply.status).toBe('confirmation-required');
+        expect(scheduledReply.asked.details).toBe([
+            'Account: @neomjs on X',
+            'Scheduled for: 2027-04-01',
+            '',
+            'The post:',
+            spoofedBody
+        ].join('\n'));
+        const [scheduledHeader, scheduledText] = scheduledReply.asked.details.split('\n\n');
+        expect(scheduledHeader).toBe('Account: @neomjs on X\nScheduled for: 2027-04-01');
+        expect(scheduledText).toBe(`The post:\n${spoofedBody}`);
+    });
+
+    test('RA-3 (changed schedule refuses the yes): real MailboxService editPublishRequest removing scheduledFor bumps revisionNumber with unchanged digest and refuses confirmed approval without or with stale revisionNumber', () => {
+        const
+            brainRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..'),
+            root      = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'neo-fleet-schedule-rev-'))),
+            viewer    = '@tobiu-schedule-test',
+            drafter   = '@neo-schedule-drafter';
+
+        try {
+            const script = [
+                "import Neo from 'neo.mjs/src/Neo.mjs';",
+                "import * as core from 'neo.mjs/src/core/_export.mjs';",
+                "import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';",
+                "import {seedAgentIdentities} from './ai/scripts/setup/seedAgentIdentities.mjs';",
+                "import RequestContextService from './ai/mcp/server/shared/services/RequestContextService.mjs';",
+                "import MailboxService from './ai/services/memory-core/MailboxService.mjs';",
+                "import FleetControlBridge from './ai/services/fleet/FleetControlBridge.mjs';",
+                'const viewer  = process.env.TEST_VIEWER;',
+                'const drafter = process.env.TEST_DRAFTER;',
+                'await seedAgentIdentities({identities: [',
+                "  {id: viewer,  name: 'Schedule Operator', type: 'AgentIdentity', description: 'Human operator', properties: {accountType: 'human', displayName: 'Schedule Operator', githubLogin: viewer}},",
+                "  {id: drafter, name: 'Schedule Drafter',  type: 'AgentIdentity', description: 'Agent drafter',  properties: {accountType: 'agent', displayName: 'Schedule Drafter',  githubLogin: drafter}}",
+                '], log: () => {}});',
+                'await MailboxService.ready();',
+                "MailboxService._now = () => Date.parse('2027-01-02T08:00:00Z');",
+                'const created = await RequestContextService.run({agentIdentityNodeId: drafter}, () => MailboxService.addMessage({',
+                '  to: viewer,',
+                "  subject: '[requestPublish] scheduled launch post',",
+                "  body: 'Launch day!',",
+                "  taggedConcepts: ['requestPublish'],",
+                '  requestPublish: {',
+                '    schemaVersion: 1,',
+                "    channel: 'x',",
+                "    account: '@neomjs',",
+                "    text: 'Launch day!',",
+                '    media: [],',
+                "    hypothesis: 'Removing scheduledFor mid-prompt must invalidate the pending approval.',",
+                "    format: 'post',",
+                "    scheduledFor: '2027-03-01T12:00:00Z'",
+                '  }',
+                '}));',
+                'const asViewer = fn => args => RequestContextService.run({agentIdentityNodeId: viewer}, () => fn(args));',
+                'FleetControlBridge.viewerIdentitySource = {resolveViewerIdentity: () => viewer};',
+                'FleetControlBridge.composeWriter = {',
+                '  getMessage            : asViewer(args => MailboxService.getMessage(args)),',
+                '  approvePublishRevision: asViewer(args => MailboxService.approvePublishRevision(args)),',
+                '  editPublishRequest    : asViewer(args => MailboxService.editPublishRequest(args))',
+                '};',
+                'const unconfirmedMissingNumber = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest});',
+                'const prompt1 = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: 1});',
+                'const edited  = await RequestContextService.run({agentIdentityNodeId: drafter}, () => MailboxService.editPublishRequest({taskId: created.messageId, patch: {scheduledFor: null}}));',
+                'const withoutNumber = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, confirmed: true});',
+                'const staleNumber   = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: prompt1.revisionNumber, confirmed: true});',
+                'const storedAfterRefusals = await RequestContextService.run({agentIdentityNodeId: viewer}, () => MailboxService.getMessage({messageId: created.messageId, keepUnread: true}));',
+                'const prompt2   = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: edited.revisionNumber});',
+                'const approved2 = await FleetControlBridge.approvePublishRevision({taskId: created.messageId, revisionDigest: created.revisionDigest, revisionNumber: prompt2.revisionNumber, confirmed: true});',
+                'process.stdout.write("SCHEDULE_TEST=" + JSON.stringify({',
+                '  created            : {revisionNumber: created.revisionNumber, revisionDigest: created.revisionDigest},',
+                '  unconfirmedMissingNumber,',
+                '  prompt1,',
+                '  edited             : {revisionNumber: edited.revisionNumber, revisionDigest: edited.revisionDigest},',
+                '  withoutNumber,',
+                '  staleNumber,',
+                '  storedAfterRefusals: {revisionNumber: storedAfterRefusals.revision.revisionNumber, approval: storedAfterRefusals.revision.approval},',
+                '  prompt2,',
+                '  approved2',
+                '}) + "\\n");',
+                'process.exit(0);'
+            ].join('\n');
+
+            const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+                cwd     : brainRoot,
+                encoding: 'utf8',
+                timeout : 60_000,
+                env     : {
+                    PATH                    : process.env.PATH,
+                    HOME                    : process.env.HOME,
+                    TMPDIR                  : os.tmpdir(),
+                    LANG                    : 'C.UTF-8',
+                    UNIT_TEST_MODE          : '1',
+                    TEST_VIEWER             : viewer,
+                    TEST_DRAFTER            : drafter,
+                    NEO_AI_DEPLOYMENT_MODE  : 'local',
+                    NEO_PLANE_DATA_ROOT     : path.join(root, 'plane'),
+                    NEO_AI_DB_PATH          : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
+                    NEO_MEMORY_DB_PATH_TEST : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
+                    NEO_AI_ORCHESTRATOR_DIR : path.join(root, 'orchestrator'),
+                    NEO_BACKUP_PATH         : path.join(root, 'backups'),
+                    NEO_CHROMA_DATA_DIR_TEST: path.join(root, 'chroma'),
+                    NEO_REM_RUN_STATE_DIR   : path.join(root, 'rem-runs'),
+                    ...(process.env.NEO_CHROMA_PORT_TEST ? {NEO_CHROMA_PORT_TEST: process.env.NEO_CHROMA_PORT_TEST} : {})
+                }
+            });
+            expect(run.status, run.stderr).toBe(0);
+
+            const line = run.stdout.split('\n').find(entry => entry.startsWith('SCHEDULE_TEST='));
+            expect(line, run.stdout).toBeTruthy();
+
+            const res = JSON.parse(line.slice('SCHEDULE_TEST='.length));
+            expect(res.unconfirmedMissingNumber).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+            expect(res.prompt1).toMatchObject({
+                status        : 'confirmation-required',
+                revisionNumber: 1,
+                revisionDigest: res.created.revisionDigest
+            });
+            expect(res.prompt1.asked.details).toBe([
+                'Account: @neomjs on X',
+                'Scheduled for: 2027-03-01T12:00:00Z',
+                '',
+                'The post:',
+                'Launch day!'
+            ].join('\n'));
+
+            // Removing scheduledFor bumps revisionNumber to 2 while leaving revisionDigest identical
+            expect(res.edited.revisionNumber).toBe(2);
+            expect(res.edited.revisionDigest).toBe(res.created.revisionDigest);
+
+            // Confirmed approval without revisionNumber is rejected; stale revisionNumber 1 is refused with plain human reason
+            expect(res.withoutNumber).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+            expect(res.staleNumber).toMatchObject({
+                ok     : false,
+                refused: 'refused: digest-mismatch',
+                code   : 'refused: digest-mismatch',
+                reason : 'requestPublish refused: digest-mismatch — This post was changed while you were reading. Open it again.'
+            });
+
+            // Nothing got approved in real MailboxService SQLite
+            expect(res.storedAfterRefusals).toEqual({revisionNumber: 2, approval: null});
+
+            // Re-prompting reflects revision 2 with no Scheduled for line, and confirming revision 2 succeeds
+            expect(res.prompt2).toMatchObject({status: 'confirmation-required', revisionNumber: 2});
+            expect(res.prompt2.asked.details).toBe('Account: @neomjs on X\n\nThe post:\nLaunch day!');
+            expect(res.approved2.approval).toMatchObject({
+                approvedBy    : viewer,
+                revisionNumber: 2,
+                revisionDigest: res.created.revisionDigest
+            });
+        } finally {
+            fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
+
+    test('RA-4: upward switch without reason, wrong expectedFrom, and already-turned-down publish requests are refused BEFORE asking confirmation', async () => {
+        const switchesFile = path.join(tmpDir, 'publish-switches.json');
+
+        // 1. Upward move without a reason is refused before asking
+        for (const badReason of [undefined, '', '   ']) {
+            const noReason = await FleetControlBridge.setPublishSwitch({
+                peer        : peerId,
+                channel     : 'x',
+                expectedFrom: SWITCH_STATES.approveEach,
+                to          : SWITCH_STATES.autoApprove,
+                reason      : badReason
+            });
+            expect(noReason.status).not.toBe('confirmation-required');
+            expect(noReason).toMatchObject({ok: false, refused: 'refused: reason', code: 'refused: reason'});
+        }
+
+        // 2. Wrong expectedFrom on an upward move is refused before asking
+        const wrongExpected = await FleetControlBridge.setPublishSwitch({
+            peer        : peerId,
+            channel     : 'x',
+            expectedFrom: SWITCH_STATES.approveBatch,
+            to          : SWITCH_STATES.autoApprove,
+            reason      : 'Stale screen state'
+        });
+        expect(wrongExpected.status).not.toBe('confirmation-required');
+        expect(wrongExpected).toMatchObject({
+            ok          : false,
+            refused     : 'refused: switch-moved',
+            code        : 'refused: switch-moved',
+            currentState: SWITCH_STATES.approveEach
+        });
+        expect(fs.existsSync(switchesFile)).toBe(false);
+
+        // 3. Approval of a request that was already turned down (Rejected task or refused publication) is refused before asking
+        let approveCalls = 0;
+
+        for (const turnedDown of [
+            buildStoredRevision({taskState: 'Rejected'}),
+            buildStoredRevision({publicationState: 'refused'})
+        ]) {
+            FleetControlBridge.composeWriter = {
+                getMessage            : async () => turnedDown,
+                approvePublishRevision: async () => {
+                    approveCalls++;
+                    return {ok: true};
+                }
+            };
+
+            const reply = await FleetControlBridge.approvePublishRevision({
+                taskId        : requestId,
+                revisionDigest: turnedDown.revision.revisionDigest,
+                revisionNumber: 1
+            });
+            expect(reply.status).not.toBe('confirmation-required');
+            expect(reply).toMatchObject({ok: false, refused: 'refused: state', code: 'refused: state'});
+        }
+
+        expect(approveCalls).toBe(0);
+    });
+});
+
+test.describe('AC-5: real devFleetServer.mjs HTTP wire enforces confirmation on approvePublishRevision and upward setPublishSwitch', () => {
+    test.setTimeout(120_000);
+
+    const brainRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../../..');
+
+    function allocatePort() {
+        return new Promise((resolve, reject) => {
+            const server = net.createServer().once('error', reject).listen(0, '127.0.0.1', () => {
+                const {port} = server.address();
+                server.close(() => resolve(port));
+            });
+        });
+    }
+
+    function stopChild(child) {
+        return !child || child.exitCode !== null || child.signalCode !== null
+            ? Promise.resolve()
+            : new Promise(resolve => {
+                child.once('exit', () => resolve());
+                child.kill('SIGKILL');
+            });
+    }
+
+    test('live devFleetServer.mjs exercises AC-1, AC-2, AC-3, and AC-4 over POST /fleet', async () => {
+        const
+            root         = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'neo-dev-fleet-publish-confirm-'))),
+            fleetDataDir = path.join(root, 'fleet'),
+            agentsRoot   = path.join(fleetDataDir, 'agents'),
+            viewer       = '@tobiu-publish-confirm',
+            drafter      = '@neo-publish-drafter',
+            storedText   = 'Neo.mjs v13.2 ships deterministic SharedWorker state synchronization across windows.',
+            fleetBearer  = generateLocalBearerToken(),
+            keys         = crypto.generateKeyPairSync('ed25519'),
+            fleetPort    = await allocatePort(),
+            nlPort       = await allocatePort();
+
+        fs.mkdirSync(fleetDataDir, {recursive: true});
+        fs.mkdirSync(agentsRoot,   {recursive: true});
+
+        const fleetEnv = {
+            PATH                    : process.env.PATH,
+            HOME                    : process.env.HOME,
+            TMPDIR                  : os.tmpdir(),
+            LANG                    : 'C.UTF-8',
+            UNIT_TEST_MODE          : '1',
+            NEO_AI_DEPLOYMENT_MODE  : 'local',
+            NEO_PLANE_DATA_ROOT     : path.join(root, 'plane'),
+            NEO_AI_DB_PATH          : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
+            NEO_MEMORY_DB_PATH_TEST : path.join(root, 'sqlite', 'memory-core-graph.sqlite'),
+            NEO_AI_ORCHESTRATOR_DIR : path.join(root, 'orchestrator'),
+            NEO_BACKUP_PATH         : path.join(root, 'backups'),
+            NEO_CHROMA_DATA_DIR_TEST: path.join(root, 'chroma'),
+            NEO_REM_RUN_STATE_DIR   : path.join(root, 'rem-runs'),
+            NEO_FLEET_DATA_DIR      : fleetDataDir,
+            NEO_FLEET_AGENTS_ROOT   : agentsRoot,
+            NEO_FLEET_PORT          : String(fleetPort),
+            NEO_FLEET_BEARER        : fleetBearer,
+            NEO_FLEET_SIGNING_KEY   : keys.privateKey.export({type: 'pkcs8', format: 'pem'}),
+            NEO_FLEET_PLANE_BASE    : '',
+            NEO_FLEET_PLANE_BEARER  : '',
+            NEO_AGENT_IDENTITY      : viewer,
+            NEO_NL_PORT             : String(nlPort),
+            ...(process.env.NEO_CHROMA_PORT_TEST ? {NEO_CHROMA_PORT_TEST: process.env.NEO_CHROMA_PORT_TEST} : {})
+        };
+
+        let   bridge = null;
+        let   fleet  = null;
+        const output = [];
+
+        try {
+            const seedScript = [
+                "import Neo from 'neo.mjs/src/Neo.mjs';",
+                "import * as core from 'neo.mjs/src/core/_export.mjs';",
+                "import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';",
+                "import {seedAgentIdentities} from './ai/scripts/setup/seedAgentIdentities.mjs';",
+                "import RequestContextService from './ai/mcp/server/shared/services/RequestContextService.mjs';",
+                "import MailboxService from './ai/services/memory-core/MailboxService.mjs';",
+                `await seedAgentIdentities({identities: [`,
+                `  {id: ${JSON.stringify(viewer)},  name: 'Publish Operator', type: 'AgentIdentity', description: 'Human operator', properties: {accountType: 'human', displayName: 'Publish Operator', githubLogin: ${JSON.stringify(viewer)}}},`,
+                `  {id: ${JSON.stringify(drafter)}, name: 'Publish Drafter',  type: 'AgentIdentity', description: 'Agent drafter',  properties: {accountType: 'agent', displayName: 'Publish Drafter',  githubLogin: ${JSON.stringify(drafter)}}}`,
+                `], log: () => {}});`,
+                'await MailboxService.ready();',
+                `const created = await RequestContextService.run({agentIdentityNodeId: ${JSON.stringify(drafter)}}, () => MailboxService.addMessage({`,
+                `  to: ${JSON.stringify(viewer)},`,
+                `  subject: '[requestPublish] live devFleetServer confirmation test',`,
+                `  body: ${JSON.stringify(storedText)},`,
+                `  taggedConcepts: ['requestPublish'],`,
+                `  requestPublish: {`,
+                `    schemaVersion: 1,`,
+                `    channel: 'x',`,
+                `    account: '@neomjs',`,
+                `    text: ${JSON.stringify(storedText)},`,
+                `    media: [`,
+                `      {uri: 'artifact://frame-1.png', sha256: '${'1'.repeat(64)}', mimeType: 'image/png'},`,
+                `      {uri: 'artifact://frame-2.jpg', sha256: '${'2'.repeat(64)}', mimeType: 'image/jpeg'},`,
+                `      {uri: 'artifact://clip.mp4',    sha256: '${'3'.repeat(64)}', mimeType: 'video/mp4'}`,
+                `    ],`,
+                `    hypothesis: 'Verify human confirmation over real devFleetServer wire.',`,
+                `    format: 'post'`,
+                `  }`,
+                '}));',
+                'process.stdout.write("SEED_RESULT=" + JSON.stringify({messageId: created.messageId, revisionDigest: created.revisionDigest}) + "\\n");',
+                'process.exit(0);'
+            ].join('\n');
+
+            const seeded = spawnSync(process.execPath, ['--input-type=module', '-e', seedScript], {
+                cwd     : brainRoot,
+                env     : fleetEnv,
+                encoding: 'utf8',
+                timeout : 60_000
+            });
+            expect(seeded.status, seeded.stderr).toBe(0);
+
+            const seedLine = seeded.stdout.split('\n').find(line => line.startsWith('SEED_RESULT='));
+            expect(seedLine, seeded.stdout).toBeTruthy();
+            const {messageId, revisionDigest} = JSON.parse(seedLine.slice('SEED_RESULT='.length));
+
+            bridge = spawn(process.execPath, [path.join(brainRoot, 'ai/mcp/server/neural-link/run-bridge.mjs')], {
+                cwd  : brainRoot,
+                stdio: ['ignore', 'ignore', 'ignore'],
+                env  : {
+                    PATH                       : process.env.PATH,
+                    HOME                       : process.env.HOME,
+                    UNIT_TEST_MODE             : '1',
+                    NEO_NL_PORT                : String(nlPort),
+                    NEO_FLEET_BRIDGE_PUBLIC_KEY: keys.publicKey.export({type: 'spki', format: 'pem'})
+                }
+            });
+
+            fleet = spawn(process.execPath, [path.join(brainRoot, 'ai/services/fleet/devFleetServer.mjs')], {
+                cwd  : brainRoot,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env  : fleetEnv
+            });
+
+            fleet.stdout.on('data', chunk => output.push(String(chunk)));
+            fleet.stderr.on('data', chunk => output.push(String(chunk)));
+
+            const log = () => output.join('');
+
+            await expect.poll(log, {timeout: 60_000, message: () => log().slice(-3000)})
+                .toContain('[fleet] authenticated app<->fleet transport listening');
+
+            const postWire = async (method, params) => {
+                const res = await fetch(`http://127.0.0.1:${fleetPort}/fleet`, {
+                    method : 'POST',
+                    headers: {
+                        'content-type': 'application/json',
+                        authorization : `Bearer ${fleetBearer}`
+                    },
+                    body: JSON.stringify(createFleetWireRequest(method, params))
+                });
+                expect(res.status).toBe(200);
+                return res.json();
+            };
+
+            // Wait for host-mode lazy MailboxService composeWriter wiring to finish
+            await expect.poll(async () => {
+                const msg = await postWire('fleetOwnMessage', {messageId});
+                return msg.result?.messageId ?? null;
+            }, {timeout: 20_000, message: () => log().slice(-3000)}).toBe(messageId);
+
+            // 1. AC-4 over HTTP: missing revisionNumber and wrong digest are refused before confirmation
+            const missingRevUnconfirmed = await postWire('approvePublishRevision', {
+                taskId: messageId,
+                revisionDigest
+            });
+            expect(missingRevUnconfirmed.ok).toBe(true);
+            expect(missingRevUnconfirmed.result).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+
+            const wrongDigest = await postWire('approvePublishRevision', {
+                taskId        : messageId,
+                revisionDigest: '0'.repeat(64),
+                revisionNumber: 1
+            });
+            expect(wrongDigest.ok).toBe(true);
+            expect(wrongDigest.result.status).not.toBe('confirmation-required');
+            expect(wrongDigest.result).toMatchObject({ok: false, refused: 'refused: digest-mismatch', code: 'refused: digest-mismatch'});
+
+            // 2. AC-1 & AC-2 over HTTP: unconfirmed approval asks with stored account/channel/text/media and leaves approval null
+            const unconfirmedApprove = await postWire('approvePublishRevision', {
+                taskId        : messageId,
+                revisionDigest,
+                revisionNumber: 1,
+                text          : 'FORGED WIRE TEXT',
+                account       : '@forged',
+                channel       : 'linkedin'
+            });
+            expect(unconfirmedApprove.ok).toBe(true);
+            expect(unconfirmedApprove.result).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required',
+                taskId              : messageId,
+                revisionDigest
+            });
+            expect(unconfirmedApprove.result.asked.summary).toContain('@neomjs');
+            expect(unconfirmedApprove.result.asked.summary).toContain('X');
+            expect(unconfirmedApprove.result.asked.summary).not.toContain('@forged');
+            expect(unconfirmedApprove.result.asked.details).toBe([
+                'Account: @neomjs on X',
+                'Media: 2 pictures, 1 film',
+                '',
+                'The post:',
+                storedText
+            ].join('\n'));
+            expect(unconfirmedApprove.result.asked.details).not.toContain('FORGED WIRE TEXT');
+
+            const stillUnapproved = await postWire('fleetOwnMessage', {messageId});
+            expect(stillUnapproved.result.revision.approval).toBeNull();
+
+            // 3. AC-1 over HTTP: confirmed: true without revisionNumber is rejected; with revisionNumber persists approval in SQLite
+            const missingRevApprove = await postWire('approvePublishRevision', {
+                taskId   : messageId,
+                revisionDigest,
+                confirmed: true
+            });
+            expect(missingRevApprove.ok).toBe(true);
+            expect(missingRevApprove.result).toEqual({
+                status: 'rejected',
+                reason: 'approvePublishRevision: revisionNumber must be a positive integer'
+            });
+
+            const confirmedApprove = await postWire('approvePublishRevision', {
+                taskId        : messageId,
+                revisionDigest,
+                revisionNumber: unconfirmedApprove.result.revisionNumber,
+                confirmed     : true
+            });
+            expect(confirmedApprove.ok).toBe(true);
+            expect(confirmedApprove.result.approval).toMatchObject({
+                approvedBy    : viewer,
+                revisionNumber: 1,
+                revisionDigest
+            });
+
+            const persistedApproval = await postWire('fleetOwnMessage', {messageId});
+            expect(persistedApproval.result.revision.approval).toMatchObject({
+                approvedBy    : viewer,
+                revisionDigest
+            });
+
+            // 4. AC-3 over HTTP: upward setPublishSwitch without confirmed asks and writes nothing
+            const unconfirmedUp = await postWire('setPublishSwitch', {
+                peer        : drafter,
+                channel     : 'x',
+                expectedFrom: SWITCH_STATES.approveEach,
+                to          : SWITCH_STATES.autoApprove,
+                reason      : 'Live wire promotion test'
+            });
+            expect(unconfirmedUp.ok).toBe(true);
+            expect(unconfirmedUp.result).toMatchObject({
+                ok                  : false,
+                reason              : 'confirmation-required',
+                requiresConfirmation: true,
+                status              : 'confirmation-required',
+                peer                : drafter,
+                channel             : 'x',
+                currentState        : SWITCH_STATES.approveEach,
+                to                  : SWITCH_STATES.autoApprove
+            });
+            expect(unconfirmedUp.result.asked.summary).toContain(drafter);
+            expect(unconfirmedUp.result.asked.summary).toContain('X');
+            expect(unconfirmedUp.result.asked.summary).toContain(SWITCH_STATES.approveEach);
+            expect(unconfirmedUp.result.asked.summary).toContain(SWITCH_STATES.autoApprove);
+            expect(unconfirmedUp.result.asked.details).toBe([
+                `Automatic posting for ${drafter} on X: from "approve each" to "auto-approve". Posts then go out without a question.`,
+                '',
+                "The agent's reason:",
+                'Live wire promotion test'
+            ].join('\n'));
+
+            const beforePromote = await postWire('readPublishSwitches', {peer: drafter});
+            expect(beforePromote.result.channels.x.state).toBe(SWITCH_STATES.approveEach);
+
+            // 5. AC-3 over HTTP: upward setPublishSwitch with confirmed: true persists
+            const confirmedUp = await postWire('setPublishSwitch', {
+                peer        : drafter,
+                channel     : 'x',
+                expectedFrom: SWITCH_STATES.approveEach,
+                to          : SWITCH_STATES.autoApprove,
+                reason      : 'Live wire promotion test',
+                confirmed   : true
+            });
+            expect(confirmedUp.ok).toBe(true);
+            expect(confirmedUp.result.ok).toBe(true);
+            expect(confirmedUp.result.switch.state).toBe(SWITCH_STATES.autoApprove);
+            expect(confirmedUp.result.switch.updatedBy).toBe(viewer);
+
+            const afterPromote = await postWire('readPublishSwitches', {peer: drafter});
+            expect(afterPromote.result.channels.x.state).toBe(SWITCH_STATES.autoApprove);
+
+            // 6. AC-3 over HTTP: downward setPublishSwitch NEVER asks confirmation
+            const downward = await postWire('setPublishSwitch', {
+                peer        : drafter,
+                channel     : 'x',
+                expectedFrom: SWITCH_STATES.autoApprove,
+                to          : SWITCH_STATES.approveEach
+            });
+            expect(downward.ok).toBe(true);
+            expect(downward.result.ok).toBe(true);
+            expect(downward.result.switch.state).toBe(SWITCH_STATES.approveEach);
+
+            const afterDowngrade = await postWire('readPublishSwitches', {peer: drafter});
+            expect(afterDowngrade.result.channels.x.state).toBe(SWITCH_STATES.approveEach);
+
+            // 7. Live HTTP wire + real MailboxService: turning down the task refuses subsequent
+            //    approvePublishRevision BEFORE asking confirmation (and with confirmed: true).
+            const rejectedTask = await postWire('transitionOwnTask', {messageId, newState: 'Rejected'});
+            expect(rejectedTask.ok).toBe(true);
+            expect(rejectedTask.result.success).toBe(true);
+
+            const approveAfterReject = await postWire('approvePublishRevision', {taskId: messageId, revisionDigest, revisionNumber: 1});
+            expect(approveAfterReject.ok).toBe(true);
+            expect(approveAfterReject.result.status).not.toBe('confirmation-required');
+            expect(approveAfterReject.result).toMatchObject({ok: false, refused: 'refused: state', code: 'refused: state'});
+        } finally {
+            await Promise.allSettled([stopChild(fleet), stopChild(bridge)]);
+            fs.rmSync(root, {recursive: true, force: true});
+        }
+    });
 });
