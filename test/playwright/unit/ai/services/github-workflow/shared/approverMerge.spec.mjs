@@ -400,6 +400,72 @@ test.describe('ai/services/github-workflow/shared/approverMerge', () => {
                     }
                 }
             }))).toEqual(['STAGE_LOOK_UNREADABLE'])
+        });
+
+        test('enforces Fold-2 scoped intended-difference defences and Hazel+Willow two-miss stuck stop', async () => {
+            const exactHash = shaForLines([
+                ['resources/avatars/sophie.sheet.json', 'aa'.repeat(20)],
+                ['resources/avatars/sophie.bust.json', 'bb'.repeat(20)],
+                ['buildScripts/avatar/bust/build.py', 'cc'.repeat(20)]
+            ]);
+            const makeLook = (over) => ({
+                bearer    : 'sophie', reader: 'Maryam', maker: 'Sophie', date: '2027-01-02T12:05:00Z',
+                inputsHash: exactHash, samePerson: false, againstBest: 'closer', cold: true,
+                strip     : {sha256: HEX_STRIP}, codeProof: HEX_PROOF, ...over
+            });
+            const defense = (over = {}) => ({
+                kind      : 'way', bearer: 'sophie', by: 'Clio', date: '2027-01-02T12:10:00Z',
+                way       : 'Right ear stays free per recorded bearer sheet choice.',
+                inputsHash: exactHash,
+                forLook   : {reader: 'Maryam', date: '2027-01-02T12:05:00Z', finding: 'right ear exposed on side'},
+                sheetEntry: 'resources/avatars/sophie.sheet.json#elements.hair',
+                ...over
+            });
+
+            // 1. Single defended non-operator samePerson:false objection passes with valid cold look
+            const defended = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-author.json' : makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/02-cold.json'   : makeLook({}),
+                    'learn/agentos/looks/sophie/03-defense.json': defense()
+                }
+            });
+            expect(defended.allowed).toBe(true);
+
+            // 2. Second distinct objection on same state stays refused (defending ear never rescues solid bank)
+            const secondObjection = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-author.json' : makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/02-cold.json'   : makeLook({}),
+                    'learn/agentos/looks/sophie/03-defense.json': defense(),
+                    'learn/agentos/looks/sophie/04-bank.json'   : makeLook({reader: 'Vega', date: '2027-01-02T12:06:00Z'})
+                }
+            });
+            expect(codes(secondObjection)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+
+            // 3. Scoped defence NEVER lifts an operator veto
+            const operatorVeto = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-op.json'     : {bearer: 'sophie', reader: 'operator', date: '2027-01-02T11:00:00Z', inputsHash: '1'.repeat(64), samePerson: false, againstBest: 'worse'},
+                    'learn/agentos/looks/sophie/02-author.json' : makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/03-cold.json'   : makeLook({samePerson: true, date: '2027-01-02T12:05:00Z'}),
+                    'learn/agentos/looks/sophie/04-defense.json': defense({date: '2027-01-02T12:15:00Z'})
+                }
+            });
+            expect(codes(operatorVeto)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+            expect(operatorVeto.reasons[0].message).toContain('operator stopped');
+
+            // 4. Hazel (samePerson:false, first) + Willow (samePerson:false, closer) trips two-miss stuck stop on Elm
+            const elmStuck = await stageVerdict({
+                looks: {
+                    'learn/agentos/looks/sophie/01-hazel.json' : makeLook({inputsHash: '1'.repeat(64), againstBest: 'first', date: '2027-01-02T10:00:00Z'}),
+                    'learn/agentos/looks/sophie/02-willow.json': makeLook({inputsHash: '2'.repeat(64), againstBest: 'closer', date: '2027-01-02T11:00:00Z'}),
+                    'learn/agentos/looks/sophie/03-author.json': makeLook({reader: 'Sophie', samePerson: true, cold: false, date: '2027-01-02T12:00:00Z'}),
+                    'learn/agentos/looks/sophie/04-cold.json'  : makeLook({samePerson: true, date: '2027-01-02T12:05:00Z'})
+                }
+            });
+            expect(codes(elmStuck)).toEqual(['STAGE_LOOK_GATE_FAILED']);
+            expect(elmStuck.reasons[0].message).toContain('stuck after 2 misses')
         })
     })
 });

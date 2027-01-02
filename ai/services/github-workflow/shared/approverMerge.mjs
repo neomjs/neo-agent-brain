@@ -37,7 +37,9 @@ const
     STAGE_SHARED         = file => (file.startsWith('buildScripts/avatar/bust/') || file.startsWith('buildScripts/avatar/figure/')) && !file.endsWith('.md'),
     STAGE_FOLDERS        = {amber_thread: 'emmy', euclid: 'euclid', julia: 'julia', sophie: 'sophie'},
     STAGE_EXCLUDED       = /^(?:julia_courtyard(?:\.mjs|\/)|sophie_room(?:\.mjs|\/)|open_house\/(?:capture\/EmmySettle|euclidCamera|juliaBoothPack)\.mjs)$/,
-    STAGE_HEX64          = /^[0-9a-f]{64}$/;
+    STAGE_HEX64          = /^[0-9a-f]{64}$/,
+    STAGE_SHEET_SECTION  = /^(?:elements\.[a-zA-Z0-9_-]+|(?:changes|declines|constraints)(?:\[\d+\])?)$/,
+    STAGE_RECORD_REF     = /^(?:https:\/\/github\.com\/neomjs\/neo-stage\/(?:issues|discussions|pull)\/\d+(?:#[a-zA-Z0-9_-]+)?|D#\d+#[a-zA-Z0-9_-]+|neo-stage#\d+(?:#[a-zA-Z0-9_-]+)?)$/;
 
 /** @summary Matches two actor handles or names case-insensitively across `neo-<family>-<name>` prefixes. */
 const sameStageActor = (a, b) => {
@@ -47,6 +49,30 @@ const sameStageActor = (a, b) => {
 
     return Boolean(x && y) && (x === y || x.replace(/^neo-[a-z]+-/, '') === y.replace(/^neo-[a-z]+-/, ''))
 };
+
+/** @summary Checks scoped intended-difference defence shape so defences never masquerade as handoff releases. */
+const hasStageDefenseFields = way => way?.inputsHash !== undefined || way?.forLook !== undefined || way?.sheetEntry !== undefined;
+
+/** @summary Validates `sheetEntry` syntax against the bearer's character sheet or a Stage record anchor. */
+const isValidStageSheetEntry = (bearer, entry) => {
+    if (typeof entry !== 'string' || !entry.trim()) return false;
+
+    const match = /^resources\/avatars\/([a-z]+)\.sheet\.json#(.+)$/.exec(entry.trim());
+
+    return match ? match[1] === bearer && STAGE_SHEET_SECTION.test(match[2]) : STAGE_RECORD_REF.test(entry.trim())
+};
+
+/** @summary Validates a strictly scoped Fold-2 `kind: 'way'` intended-difference defence note. */
+const isValidStageDefense = (way, bearer) =>
+    way?.kind === 'way' &&
+    way.bearer === bearer &&
+    way.from === undefined &&
+    way.builder === undefined &&
+    STAGE_HEX64.test(way.inputsHash ?? '') &&
+    typeof way.forLook?.reader === 'string' && Boolean(way.forLook.reader.trim()) &&
+    Number.isFinite(Date.parse(way.forLook.date)) &&
+    typeof way.forLook.finding === 'string' && way.forLook.finding.trim().length >= 12 &&
+    isValidStageSheetEntry(bearer, way.sheetEntry);
 
 /**
  * @summary Selects the tracked Stage files that determine one bearer's rendered head state.
@@ -196,21 +222,37 @@ async function checkStageAvatarLooks({repo, number, head, paths, authorLogin, re
             }
         }
 
-        const onState       = looks.filter(look => look.inputsHash === hash),
+        const leads  = running?.leads ?? [],
+              lifted = look => {
+                  if (look.reader === 'operator' || look.samePerson) return false;
+                  const lookTime = Date.parse(look.date);
+
+                  return ways.some(note =>
+                      isValidStageDefense(note, name) &&
+                      leads.some(lead => sameStageActor(lead, note.by)) &&
+                      !authorList.some(actor => sameStageActor(actor, note.by)) &&
+                      !(look.maker && sameStageActor(look.maker, note.by)) &&
+                      note.inputsHash === look.inputsHash &&
+                      sameStageActor(note.forLook.reader, look.reader) &&
+                      Date.parse(note.forLook.date) === lookTime &&
+                      Date.parse(note.date) > lookTime
+                  )
+              },
+              onState       = looks.filter(look => look.inputsHash === hash),
               seats         = onState.filter(look => look.reader !== 'operator'),
               verdict       = newest(looks.filter(look => look.reader === 'operator')),
-              release       = newest(ways.filter(way => (running?.leads ?? []).some(lead => sameStageActor(lead, way.by)))),
+              release       = newest(ways.filter(way => !hasStageDefenseFields(way) && typeof way.from === 'string' && typeof way.builder === 'string' && leads.some(lead => sameStageActor(lead, way.by)))),
               refusedHashes = new Set(looks.filter(refuses).map(look => look.inputsHash)),
               moved         = newest(looks.filter(look => look.inputsHash !== hash && isGain(look) && !refusedHashes.has(look.inputsHash)))?.date ?? '',
               wayActive     = release && release.date > moved ? release : null,
               floor         = wayActive?.date ?? moved,
-              misses        = new Set(looks.filter(look => look.date > floor && look.inputsHash !== hash && refuses(look)).map(look => look.model?.sha256?.slice(0, 16) ?? look.inputsHash)),
+              misses        = new Set(looks.filter(look => look.date > floor && look.inputsHash !== hash && (refuses(look) || !look.samePerson) && !lifted(look)).map(look => look.model?.sha256?.slice(0, 16) ?? look.inputsHash)),
               hasEarlier    = looks.some(look => look.reader === 'operator' || look.inputsHash !== hash);
 
         if (verdict && !verdict.samePerson && (!release || release.date <= verdict.date)) {
             return failed(`${name}: operator stopped this head.`)
         }
-        if (onState.some(look => refuses(look) || (!look.samePerson && look.againstBest === 'first' && hasEarlier))) {
+        if (onState.some(look => (refuses(look) || (!look.samePerson && look.againstBest === 'first' && hasEarlier)) && !lifted(look))) {
             return failed(`${name}: state ${hash.slice(0, 12)} was refused or left the first defect standing.`)
         }
         if (misses.size >= 2) {
