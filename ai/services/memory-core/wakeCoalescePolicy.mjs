@@ -82,11 +82,13 @@ export const SOURCE_EVENTS_HANDLED_REASON = 'source-events-already-handled';
 
 const
     SETTLEABLE_SOURCE_ID_REGEX    = /^(?:MESSAGE|TASK):(?!\s*$)\S+$/,
+    TITLE_TICKET_REGEX            = /\(([\w.-]+\/[\w.-]+)?#(\d+)\)/g,
     OPEN_WORK_TASK_PREFIX         = 'open-work:',
     OPEN_WORK_PRODUCER_ROLE       = 'fleet-open-work',
     OPEN_WORK_SYSTEM_SENDER       = '@system',
     STRICT_AUTHOR_OPEN_WORK_KINDS = new Set(['address-changes', 'route-review', 'await-prerequisite']),
-    DUAL_AUTHOR_OPEN_WORK_KINDS   = new Set(['repair-ci', 'rebase']);
+    DUAL_AUTHOR_OPEN_WORK_KINDS   = new Set(['repair-ci', 'rebase']),
+    OWNER_OPEN_WORK_KINDS         = new Set(['closeout', 'post-merge', 'unblocked']);
 
 /**
  * @summary Extracts verified `{repo, number, kind}` identity from a `@system` Fleet open-work
@@ -197,21 +199,50 @@ export function isOpenWorkWakeSuperseded(event, openWork) {
 }
 
 /**
- * @summary Partitions wake events into surviving (`eligible`) and open-work-superseded
- * (`suppressed`) lists, preserving arrival order. Shared across push flush and pull poll paths.
- * @param {Object[]}    events   Queued or collected wake envelopes.
+ * @summary Whether an open-work wake calls a seat to its own work outside the open P0 that binds it. The message stays
+ * unread mail, so nothing is lost when the P0 closes.
+ *
+ * Work that looks for any free seat is not held, since an outside contributor must not wait for the end of a P0. A
+ * review, a red run and a rebase come in both forms: they are the seat's own where its copy lists the pull request, and
+ * without a copy they wake.
+ * @param {Object|null} event    Wake event envelope (`wake/sent_to_me`).
  * @param {Object|null} openWork Result of `openWorkCopyStore#ownOpenWorkOf` for the recipient.
+ * @param {Object|null} p0       The open P0 that binds the recipient. Its `scope` names what belongs to it, as
+ *     `owner/repo` or `owner/repo#<number>`. A pull request belongs to it by its own number or by the ticket in its title.
+ * @returns {Boolean}
+ */
+export function isHeldByOpenP0(event, openWork, p0) {
+    const {repo, number, kind} = event?.payload?.openWork ?? {};
+
+    if (!p0 || !repo) return false;
+
+    const
+        rowIn   = rows => Array.isArray(rows) ? rows.find(row => row?.repo === repo && row.number === number) : undefined,
+        own     = rowIn(openWork?.authored),
+        asked   = rowIn(openWork?.reviewing),
+        tickets = [...String((own ?? asked)?.title ?? '').matchAll(TITLE_TICKET_REGEX)].map(([, home, id]) => `${home ?? repo}#${id}`),
+        names   = [repo, `${repo}#${number}`, ...tickets];
+
+    return !p0.scope?.some(entry => names.includes(entry)) && (
+        STRICT_AUTHOR_OPEN_WORK_KINDS.has(kind) || OWNER_OPEN_WORK_KINDS.has(kind) ||
+        DUAL_AUTHOR_OPEN_WORK_KINDS.has(kind) && !!own ||
+        kind === 'review' && !!asked
+    )
+}
+
+/**
+ * @summary Partitions wake events into surviving (`eligible`) and `suppressed` lists, preserving arrival order: an
+ * open-work wake is suppressed when it is superseded, or held by an open P0. Shared across push flush and pull poll paths.
+ * @param {Object[]}    events     Queued or collected wake envelopes.
+ * @param {Object|null} openWork   Result of `openWorkCopyStore#ownOpenWorkOf` for the recipient.
+ * @param {Object|null} [p0=null]  The open P0 that binds the recipient.
  * @returns {{eligible: Object[], suppressed: Object[]}}
  */
-export function partitionSupersededOpenWorkWakes(events, openWork) {
-    if (!Array.isArray(events) || events.length === 0 || openWork?.state !== 'ok' || openWork.coverage !== 'complete') {
-        return {eligible: Array.isArray(events) ? events : [], suppressed: []}
-    }
-
+export function partitionSupersededOpenWorkWakes(events, openWork, p0 = null) {
     const eligible = [], suppressed = [];
 
-    for (const event of events) {
-        (isOpenWorkWakeSuperseded(event, openWork) ? suppressed : eligible).push(event)
+    for (const event of Array.isArray(events) ? events : []) {
+        (isOpenWorkWakeSuperseded(event, openWork) || isHeldByOpenP0(event, openWork, p0) ? suppressed : eligible).push(event)
     }
 
     return {eligible, suppressed}

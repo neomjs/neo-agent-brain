@@ -13,6 +13,6 @@
     "ai/services/memory-core/GraphService.mjs": 1232,
     "ai/services/memory-core/MailboxService.mjs": 2815,
     "ai/services/memory-core/MemoryService.mjs": 1610,
-    "ai/services/memory-core/WakeSubscriptionService.mjs": 1262,
+    "ai/services/memory-core/WakeSubscriptionService.mjs": 1256,
     "ai/services/memory-core/helpers/standaloneSqliteIndex.mjs": 1184
 }

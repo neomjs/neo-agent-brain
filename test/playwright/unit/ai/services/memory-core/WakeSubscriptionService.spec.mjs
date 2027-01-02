@@ -2121,8 +2121,27 @@ test.describe('Neo.ai.services.memory-core.WakeSubscriptionService', () => {
               const keptPostMerge = await poll(keptRotation.watermark);
 
               expect(keptPostMerge.pending).toBe(1);
-              expect(keptPostMerge.digest).toContain('[open-work:post-merge] neomjs/neo-agent-brain#2160')
+              expect(keptPostMerge.digest).toContain('[open-work:post-merge] neomjs/neo-agent-brain#2160');
+
+              // 5. While an open P0 binds the seat, the same wake stays unread mail, and what belongs to the P0 wakes
+              CoalescingEngineService.resolveOpenP0 = identity => identity === '@alice' ? {id: 'p0-fire', item: 'the fire', scope: ['neomjs/neo-stage']} : null;
+
+              const heldByP0 = await poll(keptRotation.watermark);
+
+              expect(heldByP0.pending).toBe(0);
+              expect(heldByP0.digest).toBeUndefined();
+              expect(GraphService.db.nodes.get('MESSAGE:ow-post-merge').properties.readAt).toBeFalsy();
+
+              sendOpenWork('MESSAGE:ow-p0', {repo: 'neomjs/neo-stage', number: 12, kind: 'closeout', sentAt: new Date(Date.now() - 12 * 60 * 1000).toISOString()});
+
+              const ofP0 = await poll(keptPostMerge.watermark);
+
+              expect(ofP0.pending).toBe(1);
+              expect(ofP0.digest).toContain('[open-work:closeout] neomjs/neo-stage#12');
+              expect(ofP0.digest).toMatch(/Directive — an open P0 binds you: the fire \(row p0-fire\)\. [^\n]+$/);
+              expect(ofP0.digest).not.toContain('Your open work')
           } finally {
+              CoalescingEngineService.resolveOpenP0 = null;
               resetOpenWorkCopy()
           }
       });

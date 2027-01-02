@@ -1713,17 +1713,11 @@ class WakeSubscriptionService extends Base {
                 ? this._collectSubscriptionEvents(subscription, sinceLogId)
                 : {events: this._collectCurrentUnreadEvents(subscription), lastLogId: this._getSnapshotHead()},
             openWork                                            = ownOpenWorkOf(caller),
-            {eligible: events}                                  = partitionSupersededOpenWorkWakes(rawEvents, openWork),
+            p0                                                  = rawEvents.length ? CoalescingEngineService.openP0Of(caller) : null,
+            {eligible: events}                                  = partitionSupersededOpenWorkWakes(rawEvents, openWork, p0),
             {messages, tasks, permissions, heartbeats, pending} = groupWakeEventsByBucket(events);
 
-        if (pending === 0) {
-            return {
-                subscriptionId,
-                pending  : 0,
-                reason   : 'no wake-relevant events above the client watermark in current read state',
-                watermark: lastLogId
-            };
-        }
+        if (pending === 0) return {subscriptionId, pending: 0, reason: 'no wake-relevant events above the client watermark in current read state', watermark: lastLogId};
 
         // A pull route arms no timer, so its poll asks the flush policy a push route's engine follows.
         // Held messages stay above the caller's watermark and ride the first poll that finds them due.
@@ -1753,7 +1747,7 @@ class WakeSubscriptionService extends Base {
         return {
             subscriptionId,
             pending,
-            digest        : buildWakeDigest(caller, {messages, tasks, permissions, heartbeats}, {openWork}),
+            digest        : buildWakeDigest(caller, {messages, tasks, permissions, heartbeats}, {openWork, p0}),
             digestPriority: messages.length > 0 ? getHighestWakePriority(messages) : 'normal',
             eventsReplayed: events.length,
             watermark     : lastLogId
