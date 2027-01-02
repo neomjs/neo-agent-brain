@@ -26,7 +26,7 @@ export const FORGED_OPTION_PROVENANCE_KEYS = Object.freeze(new Set([
  * @type {ReadonlySet<String>}
  */
 export const KNOWN_ASKING_MODES = Object.freeze(new Set([
-    'architect', 'ask', 'build', 'code', 'default', 'edit',
+    'architect', 'ask', 'default',
     'plan', 'read-only', 'readonly', 'review', 'safe', 'supervised'
 ]));
 

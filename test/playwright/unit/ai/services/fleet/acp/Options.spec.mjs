@@ -223,16 +223,19 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         };
 
         // Runtime allowlist: ONLY model, thought_level / reasoning_effort, and KNOWN_ASKING_MODES are free
-        for (const gated of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode', 'hands_off', 'approve', 'turbo', 'mystery_vendor_mode']) {
+        for (const gated of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode', 'hands_off', 'approve', 'turbo', 'mystery_vendor_mode', 'build', 'code', 'edit']) {
             expect(requiresOptionConfirmation(modeOpt, gated), `expected runtime confirmation for mode: ${gated}`).toBe(true)
         }
 
-        for (const safe of ['default', 'build', 'plan', 'code', 'ask', 'architect', 'review', 'edit', 'safe', 'supervised', 'read-only', 'read_only', 'readonly']) {
+        for (const safe of ['default', 'plan', 'ask', 'architect', 'review', 'safe', 'supervised', 'read-only', 'read_only', 'readonly']) {
             expect(requiresOptionConfirmation(modeOpt, safe), `expected free asking mode: ${safe}`).toBe(false)
         }
 
         expect(KNOWN_ASKING_MODES.has('default')).toBe(true);
         expect(KNOWN_ASKING_MODES.has('plan')).toBe(true);
+        expect(KNOWN_ASKING_MODES.has('build')).toBe(false);
+        expect(KNOWN_ASKING_MODES.has('code')).toBe(false);
+        expect(KNOWN_ASKING_MODES.has('edit')).toBe(false);
         expect(KNOWN_ASKING_MODES.has('yolo')).toBe(false);
 
         // Even a known-safe mode id fails closed if the vendor description says it skips asking
@@ -253,6 +256,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         }
 
         expect(isOversightRemovingOption(modeOpt, 'approve')).toBe(false);
+        expect(isOversightRemovingOption(modeOpt, 'build')).toBe(false);
         expect(isOversightRemovingOption(modeOpt, 'hands_off')).toBe(false);
 
         // Shared `asked` shape matches formatPermissionPrompt identically, revealing bidi/invisible chars and redacting secrets
@@ -631,7 +635,12 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect((await service.setSeatOption({agentId: 'seat-alpha', optionId: 'mode',  value: 'plan'},                              ADMIT_A)).ok).toBe(true);
 
         expect((await service.setSeatOption({agentId: 'seat-beta',  optionId: 'model', value: 'opencode/flint-v1.1-free'},          ADMIT_B)).ok).toBe(true);
-        expect((await service.setSeatOption({agentId: 'seat-beta',  optionId: 'mode',  value: 'build'},                             ADMIT_B)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-beta',  optionId: 'mode',  value: 'build'},                             ADMIT_B))).toMatchObject({
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+        expect((await service.setSeatOption({agentId: 'seat-beta',  confirmed: true, optionId: 'mode', value: 'build'},             ADMIT_B)).ok).toBe(true);
 
         await alpha.stop();
         await beta.stop();
@@ -959,22 +968,25 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(seat.optionState.pendingChanges).toEqual([]);
         expect(JSON.parse(reportText).state.mode).toBe('plan');
 
-        // Reactive `seat.set({optionChoices})` also applies cleanly
+        // Reactive `seat.set({optionChoices})` applies harmless choices (`model`) cleanly without confirmation
         const appliedPromise = new Promise(resolve => {
             seat.on('optionChange', event => {
-                if (event.optionId === 'mode' && event.value === 'build') resolve(event)
+                if (event.optionId === 'model' && event.value === 'opencode/deepseek-v4.1-flash-free') resolve(event)
             })
         });
 
-        seat.set({optionChoices: {...seat.optionChoices, mode: 'build'}});
+        seat.set({optionChoices: {...seat.optionChoices, model: 'opencode/deepseek-v4.1-flash-free'}});
         const reactiveEvent = await appliedPromise;
 
-        expect(reactiveEvent.value).toBe('build');
-        expect(seat.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+        expect(reactiveEvent.value).toBe('opencode/deepseek-v4.1-flash-free');
+        expect(seat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('opencode/deepseek-v4.1-flash-free');
 
-        // A rejected reactive choice rolls `seat.optionChoices` back to the last accepted truth
+        // A rejected reactive choice (including an unconfirmed non-asking mode `build` or nonexistent value) rolls back to last accepted truth
+        seat.set({optionChoices: {...seat.optionChoices, mode: 'build'}});
+        await expect.poll(() => seat.optionChoices?.mode).toBe('plan');
+
         seat.set({optionChoices: {...seat.optionChoices, mode: 'nonexistent-mode'}});
-        await expect.poll(() => seat.optionChoices?.mode).toBe('build')
+        await expect.poll(() => seat.optionChoices?.mode).toBe('plan')
     });
 
     test('Fleet wire contract, policy ledgers, admission, forged provenance rejection, bridge wiring, and protocol v2 parity', async () => {
@@ -1405,7 +1417,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
 
         const [firstResult, secondResult] = await Promise.all([
             raceSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'plan'}),
-            raceSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'build'})
+            raceSeat.setOption({actor: OWNER_A, confirmed: true, optionId: 'mode', value: 'build'})
         ]);
 
         expect(firstResult).toMatchObject({ok: true, optionId: 'mode', status: 'applied', value: 'plan'});
