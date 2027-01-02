@@ -11,6 +11,16 @@ const
     RETRY_DIRECTIVE            = 'retry: 2000\n\n';
 
 /**
+ * @summary Reports whether an HTTP response or its underlying socket is already closed or unwritable.
+ * @param {Object|null} res
+ * @returns {Boolean}
+ * @private
+ */
+function isResponseDead(res) {
+    return !res || Boolean(res.destroyed || res.writableEnded || res.socket?.destroyed)
+}
+
+/**
  * @summary Computes current queued bytes waiting on a Node HTTP response and its underlying socket.
  * @param {Object|null} res
  * @returns {Number}
@@ -26,19 +36,26 @@ function responseBufferedBytes(res) {
  * @summary One live Server-Sent Events stream for a single ACP seat, catching up from the durable
  * transcript before transitioning seamlessly to live coalesced delivery.
  *
- * Lifecycle is bound to the HTTP response: closing or erroring the response invokes {@link #destroy},
- * clearing timers, dropping buffers, and releasing the seat/viewer slot in {@link Neo.ai.services.fleet.acp.SeatStreamHub}.
+ * Lifecycle is bound to the HTTP response and its underlying socket: closing, aborting, erroring, or
+ * failing a write invokes {@link #destroy}, clearing timers, dropping buffers, and releasing the
+ * seat/viewer slot in {@link Neo.ai.services.fleet.acp.SeatStreamHub}.
  *
  * - **Catch-up → live handoff:** commits arriving while disk catch-up runs buffer briefly and drain
  *   strictly with `entry.seq > lastSentSeq`, eliminating both gaps and duplicate entries across reconnects.
  * - **Coalescing:** live chunks of the same stream kind/role join into one delta and rapid committed
  *   entries batch within a fixed leading-edge window (`coalesceMs`, default 50 ms) so 200 updates/s
  *   collapse to ~20 SSE frames/s while staying well under 150 ms p95 latency.
- * - **Backpressure:** when a slow reader fills the socket/queue beyond `maxBufferBytes` (default 128 KB,
- *   strictly under 1 MB), buffered frames drop immediately, one `event: gap` (`{"gap": true, "from": n}`)
- *   is emitted, the stream detaches from the hub so neither the agent nor sibling readers slow down,
- *   and the response ends cleanly for transcript catch-up.
- * - **Keep-alive:** a quiet stream writes `:hb\n\n` every `heartbeatMs` (default 20 s).
+ * - **Backpressure:** when a slow reader fills the socket/queue beyond `maxBufferBytes` (default 256 KB,
+ *   strictly under 1 MB) or stays paused past `stallEvictMs` (default 5 s) without draining, buffered
+ *   frames drop immediately, one `event: gap` (`{"gap": true, "from": n}`) is emitted, the stream
+ *   detaches from the hub so neither the agent nor sibling readers slow down, and the response ends
+ *   cleanly for transcript catch-up.
+ * - **Replacement:** when the same viewer exceeds `maxStreamsPerSeat` on a seat, {@link #replace}
+ *   detaches the oldest stream immediately and emits one final `event: replaced`
+ *   (`{"replaced": true, "seatId": ..., "sessionId": ...}`) before ending the response so the
+ *   superseded reader knows not to reconnect automatically.
+ * - **Keep-alive:** a quiet stream writes `:hb\n\n` every `heartbeatMs` (default 20 s); dead or
+ *   stalled sockets free their hub slot within `heartbeatMs + stallEvictMs` (default 25 s).
  * @class Neo.ai.services.fleet.acp.SeatStream
  * @extends Neo.core.Base
  */
@@ -116,7 +133,7 @@ class SeatStream extends Base {
          */
         sessionId: null,
         /**
-         * Grace window (ms) after emitting `gap` + `res.end()` before force-destroying a wedged socket.
+         * Stalled-drain watchdog and post-eviction grace window (ms) before force-destroying a wedged socket.
          * @member {Number} stallEvictMs=5000
          */
         stallEvictMs: DEFAULT_STALL_EVICT_MS,
@@ -173,6 +190,12 @@ class SeatStream extends Base {
      * @protected
      */
     detached = false
+    /**
+     * Active drain watchdog armed while {@link #paused} is true; evicts stalled peers that never drain.
+     * @member {*|null} drainStallTimer=null
+     * @protected
+     */
+    drainStallTimer = null
     /**
      * Active quiet-stream heartbeat timer.
      * @member {*|null} heartbeatTimer=null
@@ -233,7 +256,18 @@ class SeatStream extends Base {
      */
     pendingQueue = []
     /**
-     * Active post-gap socket eviction timer for peers that never drain.
+     * True once a newer stream from the same viewer superseded this stream with a `replaced` frame.
+     * @member {Boolean} replaced=false
+     */
+    replaced = false
+    /**
+     * Underlying socket captured at {@link #start} so abrupt socket close/error tears down cleanly.
+     * @member {Object|null} socket=null
+     * @protected
+     */
+    socket = null
+    /**
+     * Active post-eviction socket teardown timer for wedged peers that never finish closing.
      * @member {*|null} stallTimer=null
      * @protected
      */
@@ -300,6 +334,42 @@ class SeatStream extends Base {
     }
 
     /**
+     * @summary Arms the bounded drain watchdog when writes pause so a stalled or half-open socket
+     * that never emits `drain` detaches within {@link #stallEvictMs} even on quiet streams.
+     * @protected
+     */
+    armDrainStallTimer() {
+        let me = this;
+
+        if (me.drainStallTimer !== null || me.stallEvictMs <= 0 || me.isTerminated()) return;
+
+        me.drainStallTimer = setTimeout(() => {
+            me.drainStallTimer = null;
+
+            if (me.isTerminated() || !me.paused) return;
+
+            const firstQueued = me.pendingQueue.find(item => Number.isInteger(item.fromSeq))?.fromSeq;
+
+            me.triggerGap(firstQueued ?? (me.lastSentSeq + 1))
+        }, me.stallEvictMs);
+
+        me.drainStallTimer.unref?.()
+    }
+
+    /**
+     * @summary Clears the active drain watchdog once the response drains or terminates.
+     * @protected
+     */
+    clearDrainStallTimer() {
+        let me = this;
+
+        if (me.drainStallTimer !== null) {
+            clearTimeout(me.drainStallTimer);
+            me.drainStallTimer = null
+        }
+    }
+
+    /**
      * @summary Clears all active timers on this stream.
      * @protected
      */
@@ -311,8 +381,10 @@ class SeatStream extends Base {
             me.coalesceTimer = null
         }
 
+        me.clearDrainStallTimer();
+
         if (me.heartbeatTimer !== null) {
-            clearInterval(me.heartbeatTimer);
+            clearTimeout(me.heartbeatTimer);
             me.heartbeatTimer = null
         }
 
@@ -320,6 +392,16 @@ class SeatStream extends Base {
             clearTimeout(me.stallTimer);
             me.stallTimer = null
         }
+    }
+
+    /**
+     * @summary Returns whether this stream has already entered a terminal state (`destroyed`,
+     * `overflowed`, or `replaced`).
+     * @returns {Boolean}
+     * @protected
+     */
+    isTerminated() {
+        return this.isDestroyed || this.overflowed || this.replaced
     }
 
     /**
@@ -365,10 +447,18 @@ class SeatStream extends Base {
         me.catchingUp        = false;
         me.paused            = false;
 
+        if (me.socket) {
+            me.socket.removeListener?.('close', me.onResponseClose);
+            me.socket.removeListener?.('error', me.onResponseClose);
+            me.socket = null
+        }
+
         if (res) {
             res.removeListener?.('close', me.onResponseClose);
             res.removeListener?.('error', me.onResponseClose);
             res.removeListener?.('drain', me.onDrain);
+            res.socket?.removeListener?.('close', me.onResponseClose);
+            res.socket?.removeListener?.('error', me.onResponseClose);
 
             if (!res.writableEnded && !res.destroyed) {
                 try {
@@ -398,7 +488,7 @@ class SeatStream extends Base {
     ensureCoalesceTimer() {
         let me = this;
 
-        if (me.coalesceTimer !== null || me.isDestroyed || me.overflowed) return;
+        if (me.coalesceTimer !== null || me.isTerminated()) return;
 
         if (me.coalesceMs <= 0) {
             me.flushCoalesced();
@@ -414,25 +504,45 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Starts the periodic keep-alive heartbeat timer for quiet streams.
+     * @summary Starts the exact keep-alive heartbeat timer for quiet streams, destroying dead
+     * responses immediately and bounding silent-peer probing strictly within {@link #heartbeatMs}.
      * @protected
      */
     ensureHeartbeat() {
         let me = this;
 
-        if (me.heartbeatTimer !== null || me.heartbeatMs <= 0 || me.isDestroyed || me.overflowed) return;
+        if (me.heartbeatTimer !== null || me.heartbeatMs <= 0 || me.isTerminated()) return;
 
-        const cadence = Math.max(10, Math.min(me.heartbeatMs, Math.floor(me.heartbeatMs / 2) || me.heartbeatMs));
+        const schedule = () => {
+            if (me.isTerminated() || me.heartbeatMs <= 0) return;
 
-        me.heartbeatTimer = setInterval(() => {
-            if (me.isDestroyed || me.overflowed || me.catchingUp) return;
+            const
+                elapsed = me.now() - me.lastWriteAt,
+                delay   = me.catchingUp
+                    ? Math.max(10, Math.min(me.heartbeatMs, 1_000))
+                    : Math.max(10, me.heartbeatMs - elapsed);
 
-            if (me.now() - me.lastWriteAt >= me.heartbeatMs) {
-                me.writeRaw(HEARTBEAT_COMMENT, null)
-            }
-        }, cadence);
+            me.heartbeatTimer = setTimeout(() => {
+                me.heartbeatTimer = null;
 
-        me.heartbeatTimer.unref?.()
+                if (me.isTerminated()) return;
+
+                if (isResponseDead(me.res)) {
+                    me.destroy();
+                    return
+                }
+
+                if (!me.catchingUp && me.now() - me.lastWriteAt >= me.heartbeatMs) {
+                    me.writeRaw(HEARTBEAT_COMMENT, null)
+                }
+
+                schedule()
+            }, delay);
+
+            me.heartbeatTimer.unref?.()
+        };
+
+        schedule()
     }
 
     /**
@@ -446,7 +556,7 @@ class SeatStream extends Base {
             me.coalesceTimer = null
         }
 
-        if (me.isDestroyed || me.overflowed || me.coalescedItems.length === 0) return;
+        if (me.isTerminated() || me.coalescedItems.length === 0) return;
 
         const items = me.coalescedItems;
 
@@ -454,7 +564,7 @@ class SeatStream extends Base {
         me.coalescedBytes = 0;
 
         for (const item of items) {
-            if (me.isDestroyed || me.overflowed) return;
+            if (me.isTerminated()) return;
 
             if (item.type === 'entries') {
                 me.sendEntriesFrame(item.entries, item.sessionId)
@@ -541,9 +651,15 @@ class SeatStream extends Base {
     onDrain() {
         let me = this;
 
-        if (me.isDestroyed || me.overflowed || !me.res) return;
+        if (me.isTerminated()) return;
+
+        if (isResponseDead(me.res)) {
+            me.destroy();
+            return
+        }
 
         me.paused = false;
+        me.clearDrainStallTimer();
 
         while (me.pendingQueue.length > 0) {
             const next = me.pendingQueue.shift();
@@ -553,15 +669,18 @@ class SeatStream extends Base {
             let ok;
 
             try {
-                ok             = me.res.write(next.frameStr);
+                ok             = me.writeChunk(me.res, next.frameStr);
                 me.lastWriteAt = me.now()
             } catch {
                 me.destroy();
                 return
             }
 
+            if (me.isTerminated()) return;
+
             if (!ok) {
                 me.paused = true;
+                me.armDrainStallTimer();
                 me.res.once?.('drain', me.onDrain);
                 return
             }
@@ -596,7 +715,7 @@ class SeatStream extends Base {
     pushChunk(data) {
         let me = this;
 
-        if (me.isDestroyed || me.overflowed || !data) return;
+        if (me.isTerminated() || !data) return;
         if (!me.matchesSession(data.sessionId)) return;
 
         if (me.catchingUp) {
@@ -668,7 +787,7 @@ class SeatStream extends Base {
     pushEntry(entry) {
         let me = this;
 
-        if (me.isDestroyed || me.overflowed || !entry || !Number.isInteger(entry.seq)) return;
+        if (me.isTerminated() || !entry || !Number.isInteger(entry.seq)) return;
         if (!me.matchesSession(entry.sessionId)) return;
 
         if (me.catchingUp) {
@@ -715,7 +834,7 @@ class SeatStream extends Base {
     pushPlanProgress(data) {
         let me = this;
 
-        if (me.isDestroyed || me.overflowed || !data) return;
+        if (me.isTerminated() || !data) return;
         if (!me.matchesSession(data.sessionId)) return;
 
         if (me.catchingUp) {
@@ -763,7 +882,7 @@ class SeatStream extends Base {
     pushToolProgress(data) {
         let me = this;
 
-        if (me.isDestroyed || me.overflowed || !data?.tool) return;
+        if (me.isTerminated() || !data?.tool) return;
         if (!me.matchesSession(data.sessionId)) return;
 
         if (me.catchingUp) {
@@ -834,7 +953,7 @@ class SeatStream extends Base {
         if (!dir || !sessionId) return;
 
         for (;;) {
-            if (me.isDestroyed || me.overflowed) return;
+            if (me.isTerminated()) return;
 
             const
                 after = me.getLastSentSeq(sessionId),
@@ -848,11 +967,11 @@ class SeatStream extends Base {
             const frames = me.splitEntriesFrames(fresh, sessionId);
 
             for (const frame of frames) {
-                if (me.isDestroyed || me.overflowed) return;
+                if (me.isTerminated()) return;
 
                 const ready = await me.waitForCatchupCapacity(frame.bytes, frame.fromSeq, frame.allowOversizeSingle);
 
-                if (!ready || me.isDestroyed || me.overflowed) return;
+                if (!ready || me.isTerminated()) return;
 
                 const ok = me.writeRaw(frame.frameStr, frame.fromSeq, {allowOversizeSingle: frame.allowOversizeSingle});
 
@@ -861,7 +980,7 @@ class SeatStream extends Base {
                 me.setLastSentSeq(sessionId, frame.toSeq)
             }
 
-            if (me.isDestroyed || me.overflowed) return;
+            if (me.isTerminated()) return;
             if (!page.hasMore) break;
 
             await new Promise(resolve => setImmediate(resolve))
@@ -913,12 +1032,12 @@ class SeatStream extends Base {
             // rotated to B, finish A's unread tail first so rotation while disconnected loses zero rows.
             if (!me.sessionId && me.cursorSessionId && initialSession && me.cursorSessionId !== initialSession) {
                 await me.catchupSessionFromDisk(me.cursorSessionId, fresh => recordDiskBatch(me.cursorSessionId, fresh));
-                if (me.isDestroyed || me.overflowed) return
+                if (me.isTerminated()) return
             }
 
             if (initialSession) {
                 await me.catchupSessionFromDisk(initialSession, fresh => recordDiskBatch(initialSession, fresh));
-                if (me.isDestroyed || me.overflowed) return
+                if (me.isTerminated()) return
             }
 
             const queued = me.liveCatchupBuffer;
@@ -962,7 +1081,7 @@ class SeatStream extends Base {
 
                 if (!supersededStream) {
                     for (const stream of openStreams) {
-                        if (me.isDestroyed || me.overflowed) return;
+                        if (me.isTerminated()) return;
                         if (!stream || (!stream.text && !stream.blocks?.length)) continue;
 
                         me.sendEvent('chunk', {
@@ -987,7 +1106,7 @@ class SeatStream extends Base {
                 }
 
                 for (const tool of openSnapshot.openTools ?? []) {
-                    if (me.isDestroyed || me.overflowed) return;
+                    if (me.isTerminated()) return;
                     if (tool?.toolCallId && (committedToolMaxSeq.has(`${snapshotSession}:${tool.toolCallId}`) || queuedToolIds.has(tool.toolCallId))) continue;
 
                     me.sendEvent('tool', {
@@ -1001,7 +1120,7 @@ class SeatStream extends Base {
                 }
 
                 for (const plan of openPlans) {
-                    if (me.isDestroyed || me.overflowed) return;
+                    if (me.isTerminated()) return;
                     if (!plan) continue;
 
                     const
@@ -1029,7 +1148,7 @@ class SeatStream extends Base {
             }
 
             for (const item of queued) {
-                if (me.isDestroyed || me.overflowed) return;
+                if (me.isTerminated()) return;
 
                 if (item.type === 'entry') {
                     const entrySession = item.entry.sessionId ?? me.activeSessionId;
@@ -1037,7 +1156,7 @@ class SeatStream extends Base {
                     if (entrySession && entrySession !== initialSession && item.entry.seq > me.getLastSentSeq(entrySession) + 1) {
                         me.flushCoalesced();
                         await me.catchupSessionFromDisk(entrySession, fresh => recordDiskBatch(entrySession, fresh));
-                        if (me.isDestroyed || me.overflowed) return
+                        if (me.isTerminated()) return
                     }
 
                     me.pushEntry(item.entry)
@@ -1089,7 +1208,7 @@ class SeatStream extends Base {
             frames        = me.splitEntriesFrames(entries, targetSession);
 
         for (const frame of frames) {
-            if (me.isDestroyed || me.overflowed) return;
+            if (me.isTerminated()) return;
 
             const ok = me.writeRaw(frame.frameStr, frame.fromSeq, {allowOversizeSingle: frame.allowOversizeSingle});
 
@@ -1189,7 +1308,10 @@ class SeatStream extends Base {
         let me    = this,
             {res} = me;
 
-        if (!res || me.isDestroyed) return false;
+        if (me.isTerminated() || isResponseDead(res)) {
+            me.destroy();
+            return false
+        }
 
         let targetSession = me.sessionId || openSnapshot?.sessionId || null;
 
@@ -1232,8 +1354,11 @@ class SeatStream extends Base {
             return false
         }
 
+        me.socket = res.socket ?? null;
         res.once?.('close', me.onResponseClose);
         res.once?.('error', me.onResponseClose);
+        me.socket?.once?.('close', me.onResponseClose);
+        me.socket?.once?.('error', me.onResponseClose);
         me.req?.once?.('aborted', me.onResponseClose);
 
         const readyPayload = {
@@ -1257,18 +1382,32 @@ class SeatStream extends Base {
     }
 
     /**
-     * @summary Enforces the backpressure ceiling: drops queued frames, emits one `{"gap": true, "from": n}`
-     * SSE event, detaches from the hub so the agent and sibling streams are unaffected, ends the
-     * response cleanly, and arms a bounded socket-eviction fallback for peers that never drain.
-     * @param {Number} fromSeq First sequence number the slow reader missed.
-     * @protected
+     * @summary Ends this stream because the same viewer exceeded `maxStreamsPerSeat` on this seat:
+     * clears timers and queues, detaches immediately from the hub, emits one terminal `event: replaced`
+     * frame so the superseded reader knows not to reconnect automatically, ends the response cleanly,
+     * and arms {@link #stallEvictMs} to force-destroy wedged sockets.
      */
-    triggerGap(fromSeq) {
+    replace() {
         let me = this;
 
-        if (me.overflowed || me.isDestroyed) return;
+        if (me.isTerminated()) return;
 
-        me.overflowed        = true;
+        me.replaced = true;
+        me.terminateWithFrame(
+            `event: replaced\ndata: ${JSON.stringify({replaced: true, seatId: me.seatId, sessionId: me.activeSessionId})}\n\n`
+        )
+    }
+
+    /**
+     * @summary Shared terminal teardown for `gap` and `replaced` eviction: clears timers and buffers,
+     * detaches immediately from the hub, writes one final SSE frame, ends the response, and arms
+     * {@link #stallEvictMs} to force-destroy wedged sockets.
+     * @param {String} frameStr
+     * @protected
+     */
+    terminateWithFrame(frameStr) {
+        let me = this;
+
         me.catchingUp        = false;
         me.paused            = false;
         me.coalescedItems    = [];
@@ -1282,17 +1421,16 @@ class SeatStream extends Base {
         me.detachFromHub();
         me.notifyCatchupDrain();
 
-        const
-            res      = me.res,
-            safeFrom = Number.isInteger(fromSeq) && fromSeq > 0 ? fromSeq : me.lastSentSeq + 1,
-            gapFrame = `event: gap\ndata: ${JSON.stringify({from: safeFrom, gap: true})}\n\n`;
+        const res = me.res;
 
-        if (res && !res.destroyed && !res.writableEnded) {
+        if (!isResponseDead(res)) {
             res.removeListener?.('drain', me.onDrain);
 
             try {
-                res.write(gapFrame);
-                res.end()
+                me.writeChunk(res, frameStr);
+                if (!me.isDestroyed) {
+                    res.end()
+                }
             } catch {
                 me.destroy();
                 return
@@ -1317,6 +1455,25 @@ class SeatStream extends Base {
     }
 
     /**
+     * @summary Enforces the backpressure ceiling: drops queued frames, emits one `{"gap": true, "from": n}`
+     * SSE event, detaches from the hub so the agent and sibling streams are unaffected, ends the
+     * response cleanly, and arms a bounded socket-eviction fallback for peers that never drain.
+     * @param {Number} fromSeq First sequence number the slow reader missed.
+     * @protected
+     */
+    triggerGap(fromSeq) {
+        let me = this;
+
+        if (me.isTerminated()) return;
+
+        me.overflowed = true;
+
+        const safeFrom = Number.isInteger(fromSeq) && fromSeq > 0 ? fromSeq : me.lastSentSeq + 1;
+
+        me.terminateWithFrame(`event: gap\ndata: ${JSON.stringify({from: safeFrom, gap: true})}\n\n`)
+    }
+
+    /**
      * @summary Waits for socket drain capacity during asynchronous disk catch-up so healthy readers
      * pace cleanly across large transcripts without tripping false slow-reader gaps, while stalled
      * readers still trigger `gap` and evict once `stallEvictMs` expires.
@@ -1332,7 +1489,12 @@ class SeatStream extends Base {
             deadline  = me.now() + timeoutMs;
 
         for (;;) {
-            if (me.isDestroyed || me.overflowed || !me.res || me.res.destroyed || me.res.writableEnded) {
+            if (me.isTerminated()) {
+                return false
+            }
+
+            if (isResponseDead(me.res)) {
+                me.destroy();
                 return false
             }
 
@@ -1375,6 +1537,22 @@ class SeatStream extends Base {
     }
 
     /**
+     * @summary Writes one SSE chunk to `res` with an asynchronous error callback so broken pipes
+     * or reset sockets tear down and release their hub slot immediately.
+     * @param {Object} res
+     * @param {String} chunk
+     * @returns {Boolean}
+     * @protected
+     */
+    writeChunk(res, chunk) {
+        return res.write(chunk, error => {
+            if (error) {
+                this.destroy()
+            }
+        })
+    }
+
+    /**
      * @summary Writes one raw SSE frame string with strict per-stream buffer bounding.
      * When `allowOversizeSingle` is true and the response is completely drained (`!paused && buffered === 0`),
      * permits a single indivisible entry frame to write directly so healthy readers always make forward progress.
@@ -1389,7 +1567,12 @@ class SeatStream extends Base {
         let me    = this,
             {res} = me;
 
-        if (me.isDestroyed || me.overflowed || !res || res.destroyed || res.writableEnded) {
+        if (me.isTerminated()) {
+            return false
+        }
+
+        if (isResponseDead(res)) {
+            me.destroy();
             return false
         }
 
@@ -1414,15 +1597,20 @@ class SeatStream extends Base {
         let ok;
 
         try {
-            ok             = res.write(frameStr);
+            ok             = me.writeChunk(res, frameStr);
             me.lastWriteAt = me.now()
         } catch {
             me.destroy();
             return false
         }
 
+        if (me.isTerminated()) {
+            return false
+        }
+
         if (!ok) {
             me.paused = true;
+            me.armDrainStallTimer();
             res.once?.('drain', me.onDrain)
         }
 
