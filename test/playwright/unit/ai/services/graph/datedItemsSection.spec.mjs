@@ -242,6 +242,15 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         expect(next([...others, later, {...sooner, state: 'receipted'}])).toBe('later');
         expect(next([sooner, row('overdue', '2026-11-02'), row('longer-overdue', '2026-10-30')])).toBe('longer-overdue');
 
+        // an older missed row must not hide the look back on its day, and comes up again once that is receipted
+        const missed = row('missed', '2026-10-30'), lookBack = {kind: 'look-back'};
+
+        expect(next([missed, row('look-back', '2026-11-10', lookBack)])).toBe('look-back');
+        expect(next([missed, row('look-back', '2026-11-09', lookBack)])).toBe('look-back');
+        expect(next([1, 2, 3].map(n => row(`today-${n}`, '2026-11-10')).concat(row('look-back', '2026-11-10', lookBack)))).toBe('look-back');
+        expect(next([missed, row('look-back', '2026-11-11', lookBack)])).toBe('missed');
+        expect(next([missed, row('look-back', '2026-11-10', {...lookBack, state: 'receipted'})])).toBe('missed');
+
         expect(next([row('in-seven-days', '2026-11-17')])).toBe('in-seven-days');
         expect(next([row('in-eight-days', '2026-11-18')])).toBeNull();
         expect(next([row('no-date', null)])).toBeNull();

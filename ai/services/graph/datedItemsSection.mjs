@@ -33,6 +33,12 @@ export const DATED_ITEMS_SCHEMA = 'dated-items.v1';
 export const DATED_ITEMS_NEXT_LIMIT = 3;
 
 /**
+ * `kind` of a look back, the row in which a seat decides what it stops.
+ * @type {String}
+ */
+export const LOOK_BACK_KIND = 'look-back';
+
+/**
  * How many days ahead of its date a row already is its owner's next promise.
  * @type {Number}
  */
@@ -87,7 +93,7 @@ export function computeDaysOverdue(due, today) {
  * @param {Object} [options={}]
  * @param {String} [options.sourcePath=''] Resolved `datedItemsSourcePath` leaf value.
  * @param {Date|String|Number} [options.now=new Date()] Current time used to derive the UTC calendar date.
- * @param {String} [options.owner] Handle without `@`; only this owner's rows are read.
+ * @param {String} [options.owner] Handle without `@`; only this owner's rows are read, and `next` holds all of them.
  * @param {Function} [options.readFile=fs.readFileSync] Injectable file reader (`(path, 'utf8') => string`).
  * @returns {{
  *   status: ('unconfigured'|'unreadable'|'ok'),
@@ -217,7 +223,7 @@ export function readDatedItems({
 
     const next = nextCandidates
         .sort((a, b) => a.row.due !== b.row.due ? a.row.due.localeCompare(b.row.due) : a.index - b.index)
-        .slice(0, DATED_ITEMS_NEXT_LIMIT)
+        .slice(0, owner ? undefined : DATED_ITEMS_NEXT_LIMIT)
         .map(entry => entry.row);
 
     return {
@@ -231,10 +237,11 @@ export function readDatedItems({
 }
 
 /**
- * @summary Returns the one row a seat has to move first: its open row with the earliest date, overdue or due
- * within {@link NEXT_PROMISE_DAYS}.
+ * @summary Returns the one row a seat has to move first: its look back once it is due, else its open row with the
+ * earliest date, overdue or due within {@link NEXT_PROMISE_DAYS}.
  *
- * A row whose date was moved is still found here, while `overdue` loses it.
+ * The look back comes before an older missed row, because it decides what becomes of that one. A row whose date
+ * was moved is still found here, while `overdue` loses it.
  * @param {Object} options
  * @param {String} options.identity The seat, `@<handle>`.
  * @param {Date|String|Number} [options.now=new Date()]
@@ -244,7 +251,10 @@ export function readDatedItems({
  */
 export function readNextPromise({identity, now = new Date(), readFile, sourcePath}) {
     const {overdue, next, today} = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
-          lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS);
+          lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS),
+          isLookBackDue          = row => row.kind === LOOK_BACK_KIND && row.due <= today;
 
-    return [...overdue, ...next].filter(row => row.due <= lastDay).sort((a, b) => a.due.localeCompare(b.due))[0] ?? null;
+    return [...overdue, ...next]
+        .filter(row => row.due <= lastDay)
+        .sort((a, b) => isLookBackDue(b) - isLookBackDue(a) || a.due.localeCompare(b.due))[0] ?? null;
 }
