@@ -51,6 +51,12 @@ const GRADUATED_CALLOUT_RES = Object.freeze([
     /^>\s*\*\*Status:\s*GRADUATED\s+\d{4}-\d{2}-\d{2}\*\*[^\n]*\b(?:epic|ticket):?\s*#\d+\b/i
 ]);
 
+const PARTIAL_GRADUATION_LINE_RE = /\b(?:for|on)\s+(?:track|phase|slice|part|stage|wave|subset|scope)\b|\b(?:track|phase|slice|part|stage|wave)\s+\d+\b|\bpartial(?:ly)?\b|\bonly\b/i;
+
+const REMAINING_SCOPE_LINE_RE = /\b(?:keeps?\s+this\s+discussion\s+open|remains?\s+in\s+this\s+discussion|stays?\s+open\s+for\s+(?:remaining|other|track|phase|slice)|(?:remaining|other)\s+(?:tracks?|slices?|phases?|options?|scope|work)\s+(?:keep|keeps|remain|remains|stay|stays))\b/i;
+
+const MAX_SCOPE_EXCERPT_LENGTH = 200;
+
 const ACTIVE_EVIDENCE = new Set(ACTIVE_MARKERS.map(marker => `marker:${marker}`));
 
 /**
@@ -156,7 +162,7 @@ function isLifecycleMarkerLine(line, marker) {
         escaped     = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
         markerRe    = new RegExp(`\\[${escaped}(?::[^\\]]*)?\\]`, 'i'),
         statusRe    = new RegExp(`^(?:Status:\\s*)?\\[${escaped}(?::[^\\]]*)?\\]`, 'i'),
-        oqBound     = /(?:\bOQ\s*\d+\b|\bOpen Question\b)/i.test(normalized);
+        oqBound     = /(?:\bOQ[\s-]*\d+\b|\bOpen Question\b)/i.test(normalized);
 
     if (!markerRe.test(normalized)) return false;
     if (/^\s*>/.test(sourceLine) && !isAuthorUpdate) return false;
@@ -231,13 +237,31 @@ function isNonAuthoritativeSection(title) {
 }
 
 /**
- * @summary Finds authoritative lifecycle markers in a trusted Discussion body.
- * @param {String} body Discussion body.
- * @returns {String[]} Marker names in source order, de-duplicated.
+ * @summary Trims a scope-evidence line to a concise bounded excerpt for diagnostics.
+ * @param {String} line Normalized authoritative line.
+ * @returns {String}
  */
-function findLifecycleMarkers(body) {
-    const found = [];
-    let   fence = null,
+function formatScopeExcerpt(line) {
+    const collapsed = String(line || '').replace(/\s+/g, ' ').trim();
+
+    if (collapsed.length <= MAX_SCOPE_EXCERPT_LENGTH) {
+        return collapsed
+    }
+
+    return `${collapsed.slice(0, MAX_SCOPE_EXCERPT_LENGTH - 3).trimEnd()}...`
+}
+
+/**
+ * @summary Scans authoritative lines of a Discussion body once, skipping fenced code blocks and
+ * non-authoritative sections so marker detection and graduation-scope inspection share one parser.
+ * @param {String} body Discussion body.
+ * @returns {{markers: String[], graduationLines: String[], remainingScopeLines: String[]}}
+ */
+function scanAuthoritativeBody(body) {
+    const found               = [];
+    const graduationLines     = [];
+    const remainingScopeLines = [];
+    let   fence               = null,
           nonAuthoritativeSectionLevel = null;
 
     const lines = String(body || '').split(/\r?\n/);
@@ -283,8 +307,18 @@ function findLifecycleMarkers(body) {
 
         if (nonAuthoritativeSectionLevel !== null) continue;
 
-        if (GRADUATED_CALLOUT_RES.some(pattern => pattern.test(line)) && !found.includes('GRADUATED_CALLOUT')) {
-            found.push('GRADUATED_CALLOUT')
+        const isAuthorUpdate = AUTHOR_UPDATE_RE.test(line);
+        const isBlockquote   = /^\s*>/.test(line);
+        const normalized     = normalizeMarkerLine(line.replace(AUTHOR_UPDATE_RE, 'Update '));
+
+        if (GRADUATED_CALLOUT_RES.some(pattern => pattern.test(line))) {
+            if (!found.includes('GRADUATED_CALLOUT')) {
+                found.push('GRADUATED_CALLOUT')
+            }
+            const excerpt = formatScopeExcerpt(normalized);
+            if (excerpt && !graduationLines.includes(excerpt)) {
+                graduationLines.push(excerpt)
+            }
         }
 
         for (const marker of [
@@ -293,13 +327,104 @@ function findLifecycleMarkers(body) {
             ...ACTIVE_MARKERS,
             'RESOLVED_TO_AC'
         ]) {
-            if (isLifecycleMarkerLine(line, marker) && !found.includes(marker)) {
-                found.push(marker)
+            if (isLifecycleMarkerLine(line, marker)) {
+                if (!found.includes(marker)) {
+                    found.push(marker)
+                }
+                if (marker === 'GRADUATED_TO_TICKET') {
+                    const excerpt = formatScopeExcerpt(normalized);
+                    if (excerpt && !graduationLines.includes(excerpt)) {
+                        graduationLines.push(excerpt)
+                    }
+                }
+            }
+        }
+
+        if ((!isBlockquote || isAuthorUpdate) && REMAINING_SCOPE_LINE_RE.test(normalized)) {
+            const excerpt = formatScopeExcerpt(normalized);
+            if (excerpt && !remainingScopeLines.includes(excerpt)) {
+                remainingScopeLines.push(excerpt)
             }
         }
     }
 
-    return found
+    return {markers: found, graduationLines, remainingScopeLines}
+}
+
+/**
+ * @summary Finds authoritative lifecycle markers in a trusted Discussion body.
+ * @param {String} body Discussion body.
+ * @returns {String[]} Marker names in source order, de-duplicated.
+ */
+function findLifecycleMarkers(body) {
+    return scanAuthoritativeBody(body).markers
+}
+
+/**
+ * @summary Distinguishes a whole-Discussion graduation from a partial-track or partial-slice
+ * graduation where active lifecycle markers, partial qualifiers on the graduation line, or
+ * explicit remaining-scope statements keep the Discussion open.
+ *
+ * Reuses the exact fence, heading, and lifecycle-marker parser from {@link findLifecycleMarkers}.
+ * Callers reading synced Markdown should strip the `## Comments` section first so comments never
+ * alter root-body authority.
+ *
+ * @param {String} [body=''] Discussion root body or graduation comment body.
+ * @returns {{
+ *   hasGraduationMarker: Boolean,
+ *   graduationScope: 'whole'|'partial'|null,
+ *   activeMarkers: String[],
+ *   reasons: String[],
+ *   graduationLines: String[],
+ *   remainingScopeLines: String[]
+ * }}
+ */
+export function classifyGraduationScope(body = '') {
+    const {markers, graduationLines, remainingScopeLines} = scanAuthoritativeBody(body);
+    const hasGraduationMarker                             = markers.includes('GRADUATED_TO_TICKET') || markers.includes('GRADUATED_CALLOUT');
+    const activeMarkers                                   = markers.filter(marker => ACTIVE_MARKERS.includes(marker));
+
+    if (!hasGraduationMarker) {
+        return {
+            hasGraduationMarker: false,
+            graduationScope    : null,
+            activeMarkers,
+            reasons            : [],
+            graduationLines    : [],
+            remainingScopeLines: []
+        }
+    }
+
+    const reasons  = [];
+    const excerpts = [...remainingScopeLines];
+
+    for (const marker of activeMarkers) {
+        reasons.push(`active-marker:${marker}`)
+    }
+
+    for (const line of graduationLines) {
+        if (PARTIAL_GRADUATION_LINE_RE.test(line)) {
+            if (!reasons.includes('graduation-line:partial-qualifier')) {
+                reasons.push('graduation-line:partial-qualifier')
+            }
+            if (!excerpts.includes(line)) {
+                excerpts.push(line)
+            }
+        }
+    }
+
+    if (remainingScopeLines.length > 0) {
+        reasons.push('body:remaining-scope-statement')
+    }
+
+    return {
+        hasGraduationMarker: true,
+        graduationScope    : reasons.length > 0 ? 'partial' : 'whole',
+        activeMarkers,
+        reasons,
+        graduationLines,
+        remainingScopeLines: excerpts
+    }
 }
 
 /**

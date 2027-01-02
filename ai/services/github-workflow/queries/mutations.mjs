@@ -539,10 +539,12 @@ export const ADD_DISCUSSION_COMMENT = buildBodyMutation('AddDiscussionComment', 
  * - $commentId: ID! - The global ID of the discussion comment to update
  * - $body: String! - The new comment body
  */
-export const UPDATE_DISCUSSION_COMMENT = buildBodyMutation('UpdateDiscussionComment', 'commentId', 'updateDiscussionComment', 'comment');
+export const UPDATE_DISCUSSION_COMMENT = buildBodyMutation('UpdateDiscussionComment', 'commentId', 'updateDiscussionComment', 'comment', {
+    returnFields: `${UPDATED_NODE_FIELDS}  discussion {\n    number\n    closed\n  }\n`
+});
 
 /**
- * Resolves the repository + Discussion number behind one global DiscussionComment node.
+ * Resolves the repository + Discussion number and closed state behind one global DiscussionComment node.
  * The selected repository is checked before a comment update can use the global node ID.
  *
  * Variables required:
@@ -552,6 +554,7 @@ export const GET_DISCUSSION_COMMENT_TARGET = buildNodeQuery('GetDiscussionCommen
   id
   discussion {
     ${PARENT_REPO_FIELDS}
+    closed
   }
 `);
 
@@ -562,7 +565,9 @@ export const GET_DISCUSSION_COMMENT_TARGET = buildNodeQuery('GetDiscussionCommen
  * - $discussionId: ID! - The global node ID of the discussion to update
  * - $body: String! - The new discussion body
  */
-export const UPDATE_DISCUSSION = buildBodyMutation('UpdateDiscussion', 'discussionId', 'updateDiscussion', 'discussion');
+export const UPDATE_DISCUSSION = buildBodyMutation('UpdateDiscussion', 'discussionId', 'updateDiscussion', 'discussion', {
+    returnFields: `${UPDATED_NODE_FIELDS}  closed\n`
+});
 
 /**
  * Mutation to close a discussion with a reason.

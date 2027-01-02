@@ -954,4 +954,186 @@ test.describe('Neo.ai.services.github-workflow.DiscussionService — manageDiscu
             expect(callCount).toBe(1);
         });
     });
+
+    test.describe('graduation-time read-only lifecycle check', () => {
+        const DISCUSSION_NODE_ID = 'D_kwDODSospM4Grad01';
+        const DISCUSSION_URL     = 'https://github.com/neomjs/neo/discussions/19010';
+        const COMMENT_ID         = 'DC_kwDODSospM4GradC1';
+
+        test('manageDiscussion update_body emits read-only lifecycleWarning when recording graduation on an open Discussion', async () => {
+            const queries = [];
+
+            GraphqlService.query = async (query) => {
+                queries.push(query);
+                if (queries.length === 1) {
+                    expect(query).toContain('closed');
+                    return {repository: {discussion: {id: DISCUSSION_NODE_ID, closed: false}}};
+                }
+                if (queries.length === 2) {
+                    return {
+                        updateDiscussion: {
+                            discussion: {
+                                id       : DISCUSSION_NODE_ID,
+                                url      : DISCUSSION_URL,
+                                updatedAt: '2027-01-02T12:00:00Z',
+                                closed   : false
+                            }
+                        }
+                    };
+                }
+                throw new Error('Unexpected extra GraphQL mutation');
+            };
+
+            const result = await DiscussionService.manageDiscussion({
+                action           : 'update_body',
+                discussion_number: 19010,
+                body             : '[GRADUATED_TO_TICKET: #500]\nAll scope graduated.'
+            });
+
+            expect(queries).toHaveLength(2);
+            expect(result.lifecycleWarning).toMatchObject({
+                code           : 'GRADUATED_DISCUSSION_STILL_OPEN',
+                graduationScope: 'whole',
+                reasons        : []
+            });
+            expect(result.lifecycleWarning.recommendedAction).toContain("action: 'close'");
+        });
+
+        test('manageDiscussion update_body distinguishes partial graduation cues in lifecycleWarning', async () => {
+            let callCount = 0;
+
+            GraphqlService.query = async () => {
+                callCount++;
+                if (callCount === 1) {
+                    return {repository: {discussion: {id: DISCUSSION_NODE_ID, closed: false}}};
+                }
+                return {
+                    updateDiscussion: {
+                        discussion: {
+                            id       : DISCUSSION_NODE_ID,
+                            url      : DISCUSSION_URL,
+                            updatedAt: '2027-01-02T12:00:00Z',
+                            closed   : false
+                        }
+                    }
+                };
+            };
+
+            const result = await DiscussionService.manageDiscussion({
+                action           : 'update_body',
+                discussion_number: 19010,
+                body             : '`[GRADUATED_TO_TICKET: #1562]` for track 1. Tracks 2 and 3 keep this Discussion open.'
+            });
+
+            expect(result.lifecycleWarning).toMatchObject({
+                code           : 'GRADUATED_DISCUSSION_STILL_OPEN',
+                graduationScope: 'partial'
+            });
+            expect(result.lifecycleWarning.reasons).toEqual(expect.arrayContaining([
+                'graduation-line:partial-qualifier',
+                'body:remaining-scope-statement'
+            ]));
+        });
+
+        test('manageDiscussion update_body omits lifecycleWarning when Discussion is closed or marker is prose-only', async () => {
+            for (const scenario of [
+                {closed: true,  body: '[GRADUATED_TO_TICKET: #500]'},
+                {closed: false, body: 'This Discussion graduates once it emits `[GRADUATED_TO_TICKET]`.'}
+            ]) {
+                let callCount = 0;
+                GraphqlService.query = async () => {
+                    callCount++;
+                    if (callCount === 1) {
+                        return {repository: {discussion: {id: DISCUSSION_NODE_ID, closed: scenario.closed}}};
+                    }
+                    return {
+                        updateDiscussion: {
+                            discussion: {
+                                id       : DISCUSSION_NODE_ID,
+                                url      : DISCUSSION_URL,
+                                updatedAt: '2027-01-02T12:00:00Z',
+                                closed   : scenario.closed
+                            }
+                        }
+                    };
+                };
+
+                const result = await DiscussionService.manageDiscussion({
+                    action           : 'update_body',
+                    discussion_number: 19010,
+                    body             : scenario.body
+                });
+
+                expect(result.lifecycleWarning).toBeUndefined();
+            }
+        });
+
+        test('manageDiscussionComment create and update emit read-only lifecycleWarning when recording graduation on an open Discussion', async () => {
+            let createCalls = 0;
+            GraphqlService.query = async (query) => {
+                createCalls++;
+                if (createCalls === 1) {
+                    expect(query).toContain('closed');
+                    return {repository: {discussion: {id: DISCUSSION_NODE_ID, closed: false, comments: {totalCount: 2}}}};
+                }
+                return {
+                    addDiscussionComment: {
+                        comment: {
+                            id       : COMMENT_ID,
+                            url      : `${DISCUSSION_URL}#discussioncomment-1`,
+                            createdAt: '2027-01-02T12:01:00Z'
+                        }
+                    }
+                };
+            };
+
+            const created = await DiscussionService.manageDiscussionComment({
+                action           : 'create',
+                discussion_number: 19010,
+                body             : '[GRADUATED_TO_TICKET: #500]'
+            });
+
+            expect(createCalls).toBe(2);
+            expect(created.lifecycleWarning).toMatchObject({
+                code           : 'GRADUATED_DISCUSSION_STILL_OPEN',
+                graduationScope: 'whole'
+            });
+
+            let updateCalls = 0;
+            GraphqlService.query = async (query) => {
+                updateCalls++;
+                if (updateCalls === 1) {
+                    expect(query).toContain('closed');
+                    return {
+                        node: {
+                            id        : COMMENT_ID,
+                            discussion: {number: 19010, closed: false, repository: {nameWithOwner: 'neomjs/neo'}}
+                        }
+                    };
+                }
+                return {
+                    updateDiscussionComment: {
+                        comment: {
+                            id        : COMMENT_ID,
+                            url       : `${DISCUSSION_URL}#discussioncomment-1`,
+                            updatedAt : '2027-01-02T12:02:00Z',
+                            discussion: {number: 19010, closed: false}
+                        }
+                    }
+                };
+            };
+
+            const updated = await DiscussionService.manageDiscussionComment({
+                action    : 'update',
+                comment_id: COMMENT_ID,
+                body      : '[GRADUATED_TO_TICKET: #500]'
+            });
+
+            expect(updateCalls).toBe(2);
+            expect(updated.lifecycleWarning).toMatchObject({
+                code           : 'GRADUATED_DISCUSSION_STILL_OPEN',
+                graduationScope: 'whole'
+            });
+        });
+    });
 });

@@ -2,6 +2,7 @@ import {test, expect} from '@playwright/test';
 import fs             from 'node:fs';
 import {
     classifyDiscussionRoutingDisposition,
+    classifyGraduationScope,
     findLifecycleMarkers,
     normalizeDiscussionRoutingProjection
 } from '../../../../../../ai/services/github-workflow/shared/discussionRoutingDisposition.mjs';
@@ -314,6 +315,61 @@ test.describe('discussionRoutingDisposition', () => {
             disposition  : 'undetermined',
             reasonCode   : 'legacy-or-invalid-projection',
             evidence     : []
+        })
+    });
+
+    test('classifyGraduationScope distinguishes whole-Discussion graduations from partial-track and partial-slice controls', () => {
+        expect(classifyGraduationScope('[GRADUATED_TO_TICKET: #15100]\nAll open questions resolved.')).toMatchObject({
+            hasGraduationMarker: true,
+            graduationScope    : 'whole',
+            reasons            : []
+        });
+
+        expect(classifyGraduationScope('**Status:** [GRADUATED_TO_TICKET: #15100] — shipped.')).toMatchObject({
+            hasGraduationMarker: true,
+            graduationScope    : 'whole',
+            reasons            : []
+        });
+
+        expect(classifyGraduationScope([
+            '`[GRADUATED_TO_TICKET: neomjs/neo-agent-brain#1562]` for track 1 on 2026-11-10. Tracks 2 and 3 keep this Discussion open.',
+            '',
+            '- **OQ-1** `[OQ_RESOLUTION_PENDING]`: remaining harness measurements'
+        ].join('\n'))).toMatchObject({
+            hasGraduationMarker: true,
+            graduationScope    : 'partial',
+            activeMarkers      : ['OQ_RESOLUTION_PENDING']
+        });
+
+        const sliceScope = classifyGraduationScope([
+            '[GRADUATED_TO_TICKET: #21796] Example-local CSS selection only.',
+            '',
+            'Graduated the example-local CSS slice to #21796. The other CI options remain in this discussion.'
+        ].join('\n'));
+
+        expect(sliceScope).toMatchObject({
+            hasGraduationMarker: true,
+            graduationScope    : 'partial'
+        });
+        expect(sliceScope.reasons).toEqual(expect.arrayContaining([
+            'graduation-line:partial-qualifier',
+            'body:remaining-scope-statement'
+        ]));
+
+        expect(classifyGraduationScope('This Discussion graduates when it can emit `[GRADUATED_TO_TICKET]`.')).toMatchObject({
+            hasGraduationMarker: false,
+            graduationScope    : null
+        });
+
+        expect(classifyGraduationScope([
+            '## Historical decisions',
+            '[GRADUATED_TO_TICKET: #1] partial track only',
+            '## Current status',
+            '[GRADUATED_TO_TICKET: #200]'
+        ].join('\n'))).toMatchObject({
+            hasGraduationMarker: true,
+            graduationScope    : 'whole',
+            reasons            : []
         })
     })
 });

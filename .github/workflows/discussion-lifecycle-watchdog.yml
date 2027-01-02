@@ -1,0 +1,102 @@
+name: Discussion Lifecycle Watchdog
+
+# Scheduled standing-alarm evaluator for Ideation Sandbox Discussions.
+#
+# Runs `audit-discussion-lifecycle.mjs --json` against the public synced corpus
+# (`neomjs/github-content-sync`), verifies candidate open/closed state and graduation scope live
+# against GitHub Discussions via read-only GraphQL, and maintains at most ONE standing alarm issue
+# idempotently in this repository for live-open whole-Discussion `graduated-open` findings.
+#
+# Permissions intentionally grant `issues: write` ONLY — never `discussions: write` — mechanically
+# enforcing that this watchdog remains strictly read-only toward GitHub Discussions.
+
+on:
+  schedule:
+    # Daily at 06:23 UTC (off the top of the hour to avoid shared runner-pool bursts).
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+    inputs:
+      forceBreach:
+        description: 'Drill: force a synthetic breach to open or update the standing alarm issue'
+        type: boolean
+        default: false
+      forceRecovery:
+        description: 'Drill: force recovery to close any open standing alarm issue'
+        type: boolean
+        default: false
+      dryRun:
+        description: 'Print planned standing-alarm actions without writing anything to GitHub'
+        type: boolean
+        default: true
+      maxSnapshotAgeHours:
+        description: 'Optional snapshot freshness bound in hours (fails loud if present and unparseable)'
+        type: string
+        default: ''
+
+# Serialize runs so two concurrent dispatches can never race to open duplicate standing alarms.
+concurrency:
+  group: discussion-lifecycle-watchdog
+  cancel-in-progress: false
+
+# Strictly read-only toward Discussions (no `discussions: write` permission).
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Brain repository
+        uses: actions/checkout@v7
+
+      # Full commit history with blobless sparse checkout of `neo/discussions` so
+      # `git log -1 --format=%cI -- .` computes real corpus freshness rather than shallow UNKNOWN.
+      - name: Checkout synced Discussions corpus
+        uses: actions/checkout@v7
+        with:
+          repository: neomjs/github-content-sync
+          ref: dev
+          path: .corpus
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+          sparse-checkout: |
+            neo/discussions
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Materialize Brain config state
+        run: npm run prepare
+
+      - name: Run Discussion lifecycle audit (JSON)
+        env:
+          MAX_SNAPSHOT_AGE_HOURS: ${{ inputs.maxSnapshotAgeHours }}
+        run: |
+          set -euo pipefail
+          AUDIT_ARGS=(--discussions-dir .corpus/neo/discussions --json --report-only)
+          if [ -n "${MAX_SNAPSHOT_AGE_HOURS}" ]; then
+            AUDIT_ARGS+=(--max-snapshot-age-hours "${MAX_SNAPSHOT_AGE_HOURS}")
+          fi
+          npm run --silent ai:audit-discussion-lifecycle -- "${AUDIT_ARGS[@]}" > audit-report.json
+
+      - name: Evaluate standing alarm watchdog
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          FORCE_BREACH: ${{ inputs.forceBreach }}
+          FORCE_RECOVERY: ${{ inputs.forceRecovery }}
+          DRY_RUN: ${{ inputs.dryRun }}
+          MAX_SNAPSHOT_AGE_HOURS: ${{ inputs.maxSnapshotAgeHours }}
+        run: |
+          node ./ai/scripts/diagnostics/discussionLifecycleWatchdog.mjs \
+            --audit-json audit-report.json \
+            --discussions-repo neomjs/neo \
+            --alarm-repo "${GITHUB_REPOSITORY}"

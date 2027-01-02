@@ -11,6 +11,7 @@ import githubWorkflowConfig            from '../../mcp/server/github-workflow/co
 import {isEntryModule}                 from '../../services/shared/isEntryModule.mjs';
 import {
     classifyDiscussionRoutingDisposition,
+    classifyGraduationScope,
     normalizeDiscussionRoutingProjection
 } from '../../services/github-workflow/shared/discussionRoutingDisposition.mjs';
 
@@ -144,14 +145,15 @@ function classifyDiscussion(discussion, {now, staleDays, trustByLogin = null}) {
     }
 
     const
-        ageDays = getAgeDays(discussion.updatedAt || discussion.createdAt, now),
-        raw     = (trustByLogin || discussion.authorTrust) &&
+        ageDays  = getAgeDays(discussion.updatedAt || discussion.createdAt, now),
+        rootBody = String(discussion.body || '').split(/^## Comments\s*$/m)[0],
+        raw      = (trustByLogin || discussion.authorTrust) &&
             !Object.keys(discussion).some(key => key.startsWith('routingDisposition')),
-        routing = raw
+        routing  = raw
             ? classifyDiscussionRoutingDisposition({
                 author     : discussion.author,
                 authorTrust: discussion.authorTrust,
-                body       : String(discussion.body || '').split(/^## Comments\s*$/m)[0],
+                body       : rootBody,
                 trustByLogin
             })
             : normalizeDiscussionRoutingProjection({
@@ -170,11 +172,21 @@ function classifyDiscussion(discussion, {now, staleDays, trustByLogin = null}) {
     };
 
     if (routing.disposition === 'terminal' && routing.reasonCode === 'graduated-to-ticket') {
+        const scopeInfo       = rootBody.trim() ? classifyGraduationScope(rootBody) : null;
+        const graduationScope = scopeInfo?.graduationScope || 'whole';
+
         return {
             ...base,
-            kind  : 'graduated-open',
-            action: 'check remaining scope on GitHub and close as RESOLVED only if none remains',
-            reason: 'The synced Discussion records a graduation and is still open.'
+            kind                  : 'graduated-open',
+            graduationScope,
+            graduationScopeReasons: scopeInfo?.reasons || [],
+            remainingScopeSummary : scopeInfo?.remainingScopeLines || [],
+            action                : graduationScope === 'partial'
+                ? 'partial graduation cues present; verify remaining tracks on GitHub before any close recommendation'
+                : 'check remaining scope on GitHub and close as RESOLVED only if none remains',
+            reason                : graduationScope === 'partial'
+                ? 'The synced Discussion records a graduation alongside remaining-scope cues and is still open.'
+                : 'The synced Discussion records a graduation and is still open.'
         }
     }
 
@@ -327,7 +339,7 @@ function groupCandidates(candidates) {
  * @param {Date} options.now Reference instant for the snapshot age.
  * @returns {Promise<{ingestedAt: String|null, ageHours: Number|null, source: String, reason: String|null}>}
  */
-async function resolveSnapshotFreshness({discussionsDir, execFileFn, now}) {
+async function resolveSnapshotFreshness({discussionsDir, execFileFn = execFileAsync, now}) {
     try {
         const {stdout} = await execFileFn('git', ['log', '-1', '--format=%cI', '--', '.'], {
             cwd     : discussionsDir,
@@ -765,11 +777,16 @@ if (isEntryModule(import.meta.url)) {
 }
 
 export {
+    DEFAULT_MAX_SNAPSHOT_AGE_HOURS,
+    DEFAULT_STALE_DAYS,
     auditDiscussions,
     classifyDiscussion,
     formatReport,
+    loadDiscussionsFromDir,
+    loadFixture,
     parseArgs,
     parseFrontmatter,
     resolveDiscussionsDir,
+    resolveSnapshotFreshness,
     shouldFail
 };

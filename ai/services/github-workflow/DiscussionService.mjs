@@ -1,8 +1,9 @@
-import aiConfig       from '../../mcp/server/github-workflow/config.mjs';
-import Base           from 'neo.mjs/src/core/Base.mjs';
-import GraphqlService from './GraphqlService.mjs';
-import logger         from '../../mcp/server/github-workflow/logger.mjs';
+import aiConfig                   from '../../mcp/server/github-workflow/config.mjs';
+import Base                       from 'neo.mjs/src/core/Base.mjs';
+import GraphqlService             from './GraphqlService.mjs';
+import logger                     from '../../mcp/server/github-workflow/logger.mjs';
 import {applyCommentSelector}     from './shared/commentSelector.mjs';
+import {classifyGraduationScope}  from './shared/discussionRoutingDisposition.mjs';
 import {projectConversationTrust} from './shared/conversationTrust.mjs';
 import {resolveRepositoryTarget}  from './shared/repositoryTarget.mjs';
 import {
@@ -203,6 +204,47 @@ class DiscussionService extends Base {
     }
 
     /**
+     * @summary Builds a read-only graduation-time advisory warning when a Discussion body or
+     * comment records an authoritative graduation marker while the Discussion remains open.
+     *
+     * Reuses {@link classifyGraduationScope} so graduation-time detection and the lifecycle audit
+     * share one marker grammar. Strictly read-only: never closes, edits, or comments on the Discussion.
+     *
+     * @param {Object} options
+     * @param {String} options.body Written Discussion body or comment body.
+     * @param {Boolean|undefined} options.closed Discussion open/closed state from GitHub.
+     * @param {Number|null} [options.discussionNumber=null] Discussion number for guidance context.
+     * @returns {Object|null}
+     * @private
+     */
+    #buildGraduationLifecycleWarning({body, closed, discussionNumber = null}) {
+        if (closed !== false) {
+            return null;
+        }
+
+        const scopeInfo = classifyGraduationScope(body);
+
+        if (!scopeInfo.hasGraduationMarker) {
+            return null;
+        }
+
+        const ref       = discussionNumber ? `Discussion #${discussionNumber}` : 'This Discussion';
+        const isPartial = scopeInfo.graduationScope === 'partial';
+
+        return {
+            code           : 'GRADUATED_DISCUSSION_STILL_OPEN',
+            graduationScope: scopeInfo.graduationScope,
+            reasons        : scopeInfo.reasons,
+            message        : isPartial
+                ? `${ref} recorded a graduation marker while remaining open (partial-scope cues detected).`
+                : `${ref} recorded a graduation marker while still open on GitHub.`,
+            recommendedAction: isPartial
+                ? `Partial graduation detected; keep ${ref} open only while remaining tracks stay active, and close it via manage_discussion({action: 'close', reason: 'RESOLVED'}) once all scope finishes.`
+                : `Whole-Discussion graduation recorded while ${ref} is still open. Confirm no remaining scope exists and close it via manage_discussion({action: 'close', reason: 'RESOLVED'}).`
+        };
+    }
+
+    /**
      * Creates a comment on a specific discussion.
      * @param {object} options                      The options object
      * @param {number} options.discussion_number    The number of the discussion.
@@ -242,17 +284,24 @@ class DiscussionService extends Base {
                 };
             }
 
-            const discussionId = idData.repository.discussion.id;
+            const discussionId     = idData.repository.discussion.id;
+            const discussionClosed = idData.repository.discussion.closed;
 
             // Use ADD_DISCUSSION_COMMENT mutation
-            const result  = await GraphqlService.query(ADD_DISCUSSION_COMMENT, { discussionId, body });
-            const comment = result.addDiscussionComment.comment;
+            const result           = await GraphqlService.query(ADD_DISCUSSION_COMMENT, { discussionId, body });
+            const comment          = result.addDiscussionComment.comment;
+            const lifecycleWarning = this.#buildGraduationLifecycleWarning({
+                body,
+                closed          : discussionClosed,
+                discussionNumber: discussion_number
+            });
 
             return {
                 message  : `Successfully created comment on discussion #${discussion_number}`,
                 commentId: comment.id,
                 url      : comment.url,
-                createdAt: comment.createdAt
+                createdAt: comment.createdAt,
+                ...(lifecycleWarning ? {lifecycleWarning} : {})
             };
 
         } catch (error) {
@@ -269,20 +318,32 @@ class DiscussionService extends Base {
      * Updates an existing comment on a discussion.
      * @param {string} comment_id The global node ID of the comment to update
      * @param {string} body       The new body content for the comment
+     * @param {Object} [context]  Optional pre-resolved parent discussion context
+     * @param {Boolean} [context.discussionClosed] Parent discussion closed state
+     * @param {Number|null} [context.discussionNumber] Parent discussion number
      * @returns {Promise<object>} A promise that resolves to a success message or a structured error.
      */
-    async updateComment(comment_id, body) {
+    async updateComment(comment_id, body, {discussionClosed, discussionNumber = null} = {}) {
         try {
             const result = await GraphqlService.query(UPDATE_DISCUSSION_COMMENT, {
                 commentId: comment_id,
                 body
             });
+            const comment          = result.updateDiscussionComment.comment;
+            const closed           = comment.discussion?.closed ?? discussionClosed;
+            const resolvedNumber   = comment.discussion?.number ?? discussionNumber;
+            const lifecycleWarning = this.#buildGraduationLifecycleWarning({
+                body,
+                closed,
+                discussionNumber: resolvedNumber
+            });
 
             return {
                 message  : `Successfully updated discussion comment ${comment_id}`,
-                commentId: result.updateDiscussionComment.comment.id,
-                url      : result.updateDiscussionComment.comment.url,
-                updatedAt: result.updateDiscussionComment.comment.updatedAt
+                commentId: comment.id,
+                url      : comment.url,
+                updatedAt: comment.updatedAt,
+                ...(lifecycleWarning ? {lifecycleWarning} : {})
             };
         } catch (error) {
             logger.error(`Error updating discussion comment ${comment_id} via GraphQL:`, error);
@@ -295,14 +356,16 @@ class DiscussionService extends Base {
     }
 
     /**
-     * @summary Verifies a global DiscussionComment belongs to the selected repository and parent.
+     * @summary Verifies a global DiscussionComment belongs to the selected repository and parent,
+     * returning parent metadata when valid so update paths can inspect open/closed state without
+     * issuing a second lookup.
      * @param {String} commentId Global DiscussionComment node ID.
      * @param {Object} repositoryTarget Resolved per-request repository.
      * @param {Number} [discussionNumber] Optional parent number asserted by the caller.
-     * @returns {Promise<Object|null>} Typed refusal, or null when the target matches.
+     * @returns {Promise<{error: Object|null, discussion: Object|null}>}
      * @private
      */
-    async #getDiscussionCommentTargetFailure(commentId, repositoryTarget, discussionNumber) {
+    async #resolveDiscussionCommentTarget(commentId, repositoryTarget, discussionNumber) {
         try {
             const data       = await GraphqlService.query(GET_DISCUSSION_COMMENT_TARGET, {commentId}).catch(nullIfNotFound),
                   comment    = data?.node,
@@ -311,36 +374,48 @@ class DiscussionService extends Base {
 
             if (!comment?.id || !discussion || !actual) {
                 return {
-                    error  : 'Not Found',
-                    message: `Discussion comment ${commentId} was not found or carried no repository parent.`,
-                    code   : 'COMMENT_NOT_FOUND'
+                    error: {
+                        error  : 'Not Found',
+                        message: `Discussion comment ${commentId} was not found or carried no repository parent.`,
+                        code   : 'COMMENT_NOT_FOUND'
+                    },
+                    discussion: null
                 }
             }
 
             if (actual.toLowerCase() !== repositoryTarget.fullName.toLowerCase()) {
                 return {
-                    error       : 'Repository Target Mismatch',
-                    message     : `Discussion comment ${commentId} belongs to ${actual}, not selected repository ${repositoryTarget.fullName}; no update was sent.`,
-                    code        : 'REPOSITORY_TARGET_MISMATCH',
-                    actualRepo  : actual,
-                    selectedRepo: repositoryTarget.fullName
+                    error: {
+                        error       : 'Repository Target Mismatch',
+                        message     : `Discussion comment ${commentId} belongs to ${actual}, not selected repository ${repositoryTarget.fullName}; no update was sent.`,
+                        code        : 'REPOSITORY_TARGET_MISMATCH',
+                        actualRepo  : actual,
+                        selectedRepo: repositoryTarget.fullName
+                    },
+                    discussion: null
                 }
             }
 
             if (discussionNumber && discussion.number !== discussionNumber) {
                 return {
-                    error  : 'Comment Target Mismatch',
-                    message: `Discussion comment ${commentId} does not belong to supplied Discussion #${discussionNumber}; no update was sent.`,
-                    code   : 'COMMENT_TARGET_MISMATCH'
+                    error: {
+                        error  : 'Comment Target Mismatch',
+                        message: `Discussion comment ${commentId} does not belong to supplied Discussion #${discussionNumber}; no update was sent.`,
+                        code   : 'COMMENT_TARGET_MISMATCH'
+                    },
+                    discussion: null
                 }
             }
 
-            return null
+            return {error: null, discussion}
         } catch (error) {
             return {
-                error  : 'GraphQL API request failed',
-                message: error.message,
-                code   : 'GRAPHQL_API_ERROR'
+                error: {
+                    error  : 'GraphQL API request failed',
+                    message: error.message,
+                    code   : 'GRAPHQL_API_ERROR'
+                },
+                discussion: null
             }
         }
     }
@@ -385,9 +460,16 @@ class DiscussionService extends Base {
                     code   : 'MISSING_ARGUMENTS'
                 };
             }
-            const targetFailure = await this.#getDiscussionCommentTargetFailure(comment_id, target, discussion_number);
+            const targetResult = await this.#resolveDiscussionCommentTarget(comment_id, target, discussion_number);
 
-            return targetFailure || this.updateComment(comment_id, body);
+            if (targetResult.error) {
+                return targetResult.error;
+            }
+
+            return this.updateComment(comment_id, body, {
+                discussionClosed: targetResult.discussion?.closed,
+                discussionNumber: targetResult.discussion?.number ?? discussion_number ?? null
+            });
         }
     }
 
@@ -447,16 +529,23 @@ class DiscussionService extends Base {
                 };
             }
 
-            const discussionId = idData.repository.discussion.id;
-            const result       = await GraphqlService.query(UPDATE_DISCUSSION, {discussionId, body});
-            const discussion   = result.updateDiscussion.discussion;
+            const discussionId     = idData.repository.discussion.id;
+            const result           = await GraphqlService.query(UPDATE_DISCUSSION, {discussionId, body});
+            const discussion       = result.updateDiscussion.discussion;
+            const discussionClosed = discussion.closed ?? idData.repository.discussion.closed;
+            const lifecycleWarning = this.#buildGraduationLifecycleWarning({
+                body,
+                closed          : discussionClosed,
+                discussionNumber: discussion_number
+            });
 
             logger.info(`Successfully updated body of GitHub Discussion ${target.fullName}#${discussion_number}: ${discussion.url}`);
 
             return {
                 discussionId: discussion.id,
                 url         : discussion.url,
-                updatedAt   : discussion.updatedAt
+                updatedAt   : discussion.updatedAt,
+                ...(lifecycleWarning ? {lifecycleWarning} : {})
             };
         } catch (error) {
             logger.error(`Error updating ${target.fullName} discussion #${discussion_number} body via GraphQL:`, error);

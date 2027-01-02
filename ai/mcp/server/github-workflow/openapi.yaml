@@ -1824,6 +1824,7 @@ paths:
         **Action: 'update_body'**
         - Replaces the body of an existing discussion in place (e.g. post-publication corrections to an Ideation Sandbox entry, keeping the body as the single source of truth instead of accumulating correction comments).
         - Requires `discussion_number` and `body`.
+        - Returns a read-only `lifecycleWarning` when recording a graduation marker while the discussion remains open; never auto-closes or edits the discussion.
 
         **Action: 'close'**
         - Closes a discussion with `reason` RESOLVED, OUTDATED or DUPLICATE, once its verdict has been posted as a comment.
@@ -1895,6 +1896,8 @@ paths:
                   acknowledgedForeignClose:
                     type: string
                     description: "'close' — the stated reason, echoed when a non-author closed the discussion."
+                  lifecycleWarning:
+                    $ref: '#/components/schemas/DiscussionLifecycleWarning'
         '400':
           description: Bad Request.
           content:
@@ -2111,6 +2114,7 @@ paths:
         **Action: 'update'**
         - Updates an existing discussion comment.
         - Requires `comment_id` and `body`.
+        - Both actions return a read-only `lifecycleWarning` when recording a graduation marker on an open discussion; never auto-closes the discussion.
       tags: [Discussions]
       requestBody:
         required: true
@@ -2146,7 +2150,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/CommentResponse'
+                $ref: '#/components/schemas/DiscussionCommentResponse'
         '400':
           description: Bad Request.
           content:
@@ -2968,6 +2972,55 @@ components:
           format: date-time
           description: The last-modified timestamp (ISO-8601). Populated by 'update' action only.
           example: "2026-04-24T02:15:33Z"
+
+    DiscussionLifecycleWarning:
+      type: object
+      description: Read-only graduation-time advisory emitted when a graduation marker is recorded while the Discussion remains open.
+      required: [code, graduationScope, reasons, message, recommendedAction]
+      properties:
+        code:
+          type: string
+          enum: [GRADUATED_DISCUSSION_STILL_OPEN]
+          description: Stable machine-readable warning code.
+        graduationScope:
+          type: string
+          enum: [whole, partial]
+          description: Whether the recorded graduation appears to cover the whole Discussion or a partial track/slice.
+        reasons:
+          type: array
+          items:
+            type: string
+          description: Evidence codes explaining a partial graduation classification (empty for whole-Discussion graduations).
+        message:
+          type: string
+          description: Human-readable summary of the graduation-time lifecycle condition.
+        recommendedAction:
+          type: string
+          description: Read-only follow-up guidance for the author.
+
+    DiscussionCommentResponse:
+      type: object
+      description: Enriched response for discussion comment create/update operations, optionally carrying a read-only graduation lifecycle warning.
+      properties:
+        message:
+          type: string
+          description: Human-readable confirmation of the operation.
+        commentId:
+          type: string
+          description: The canonical GitHub global node ID of the comment.
+        url:
+          type: string
+          description: The canonical HTTP URL of the comment on github.com.
+        createdAt:
+          type: string
+          format: date-time
+          description: The creation timestamp (ISO-8601). Populated by 'create' action only.
+        updatedAt:
+          type: string
+          format: date-time
+          description: The last-modified timestamp (ISO-8601). Populated by 'update' action only.
+        lifecycleWarning:
+          $ref: '#/components/schemas/DiscussionLifecycleWarning'
 
     UpdateIssueBodyResponse:
       type: object

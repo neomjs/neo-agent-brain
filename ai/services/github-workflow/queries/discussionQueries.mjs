@@ -189,6 +189,7 @@ export const GET_REPO_AND_DISCUSSION_CATEGORIES = buildRepositoryQuery('GetCateg
  */
 export const GET_DISCUSSION_ID = buildDiscussionQuery('GetDiscussionId', '', `
   id
+  closed
   comments {
     totalCount
   }
