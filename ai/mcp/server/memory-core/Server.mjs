@@ -809,9 +809,9 @@ class Server extends BaseServer {
 
     /**
      * @summary Streamable-HTTP-only hook fired by `TransportService` on transport disconnect.
-     * Cleans up transport-scoped registrations ONLY (`CoalescingEngineService` + transport-exclusivity
-     * tracking). Logical Memory Core sessions outlive ephemeral HTTP transports, so disconnect never
-     * queues or finalizes summary work.
+     * Cleans up transport-scoped registrations ONLY (`CoalescingEngineService`). Logical Memory
+     * Core sessions outlive ephemeral HTTP transports, so disconnect never queues or finalizes
+     * summary work.
      * @param {String} sessionId Transport session id (`Mcp-Session-Id`).
      * @param {Object} mcpServerInstance
      */
@@ -819,8 +819,6 @@ class Server extends BaseServer {
         if (mcpServerInstance) {
             CoalescingEngineService.removeMcpServer(mcpServerInstance);
         }
-
-        SessionService.clearTransportTracking(sessionId);
     }
 
     /**

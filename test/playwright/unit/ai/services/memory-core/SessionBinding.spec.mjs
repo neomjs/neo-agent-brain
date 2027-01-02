@@ -24,8 +24,6 @@ import * as core        from 'neo.mjs/src/core/_export.mjs';
 import {
     HARNESS_NAMESPACES,
     SESSION_CONFLICT_CODE,
-    SESSION_OWNERSHIP_ERROR_CODE,
-    UNVERIFIED_RETIREMENT_REASON_CODE,
     computeSessionKeyDigest,
     ensureSessionBinding,
     finalizeLogicalSession,
@@ -47,7 +45,8 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
     test.describe.configure({mode: 'serial'});
 
     let SDK, SQLite, GraphService, MemoryService, SessionService, TurnPresenceService,
-        HealthService, MailboxService, RequestContextService, StorageRouter, Server, aiConfigTemplate;
+        HealthService, MailboxService, RequestContextService, StorageRouter, Server, aiConfigTemplate,
+        createToolFacade;
 
     const cleanupSessionIds = new Set();
     const cleanupNodeIds    = new Set();
@@ -65,6 +64,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         StorageRouter         = (await import('../../../../../../ai/services/memory-core/managers/StorageRouter.mjs')).default;
         Server                = (await import('../../../../../../ai/mcp/server/memory-core/Server.mjs')).default;
         aiConfigTemplate      = (await import('../../../../../../ai/mcp/server/memory-core/config.template.mjs')).default;
+        ({createTransportVisibleToolFacade: createToolFacade} = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs'));
 
         await GraphService.ready();
         await SessionService.ready();
@@ -159,7 +159,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         }
     });
 
-    test('AC-1 & AC-2 (D): resolves writerKey, A-prime _meta, bound writerTurn, and exclusive transport; unstamped calls get isolated unresolved ids', async () => {
+    test('AC-1 & AC-2 (D): resolves writerKey and Codex _meta.threadId; ignores speculative _meta keys; unstamped calls get isolated unresolved ids with next-step hint', async () => {
         const db    = GraphService.db.storage.db;
         const owner = `seat-ac1-${crypto.randomUUID().slice(0, 8)}`;
         const idNode = `@${owner}`;
@@ -179,29 +179,29 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         expect(r2.error).toBeUndefined();
         expect(r1.groupingStatus).toBe('bound');
         expect(r2.groupingStatus).toBe('bound');
+        expect(r1.groupingHint).toBeUndefined();
         expect(r2.sessionId).toBe(r1.sessionId);
         expect(r1.sessionId).not.toBe('transport-before-502');
         expect(r1.sessionId).not.toBe('transport-after-502');
         cleanupSessionIds.add(r1.sessionId);
 
-        // 2. A-prime per-call _meta key (threadId wins over shared sessionTreeId for forks; raw key never persisted).
+        // 2. Codex fixture wire payload: per-call `_meta.threadId` (codex-rs/core/src/mcp_tool_call.rs:522-527); raw key never persisted.
         const rawThreadA = `thread-fork-a-${crypto.randomUUID()}`;
         const rawThreadB = `thread-fork-b-${crypto.randomUUID()}`;
-        const sharedRoot = `tree-root-${crypto.randomUUID()}`;
 
         const apA1 = await RequestContextService.run({
             userId: owner, agentIdentityNodeId: idNode, sessionId: 'bridge-1',
-            callMeta: {'codex/threadId': rawThreadA, 'codex/sessionTreeId': sharedRoot}
+            callMeta: {threadId: rawThreadA}
         }, () => MemoryService.addMemory({prompt: 'codex a1', decisionContext: 'codex d1', response: 'codex r1'}));
 
         const apA2 = await RequestContextService.run({
             userId: owner, agentIdentityNodeId: idNode, sessionId: 'bridge-2',
-            callMeta: {'codex/threadId': rawThreadA, 'codex/sessionTreeId': sharedRoot}
+            callMeta: {threadId: rawThreadA}
         }, () => MemoryService.addMemory({prompt: 'codex a2', decisionContext: 'codex d2', response: 'codex r2'}));
 
         const apB1 = await RequestContextService.run({
             userId: owner, agentIdentityNodeId: idNode, sessionId: 'bridge-1',
-            callMeta: {'codex/threadId': rawThreadB, 'codex/sessionTreeId': sharedRoot}
+            callMeta: {threadId: rawThreadB}
         }, () => MemoryService.addMemory({prompt: 'codex b1', decisionContext: 'codex db1', response: 'codex rb1'}));
 
         expect(apA2.sessionId).toBe(apA1.sessionId);
@@ -214,34 +214,16 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         expect(rawRows).not.toContain(rawThreadA);
         expect(rawRows).not.toContain(rawThreadB);
 
-        // 3. Call-carried writerTurn bound to its writer in AGENT_TURN_PRESENCE resolves to that writer's logical session.
-        const boundTurnId = `turn-ref-${crypto.randomUUID()}`;
-        const presenceNode = `AGENT_TURN_PRESENCE:${idNode}:${boundTurnId}`;
-        cleanupNodeIds.add(presenceNode);
+        // Non-wire _meta keys (such as codex/threadId, openai/threadId, conversationId) do not bind.
+        const ignoredMeta = await RequestContextService.run({
+            userId: owner, agentIdentityNodeId: idNode, sessionId: 'bridge-1',
+            callMeta: {'codex/threadId': rawThreadA, 'openai/threadId': rawThreadA, conversationId: rawThreadA}
+        }, () => MemoryService.addMemory({prompt: 'ignored meta p', decisionContext: 'ignored meta d', response: 'ignored meta r'}));
+        expect(ignoredMeta.groupingStatus).toBe('unresolved');
+        expect(ignoredMeta.sessionId).not.toBe(apA1.sessionId);
+        expect(ignoredMeta.groupingHint).toContain(ignoredMeta.sessionId);
 
-        await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode}, () =>
-            TurnPresenceService.recordTurnPresence({action: 'start', turnId: boundTurnId, source: 'hook', writerKey: wk})
-        );
-
-        const byTurnRef = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'transport-3'}, () =>
-            MemoryService.addMemory({prompt: 'turn ref prompt', decisionContext: 'turn ref decision', response: 'turn ref response', writerTurn: boundTurnId})
-        );
-        expect(byTurnRef.groupingStatus).toBe('bound');
-        expect(byTurnRef.sessionId).toBe(r1.sessionId);
-
-        // 4. Proven-exclusive transport binds stably while exclusive, and refuses exclusivity once multi-conversation.
-        const exclTransport = `exclusive-tr-${crypto.randomUUID()}`;
-        const ex1 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: exclTransport, transportExclusive: true}, () =>
-            MemoryService.addMemory({prompt: 'excl 1', decisionContext: 'excl d1', response: 'excl r1'})
-        );
-        const ex2 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: exclTransport, transportExclusive: true}, () =>
-            MemoryService.addMemory({prompt: 'excl 2', decisionContext: 'excl d2', response: 'excl r2'})
-        );
-        expect(ex1.groupingStatus).toBe('bound');
-        expect(ex2.sessionId).toBe(ex1.sessionId);
-        cleanupSessionIds.add(ex1.sessionId);
-
-        // 5. AC-2: Unstamped calls on a shared transport receive distinct isolated unresolved ids, never joining the transport.
+        // 3. Unstamped calls on a shared transport receive distinct isolated unresolved ids with a continuation hint, never joining the transport.
         const sharedTransport = `shared-tr-${crypto.randomUUID()}`;
         const u1 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: sharedTransport}, () =>
             MemoryService.addMemory({prompt: 'unstamped 1', decisionContext: 'unstamped d1', response: 'unstamped r1'})
@@ -251,6 +233,9 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         );
         expect(u1.groupingStatus).toBe('unresolved');
         expect(u2.groupingStatus).toBe('unresolved');
+        expect(u1.groupingHint).toContain(u1.sessionId);
+        expect(u1.groupingHint).toMatch(/next save/i);
+        expect(u2.groupingHint).toContain(u2.sessionId);
         expect(u1.sessionId).not.toBe(sharedTransport);
         expect(u2.sessionId).not.toBe(sharedTransport);
         expect(u2.sessionId).not.toBe(u1.sessionId);
@@ -260,10 +245,11 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
             MemoryService.addMemory({prompt: 'followup prompt', decisionContext: 'followup decision', response: 'followup response', sessionId: u1.sessionId})
         );
         expect(u1Followup.groupingStatus).toBe('explicit');
+        expect(u1Followup.groupingHint).toBeUndefined();
         expect(u1Followup.sessionId).toBe(u1.sessionId);
     });
 
-    test('AC-3 (C): explicit sessionId validates bound owner exclusivity, allows unbound multi-tenant explicit writes under each tenant scope, and rejects foreign unbound sunset/retirement', async () => {
+    test('AC-3 (C) & RA-1: conflicting, other-conversation, or foreign explicit sessionIds never refuse saves; handovers omit wrong originSessionId', async () => {
         const db     = GraphService.db.storage.db;
         const ownerA = `owner-a-${crypto.randomUUID().slice(0, 8)}`;
         const ownerB = `owner-b-${crypto.randomUUID().slice(0, 8)}`;
@@ -278,42 +264,79 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         expect(a1.error).toBeUndefined();
         cleanupSessionIds.add(a1.sessionId);
 
-        // Cross-owner explicit join against a bound SessionBindings row is rejected with SESSION_OWNERSHIP_VIOLATION.
+        // Cross-owner explicit join (unstamped) against a bound SessionBindings row NEVER refuses:
+        // keeps memory under an isolated session for ownerB and reports SESSION_BINDING_CONFLICT + groupingHint.
         const crossOwner = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
             MemoryService.addMemory({prompt: 'hijack attempt', decisionContext: 'hijack decision', response: 'hijack response', sessionId: a1.sessionId})
         );
-        expect(crossOwner.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
-        expect(crossOwner.error).toBeTruthy();
+        expect(crossOwner.error).toBeUndefined();
+        expect(crossOwner.id).toBeTruthy();
+        cleanupNodeIds.add(crossOwner.id);
+        expect(crossOwner.groupingStatus).toBe('unresolved');
+        expect(crossOwner.sessionId).not.toBe(a1.sessionId);
+        expect(crossOwner.groupingHint).toContain(crossOwner.sessionId);
+        expect(crossOwner.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: a1.sessionId,
+            savedSessionId    : crossOwner.sessionId
+        });
 
-        // Cross-owner explicit join WITH Bob's own verified writerKey still returns SESSION_OWNERSHIP_VIOLATION.
+        // Cross-owner explicit join WITH Bob's own verified writerKey keeps the memory under Bob's own bound session.
         const crossOwnerWithKey = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
             MemoryService.addMemory({prompt: 'hijack keyed attempt', decisionContext: 'hijack keyed decision', response: 'hijack keyed response', writerKey: wkB, sessionId: a1.sessionId})
         );
-        expect(crossOwnerWithKey.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
-        expect(crossOwnerWithKey.error).toBeTruthy();
+        expect(crossOwnerWithKey.error).toBeUndefined();
+        expect(crossOwnerWithKey.id).toBeTruthy();
+        cleanupNodeIds.add(crossOwnerWithKey.id);
+        cleanupSessionIds.add(crossOwnerWithKey.sessionId);
+        expect(crossOwnerWithKey.groupingStatus).toBe('bound');
+        expect(crossOwnerWithKey.sessionId).not.toBe(a1.sessionId);
+        expect(crossOwnerWithKey.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: a1.sessionId,
+            savedSessionId    : crossOwnerWithKey.sessionId
+        });
 
-        // Explicit sessionId conflicting with verified binding returns visible SESSION_BINDING_CONFLICT.
+        // Explicit sessionId conflicting with verified binding keeps memory in a1.sessionId and names both ids + SESSION_BINDING_CONFLICT.
         const conflictingId = `wrong-session-${crypto.randomUUID()}`;
         const conflict      = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
             MemoryService.addMemory({prompt: 'conflict prompt', decisionContext: 'conflict decision', response: 'conflict response', writerKey: wkA, sessionId: conflictingId})
         );
-        expect(conflict.code).toBe(SESSION_CONFLICT_CODE);
-        expect(conflict.boundSessionId).toBe(a1.sessionId);
-        expect(conflict.sessionId).toBe(conflictingId);
+        expect(conflict.error).toBeUndefined();
+        expect(conflict.id).toBeTruthy();
+        cleanupNodeIds.add(conflict.id);
+        expect(conflict.sessionId).toBe(a1.sessionId);
+        expect(conflict.groupingStatus).toBe('bound');
+        expect(conflict.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: conflictingId,
+            savedSessionId    : a1.sessionId
+        });
 
-        // Second conversation (wkA2) of the same owner attempting to reuse conversation A1's bound id also conflicts.
+        // Second conversation (wkA2) of the same owner attempting to reuse conversation A1's bound id saves under wkA2's own bound session.
         const crossChatConflict = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
             MemoryService.addMemory({prompt: 'cross chat prompt', decisionContext: 'cross chat decision', response: 'cross chat response', writerKey: wkA2, sessionId: a1.sessionId})
         );
-        expect(crossChatConflict.code).toBe(SESSION_CONFLICT_CODE);
+        expect(crossChatConflict.error).toBeUndefined();
+        expect(crossChatConflict.id).toBeTruthy();
+        cleanupNodeIds.add(crossChatConflict.id);
+        cleanupSessionIds.add(crossChatConflict.sessionId);
+        expect(crossChatConflict.groupingStatus).toBe('bound');
+        expect(crossChatConflict.sessionId).not.toBe(a1.sessionId);
+        expect(crossChatConflict.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: a1.sessionId,
+            savedSessionId    : crossChatConflict.sessionId
+        });
 
-        // Matching explicit sessionId + verified binding succeeds cleanly.
+        // Matching explicit sessionId + verified binding succeeds cleanly without conflict.
         const matching = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
             MemoryService.addMemory({prompt: 'matching prompt', decisionContext: 'matching decision', response: 'matching response', writerKey: wkA, sessionId: a1.sessionId})
         );
         expect(matching.error).toBeUndefined();
         expect(matching.sessionId).toBe(a1.sessionId);
         expect(matching.groupingStatus).toBe('bound');
+        expect(matching.sessionBindingConflict).toBeUndefined();
 
         // Unbound explicit sessionId reuse across two distinct tenants (CrossTenantIsolation / TeamPrivateRetrieval):
         // both writes succeed as groupingStatus: 'explicit' with each memory tagged strictly under its own authenticated owner.
@@ -372,39 +395,26 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         // Neither unbound explicit sessionId created a SessionBindings row.
         expect(db.prepare('SELECT COUNT(*) AS count FROM SessionBindings WHERE session_id IN (?, ?)').get(sharedUnboundId, aliceOnlyId).count).toBe(0);
 
-        // Sunset handover originSessionId and retireVerifiedSession STILL reject foreign unbound AGENT_MEMORY owners.
-        expect(() => sunsetProperties(db, {
+        // Sunset handover with foreign unbound AGENT_MEMORY owner omits originSessionId instead of throwing the handover away.
+        expect(sunsetProperties(db, {
             from           : `@${ownerB}`,
             to             : `@${ownerB}`,
             taggedConcepts : ['sunset-protocol-handover'],
             serverSessionId: null,
             originSessionId: aliceOnlyId,
             now            : Date.now()
-        })).toThrow(/belongs to another owner/i);
+        })).toEqual({});
 
-        const retireForeignUnbound = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
-            SessionService.retireSession({reason: 'explicit-close', sessionId: aliceOnlyId})
-        );
-        expect(retireForeignUnbound.finalized).toBe(false);
-        expect(retireForeignUnbound.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
-
-        // Even when both tenants wrote unbound rows under sharedUnboundId, Bob cannot claim or retire Alice's shared session.
-        expect(() => sunsetProperties(db, {
+        expect(sunsetProperties(db, {
             from           : `@${ownerB}`,
             to             : `@${ownerB}`,
             taggedConcepts : ['sunset-protocol-handover'],
             serverSessionId: null,
             originSessionId: sharedUnboundId,
             now            : Date.now()
-        })).toThrow(/belongs to another owner/i);
+        })).toEqual({});
 
-        const retireSharedUnbound = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: `@${ownerB}`}, () =>
-            SessionService.retireSession({reason: 'explicit-close', sessionId: sharedUnboundId})
-        );
-        expect(retireSharedUnbound.finalized).toBe(false);
-        expect(retireSharedUnbound.code).toBe(SESSION_OWNERSHIP_ERROR_CODE);
-
-        // Owner A alone owns aliceOnlyId unbound rows, so Owner A can attribute sunset handover and explicitly retire it.
+        // Owner A alone owns aliceOnlyId unbound rows, so Owner A keeps originSessionId on its handover.
         expect(sunsetProperties(db, {
             from           : `@${ownerA}`,
             to             : `@${ownerA}`,
@@ -413,22 +423,16 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
             originSessionId: aliceOnlyId,
             now            : Date.now()
         })).toEqual({originSessionId: aliceOnlyId});
-
-        const retireOwnUnbound = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: `@${ownerA}`}, () =>
-            SessionService.retireSession({reason: 'explicit-close', sessionId: aliceOnlyId})
-        );
-        expect(retireOwnUnbound.finalized).toBe(true);
-        expect(retireOwnUnbound.sessionId).toBe(aliceOnlyId);
     });
 
-    test('AC-6 (S1): sunset handover keeps logical id after 502, Option C preserves owner-validated originSessionId, and HealthService exposes logicalId beside transportId', async () => {
+    test('AC-6 (S1) & RA-3: sunset handover keeps logical id after 502, Option C omits foreign originSessionId, add_message echoes logical sessionId, and HealthService exposes logicalId beside transportId', async () => {
         const db     = GraphService.db.storage.db;
         const seat   = `seat-s1-${crypto.randomUUID().slice(0, 8)}`;
         const other  = `seat-s1-other-${crypto.randomUUID().slice(0, 8)}`;
         const seatId = `@${seat}`;
         const wk     = `v1:${crypto.createHash('sha256').update(`s1-${seat}`).digest('hex').slice(0, 32)}`;
 
-        GraphService.upsertNode({id: seatId, type: 'AgentIdentity', name: seat});
+        GraphService.upsertNode({id: seatId, type: 'AgentIdentity', name: seat, properties: {accountType: 'agent'}});
         cleanupNodeIds.add(seatId);
 
         // Save under transport T1 with writerKey -> mints logical session S1.
@@ -443,6 +447,19 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         );
         expect(serverSessionAfter502).toBe(saved.sessionId);
         expect(serverSessionAfter502).not.toBe('transport-t2');
+
+        // add_message answers with the logical sessionId when bound, and omits it when unbound.
+        const stampedMsg = await RequestContextService.run({userId: seat, agentIdentityNodeId: seatId, sessionId: 'transport-t2'}, () =>
+            MailboxService.addMessage({to: seatId, subject: 'stamped ping', body: 'body', wakeSuppressed: true, writerKey: wk}, {serverSessionId: serverSessionAfter502})
+        );
+        cleanupNodeIds.add(stampedMsg.messageId);
+        expect(stampedMsg.sessionId).toBe(saved.sessionId);
+
+        const unstampedMsg = await RequestContextService.run({userId: seat, agentIdentityNodeId: seatId, sessionId: 'transport-t2'}, () =>
+            MailboxService.addMessage({to: seatId, subject: 'unstamped ping', body: 'body', wakeSuppressed: true}, {serverSessionId: null})
+        );
+        cleanupNodeIds.add(unstampedMsg.messageId);
+        expect(unstampedMsg.sessionId).toBeUndefined();
 
         const handoverPropsStamped = sunsetProperties(db, {
             from           : seatId,
@@ -470,7 +487,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         });
         expect(handoverPropsOptionC).toEqual({originSessionId: saved.sessionId});
 
-        // Under Option C, a foreign owner's sessionId is refused loudly.
+        // Under Option C, a foreign owner's sessionId is omitted rather than throwing the handover away.
         const foreignBinding = ensureSessionBinding(db, {
             ownerScope      : other,
             harnessNamespace: HARNESS_NAMESPACES.WRITER_KEY,
@@ -478,14 +495,14 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         });
         cleanupSessionIds.add(foreignBinding.sessionId);
 
-        expect(() => sunsetProperties(db, {
+        expect(sunsetProperties(db, {
             from           : seatId,
             to             : seatId,
             taggedConcepts : ['sunset-protocol-handover'],
             serverSessionId: null,
             originSessionId: foreignBinding.sessionId,
             now            : Date.now()
-        })).toThrow(/another owner scope/i);
+        })).toEqual({});
 
         // HealthService#finalizeHealthResponse shows logicalId beside transportId when bound, and logicalId: null without binding.
         const boundHealth = await RequestContextService.run({userId: seat, agentIdentityNodeId: seatId, sessionId: 'transport-t2'}, () =>
@@ -507,7 +524,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         });
     });
 
-    test('AC-8 (Test 1): concurrent interleaved first saves on one bridge + two owners with the same native key stay strictly scoped', async () => {
+    test('AC-8 (Test 1): concurrent interleaved first saves on one bridge + two owners with the same Codex threadId stay strictly scoped', async () => {
         const owner1 = `owner-1-${crypto.randomUUID().slice(0, 8)}`;
         const owner2 = `owner-2-${crypto.randomUUID().slice(0, 8)}`;
         const bridge = `shared-bridge-${crypto.randomUUID()}`;
@@ -516,22 +533,22 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
 
         // Interleave concurrent first saves for owner1 chat A, owner1 chat B, and owner2 carrying owner1's EXACT native key A.
         const [a1, b1, a2, o2a1, b2, o2a2] = await Promise.all([
-            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {'codex/threadId': keyA}}, () =>
+            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {threadId: keyA}}, () =>
                 MemoryService.addMemory({prompt: 'o1 a1', decisionContext: 'd o1 a1', response: 'r o1 a1'})
             ),
-            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {'codex/threadId': keyB}}, () =>
+            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {threadId: keyB}}, () =>
                 MemoryService.addMemory({prompt: 'o1 b1', decisionContext: 'd o1 b1', response: 'r o1 b1'})
             ),
-            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {'codex/threadId': keyA}}, () =>
+            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {threadId: keyA}}, () =>
                 MemoryService.addMemory({prompt: 'o1 a2', decisionContext: 'd o1 a2', response: 'r o1 a2'})
             ),
-            RequestContextService.run({userId: owner2, agentIdentityNodeId: `@${owner2}`, sessionId: bridge, callMeta: {'codex/threadId': keyA}}, () =>
+            RequestContextService.run({userId: owner2, agentIdentityNodeId: `@${owner2}`, sessionId: bridge, callMeta: {threadId: keyA}}, () =>
                 MemoryService.addMemory({prompt: 'o2 a1', decisionContext: 'd o2 a1', response: 'r o2 a1'})
             ),
-            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {'codex/threadId': keyB}}, () =>
+            RequestContextService.run({userId: owner1, agentIdentityNodeId: `@${owner1}`, sessionId: bridge, callMeta: {threadId: keyB}}, () =>
                 MemoryService.addMemory({prompt: 'o1 b2', decisionContext: 'd o1 b2', response: 'r o1 b2'})
             ),
-            RequestContextService.run({userId: owner2, agentIdentityNodeId: `@${owner2}`, sessionId: bridge, callMeta: {'codex/threadId': keyA}}, () =>
+            RequestContextService.run({userId: owner2, agentIdentityNodeId: `@${owner2}`, sessionId: bridge, callMeta: {threadId: keyA}}, () =>
                 MemoryService.addMemory({prompt: 'o2 a2', decisionContext: 'd o2 a2', response: 'r o2 a2'})
             )
         ]);
@@ -672,15 +689,27 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
             const whileLiveCandidates = await SessionService.findSessionsToSummarize({now: t0 + 2000});
             expect(whileLiveCandidates).not.toContain(saveA1.sessionId);
 
-            // 2. Finish A's turn (Stop) + non-retirement signals must NEVER finalize A.
+            // 2. Finish A's turn (Stop); an unsettled sunset receipt must NEVER finalize A.
             await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode}, () =>
                 TurnPresenceService.recordTurnPresence({action: 'terminal', turnId: turnA1Live, terminalState: 'completed', source: 'claude-stop', writerKey: wkA, now: t0 + 3000})
             );
-            for (const nonRetirement of ['stop', 'presence-expiry', 'session-end', 'transport-close']) {
-                const refused = SessionService.retireSession({sessionId: saveA1.sessionId, reason: nonRetirement});
-                expect(refused.finalized).toBe(false);
-                expect(refused.code).toBe(UNVERIFIED_RETIREMENT_REASON_CODE);
-            }
+            const unsettledReceiptId = `MESSAGE:handover-open-${crypto.randomUUID()}`;
+            cleanupNodeIds.add(unsettledReceiptId);
+            GraphService.upsertNode({
+                id        : unsettledReceiptId,
+                type      : 'MESSAGE',
+                properties: {
+                    from           : idNode,
+                    to             : idNode,
+                    taggedConcepts : ['sunset-protocol-handover'],
+                    writerKey      : wkA,
+                    originSessionId: saveA1.sessionId,
+                    sessionRotation: {state: 'requested', oldSessionId: saveA1.sessionId, requestedAt: new Date(t0 + 4000).toISOString()}
+                }
+            });
+            const refusedOpen = retireSessionFromSettledSunsetReceipt(db, {identity: idNode, receiptId: unsettledReceiptId, now: t0 + 5000});
+            expect(refusedOpen.finalized).toBe(false);
+            expect(refusedOpen.reason).toBe('receipt-not-settled');
 
             // 3. Let presence expire + run interim summary on quiet (past churn cooldown).
             const quietNow = t0 + 30 * 60 * 1000;
@@ -730,9 +759,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
                 }
             });
 
-            const retire1 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode}, () =>
-                SessionService.retireSession({reason: 'settled-sunset-receipt', receiptId, now: quietNow + 10_000})
-            );
+            const retire1 = retireSessionFromSettledSunsetReceipt(db, {identity: idNode, receiptId, now: quietNow + 10_000});
             expect(retire1.finalized).toBe(true);
             expect(retire1.alreadyFinalized).toBe(false);
             expect(retire1.sessionId).toBe(saveA1.sessionId);
@@ -745,9 +772,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
             expect(sumStore.get(`summary_${saveA1.sessionId}`).metadata.memoryCount).toBe(2);
 
             // Deliver the exact same verified retirement a SECOND time -> strict idempotent no-op!
-            const retire2 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode}, () =>
-                SessionService.retireSession({reason: 'settled-sunset-receipt', receiptId, now: quietNow + 20_000})
-            );
+            const retire2 = retireSessionFromSettledSunsetReceipt(db, {identity: idNode, receiptId, now: quietNow + 20_000});
             expect(retire2.finalized).toBe(true);
             expect(retire2.alreadyFinalized).toBe(true);
             expect(retire2.finalizedAt).toBe(retire1.finalizedAt);
@@ -763,7 +788,7 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
                 SessionService.validateSessionForResume({sessionId: saveA1.sessionId})
             );
             expect(resumeAAfterRetire.code).toBe('SESSION_FINALIZED');
-            expect(resumeAAfterRetire.finalizedAt).toBe(retire1.finalizedAt);
+            expect(resumeAAfterRetire.finalizedAt).toBe(new Date(retire1.finalizedAt).toISOString());
 
             const resumeB = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode}, () =>
                 SessionService.validateSessionForResume({sessionId: saveB1.sessionId})
@@ -937,10 +962,15 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         }
     });
 
-    test('AC-1 & AC-6 wire seam: Server#wrapDispatch threads request.params._meta A-prime keys into RequestContextService for add_memory and healthcheck', async () => {
-        const owner  = `seat-meta-${crypto.randomUUID().slice(0, 8)}`;
+    test('RA-4 three-client fixture (wire seam): Claude writerKey, Codex _meta.threadId, and unstamped Option-C client resolve cleanly across transports', async () => {
+        // Reproduces wire payloads for the three client fixtures (live installed-seat verification is Post-Merge Validation / AC-11).
+        const owner  = `seat-fixture-${crypto.randomUUID().slice(0, 8)}`;
         const idNode = `@${owner}`;
         const rawKey = `codex-meta-thread-${crypto.randomUUID()}`;
+        const wk     = `v1:${crypto.createHash('sha256').update(`fixture-claude-${owner}`).digest('hex').slice(0, 32)}`;
+
+        GraphService.upsertNode({id: idNode, type: 'AgentIdentity', name: owner, properties: {accountType: 'agent'}});
+        cleanupNodeIds.add(idNode);
 
         const originalBoot = Server.prototype.boot;
         Server.prototype.boot = async () => {};
@@ -949,22 +979,23 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
         Server.prototype.boot = originalBoot;
 
         try {
+            // Fixture 1 (Codex client): sends params._meta.threadId (codex-rs/core/src/mcp_tool_call.rs:522-527).
             const save1 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t1'}, () =>
                 serverInstance.wrapDispatch(
                     () => MemoryService.addMemory({prompt: 'meta p1', decisionContext: 'meta d1', response: 'meta r1'}),
-                    {request: {params: {_meta: {'codex/threadId': rawKey}}}}
+                    {request: {params: {_meta: {threadId: rawKey}}}}
                 )
             );
             const save2 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t2'}, () =>
                 serverInstance.wrapDispatch(
                     () => MemoryService.addMemory({prompt: 'meta p2', decisionContext: 'meta d2', response: 'meta r2'}),
-                    {request: {params: {_meta: {'codex/threadId': rawKey}}}}
+                    {request: {params: {_meta: {threadId: rawKey}}}}
                 )
             );
             const health = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t2'}, () =>
                 serverInstance.wrapDispatch(
                     () => HealthService.finalizeHealthResponse({status: 'healthy'}, {}),
-                    {request: {params: {_meta: {'codex/threadId': rawKey}}}}
+                    {request: {params: {_meta: {threadId: rawKey}}}}
                 )
             );
 
@@ -977,8 +1008,201 @@ test.describe('Logical Memory Core session binding (#1885 AC-1..AC-10)', () => {
                 logicalId  : save1.sessionId,
                 transportId: 'http-t2'
             });
+
+            // Fixture 2 (Claude hook client): stamps writerKey on add_message and add_memory only.
+            const facade = createToolFacade({resolveTransport: () => 'streamable-http'});
+            const claudeMsg = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t1'}, () =>
+                facade.callTool('add_message', {to: idNode, subject: 'claude hook ping', body: 'hi', wakeSuppressed: true, writerKey: wk})
+            );
+            cleanupNodeIds.add(claudeMsg.messageId);
+            expect(claudeMsg.sessionId).toBeTruthy();
+            cleanupSessionIds.add(claudeMsg.sessionId);
+
+            const claudeSave = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t2'}, () =>
+                MemoryService.addMemory({prompt: 'claude p', decisionContext: 'claude d', response: 'claude r', writerKey: wk})
+            );
+            expect(claudeSave.sessionId).toBe(claudeMsg.sessionId);
+            expect(claudeSave.sessionId).not.toBe(save1.sessionId);
+
+            // Fixture 3 (Unstamped Option-C client): isolated unresolved save + groupingHint -> Turn 2 passes returned sessionId.
+            const optC1 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t1'}, () =>
+                MemoryService.addMemory({prompt: 'optc 1', decisionContext: 'optc d1', response: 'optc r1'})
+            );
+            expect(optC1.groupingStatus).toBe('unresolved');
+            expect(optC1.groupingHint).toContain(optC1.sessionId);
+
+            const optC2 = await RequestContextService.run({userId: owner, agentIdentityNodeId: idNode, sessionId: 'http-t2'}, () =>
+                MemoryService.addMemory({prompt: 'optc 2', decisionContext: 'optc d2', response: 'optc r2', sessionId: optC1.sessionId})
+            );
+            expect(optC2.groupingStatus).toBe('explicit');
+            expect(optC2.sessionId).toBe(optC1.sessionId);
         } finally {
             serverInstance.destroy();
         }
+    });
+
+    test('RA-1 & RA-3 real turn order: add_message binds and echoes logicalId first; conflicting add_memory and handover still persist under caller own session', async () => {
+        const db      = GraphService.db.storage.db;
+        const ownerA  = `seat-r2-a-${crypto.randomUUID().slice(0, 8)}`;
+        const ownerB  = `seat-r2-b-${crypto.randomUUID().slice(0, 8)}`;
+        const idA     = `@${ownerA}`;
+        const idB     = `@${ownerB}`;
+        const wkA1    = `v1:${crypto.createHash('sha256').update(`r2-a1-${ownerA}`).digest('hex').slice(0, 32)}`;
+        const wkA2    = `v1:${crypto.createHash('sha256').update(`r2-a2-${ownerA}`).digest('hex').slice(0, 32)}`;
+        const wkB1    = `v1:${crypto.createHash('sha256').update(`r2-b1-${ownerB}`).digest('hex').slice(0, 32)}`;
+
+        GraphService.upsertNode({id: idA, type: 'AgentIdentity', name: ownerA, properties: {accountType: 'agent'}});
+        GraphService.upsertNode({id: idB, type: 'AgentIdentity', name: ownerB, properties: {accountType: 'agent'}});
+        cleanupNodeIds.add(idA);
+        cleanupNodeIds.add(idB);
+
+        const facade = createToolFacade({resolveTransport: () => 'streamable-http'});
+
+        // 1. Real turn order: add_message arrives FIRST (stamped with Claude writerKey), binding logicalId and echoing it back.
+        const firstMsg = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: idA, sessionId: 'http-tr-1'}, () =>
+            facade.callTool('add_message', {
+                to            : idA,
+                subject       : 'turn-start self note',
+                body          : 'starting work in this session',
+                wakeSuppressed: true,
+                writerKey     : wkA1
+            })
+        );
+        cleanupNodeIds.add(firstMsg.messageId);
+        expect(firstMsg.status).toBe('sent');
+        expect(firstMsg.sessionId).toBeTruthy();
+        expect(firstMsg.sessionId).not.toBe('http-tr-1');
+        const logicalIdA1 = firstMsg.sessionId;
+        cleanupSessionIds.add(logicalIdA1);
+
+        // 2. End of turn: add_memory arrives with the same writerKey AND the seat's own chosen sessionId != logicalIdA1.
+        // No save is refused for its grouping: memory persists in logicalIdA1 and response names both ids + SESSION_BINDING_CONFLICT.
+        const seatChosenId = `seat-chosen-${crypto.randomUUID()}`;
+        const turnSave     = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: idA, sessionId: 'http-tr-1'}, () =>
+            MemoryService.addMemory({
+                prompt         : 'real turn prompt',
+                decisionContext: 'real turn decision',
+                response       : 'real turn response',
+                writerKey      : wkA1,
+                sessionId      : seatChosenId
+            })
+        );
+        expect(turnSave.error).toBeUndefined();
+        expect(turnSave.id).toBeTruthy();
+        cleanupNodeIds.add(turnSave.id);
+        expect(turnSave.sessionId).toBe(logicalIdA1);
+        expect(turnSave.groupingStatus).toBe('bound');
+        expect(turnSave.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: seatChosenId,
+            savedSessionId    : logicalIdA1
+        });
+        expect(turnSave.sessionBindingConflict.message).toContain(seatChosenId);
+        expect(turnSave.sessionBindingConflict.message).toContain(logicalIdA1);
+
+        // Verify the memory actually persisted in SQLite graph under logicalIdA1.
+        await expect.poll(() => {
+            const row = db.prepare('SELECT data FROM Nodes WHERE id = ?').get(turnSave.id);
+            return row ? JSON.parse(row.data)?.properties?.sessionId : null;
+        }, {timeout: 5000}).toBe(logicalIdA1);
+
+        // 3. Another conversation of the same owner (wkA2) passes logicalIdA1 -> persisted under wkA2's OWN bound session.
+        const otherChatSave = await RequestContextService.run({userId: ownerA, agentIdentityNodeId: idA, sessionId: 'http-tr-2'}, () =>
+            MemoryService.addMemory({
+                prompt         : 'other chat prompt',
+                decisionContext: 'other chat decision',
+                response       : 'other chat response',
+                writerKey      : wkA2,
+                sessionId      : logicalIdA1
+            })
+        );
+        expect(otherChatSave.error).toBeUndefined();
+        expect(otherChatSave.id).toBeTruthy();
+        cleanupNodeIds.add(otherChatSave.id);
+        cleanupSessionIds.add(otherChatSave.sessionId);
+        expect(otherChatSave.sessionId).not.toBe(logicalIdA1);
+        expect(otherChatSave.groupingStatus).toBe('bound');
+        expect(otherChatSave.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: logicalIdA1,
+            savedSessionId    : otherChatSave.sessionId
+        });
+
+        await expect.poll(() => {
+            const row = db.prepare('SELECT data FROM Nodes WHERE id = ?').get(otherChatSave.id);
+            return row ? JSON.parse(row.data)?.properties?.sessionId : null;
+        }, {timeout: 5000}).toBe(otherChatSave.sessionId);
+
+        // 4. Another owner (ownerB, with wkB1) passes ownerA's logicalIdA1 -> persisted under ownerB's OWN bound session.
+        const foreignBoundSave = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: idB, sessionId: 'http-tr-3'}, () =>
+            MemoryService.addMemory({
+                prompt         : 'foreign bound prompt',
+                decisionContext: 'foreign bound decision',
+                response       : 'foreign bound response',
+                writerKey      : wkB1,
+                sessionId      : logicalIdA1
+            })
+        );
+        expect(foreignBoundSave.error).toBeUndefined();
+        expect(foreignBoundSave.id).toBeTruthy();
+        cleanupNodeIds.add(foreignBoundSave.id);
+        cleanupSessionIds.add(foreignBoundSave.sessionId);
+        expect(foreignBoundSave.sessionId).not.toBe(logicalIdA1);
+        expect(foreignBoundSave.groupingStatus).toBe('bound');
+        expect(foreignBoundSave.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: logicalIdA1,
+            savedSessionId    : foreignBoundSave.sessionId
+        });
+
+        await expect.poll(() => {
+            const row = db.prepare('SELECT data FROM Nodes WHERE id = ?').get(foreignBoundSave.id);
+            const props = row ? JSON.parse(row.data)?.properties : null;
+            return props ? {sessionId: props.sessionId, userId: props.userId} : null;
+        }, {timeout: 5000}).toEqual({sessionId: foreignBoundSave.sessionId, userId: ownerB});
+
+        // 5. Another owner (ownerB, unstamped) passes ownerA's logicalIdA1 -> still NOT refused; kept under isolated session with next-step hint + SESSION_BINDING_CONFLICT.
+        const foreignUnboundSave = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: idB, sessionId: 'http-tr-3'}, () =>
+            MemoryService.addMemory({
+                prompt         : 'foreign unbound prompt',
+                decisionContext: 'foreign unbound decision',
+                response       : 'foreign unbound response',
+                sessionId      : logicalIdA1
+            })
+        );
+        expect(foreignUnboundSave.error).toBeUndefined();
+        expect(foreignUnboundSave.id).toBeTruthy();
+        cleanupNodeIds.add(foreignUnboundSave.id);
+        expect(foreignUnboundSave.sessionId).not.toBe(logicalIdA1);
+        expect(foreignUnboundSave.groupingStatus).toBe('unresolved');
+        expect(foreignUnboundSave.groupingHint).toContain(foreignUnboundSave.sessionId);
+        expect(foreignUnboundSave.sessionBindingConflict).toMatchObject({
+            code              : SESSION_CONFLICT_CODE,
+            requestedSessionId: logicalIdA1,
+            savedSessionId    : foreignUnboundSave.sessionId
+        });
+
+        // 6. Sunset handover with a wrong/foreign originSessionId is NOT thrown away: sent cleanly without originSessionId!
+        const handoverResult = await RequestContextService.run({userId: ownerB, agentIdentityNodeId: idB, sessionId: 'http-tr-3'}, () =>
+            MailboxService.addMessage({
+                to             : idB,
+                subject        : '[sunset] focus items: 1, 1 placed',
+                body           : 'handover body that must not be dropped',
+                taggedConcepts : ['sunset-protocol-handover'],
+                originSessionId: logicalIdA1,
+                wakeSuppressed : true
+            }, {serverSessionId: null})
+        );
+        expect(handoverResult.status).toBe('sent');
+        expect(handoverResult.messageId).toBeTruthy();
+        cleanupNodeIds.add(handoverResult.messageId);
+
+        const handoverRow = db.prepare('SELECT data FROM Nodes WHERE id = ?').get(handoverResult.messageId);
+        expect(handoverRow).toBeTruthy();
+        const handoverProps = JSON.parse(handoverRow.data)?.properties || {};
+        expect(handoverProps.originSessionId).toBeUndefined();
+        expect(handoverProps.bodyText).toBe('handover body that must not be dropped');
+        const originatesEdges = db.prepare("SELECT * FROM Edges WHERE source = ? AND type = 'ORIGINATES_IN'").all(handoverResult.messageId);
+        expect(originatesEdges).toEqual([]);
     });
 });

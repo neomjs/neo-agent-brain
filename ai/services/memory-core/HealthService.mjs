@@ -1673,8 +1673,8 @@ class HealthService extends BaseHealthService {
      *
      * A payload can serve many callers: a healthy one is cached for five minutes, and a caller that
      * arrives during another caller's check joins its promise. So the payload never holds a session;
-     * this shallow copy adds the caller's logical id (read-only from call-carried or exclusive
-     * binding, `null` without one) beside its ephemeral transport id (`SessionService.currentSessionId`).
+     * this shallow copy adds the caller's logical id (read-only from call-carried binding, `null`
+     * without one) beside its ephemeral transport id (`SessionService.currentSessionId`).
      * @param {Object} payload Health payload, possibly shared.
      * @param {Object} [options] Calling `healthcheck` arguments.
      * @returns {Object} A copy carrying `session.{currentId, logicalId, transportId}`; never mutates the shared payload.

@@ -126,7 +126,7 @@ test.describe('SessionService setSessionId', () => {
         const sessionId2 = crypto.randomUUID();
 
         await Promise.all([
-            RequestContextService.run({ sessionId: sessionId1, transportExclusive: true }, async () => {
+            RequestContextService.run({ sessionId: sessionId1, callMeta: {threadId: sessionId1} }, async () => {
                 await new Promise(resolve => setTimeout(resolve, 10));
                 const memoryResult1 = await SDK.Memory_Service.addMemory({
                     prompt         : 'test prompt 1',
@@ -143,7 +143,7 @@ test.describe('SessionService setSessionId', () => {
                 expect(listResult.memories.length).toBe(1);
                 expect(listResult.memories[0].sessionId).toBe(memoryResult1.sessionId);
             }),
-            RequestContextService.run({ sessionId: sessionId2, transportExclusive: true }, async () => {
+            RequestContextService.run({ sessionId: sessionId2, callMeta: {threadId: sessionId2} }, async () => {
                 await new Promise(resolve => setTimeout(resolve, 10));
                 const memoryResult2 = await SDK.Memory_Service.addMemory({
                     prompt         : 'test prompt 2',

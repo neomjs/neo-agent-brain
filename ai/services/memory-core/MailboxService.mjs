@@ -41,7 +41,7 @@ import {normalizeAgentIdentityNodeId}                             from '../../gr
 import {SQLITE_IN_CLAUSE_BATCH_SIZE}                              from '../../graph/storage/constants.mjs';
 import {createTenantFamilyResolver, readTenantFamilyRosterSource} from '../graph/tenantFamilyRoster.mjs';
 import {getMissingMemoryWalLeaves}                                from './helpers/memoryWalStore.mjs';
-import {sunsetProperties, writerStamp}                            from '../../daemons/wake/sunsetReceipt.mjs';
+import {isSunsetMessage, sunsetProperties, writerStamp}          from '../../daemons/wake/sunsetReceipt.mjs';
 import * as readStateClassifier                                   from './helpers/mailboxReadStateClassifier.mjs';
 import {execFile}                                                 from 'child_process';
 import {promisify}                                                from 'util';
@@ -2348,7 +2348,7 @@ class MailboxService extends Base {
             broadcastRecipients = to === 'AGENT:*' ? getBroadcastAudience(sentBy) : [],
             endpointFacts       = captureWalEndpointFacts(GraphService.db, [sentBy, to, ...broadcastRecipients]),
             walRecord           = messageWalStore.buildMessageWalRecord({
-                broadcastRecipients, endpointFacts, messageId, messageProperties, originSessionId: messageProperties.originSessionId ?? originSessionId,
+                broadcastRecipients, endpointFacts, messageId, messageProperties, originSessionId: isSunsetMessage({from: sentBy, to, taggedConcepts}) ? (messageProperties.originSessionId ?? null) : (messageProperties.originSessionId ?? originSessionId),
                 preNormalizeTo, postNormalizeTo, relatedSessions, relatedTickets, sentBy, senderUserId, timestamp, to
             });
 
@@ -2376,11 +2376,11 @@ class MailboxService extends Base {
         }
 
         return {
-            messageId,
-            sentAt    : timestamp,
+            messageId, sentAt: timestamp,
             priority,
             status    : 'sent',
             visibility: MESSAGE_SEND_VISIBILITY,
+            ...(serverSessionId ? {sessionId: serverSessionId} : {}),
             ...(projectionStatus === 'pending' ? {projectionStatus} : {}),
             ...(publishBundle ? {
                 revisionDigest: publishBundle.revisionDigest,

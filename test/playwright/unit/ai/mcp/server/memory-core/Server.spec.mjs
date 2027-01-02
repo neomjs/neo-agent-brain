@@ -975,15 +975,10 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
         };
 
         try {
-            SDK.Memory_SessionService.noteTransportConversation('closed-transport-1', 'digest-a');
-            SDK.Memory_SessionService.noteTransportConversation('closed-transport-1', 'digest-b');
-            expect(SDK.Memory_SessionService.isTransportMultiConversation('closed-transport-1')).toBe(true);
-
             serverInstance.onSessionClosed('closed-transport-1', mcpServerInstance);
 
             expect(removed).toEqual([mcpServerInstance]);
             expect(calls).toEqual([]);
-            expect(SDK.Memory_SessionService.isTransportMultiConversation('closed-transport-1')).toBe(false);
         } finally {
             SDK.Memory_SessionService.queueSummarizationJob = originalQueue;
             SDK.Memory_CoalescingEngineService.removeMcpServer = originalRemove;

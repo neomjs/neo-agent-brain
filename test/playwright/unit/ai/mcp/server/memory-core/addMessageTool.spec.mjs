@@ -15,10 +15,10 @@ import * as core      from 'neo.mjs/src/core/_export.mjs';
 
 /**
  * @summary The `add_message` tool hands the request's resolved logical Memory Core session to the
- * mailbox as a server-owned option. A call carrying verified binding
- * evidence (`writerKey`, A' key, bound `writerTurn`, or proven-exclusive transport) resolves the
- * same logical session as `add_memory` across transport respawns; an unstamped call passes `null`
- * so Option C callers keep their owner-validated `originSessionId`. A wire field can never set it.
+ * mailbox as a server-owned option (echoed back as `sessionId` by `MailboxService.addMessage`). A
+ * call carrying verified binding evidence (`writerKey` or Codex `_meta.threadId`) resolves the same
+ * logical session as `add_memory` across transport respawns; an unstamped call passes `null` so
+ * Option C callers keep their owner-validated `originSessionId`. A wire field can never set it.
  */
 test.describe('Memory Core add_message tool boundary (#1739, #1885)', () => {
     let GraphService, MailboxService, RequestContextService, SessionService, createFacade, originalAddMessage;
@@ -62,7 +62,17 @@ test.describe('Memory Core add_message tool boundary (#1739, #1885)', () => {
             )
         }
 
-        // 2. Unstamped call on a shared transport passes null (never the transport id) so Option C keeps originSessionId.
+        // 2. Codex fixture (_meta.threadId) resolves its own logical serverSessionId across transports.
+        const codexThreadId = 'codex-thread-addmessagetool-1885';
+        await RequestContextService.run({agentIdentityNodeId: '@neo-rotation-seat', userId: 'neo-rotation-seat', sessionId: 'transport-codex', callMeta: {threadId: codexThreadId}}, () =>
+            createFacade({resolveTransport: () => 'streamable-http'}).callTool('add_message', {
+                to             : '@neo-rotation-seat', subject: '[sunset]', body: 'handover', wakeSuppressed: true,
+                taggedConcepts : ['sunset-protocol-handover'],
+                serverSessionId: 'session-forged'
+            })
+        );
+
+        // 3. Unstamped call on a shared transport passes null (never the transport id) so Option C keeps originSessionId.
         await RequestContextService.run({agentIdentityNodeId: '@neo-rotation-seat', userId: 'neo-rotation-seat', sessionId: 'shared-transport-3'}, () =>
             createFacade({resolveTransport: () => 'streamable-http'}).callTool('add_message', {
                 to             : '@neo-rotation-seat', subject: '[sunset]', body: 'handover', wakeSuppressed: true,
@@ -72,22 +82,27 @@ test.describe('Memory Core add_message tool boundary (#1739, #1885)', () => {
             })
         );
 
-        expect(calls).toHaveLength(3);
+        expect(calls).toHaveLength(4);
 
-        const boundId = calls[0].options.serverSessionId;
+        const boundId      = calls[0].options.serverSessionId;
+        const codexBoundId = calls[2].options.serverSessionId;
         expect(boundId).toBeTruthy();
+        expect(codexBoundId).toBeTruthy();
+        expect(codexBoundId).not.toBe(boundId);
+        expect(codexBoundId).not.toBe(codexThreadId);
         expect(boundId).not.toBe('transport-1');
         expect(boundId).not.toBe('transport-2');
         expect(boundId).not.toBe('session-forged');
         expect(calls[0].options).toEqual({deferProjection: true, serverSessionId: boundId});
         expect(calls[1].options).toEqual({deferProjection: true, serverSessionId: boundId});
-        expect(calls[2].options).toEqual({deferProjection: true, serverSessionId: null});
+        expect(calls[2].options).toEqual({deferProjection: true, serverSessionId: codexBoundId});
+        expect(calls[3].options).toEqual({deferProjection: true, serverSessionId: null});
 
         for (const {args} of calls) {
             expect(Object.hasOwn(args, 'serverSessionId')).toBe(false)
         }
         expect(calls[0].args).toMatchObject({wakeAt: '2026-11-16T06:00:00Z', wakeEarly: false, writerKey});
-        expect(calls[2].args).toMatchObject({originSessionId: 'option-c-session'});
+        expect(calls[3].args).toMatchObject({originSessionId: 'option-c-session'});
         expect(SessionService.resolveLogicalSessionId({writerKey})).toBeNull();
     });
 });

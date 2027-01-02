@@ -11,43 +11,34 @@ import crypto from 'node:crypto';
  * Logical sessions live apart from ephemeral MCP HTTP transports (`Mcp-Session-Id`):
  * - **D (server binding over call-carried keys):** resolves `(owner_scope, harness_namespace, key_digest)`
  *   to one opaque Memory Core session id via atomic `INSERT OR IGNORE` + `SELECT`. Only evidence
- *   carried by the call itself resolves a save: a stamped `writerKey`, an A' conversation key, a
- *   call-carried `writerTurn` bound to its writer, or a transport proven exclusive to one
- *   conversation. Turn presence NEVER attributes a save.
+ *   carried by the call itself resolves a save: a stamped `writerKey` or Codex's `_meta.threadId`.
+ *   Turn presence NEVER attributes a save.
  * - **Unresolved fallback:** a save with no call-carried evidence and no explicit `sessionId` mints an
- *   isolated opaque UUID recorded as `groupingStatus: 'unresolved'` and echoed back as `sessionId`
- *   so the next turn can continue via explicit C without ever joining a shared transport.
- * - **C (explicit `sessionId`):** validated inside the authenticated owner scope (never grants
- *   ownership across owners); conflicts with a verified binding return a visible conflict outcome.
+ *   isolated opaque UUID recorded as `groupingStatus: 'unresolved'`, echoed back as `sessionId` with
+ *   a `groupingHint` telling the caller to pass that id with the next save.
+ * - **C (explicit `sessionId`):** validated inside the authenticated owner scope without ever refusing
+ *   a save for its grouping — a conflicting, other-conversation, or foreign-owner explicit `sessionId`
+ *   still saves under the caller's own bound (or isolated) session and reports both ids alongside
+ *   `SESSION_BINDING_CONFLICT`.
  * - **E / S3 (verified retirement):** interim summaries leave `SummarizationJobs.finalized_at IS NULL`;
  *   only a verified, conversation-scoped permanent retirement (a settled sunset receipt resolved
- *   through the binding, or an explicit close) sets `finalized_at` once however often delivered.
+ *   through the binding) sets `finalized_at` once however often delivered.
  */
 
-export const SINGLE_TENANT_OWNER_SCOPE         = '__single_tenant__';
-export const SESSION_CONFLICT_CODE             = 'SESSION_BINDING_CONFLICT';
-export const SESSION_OWNERSHIP_ERROR_CODE      = 'SESSION_OWNERSHIP_VIOLATION';
-export const UNVERIFIED_RETIREMENT_REASON_CODE = 'UNVERIFIED_RETIREMENT_REASON';
-export const INVALID_SESSION_ID_CODE           = 'INVALID_SESSION_ID';
-export const MAX_CARRIER_KEY_CHARS             = 256;
-export const MAX_WRITER_STAMP_CHARS            = 128;
+export const SINGLE_TENANT_OWNER_SCOPE    = '__single_tenant__';
+export const SESSION_CONFLICT_CODE        = 'SESSION_BINDING_CONFLICT';
+export const SESSION_OWNERSHIP_ERROR_CODE = 'SESSION_OWNERSHIP_VIOLATION';
+export const INVALID_SESSION_ID_CODE      = 'INVALID_SESSION_ID';
+export const MAX_CARRIER_KEY_CHARS        = 256;
+export const MAX_WRITER_STAMP_CHARS       = 128;
 
 export const HARNESS_NAMESPACES = Object.freeze({
-    WRITER_KEY         : 'writer-key',
-    A_PRIME            : 'a-prime',
-    CODEX_THREAD       : 'codex-thread',
-    CODEX_SESSION_TREE : 'codex-session-tree',
-    EXCLUSIVE_TRANSPORT: 'exclusive-transport'
+    WRITER_KEY  : 'writer-key',
+    CODEX_THREAD: 'codex-thread'
 });
-
-export const VERIFIED_RETIREMENT_REASONS = Object.freeze(new Set([
-    'explicit-close',
-    'settled-sunset-receipt'
-]));
 
 const SUNSET_HANDOVER_TAG = 'sunset-protocol-handover';
 const CONTROL_CHAR_RE     = /[\u0000-\u001f\u007f]/;
-const NAMESPACE_SAFE_RE   = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
 /**
  * @summary Normalizes an identity token by trimming and stripping a single leading `@`.
@@ -72,17 +63,6 @@ function normalizeBoundedString(value, maxChars = MAX_CARRIER_KEY_CHARS) {
     const trimmed = value.trim();
     if (!trimmed || trimmed.length > maxChars || CONTROL_CHAR_RE.test(trimmed)) return null;
     return trimmed;
-}
-
-/**
- * @summary Normalizes a harness namespace token to a safe lowercase identifier.
- * @param {*} value
- * @returns {String|null}
- */
-function normalizeHarnessNamespace(value) {
-    const trimmed = normalizeBoundedString(value, 64);
-    if (!trimmed || !NAMESPACE_SAFE_RE.test(trimmed)) return null;
-    return trimmed.toLowerCase();
 }
 
 /**
@@ -119,6 +99,32 @@ function hasConceptTag(tags, slug) {
 }
 
 /**
+ * @summary Builds the actionable continuation hint echoed on unresolved saves.
+ * @param {String} sessionId Isolated opaque session id minted for this save.
+ * @returns {String}
+ */
+function buildUnresolvedHint(sessionId) {
+    return `No session binding key was carried on this call; pass sessionId '${sessionId}' on your next save to continue this session.`;
+}
+
+/**
+ * @summary Builds the non-refusing conflict disclosure naming both ids and `SESSION_BINDING_CONFLICT`.
+ * @param {Object} options
+ * @param {String} options.requestedSessionId
+ * @param {String} options.savedSessionId
+ * @param {String} options.message
+ * @returns {{code: String, requestedSessionId: String, savedSessionId: String, message: String}}
+ */
+function buildConflictPayload({requestedSessionId, savedSessionId, message}) {
+    return {
+        code: SESSION_CONFLICT_CODE,
+        requestedSessionId,
+        savedSessionId,
+        message
+    };
+}
+
+/**
  * @summary Derives the authenticated owner scope solely from server-established request context.
  * Never reads caller-supplied tool arguments (`agent`, `sessionId`, `writerKey`).
  * @param {Object|null|undefined} [context] Active RequestContextService store.
@@ -151,140 +157,36 @@ export function computeSessionKeyDigest(ownerScope, harnessNamespace, rawKey) {
 }
 
 /**
- * @summary Extracts an A' per-call conversation key from request context or MCP `params._meta`.
- * Thread-level keys win over session-tree root keys so forks sharing a root stay distinct.
- * @param {Object|null|undefined} context Request context carrying optional `conversationKey` or `callMeta`.
+ * @summary Extracts Codex's per-call conversation key (`params._meta.threadId`) from request context.
+ * @param {Object|null|undefined} context Request context carrying optional `callMeta`.
  * @returns {{harnessNamespace: String, rawKey: String, evidenceSource: 'a-prime'}|null}
  */
 export function extractAPrimeCarrier(context) {
-    if (!context || typeof context !== 'object') return null;
-
-    const directKey = normalizeBoundedString(context.conversationKey);
-    if (directKey) {
-        return {
-            harnessNamespace: normalizeHarnessNamespace(context.harnessNamespace) || HARNESS_NAMESPACES.A_PRIME,
-            rawKey          : directKey,
-            evidenceSource  : 'a-prime'
-        };
-    }
-
-    const meta = context.callMeta;
+    const meta = context?.callMeta;
     if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return null;
 
-    const explicitMetaKey = normalizeBoundedString(meta['neo/conversationKey']);
-    if (explicitMetaKey) {
-        return {
-            harnessNamespace: normalizeHarnessNamespace(meta['neo/harnessNamespace']) || HARNESS_NAMESPACES.A_PRIME,
-            rawKey          : explicitMetaKey,
-            evidenceSource  : 'a-prime'
-        };
-    }
+    const threadId = normalizeBoundedString(meta.threadId);
+    if (!threadId) return null;
 
-    const candidates = [
-        [HARNESS_NAMESPACES.CODEX_THREAD, ['openai/threadId', 'codex/threadId', 'codex/thread_id', 'threadId', 'thread_id']],
-        [HARNESS_NAMESPACES.A_PRIME, ['openai/session', 'openai/conversationId', 'conversationId', 'conversation_id']],
-        [HARNESS_NAMESPACES.CODEX_SESSION_TREE, ['codex/sessionTreeId', 'codex/session_tree_id', 'sessionTreeId', 'session_tree_id']]
-    ];
-
-    for (const [namespace, keys] of candidates) {
-        for (const key of keys) {
-            const val = normalizeBoundedString(meta[key]);
-            if (val) {
-                return {
-                    harnessNamespace: namespace,
-                    rawKey          : val,
-                    evidenceSource  : 'a-prime'
-                };
-            }
-        }
-    }
-
-    return null;
-}
-
-/**
- * @summary Resolves a call-carried `writerTurn` reference to its bound `writerKey` within `ownerScope`.
- *
- * Looks up ONLY the exact turn id carried on this call inside the authenticated owner scope.
- * Never scans active or fresh turn-presence intervals by recency.
- * @param {Object|null|undefined} db Open better-sqlite3 handle.
- * @param {Object} options
- * @param {String} options.ownerScope Authenticated owner scope.
- * @param {String|null|undefined} [options.agentIdentity] Bound `@<identity>` node id when available.
- * @param {String|null|undefined} options.writerTurn Call-carried turn reference.
- * @returns {String|null} Valid bound `writerKey`, or `null` when unbound.
- */
-export function resolveBoundTurnWriterKey(db, {ownerScope, agentIdentity, writerTurn} = {}) {
-    const turnId = normalizeBoundedString(writerTurn, MAX_WRITER_STAMP_CHARS);
-    if (!turnId || !hasTable(db, 'Nodes')) return null;
-
-    const candidateIdentity = agentIdentity
-        || (ownerScope && ownerScope !== SINGLE_TENANT_OWNER_SCOPE && !ownerScope.includes('::') ? `@${ownerScope}` : null);
-
-    if (candidateIdentity) {
-        const nodeId = `AGENT_TURN_PRESENCE:${candidateIdentity}:${turnId}`;
-        const row    = db.prepare('SELECT data FROM Nodes WHERE id = ? LIMIT 1').get(nodeId);
-
-        if (row?.data) {
-            try {
-                const props       = JSON.parse(row.data)?.properties || {};
-                const rowOwner    = normalizeIdentityToken(props.userId) || normalizeIdentityToken(props.agentIdentity);
-                const ownerMatches = ownerScope === SINGLE_TENANT_OWNER_SCOPE
-                    || rowOwner === ownerScope
-                    || ownerScope.endsWith(`::${rowOwner}`);
-
-                if (ownerMatches) {
-                    const key = normalizeBoundedString(props.writerKey, MAX_WRITER_STAMP_CHARS);
-                    if (key) return key;
-                }
-            } catch {
-                // Ignore corrupt JSON and fall through cleanly.
-            }
-        }
-    }
-
-    if (ownerScope !== SINGLE_TENANT_OWNER_SCOPE) {
-        const principal = ownerScope.includes('::') ? ownerScope.split('::').at(-1) : ownerScope;
-        const rows      = db.prepare(`
-            SELECT DISTINCT json_extract(data, '$.properties.writerKey') AS writerKey
-            FROM Nodes
-            WHERE json_extract(data, '$.label') = 'AGENT_MEMORY'
-              AND json_extract(data, '$.properties.writerTurn') = ?
-              AND json_extract(data, '$.properties.writerKey') IS NOT NULL
-              AND (
-                  json_extract(data, '$.properties.userId') = ?
-                  OR json_extract(data, '$.properties.agentIdentity') = ?
-              )
-        `).all(turnId, principal, `@${principal}`)
-            .map(row => normalizeBoundedString(row.writerKey, MAX_WRITER_STAMP_CHARS))
-            .filter(Boolean);
-
-        if (rows.length === 1) return rows[0];
-    }
-
-    return null;
+    return {
+        harnessNamespace: HARNESS_NAMESPACES.CODEX_THREAD,
+        rawKey          : threadId,
+        evidenceSource  : 'a-prime'
+    };
 }
 
 /**
  * @summary Extracts the highest-precedence call-carried evidence for logical session resolution.
- * Never consults turn presence intervals for attribution.
- * @param {Object|null|undefined} db
- * @param {Object} options
+ * Accepts only stamped `writerKey` or Codex's `_meta.threadId`; never consults turn presence.
+ * @param {Object} [options]
  * @param {String|null|undefined} [options.writerKey]
- * @param {String|null|undefined} [options.writerTurn]
  * @param {Object|null|undefined} [options.context]
- * @param {Function} [options.isTransportMultiConversation]
  * @returns {{ownerScope: String, harnessNamespace: String, rawKey: String, evidenceSource: String}|null}
  */
-export function extractCallEvidence(db, {
-    writerKey,
-    writerTurn,
-    context = {},
-    isTransportMultiConversation
-} = {}) {
-    const ownerScope = resolveOwnerScope(context);
-
+export function extractCallEvidence({writerKey, context = {}} = {}) {
+    const ownerScope     = resolveOwnerScope(context);
     const validWriterKey = normalizeBoundedString(writerKey, MAX_WRITER_STAMP_CHARS);
+
     if (validWriterKey) {
         return {
             ownerScope,
@@ -299,30 +201,6 @@ export function extractCallEvidence(db, {
         return {
             ownerScope,
             ...aPrime
-        };
-    }
-
-    const boundWriterKey = resolveBoundTurnWriterKey(db, {
-        ownerScope,
-        agentIdentity: context?.agentIdentityNodeId,
-        writerTurn
-    });
-    if (boundWriterKey) {
-        return {
-            ownerScope,
-            harnessNamespace: HARNESS_NAMESPACES.WRITER_KEY,
-            rawKey          : boundWriterKey,
-            evidenceSource  : 'bound-turn-ref'
-        };
-    }
-
-    const transportId = normalizeBoundedString(context?.sessionId);
-    if (context?.transportExclusive === true && transportId && !isTransportMultiConversation?.(transportId)) {
-        return {
-            ownerScope,
-            harnessNamespace: HARNESS_NAMESPACES.EXCLUSIVE_TRANSPORT,
-            rawKey          : transportId,
-            evidenceSource  : 'exclusive-transport'
         };
     }
 
@@ -428,7 +306,7 @@ export function ensureSessionBinding(db, {
  * @summary Validates that an explicit `sessionId` does not violate cross-owner exclusivity.
  * Always rejects when `sessionId` is bound in `SessionBindings` to a different `owner_scope`.
  * When `includeUnboundMemories` is true (sunset handover `originSessionId` attribution and
- * verified retirement paths), also rejects when unbound `AGENT_MEMORY` rows belong to another
+ * settled-sunset retirement), also rejects when unbound `AGENT_MEMORY` rows belong to another
  * owner; `add_memory` leaves this false so distinct tenants may write unbound explicit sessions
  * under their own authenticated `req.auth` `userId` without granting cross-tenant ownership.
  * @param {Object|null|undefined} db
@@ -535,79 +413,96 @@ function isSessionBoundToOtherConversation(db, {ownerScope, sessionId, harnessNa
 
 /**
  * @summary Resolves the logical Memory Core session id for `add_memory` (AC-1, AC-2, AC-3).
+ *
+ * Never refuses a save for its grouping: when an explicit `sessionId` conflicts with the caller's
+ * verified binding — including when it belongs to another conversation or another owner — the write
+ * is kept under the caller's own bound (or isolated) session and `groupingResponse.sessionBindingConflict`
+ * names both ids alongside `SESSION_BINDING_CONFLICT`.
  * @param {Object|null|undefined} db
  * @param {Object} options
  * @param {String|null|undefined} [options.explicitSessionId]
  * @param {String|null|undefined} [options.writerKey]
- * @param {String|null|undefined} [options.writerTurn]
  * @param {Object|null|undefined} [options.context]
  * @param {Number} [options.now=Date.now()]
  * @param {Map<String, String>} [options.fallbackMap]
- * @param {Function} [options.isTransportMultiConversation]
- * @param {Function} [options.onTransportConversation]
- * @returns {Object} Either `{sessionId, groupingStatus, groupingMetadata, evidenceSource}` or a structured conflict/ownership error envelope.
+ * @returns {{sessionId: String, groupingStatus: 'bound'|'explicit'|'unresolved', groupingMetadata: Object, groupingResponse: Object, evidenceSource: String|null}}
  */
 export function resolveSessionForMemoryWrite(db, {
     explicitSessionId,
     writerKey,
-    writerTurn,
     context = {},
     now = Date.now(),
-    fallbackMap,
-    isTransportMultiConversation,
-    onTransportConversation
+    fallbackMap
 } = {}) {
-    const ownerScope = resolveOwnerScope(context);
-    const evidence   = extractCallEvidence(db, {writerKey, writerTurn, context, isTransportMultiConversation});
+    const ownerScope  = resolveOwnerScope(context);
+    const evidence    = extractCallEvidence({writerKey, context});
+    const hasExplicit = explicitSessionId !== undefined && explicitSessionId !== null
+        && (typeof explicitSessionId !== 'string' || explicitSessionId.trim() !== '');
 
-    if (evidence && evidence.evidenceSource !== 'exclusive-transport' && context?.sessionId) {
-        onTransportConversation?.(
-            context.sessionId,
-            computeSessionKeyDigest(evidence.ownerScope, evidence.harnessNamespace, evidence.rawKey)
-        );
-    }
-
-    if (explicitSessionId !== undefined && explicitSessionId !== null && explicitSessionId !== '') {
-        const ownership = validateExplicitSessionOwnership(db, {ownerScope, sessionId: explicitSessionId});
-        if (!ownership.ok) {
-            return {
-                error    : ownership.error,
-                message  : ownership.message,
-                code     : ownership.code,
-                sessionId: explicitSessionId
-            };
-        }
-
-        const normalizedExplicit = String(explicitSessionId).trim();
+    if (hasExplicit) {
+        const normalizedExplicit = normalizeBoundedString(explicitSessionId, MAX_WRITER_STAMP_CHARS);
+        const requestedLabel     = normalizedExplicit || String(explicitSessionId).trim().slice(0, MAX_CARRIER_KEY_CHARS);
 
         if (evidence) {
             const keyDigest = computeSessionKeyDigest(evidence.ownerScope, evidence.harnessNamespace, evidence.rawKey);
             const existing  = lookupSessionBinding(db, {...evidence, fallbackMap});
 
-            if (existing && existing.sessionId !== normalizedExplicit) {
+            if (existing) {
+                if (normalizedExplicit && existing.sessionId === normalizedExplicit) {
+                    return {
+                        sessionId       : existing.sessionId,
+                        groupingStatus  : 'bound',
+                        groupingMetadata: {},
+                        groupingResponse: {},
+                        evidenceSource  : evidence.evidenceSource
+                    };
+                }
+
                 return {
-                    error         : 'Session binding conflict',
-                    message       : `Explicit sessionId '${normalizedExplicit}' conflicts with the verified binding '${existing.sessionId}' for this conversation.`,
-                    code          : SESSION_CONFLICT_CODE,
-                    sessionId     : normalizedExplicit,
-                    boundSessionId: existing.sessionId,
-                    evidenceSource: evidence.evidenceSource
+                    sessionId       : existing.sessionId,
+                    groupingStatus  : 'bound',
+                    groupingMetadata: {},
+                    groupingResponse: {
+                        sessionBindingConflict: buildConflictPayload({
+                            requestedSessionId: requestedLabel,
+                            savedSessionId    : existing.sessionId,
+                            message           : `Explicit sessionId '${requestedLabel}' conflicts with this conversation's bound session '${existing.sessionId}'; saved under '${existing.sessionId}'.`
+                        })
+                    },
+                    evidenceSource  : evidence.evidenceSource
                 };
             }
 
-            if (isSessionBoundToOtherConversation(db, {
+            const ownership = normalizedExplicit
+                ? validateExplicitSessionOwnership(db, {ownerScope, sessionId: normalizedExplicit})
+                : {ok: false, code: INVALID_SESSION_ID_CODE};
+            const otherConv = ownership.ok && isSessionBoundToOtherConversation(db, {
                 ownerScope      : evidence.ownerScope,
                 sessionId       : normalizedExplicit,
                 harnessNamespace: evidence.harnessNamespace,
                 keyDigest
-            })) {
+            });
+
+            if (!ownership.ok || otherConv) {
+                const ensured = ensureSessionBinding(db, {...evidence, now, fallbackMap});
+                const reason  = !normalizedExplicit
+                    ? 'is invalid'
+                    : !ownership.ok
+                        ? 'belongs to another owner'
+                        : 'is already bound to another conversation';
+
                 return {
-                    error         : 'Session binding conflict',
-                    message       : `Explicit sessionId '${normalizedExplicit}' is already bound to a different conversation in this owner scope.`,
-                    code          : SESSION_CONFLICT_CODE,
-                    sessionId     : normalizedExplicit,
-                    boundSessionId: normalizedExplicit,
-                    evidenceSource: evidence.evidenceSource
+                    sessionId       : ensured.sessionId,
+                    groupingStatus  : 'bound',
+                    groupingMetadata: {},
+                    groupingResponse: {
+                        sessionBindingConflict: buildConflictPayload({
+                            requestedSessionId: requestedLabel,
+                            savedSessionId    : ensured.sessionId,
+                            message           : `Explicit sessionId '${requestedLabel}' ${reason}; saved under this conversation's bound session '${ensured.sessionId}'.`
+                        })
+                    },
+                    evidenceSource  : evidence.evidenceSource
                 };
             }
 
@@ -620,12 +515,17 @@ export function resolveSessionForMemoryWrite(db, {
 
             if (ensured.sessionId !== normalizedExplicit) {
                 return {
-                    error         : 'Session binding conflict',
-                    message       : `Explicit sessionId '${normalizedExplicit}' conflicts with the verified binding '${ensured.sessionId}' for this conversation.`,
-                    code          : SESSION_CONFLICT_CODE,
-                    sessionId     : normalizedExplicit,
-                    boundSessionId: ensured.sessionId,
-                    evidenceSource: evidence.evidenceSource
+                    sessionId       : ensured.sessionId,
+                    groupingStatus  : 'bound',
+                    groupingMetadata: {},
+                    groupingResponse: {
+                        sessionBindingConflict: buildConflictPayload({
+                            requestedSessionId: normalizedExplicit,
+                            savedSessionId    : ensured.sessionId,
+                            message           : `Explicit sessionId '${normalizedExplicit}' conflicts with this conversation's bound session '${ensured.sessionId}'; saved under '${ensured.sessionId}'.`
+                        })
+                    },
+                    evidenceSource  : evidence.evidenceSource
                 };
             }
 
@@ -633,7 +533,32 @@ export function resolveSessionForMemoryWrite(db, {
                 sessionId       : ensured.sessionId,
                 groupingStatus  : 'bound',
                 groupingMetadata: {},
+                groupingResponse: {},
                 evidenceSource  : evidence.evidenceSource
+            };
+        }
+
+        const ownership = normalizedExplicit
+            ? validateExplicitSessionOwnership(db, {ownerScope, sessionId: normalizedExplicit})
+            : {ok: false, code: INVALID_SESSION_ID_CODE};
+
+        if (!ownership.ok) {
+            const isolatedId = crypto.randomUUID();
+            const reason     = !normalizedExplicit ? 'is invalid' : 'belongs to another owner';
+
+            return {
+                sessionId       : isolatedId,
+                groupingStatus  : 'unresolved',
+                groupingMetadata: {groupingStatus: 'unresolved'},
+                groupingResponse: {
+                    groupingHint          : buildUnresolvedHint(isolatedId),
+                    sessionBindingConflict: buildConflictPayload({
+                        requestedSessionId: requestedLabel,
+                        savedSessionId    : isolatedId,
+                        message           : `Explicit sessionId '${requestedLabel}' ${reason}; saved under isolated session '${isolatedId}'.`
+                    })
+                },
+                evidenceSource  : null
             };
         }
 
@@ -641,6 +566,7 @@ export function resolveSessionForMemoryWrite(db, {
             sessionId       : normalizedExplicit,
             groupingStatus  : 'explicit',
             groupingMetadata: {},
+            groupingResponse: {},
             evidenceSource  : 'explicit'
         };
     }
@@ -651,16 +577,21 @@ export function resolveSessionForMemoryWrite(db, {
             sessionId       : ensured.sessionId,
             groupingStatus  : 'bound',
             groupingMetadata: {},
+            groupingResponse: {},
             evidenceSource  : evidence.evidenceSource
         };
     }
 
     // AC-2: no call-carried evidence and no explicit id -> isolated opaque id marked unresolved,
-    // echoed back as `sessionId` for Option C continuation; never joins a shared transport.
+    // echoed back as `sessionId` with an actionable continuation hint; never joins a shared transport.
+    const isolatedId = crypto.randomUUID();
     return {
-        sessionId       : crypto.randomUUID(),
+        sessionId       : isolatedId,
         groupingStatus  : 'unresolved',
         groupingMetadata: {groupingStatus: 'unresolved'},
+        groupingResponse: {
+            groupingHint: buildUnresolvedHint(isolatedId)
+        },
         evidenceSource  : null
     };
 }
@@ -675,42 +606,30 @@ export function resolveSessionForMemoryWrite(db, {
  */
 export function resolveServerSessionIdForMessage(db, {
     writerKey,
-    writerTurn,
     context = {},
     now = Date.now(),
-    fallbackMap,
-    isTransportMultiConversation,
-    onTransportConversation
+    fallbackMap
 } = {}) {
-    const evidence = extractCallEvidence(db, {writerKey, writerTurn, context, isTransportMultiConversation});
+    const evidence = extractCallEvidence({writerKey, context});
     if (!evidence) return null;
-
-    if (evidence.evidenceSource !== 'exclusive-transport' && context?.sessionId) {
-        onTransportConversation?.(
-            context.sessionId,
-            computeSessionKeyDigest(evidence.ownerScope, evidence.harnessNamespace, evidence.rawKey)
-        );
-    }
 
     return ensureSessionBinding(db, {...evidence, now, fallbackMap}).sessionId;
 }
 
 /**
  * @summary Read-only logical session lookup for `HealthService` (AC-6 / S1).
- * Returns the bound logical session id when call-carried or exclusive-transport evidence matches an
- * existing binding, or `null` when unbound. Never mints and never consults turn presence.
+ * Returns the bound logical session id when call-carried evidence matches an existing binding, or
+ * `null` when unbound. Never mints and never consults turn presence.
  * @param {Object|null|undefined} db
  * @param {Object} options
  * @returns {String|null}
  */
 export function resolveLogicalSessionId(db, {
     writerKey,
-    writerTurn,
     context = {},
-    fallbackMap,
-    isTransportMultiConversation
+    fallbackMap
 } = {}) {
-    const evidence = extractCallEvidence(db, {writerKey, writerTurn, context, isTransportMultiConversation});
+    const evidence = extractCallEvidence({writerKey, context});
     if (!evidence) return null;
 
     return lookupSessionBinding(db, {...evidence, fallbackMap})?.sessionId ?? null;
@@ -1009,132 +928,4 @@ export function retireSessionFromSettledSunsetReceipt(db, {
     }
 
     return finalizeLogicalSession(db, targetSessionId, {now});
-}
-
-/**
- * @summary Verifies and applies a conversation-scoped permanent retirement (AC-5 / S3).
- * Refuses non-retirement lifecycle events (`stop`, `presence-expiry`, `session-end`, `transport-close`).
- * @param {Object|null|undefined} db
- * @param {Object} options
- * @param {String} [options.reason='explicit-close']
- * @param {String|null} [options.sessionId=null]
- * @param {String|null} [options.writerKey=null]
- * @param {String|null} [options.conversationKey=null]
- * @param {String|null} [options.harnessNamespace=null]
- * @param {String|null} [options.receiptId=null]
- * @param {Object} [options.context={}]
- * @param {Number} [options.now=Date.now()]
- * @returns {Object}
- */
-export function retireVerifiedSession(db, {
-    reason = 'explicit-close',
-    sessionId = null,
-    writerKey = null,
-    conversationKey = null,
-    harnessNamespace = null,
-    receiptId = null,
-    context = {},
-    now = Date.now()
-} = {}) {
-    if (!VERIFIED_RETIREMENT_REASONS.has(reason)) {
-        return {
-            finalized: false,
-            error    : 'Unverified retirement reason',
-            message  : `Lifecycle signal '${String(reason)}' cannot finalize a logical session; only a verified settled sunset receipt or explicit close may set finalized_at.`,
-            code     : UNVERIFIED_RETIREMENT_REASON_CODE
-        };
-    }
-
-    const ownerScope = resolveOwnerScope(context);
-
-    if (reason === 'settled-sunset-receipt') {
-        const retired = retireSessionFromSettledSunsetReceipt(db, {
-            identity         : context?.agentIdentityNodeId || context?.userId || (ownerScope === SINGLE_TENANT_OWNER_SCOPE ? null : ownerScope),
-            receiptId,
-            fallbackSessionId: sessionId,
-            now
-        });
-
-        if (!retired.finalized) {
-            return {
-                finalized: false,
-                error    : 'Unverified sunset retirement',
-                message  : `Sunset receipt '${String(receiptId)}' could not be verified as a settled retirement (${retired.reason}).`,
-                code     : UNVERIFIED_RETIREMENT_REASON_CODE
-            };
-        }
-
-        return {
-            success              : true,
-            sessionId            : retired.sessionId,
-            finalized            : true,
-            alreadyFinalized     : retired.alreadyFinalized,
-            finalizedAt          : new Date(retired.finalizedAt).toISOString(),
-            queuedForFinalSummary: retired.queuedForFinalSummary
-        };
-    }
-
-    const mergedContext = conversationKey
-        ? {...context, conversationKey, ...(harnessNamespace ? {harnessNamespace} : {})}
-        : context;
-    const evidence = extractCallEvidence(db, {writerKey, context: mergedContext});
-    const bound    = evidence ? lookupSessionBinding(db, evidence) : null;
-
-    if (sessionId) {
-        const ownership = validateExplicitSessionOwnership(db, {
-            ownerScope,
-            sessionId,
-            includeUnboundMemories: true
-        });
-        if (!ownership.ok) {
-            return {
-                finalized: false,
-                error    : ownership.error,
-                message  : ownership.message,
-                code     : ownership.code,
-                sessionId
-            };
-        }
-
-        const normalized = String(sessionId).trim();
-        if (bound && bound.sessionId !== normalized) {
-            return {
-                finalized     : false,
-                error         : 'Session binding conflict',
-                message       : `Explicit sessionId '${normalized}' conflicts with the verified binding '${bound.sessionId}' for this conversation.`,
-                code          : SESSION_CONFLICT_CODE,
-                sessionId     : normalized,
-                boundSessionId: bound.sessionId
-            };
-        }
-
-        const retired = finalizeLogicalSession(db, normalized, {now});
-        return {
-            success              : retired.finalized,
-            sessionId            : normalized,
-            finalized            : retired.finalized,
-            alreadyFinalized     : retired.alreadyFinalized,
-            finalizedAt          : retired.finalizedAt != null ? new Date(retired.finalizedAt).toISOString() : null,
-            queuedForFinalSummary: retired.queuedForFinalSummary
-        };
-    }
-
-    if (!bound?.sessionId) {
-        return {
-            finalized: false,
-            error    : 'Session not found',
-            message  : 'Explicit close requires an owner-validated sessionId or a verified binding key.',
-            code     : 'SESSION_NOT_FOUND'
-        };
-    }
-
-    const retired = finalizeLogicalSession(db, bound.sessionId, {now});
-    return {
-        success              : retired.finalized,
-        sessionId            : bound.sessionId,
-        finalized            : retired.finalized,
-        alreadyFinalized     : retired.alreadyFinalized,
-        finalizedAt          : retired.finalizedAt != null ? new Date(retired.finalizedAt).toISOString() : null,
-        queuedForFinalSummary: retired.queuedForFinalSummary
-    };
 }

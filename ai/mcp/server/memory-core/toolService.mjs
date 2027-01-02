@@ -540,8 +540,9 @@ export function composeMemoryCoreHealthcheck({
  * projection so graph saturation cannot withhold the write receipt.
  *
  * The server-owned logical Memory Core session rides as an option, resolved through the same
- * call-carried binding as `add_memory`. Without a binding it passes `null` so
- * Option C callers retain their owner-validated `originSessionId`. The wire cannot set it.
+ * call-carried binding as `add_memory`, and is echoed back as `sessionId` on the response so a
+ * stamped seat can learn its session id before its first `add_memory`. Without a binding it passes
+ * `null` so Option C callers retain their owner-validated `originSessionId`. The wire cannot set it.
  * @param {Object} args add_message arguments.
  * @returns {Promise<Object>}
  */

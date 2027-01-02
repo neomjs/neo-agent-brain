@@ -423,12 +423,6 @@ paths:
           description: "Optional writer key stamped by a harness hook for read-only logical session lookup. Never set by hand."
           schema:
             type: string
-        - name: writerTurn
-          in: query
-          required: false
-          description: "Optional turn id stamped by a harness hook for read-only logical session lookup. Never set by hand."
-          schema:
-            type: string
       responses:
         '200':
           description: Server is healthy and database is accessible
@@ -1159,7 +1153,7 @@ paths:
         `memoryWalDrain`: `allWritesSemanticallyQueryable: true` (equivalently
         `pendingDrainDepth: 0`) is the only state meaning every accepted write is in the vector store.
 
-        **Session Isolation:** If `sessionId` is omitted, the server resolves one opaque logical session ID from call-carried binding evidence (stamped `writerKey`, A' key, bound `writerTurn`, or proven-exclusive transport) — never turn presence or a shared transport. Unstamped calls receive an isolated unresolved ID echoed back for explicit continuation.
+        **Session Isolation:** If `sessionId` is omitted, the server resolves one opaque logical session ID from call-carried binding evidence (stamped `writerKey` or Codex `_meta.threadId`) — never turn presence or a shared transport. Unstamped calls receive an isolated unresolved ID with `groupingHint` to pass on the next save. A conflicting explicit `sessionId` never refuses the save: the memory is stored under the caller's own session and `sessionBindingConflict` reports both IDs with `SESSION_BINDING_CONFLICT`.
       tags: [Memories]
       requestBody:
         required: true
@@ -3003,6 +2997,9 @@ paths:
                   status:
                     type: string
                     enum: [sent]
+                  sessionId:
+                    type: string
+                    description: "Resolved logical Memory Core session ID when the call carried binding evidence (writerKey or _meta.threadId); omitted when unbound."
                   projectionStatus:
                     type: string
                     enum: [pending]
@@ -5801,7 +5798,7 @@ components:
             logicalId:
               type: string
               nullable: true
-              description: Resolved logical Memory Core session ID from call-carried or exclusive-transport binding; null when no binding exists.
+              description: Resolved logical Memory Core session ID from call-carried binding (writerKey or _meta.threadId); null when no binding exists.
               example: "550e8400-e29b-41d4-a716-446655440000"
             transportId:
               type: string
@@ -6047,7 +6044,7 @@ components:
           example: "Opened policy PR with green CI and requested cross-family review. After human merge, rebase the pending Dependabot PR, run fresh CI, and verify that merge skips publication and tagging."
         sessionId:
           type: string
-          description: Optional logical Memory Core session ID validated inside the authenticated owner scope. If omitted, the server resolves one opaque logical ID from call-carried binding evidence (stamped writerKey, A' conversation key, bound writerTurn, or proven-exclusive transport) — never turn presence or a shared transport; unstamped calls receive an isolated unresolved ID echoed back for explicit continuation.
+          description: Optional logical Memory Core session ID validated inside the authenticated owner scope. If omitted, the server resolves one opaque logical ID from call-carried binding evidence (stamped writerKey or Codex _meta.threadId) — never turn presence or a shared transport; unstamped calls receive an isolated unresolved ID with groupingHint to pass on the next save. Conflicting explicit IDs still save under the caller's own session and report sessionBindingConflict.
           example: "550e8400-e29b-41d4-a716-446655440000"
         agent:
           type: string
@@ -6354,6 +6351,26 @@ components:
           enum: [bound, explicit, unresolved]
           description: How the write's logical sessionId was resolved (bound via call-carried key, explicit validated id, or isolated unresolved id).
           example: "bound"
+        groupingHint:
+          type: string
+          description: Present when `groupingStatus === 'unresolved'`; instructs the caller to pass the returned `sessionId` with the next save.
+        sessionBindingConflict:
+          type: object
+          description: Present only when an explicit `sessionId` conflicted with the caller's verified binding or belonged to another conversation or owner. The save still succeeds under `sessionId`.
+          required: [code, requestedSessionId, savedSessionId, message]
+          properties:
+            code:
+              type: string
+              enum: [SESSION_BINDING_CONFLICT]
+            requestedSessionId:
+              type: string
+              description: The conflicting explicit `sessionId` supplied by the caller.
+            savedSessionId:
+              type: string
+              description: The caller's own session ID under which the memory was saved (matches top-level `sessionId`).
+            message:
+              type: string
+              description: Human-readable explanation naming both session IDs.
         timestamp:
           type: string
           format: date-time

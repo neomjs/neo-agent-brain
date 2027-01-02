@@ -26,8 +26,7 @@ import {
     resolveLogicalSessionId          as lookupLogicalSessionId,
     resolveOwnerScope,
     resolveServerSessionIdForMessage as resolveMessageSessionId,
-    resolveSessionForMemoryWrite     as resolveMemorySessionWrite,
-    retireVerifiedSession
+    resolveSessionForMemoryWrite     as resolveMemorySessionWrite
 } from './helpers/sessionBindingStore.mjs';
 import crypto                                                from 'crypto';
 import GraphService                                          from './GraphService.mjs';
@@ -314,8 +313,7 @@ class SessionService extends Base {
     construct(config) {
         super.construct(config);
 
-        this._transportConversationDigests = new Map();
-        this._degradedSessionBindings      = new Map();
+        this._degradedSessionBindings = new Map();
 
         logger.info(`[SessionService] Initialized new fallback session: ${this._legacySessionId}`);
 
@@ -363,56 +361,18 @@ class SessionService extends Base {
     }
 
     /**
-     * @summary Records a distinct conversation digest observed on a transport so multi-conversation
-     * transports can never be mistaken for proven-exclusive single-conversation transports.
-     * @param {String} transportId
-     * @param {String} keyDigest
-     */
-    noteTransportConversation(transportId, keyDigest) {
-        if (!transportId || !keyDigest) return;
-        let seen = this._transportConversationDigests.get(transportId);
-        if (!seen) {
-            seen = new Set();
-            this._transportConversationDigests.set(transportId, seen);
-        }
-        seen.add(keyDigest);
-    }
-
-    /**
-     * @summary Returns true when more than one distinct conversation key has been observed on `transportId`.
-     * @param {String} transportId
-     * @returns {Boolean}
-     */
-    isTransportMultiConversation(transportId) {
-        return (this._transportConversationDigests.get(transportId)?.size || 0) > 1;
-    }
-
-    /**
-     * @summary Releases transport-only tracking when a Streamable HTTP transport closes.
-     * Never queues or finalizes logical session summary work.
-     * @param {String} transportId
-     */
-    clearTransportTracking(transportId) {
-        transportId && this._transportConversationDigests.delete(transportId);
-    }
-
-    /**
      * @summary Resolves the logical Memory Core session id for an `add_memory` write.
      * @param {Object} [options]
      * @param {String} [options.sessionId] Explicit caller-supplied session id (Option C).
      * @param {String} [options.writerKey] Stamped writerKey carried on the call.
-     * @param {String} [options.writerTurn] Stamped writerTurn carried on the call.
-     * @returns {Object} Resolved session descriptor or structured conflict/ownership error envelope.
+     * @returns {Object} Resolved session descriptor (never refuses a save for its grouping).
      */
-    resolveSessionForMemoryWrite({sessionId, writerKey, writerTurn} = {}) {
+    resolveSessionForMemoryWrite({sessionId, writerKey} = {}) {
         return resolveMemorySessionWrite(getGraphDb(), {
-            explicitSessionId           : sessionId,
+            explicitSessionId: sessionId,
             writerKey,
-            writerTurn,
-            context                     : RequestContextService.get() || {},
-            fallbackMap                 : this._degradedSessionBindings,
-            isTransportMultiConversation: id => this.isTransportMultiConversation(id),
-            onTransportConversation     : (id, digest) => this.noteTransportConversation(id, digest)
+            context          : RequestContextService.get() || {},
+            fallbackMap      : this._degradedSessionBindings
         });
     }
 
@@ -425,12 +385,9 @@ class SessionService extends Base {
      */
     resolveServerSessionIdForMessage(args = {}) {
         return resolveMessageSessionId(getGraphDb(), {
-            writerKey                   : args?.writerKey,
-            writerTurn                  : args?.writerTurn,
-            context                     : RequestContextService.get() || {},
-            fallbackMap                 : this._degradedSessionBindings,
-            isTransportMultiConversation: id => this.isTransportMultiConversation(id),
-            onTransportConversation     : (id, digest) => this.noteTransportConversation(id, digest)
+            writerKey  : args?.writerKey,
+            context    : RequestContextService.get() || {},
+            fallbackMap: this._degradedSessionBindings
         });
     }
 
@@ -442,23 +399,9 @@ class SessionService extends Base {
      */
     resolveLogicalSessionId(options = {}) {
         return lookupLogicalSessionId(getGraphDb(), {
-            writerKey                   : options?.writerKey,
-            writerTurn                  : options?.writerTurn,
-            context                     : RequestContextService.get() || {},
-            fallbackMap                 : this._degradedSessionBindings,
-            isTransportMultiConversation: id => this.isTransportMultiConversation(id)
-        });
-    }
-
-    /**
-     * @summary Applies a verified, conversation-scoped permanent retirement to a logical session.
-     * @param {Object} [options]
-     * @returns {Object}
-     */
-    retireSession(options = {}) {
-        return retireVerifiedSession(getGraphDb(), {
-            ...options,
-            context: options?.context ?? (RequestContextService.get() || {})
+            writerKey  : options?.writerKey,
+            context    : RequestContextService.get() || {},
+            fallbackMap: this._degradedSessionBindings
         });
     }
 

@@ -299,6 +299,37 @@ test.describe('ai/daemons/wake/sunsetReceipt — the wake time a handover stores
         expect(store({to: '@peer', serverSessionId: 'mc-1'})).toEqual({})
     });
 
+    test('omits a foreign originSessionId under Option C instead of rejecting the handover (#1885)', () => {
+        const db = graph();
+        db.exec(`
+            CREATE TABLE SessionBindings (
+                owner_scope TEXT NOT NULL,
+                harness_namespace TEXT NOT NULL,
+                key_digest TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (owner_scope, harness_namespace, key_digest)
+            );
+        `);
+        db.prepare(`
+            INSERT INTO SessionBindings (owner_scope, harness_namespace, key_digest, session_id, created_at, updated_at)
+            VALUES ('other-seat', 'writer-key', 'deadbeef', 'foreign-session-1', 1, 1)
+        `).run();
+        put(db, 'WAKE_SUB:rotate', 'WAKE_SUBSCRIPTION', {agentIdentity: SEAT, trigger: 'SESSION_ROTATE', status: 'active'});
+
+        expect(sunsetProperties(db, {
+            from           : SEAT,
+            to             : SEAT,
+            taggedConcepts : ['sunset-protocol-handover'],
+            serverSessionId: null,
+            originSessionId: 'foreign-session-1',
+            wakeAt         : WAKE,
+            now            : NOW
+        })).toEqual({wakeAt: WAKE});
+        db.close();
+    });
+
     for (const [label, message, reason] of [
         ['a time without its zone',               {wakeAt: '2026-11-16T13:00:00'},                             /Invalid wakeAt .*The plane's clock reads 2026-11-16T05:00:00\.000Z/],
         ['a date without a time',                 {wakeAt: '2026-11-17'},                                      /Invalid wakeAt/],
