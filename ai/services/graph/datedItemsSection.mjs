@@ -39,6 +39,12 @@ export const DATED_ITEMS_NEXT_LIMIT = 3;
 export const LOOK_BACK_KIND = 'look-back';
 
 /**
+ * `kind` of an open P0, which only the operator closes. It needs no date.
+ * @type {String}
+ */
+export const P0_KIND = 'p0';
+
+/**
  * How many days ahead of its date a row already is its owner's next promise.
  * @type {Number}
  */
@@ -220,11 +226,11 @@ export function readDatedItems({
 }
 
 /**
- * @summary Returns the one row a seat has to move first: its look back once it is due, else its open row with the
- * earliest date, overdue or due within {@link NEXT_PROMISE_DAYS}.
+ * @summary Returns the one row a seat has to move first: an open P0, then its look back once it is due, else its open
+ * row with the earliest date, overdue or due within {@link NEXT_PROMISE_DAYS}.
  *
- * The look back comes before an older missed row, because it decides what becomes of that one. A row whose date
- * was moved is still found here, while `overdue` loses it.
+ * A P0 is found without a date, too, and nothing older hides it. The look back comes before an older missed row,
+ * because it decides what becomes of that one. A row whose date was moved is still found here, while `overdue` loses it.
  * @param {Object} options
  * @param {String} options.identity The seat, `@<handle>`.
  * @param {Date|String|Number} [options.now=new Date()]
@@ -233,11 +239,11 @@ export function readDatedItems({
  * @returns {Object|null} The register row, `null` without one or without a readable register.
  */
 export function readNextPromise({identity, now = new Date(), readFile, sourcePath}) {
-    const {overdue, next, today} = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
-          lastDay                = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS),
-          isLookBackDue          = row => row.kind === LOOK_BACK_KIND && row.due <= today;
+    const {overdue, next, missing, today} = readDatedItems({now, owner: identity.replace(/^@/, ''), readFile, sourcePath}),
+          lastDay                         = toUtcDateString(Date.parse(today) + NEXT_PROMISE_DAYS * DAY_MS),
+          isLookBackDue                   = row => row.kind === LOOK_BACK_KIND && row.due <= today;
 
-    return [...overdue, ...next]
+    return [...overdue, ...next, ...missing].find(row => row.kind === P0_KIND) ?? [...overdue, ...next]
         .filter(row => row.due <= lastDay)
         .sort((a, b) => isLookBackDue(b) - isLookBackDue(a) || a.due.localeCompare(b.due))[0] ?? null;
 }

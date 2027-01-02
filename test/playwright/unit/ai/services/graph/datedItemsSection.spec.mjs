@@ -252,6 +252,15 @@ test.describe('datedItemsSection & dated-items-overdue lane (#1576)', () => {
         expect(next([missed, row('look-back', '2026-11-11', lookBack)])).toBe('missed');
         expect(next([missed, row('look-back', '2026-11-10', {...lookBack, state: 'receipted'})])).toBe('missed');
 
+        // an open P0 comes before all of them, whatever its date says
+        const older = [missed, row('look-back', '2026-11-09', lookBack)], p0 = {kind: 'p0'};
+
+        for (const due of [null, undefined, '2026-11-10', '2026-12-24']) {
+            expect(next([...older, row('p0', due, p0)]), String(due)).toBe('p0')
+        }
+        expect(next([...older, row('p0', null, {...p0, state: 'receipted'})])).toBe('look-back');
+        expect(next([...older, row('p0', null, {...p0, owner: 'neo-opus-vega'})])).toBe('look-back');
+
         expect(next([row('in-seven-days', '2026-11-17')])).toBe('in-seven-days');
         expect(next([row('in-eight-days', '2026-11-18')])).toBeNull();
         expect(next([row('no-date', null)])).toBeNull();
