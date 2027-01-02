@@ -171,7 +171,7 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
         // 2. Immediately after clicking "off", model is still unloading -> pendingUnload=true, loadedAgainstDecision=false!
         tick += 5_000;
         const setOff = await dispatchFleetRequest(
-            createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false, reason: 'Open House render'}),
+            createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false, reason: 'Open House render', confirmed: true}),
             FleetControlBridge,
             {ownerPrincipal: 'owner:github:99'}
         );
@@ -314,14 +314,52 @@ test.describe('Fleet wire model-lane verbs — live lms ps read, atomic record w
             {ownerPrincipal: 'owner:github:2'}
         )).toMatchObject({ok: false, status: 'refused', code: 'not-operator'});
 
-        // 7. Verified local non-seat viewer succeeds and stamps server-owned actor.
-        const localOperator = await dispatchFleetRequest(
+        // 7. Verified local non-seat viewer requires confirmed:true before mutating, then succeeds and stamps server-owned actor.
+        for (const badConfirmed of ['yes', 1, null]) {
+            const rejected = await dispatchFleetRequest(
+                createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false, confirmed: badConfirmed}),
+                FleetControlBridge,
+                {local: true, viewer: '@tobiu', runsHere: () => true}
+            );
+            expect(rejected.result).toMatchObject({ok: false, status: 'rejected', code: 'invalid-confirmed'});
+        }
+
+        const unconfirmed = await dispatchFleetRequest(
             createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false, reason: 'Local cockpit click'}),
+            FleetControlBridge,
+            {local: true, viewer: '@tobiu', runsHere: () => true}
+        );
+        expect(unconfirmed.result).toMatchObject({
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required',
+            reason              : 'confirmation-required',
+            lane                : 'chat',
+            enabled             : false
+        });
+        expect(Object.keys(unconfirmed.result.asked).sort()).toEqual([
+            'command', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
+        ]);
+        expect(unconfirmed.result.asked.kind).toBe('model_lane');
+        expect(unconfirmed.result.asked.summary).toContain('LM Studio chat lane: On -> Off');
+        expect(fs.existsSync(recordPath)).toBe(false);
+
+        const localOperator = await dispatchFleetRequest(
+            createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false, reason: 'Local cockpit click', confirmed: true}),
             FleetControlBridge,
             {local: true, viewer: '@tobiu', runsHere: () => true}
         );
         expect(localOperator.result).toMatchObject({ok: true, status: 'ok', changed: true});
         expect(localOperator.result.lanes.chat.by).toBe('local:@tobiu');
+        expect(fs.existsSync(recordPath)).toBe(true);
+
+        // 8. A repeat that changes nothing answers as today even without confirmed.
+        const repeatUnconfirmed = await dispatchFleetRequest(
+            createFleetWireRequest('setModelLaneState', {lane: 'chat', enabled: false}),
+            FleetControlBridge,
+            {local: true, viewer: '@tobiu', runsHere: () => true}
+        );
+        expect(repeatUnconfirmed.result).toMatchObject({ok: true, status: 'ok', changed: false, lane: 'chat', enabled: false});
     });
 });
 
@@ -488,11 +526,32 @@ test.describe('devFleetServer real wiring — model-lane verbs over live HTTP /f
                 memoryBytes: CHAT_BYTES
             });
 
-            // Real HTTP write persists the single JSON record to NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH.
-            const writeRes = await postWire('setModelLaneState', {
+            // Real HTTP write without confirmed returns confirmation-required with 6-key asked and writes nothing.
+            const confirmRes = await postWire('setModelLaneState', {
                 lane   : 'chat',
                 enabled: false,
                 reason : 'Real devFleetServer HTTP switch'
+            });
+            expect(confirmRes.ok).toBe(true);
+            expect(confirmRes.result).toMatchObject({
+                ok                  : false,
+                requiresConfirmation: true,
+                status              : 'confirmation-required',
+                reason              : 'confirmation-required',
+                lane                : 'chat',
+                enabled             : false
+            });
+            expect(Object.keys(confirmRes.result.asked).sort()).toEqual([
+                'command', 'hasHiddenCharacters', 'hiddenCodePoints', 'kind', 'paths', 'summary'
+            ]);
+            expect(fs.existsSync(laneRecordPath)).toBe(false);
+
+            // Real HTTP write with confirmed: true persists the single JSON record to NEO_ORCHESTRATOR_LMS_LANE_RECORD_PATH.
+            const writeRes = await postWire('setModelLaneState', {
+                lane     : 'chat',
+                enabled  : false,
+                reason   : 'Real devFleetServer HTTP switch',
+                confirmed: true
             });
             expect(writeRes.ok).toBe(true);
             expect(writeRes.result).toMatchObject({ok: true, changed: true, lane: 'chat', enabled: false});

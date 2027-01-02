@@ -5,12 +5,15 @@
  *
  * Reads the single decision record at `AiConfig.orchestrator.lms.laneRecordPath` and queries
  * LM Studio live via `lms ps --json` on every read. Admission enforces server-stamped Fleet
- * provenance and refuses seat tokens, registered seat identities, unstamped callers, and
- * caller-supplied provenance fields; interactive human-confirmation gating is not enforced here.
+ * provenance, refuses seat tokens, registered seat identities, unstamped callers, and
+ * caller-supplied provenance fields, and gates lane-changing writes behind `confirmed: true`
+ * (`confirmation-required` carrying the canonical 6-key `asked` prompt).
  */
 import fs                               from 'node:fs';
 import fsPromises                       from 'node:fs/promises';
 import AiConfig                         from '../../config.mjs';
+import {formatPermissionPrompt}         from './acp/permissionFormatting.mjs';
+import {redactValue}                    from './acp/transcriptParts.mjs';
 import {isOwnerPrincipal}               from './SeatOperatorRegistryService.mjs';
 import {describeOperatorSeatConflation} from './operatorSeatConflation.mjs';
 import {fetchLmsLoadedModels}           from '../graph/providerReadinessHelper.mjs';
@@ -35,10 +38,22 @@ export const FORGED_MODEL_LANE_PROVENANCE_KEYS = Object.freeze(new Set([
 ]));
 
 const
-    ALLOWED_SET_KEYS                = new Set(['lane', 'enabled', 'reason']),
+    ALLOWED_SET_KEYS                = new Set(['confirmed', 'enabled', 'lane', 'reason']),
     DEFAULT_UNLOAD_SETTLE_WINDOW_MS = 30_000,
     isPlainObject                   = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v) &&
         [Object.prototype, null].includes(Object.getPrototypeOf(v));
+
+const buildModelLaneConfirmationPrompt = ({lane, enabled, currentEnabled, reason}) => {
+    const
+        fromLabel = currentEnabled ? 'On' : 'Off',
+        toLabel   = enabled ? 'On' : 'Off',
+        suffix    = reason ? ` — ${reason}` : '';
+
+    return formatPermissionPrompt(redactValue({
+        kind    : 'model_lane',
+        rawInput: {command: `LM Studio ${lane} lane: ${fromLabel} -> ${toLabel}${suffix}`}
+    }));
+};
 
 const extractRowMemoryBytes = row => {
     for (const key of ['sizeBytes', 'memoryBytes', 'size']) {
@@ -81,7 +96,7 @@ export function createNotApplicableModelLaneState({reason = 'not-applicable'} = 
 
 /**
  * @summary Validates Fleet transport admission for `setModelLaneState` (refuses seats, unstamped
- * callers, and non-operators; interactive human-confirmation gating is not enforced here).
+ * callers, and non-operators).
  * @param {Object|null} admission
  * @param {Object} [options={}]
  * @returns {{ok: true, actor: String}|{ok: false, code: String, reason: String}}
@@ -118,7 +133,7 @@ export function resolveModelLaneOperatorActor(admission, {listRegisteredSeatIds 
 }
 
 /**
- * @summary Validates `setModelLaneState` parameters (`lane`, `enabled`, optional `reason`).
+ * @summary Validates `setModelLaneState` parameters (`lane`, `enabled`, optional `reason`, optional `confirmed`).
  * @param {*} params
  * @returns {Object}
  */
@@ -132,9 +147,12 @@ export function validateSetModelLaneParams(params) {
     }
     if (!isValidModelLane(params.lane)) return {ok: false, status: 'rejected', code: 'invalid-lane', reason: `Invalid lane '${String(params.lane)}'; expected 'embedding' or 'chat'.`};
     if (typeof params.enabled !== 'boolean') return {ok: false, status: 'rejected', code: 'invalid-enabled', reason: 'enabled must be a boolean.'};
+    if (Object.hasOwn(params, 'confirmed') && typeof params.confirmed !== 'boolean') {
+        return {ok: false, status: 'rejected', code: 'invalid-confirmed', reason: 'confirmed must be a boolean.'};
+    }
     const checkedReason = normalizeLaneReason(params.reason);
     if (!checkedReason.ok) return {ok: false, status: 'rejected', code: 'invalid-reason', reason: checkedReason.error};
-    return {ok: true, lane: params.lane, enabled: params.enabled, reason: checkedReason.value};
+    return {ok: true, confirmed: params.confirmed === true, lane: params.lane, enabled: params.enabled, reason: checkedReason.value};
 }
 
 /**
@@ -270,6 +288,24 @@ export function createModelLaneService({
         const recordPath = resolveRecordPath();
         if (!checkApplicable(recordPath)) {
             return {ok: false, status: 'refused', code: 'not-applicable', reason: 'Model lane control does not apply on this host (no LM Studio lane record declared).'};
+        }
+
+        const currentRead = readModelLaneRecordSync(recordPath, {fallback: lastValidLanes, fsModule});
+        if (!currentRead.brokenRecord && currentRead.lanes[admitted.lane].enabled !== admitted.enabled && admitted.confirmed !== true) {
+            return {
+                ok                  : false,
+                requiresConfirmation: true,
+                status              : 'confirmation-required',
+                reason              : 'confirmation-required',
+                lane                : admitted.lane,
+                enabled             : admitted.enabled,
+                asked               : buildModelLaneConfirmationPrompt({
+                    lane          : admitted.lane,
+                    enabled       : admitted.enabled,
+                    currentEnabled: currentRead.lanes[admitted.lane].enabled,
+                    reason        : admitted.reason
+                })
+            };
         }
 
         const writeResult = await writeModelLaneDecision({
