@@ -2,6 +2,8 @@ import {test, expect} from '@playwright/test';
 import Database       from 'better-sqlite3';
 import {
     agentIdentitiesOf,
+    agentLoginSetOf,
+    identityLoginFieldsOf,
     isMemberIdentityNode,
     memberLoginsOf,
     participationByIdentity,
@@ -76,5 +78,59 @@ test.describe('ai/graph/agentIdentityParticipation', () => {
         expect(agentIdentitiesOf(nodes)).toEqual(['@their-agent']);
         expect(memberLoginsOf(nodes)).toEqual(['their-agent', 'owner-login']);
         expect(memberLoginsOf(nodes, {formerLogins: true})).toEqual(['their-agent', 'their-old-handle', 'owner-login'])
+    });
+
+    test('identityLoginFieldsOf projects accountType, githubLogin, and non-blank formerLogins', () => {
+        expect(identityLoginFieldsOf({
+            id        : '@acme-alpha',
+            properties: {accountType: 'agent', githubLogin: '@acme-alpha', formerLogins: ['@acme-old', '  ', null, 42]}
+        })).toEqual({
+            accountType : 'agent',
+            githubLogin : '@acme-alpha',
+            formerLogins: ['@acme-old']
+        });
+
+        expect(identityLoginFieldsOf({
+            id        : '@acme-owner',
+            properties: {accountType: '  human  ', githubLogin: 'acme-owner'}
+        })).toEqual({
+            accountType : 'human',
+            githubLogin : 'acme-owner',
+            formerLogins: []
+        });
+
+        expect(identityLoginFieldsOf({id: '@missing', properties: {accountType: '   '}})).toEqual({
+            accountType : null,
+            githubLogin : null,
+            formerLogins: []
+        });
+        expect(identityLoginFieldsOf(null)).toEqual({
+            accountType : null,
+            githubLogin : null,
+            formerLogins: []
+        });
+    });
+
+    test('agentLoginSetOf resolves normalized agent logins and formerLogins from nodes and verbose presence rows only', () => {
+        const nodes = [
+            {id: '@acme-alpha', properties: {accountType: 'agent', githubLogin: ' @Acme-Alpha ', formerLogins: ['@Acme-Old', '']}},
+            {id: '@acme-fallback', properties: {accountType: 'agent', githubLogin: null, formerLogins: ['acme-prev']}},
+            {id: '@acme-owner', properties: {accountType: 'human', githubLogin: 'acme-owner', formerLogins: ['old-owner']}},
+            {id: '@acme-sys', properties: {accountType: 'system', githubLogin: 'acme-sys'}},
+            {id: '@acme-stub', properties: {githubLogin: 'acme-stub'}}
+        ];
+
+        expect([...agentLoginSetOf(nodes)].sort()).toEqual(['acme-alpha', 'acme-fallback', 'acme-old', 'acme-prev']);
+        expect([...agentLoginSetOf(nodes, {formerLogins: false})].sort()).toEqual(['acme-alpha', 'acme-fallback']);
+
+        const verboseRows = [
+            {identity: '@acme-alpha', accountType: 'agent', githubLogin: '@Acme-Alpha', formerLogins: ['@Acme-Old']},
+            {identity: '@acme-fallback', accountType: 'agent', githubLogin: null, formerLogins: []},
+            {identity: '@acme-owner', accountType: 'human', githubLogin: 'acme-owner', formerLogins: []}
+        ];
+
+        expect([...agentLoginSetOf(verboseRows)].sort()).toEqual(['acme-alpha', 'acme-fallback', 'acme-old']);
+        expect([...agentLoginSetOf(verboseRows, {formerLogins: false})].sort()).toEqual(['acme-alpha', 'acme-fallback']);
+        expect([...agentLoginSetOf(null)]).toEqual([]);
     })
 });

@@ -1,19 +1,22 @@
 import Base                                                                               from 'neo.mjs/src/core/Base.mjs';
 import {createPlaneMailboxClient}                                                         from '../fleet/planeMailboxClient.mjs';
 import {normalizeAgentIdentity, normalizeExpectedPlaneTarget, normalizeSecureMcpEndpoint} from '../fleet/mcpWireParsing.mjs';
+import {agentLoginSetOf}                                                                  from '../../graph/agentIdentityParticipation.mjs';
 import {buildConservativeTrustByLogin}                                                    from '../../graph/agentIdentityTrust.mjs';
 
 /**
  * @module ai/services/shared/identityTrustClient
- * @summary Read-only Memory Core client for graph-backed author trust tiers via `who_is_online({verbose: true})`.
- * Owns one explicitly bound `planeMailboxClient` connection, short-TTL trust-map cache, and terminal close barrier.
+ * @summary Read-only Memory Core client for graph-backed author trust tiers and agent maintainer logins via
+ * `who_is_online({verbose: true})`. Owns one explicitly bound `planeMailboxClient` connection, one shared
+ * short-TTL `verboseAgentsCache`, and a terminal close barrier.
  */
 
 /** @summary Returns bounded unavailable state without leaking transport diagnostics. */
 const unavailable = code => Object.freeze({state: 'unavailable', code});
 
 /**
- * @summary Owns one explicitly bound, read-only Memory Core connection for reading author trust tiers.
+ * @summary Owns one explicitly bound, read-only Memory Core connection for reading author trust tiers and
+ * agent maintainer logins from verbose presence rows.
  * @class Neo.ai.services.shared.IdentityTrustClient
  * @extends Neo.core.Base
  */
@@ -45,8 +48,8 @@ class IdentityTrustClient extends Base {
     closing = null;
     /** @member {Boolean} closed Prevents reacquisition after disposal. @private */
     closed = false;
-    /** @member {Object|null} trustByLoginCache Short-TTL cache for graph-backed login trust. @private */
-    trustByLoginCache = null;
+    /** @member {Object|null} verboseAgentsCache Shared short-TTL cache for verbose presence rows. @private */
+    verboseAgentsCache = null;
 
     /** @summary Validates bootstrap inputs before allocating the passive transport. @param {Object} config */
     construct(config = {}) {
@@ -90,40 +93,92 @@ class IdentityTrustClient extends Base {
     }
 
     /**
+     * @summary Reads and caches validated `who_is_online({verbose: true})` agent rows across client projections.
+     * Refuses uncached (`null`) when Memory Core is unreachable, returns a non-array `agents` field, reports a
+     * non-wired / zero-confidence `axes.presence.capability`, or (when `requireAccountType` is true) serves
+     * pre-restart rows missing a non-empty string `accountType`. A validly mounted empty table (`agents: []`
+     * with wired presence or omitted axes) remains distinct and caches as `[]`.
+     * @param {Object}  [options]
+     * @param {Number}  [options.maxAgeMs=15000]          Cache TTL in milliseconds (`<= 0` bypasses cache).
+     * @param {Boolean} [options.requireAccountType=false] Require every returned row to carry a non-empty `accountType`.
+     * @returns {Promise<Object[]|null>}
+     * @protected
+     */
+    async readVerboseAgents({maxAgeMs = 15000, requireAccountType = false} = {}) {
+        if (this.closed || this.isDestroying || this.isDestroyed) return null;
+
+        const cached = maxAgeMs > 0 && this.verboseAgentsCache && (Date.now() - this.verboseAgentsCache.fetchedAt) < maxAgeMs
+            ? this.verboseAgentsCache
+            : null;
+
+        if (cached && (!requireAccountType || cached.hasAccountType)) {
+            return cached.agents;
+        }
+
+        const state = await this.connect();
+        if (state.state !== 'bound') {
+            this.verboseAgentsCache = null;
+            return null;
+        }
+
+        try {
+            const result             = await this.planeClient.callTool('who_is_online', {verbose: true});
+            const presenceCapability = result?.axes?.presence?.capability;
+            if (this.closed || this.isDestroying || this.isDestroyed
+                || !Array.isArray(result?.agents)
+                || (presenceCapability && (presenceCapability.state !== 'wired' || presenceCapability.confidence === 'none'))
+            ) {
+                this.verboseAgentsCache = null;
+                return null;
+            }
+
+            const agents         = result.agents;
+            const hasAccountType = !agents.some(row => typeof row?.accountType !== 'string' || !row.accountType.trim());
+
+            if (requireAccountType && !hasAccountType) {
+                this.verboseAgentsCache = null;
+                return null;
+            }
+
+            this.verboseAgentsCache = {agents, hasAccountType, fetchedAt: Date.now()};
+            return agents;
+        } catch {
+            this.verboseAgentsCache = null;
+            return null;
+        }
+    }
+
+    /**
      * @summary Reads graph-backed login -> trustTier map via `who_is_online({verbose: true})`.
-     * Caches a valid non-null `Map<String, String>` for `maxAgeMs` (`maxAgeMs <= 0` bypasses cache).
+     * Shares `verboseAgentsCache` for `maxAgeMs` (`maxAgeMs <= 0` bypasses cache).
      * Errors and malformed/unavailable responses return `null` without caching so callers fail closed.
      * @param {Object} [options]
      * @param {Number} [options.maxAgeMs=15000] Cache TTL in milliseconds (`<= 0` bypasses cache).
      * @returns {Promise<Map<String, String>|null>}
      */
     async readIdentityTrustByLogin({maxAgeMs = 15000} = {}) {
-        if (this.closed || this.isDestroying || this.isDestroyed) return null;
+        const agents = await this.readVerboseAgents({maxAgeMs});
+        return agents ? buildConservativeTrustByLogin(agents) : null;
+    }
 
-        if (maxAgeMs > 0 && this.trustByLoginCache && (Date.now() - this.trustByLoginCache.fetchedAt) < maxAgeMs) {
-            return new Map(this.trustByLoginCache.map);
-        }
-
-        const state = await this.connect();
-        if (state.state !== 'bound') return null;
-
-        try {
-            const result = await this.planeClient.callTool('who_is_online', {verbose: true});
-            if (this.closed || this.isDestroying || this.isDestroyed || !Array.isArray(result?.agents)) return null;
-
-            const map = buildConservativeTrustByLogin(result.agents);
-
-            this.trustByLoginCache = {map, fetchedAt: Date.now()};
-            return new Map(map);
-        } catch {
-            return null;
-        }
+    /**
+     * @summary Reads normalized `accountType === 'agent'` logins (plus `formerLogins`) via `who_is_online({verbose: true})`.
+     * Shares `verboseAgentsCache` with {@link #readIdentityTrustByLogin} so both projections reuse one RPC within TTL.
+     * Returns `null` (uncached) when Memory Core is unreachable, returns malformed data, or serves pre-restart rows
+     * missing a non-empty string `accountType` (while an empty `agents: []` roster returns an empty `Set`).
+     * @param {Object} [options]
+     * @param {Number} [options.maxAgeMs=15000] Cache TTL in milliseconds (`<= 0` bypasses cache).
+     * @returns {Promise<Set<String>|null>}
+     */
+    async readMaintainerLogins({maxAgeMs = 15000} = {}) {
+        const agents = await this.readVerboseAgents({maxAgeMs, requireAccountType: true});
+        return agents ? agentLoginSetOf(agents) : null;
     }
 
     /** @summary Fences new reads and drains initial proof and transport teardown exactly once. @returns {Promise<void>} */
     close() {
-        this.closed            = true;
-        this.trustByLoginCache = null;
+        this.closed             = true;
+        this.verboseAgentsCache = null;
         if (!this.closing) {
             const client = this.planeClient, initialization = this.initialization, stopping = client?.close();
             this.closing = (async () => {

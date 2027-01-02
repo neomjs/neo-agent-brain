@@ -574,4 +574,80 @@ test.describe('Neo.ai.services.github-workflow.toolService — get_discussion_co
             service.destroy();
         }
     });
+
+    test('createGitHubToolService wires readMaintainerLogins through create_issue and manage_issue_assignees while preserving repo-target and write-identity guards', async () => {
+        const {createGitHubToolService} = await import('../../../../../../ai/mcp/server/github-workflow/toolService.mjs');
+        const IssueService              = (await import('../../../../../../ai/services/github-workflow/IssueService.mjs')).default;
+        const GitHubServer              = (await import('../../../../../../ai/mcp/server/github-workflow/Server.mjs')).default;
+
+        const origCreate      = IssueService.createIssue.bind(IssueService);
+        const origManage      = IssueService.manageIssueAssignees.bind(IssueService);
+        const readMaintainers = async () => new Set(['acme-alpha']);
+        const captured        = [];
+        let   identityChecks  = 0;
+        let   identityOk      = true;
+
+        IssueService.createIssue          = async (opts, deps) => { captured.push({kind: 'create', opts, deps}); return {issueNumber: 1, url: 'https://github.com/acme/app/issues/1'}; };
+        IssueService.manageIssueAssignees = async (opts, deps) => { captured.push({kind: 'assign', opts, deps}); return {message: 'ok'}; };
+
+        const service = createGitHubToolService({
+            readMaintainerLogins: readMaintainers,
+            guardOptions        : {
+                assertExpectedIdentity: async () => {
+                    identityChecks++;
+                    return identityOk
+                        ? {ok: true, code: 'OK', reason: null}
+                        : {ok: false, code: 'LOGIN_MISMATCH', reason: 'identity drift'};
+                }
+            }
+        });
+
+        try {
+            // 1. Repository target guard still rejects malformed repo before identity check or service call
+            const badRepo = await service.callTool('create_issue', {repo: '', title: 'bad'});
+            expect(badRepo.code).toBe('REPOSITORY_TARGET_INVALID');
+            expect(identityChecks).toBe(0);
+            expect(captured).toHaveLength(0);
+
+            // 2. Write identity guard still rejects drift before service call
+            identityOk = false;
+            await expect(service.callTool('manage_issue_assignees', {
+                issue_number: 1,
+                action      : 'add',
+                assignees   : ['acme-alpha']
+            })).rejects.toMatchObject({code: 'GITHUB_IDENTITY_MISMATCH'});
+            expect(identityChecks).toBe(1);
+            expect(captured).toHaveLength(0);
+
+            // 3. Valid calls forward readMaintainerLogins via 2nd dependencies arg
+            identityOk = true;
+            await service.callTool('create_issue', {title: 'scoped', assignees: ['acme-alpha']});
+            await service.callTool('manage_issue_assignees', {issue_number: 1, action: 'add', assignees: ['acme-alpha']});
+
+            expect(captured).toHaveLength(2);
+            expect(captured.map(item => item.kind)).toEqual(['create', 'assign']);
+            expect(captured.every(item => item.deps?.readMaintainerLogins === readMaintainers)).toBe(true);
+
+            // 4. Server#readMaintainerLogins delegates to its owned identityTrustClient and fails closed when absent or destroyed
+            const server = Neo.create(GitHubServer);
+            try {
+                expect(await server.readMaintainerLogins()).toBeNull();
+                server.identityTrustClient = {
+                    readMaintainerLogins: async () => new Set(['acme-alpha']),
+                    close               : async () => {},
+                    destroy             : () => {}
+                };
+                expect([...await server.readMaintainerLogins()]).toEqual(['acme-alpha']);
+                const boundService = server.getToolService();
+                expect(typeof boundService.callTool).toBe('function');
+            } finally {
+                server.destroy();
+            }
+            expect(await server.readMaintainerLogins()).toBeNull();
+        } finally {
+            IssueService.createIssue          = origCreate;
+            IssueService.manageIssueAssignees = origManage;
+            service.destroy();
+        }
+    });
 });

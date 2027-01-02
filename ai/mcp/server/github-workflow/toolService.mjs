@@ -542,16 +542,20 @@ export {
 
 /**
  * @summary Builds a Server-owned dispatch table with its qualified family reader, never a process-global reader swap.
- * @param {Object} dependencies Internal dependencies, not MCP arguments.
- * @param {Function} [dependencies.readFamilySource] Reads this Server's bound source for the captured forge viewer.
- * @param {Function} [dependencies.readTrustByLogin] Reads live graph-backed author trust tiers from Memory Core.
+ * @param {Object}   dependencies                        Internal dependencies, not MCP arguments.
+ * @param {Function} [dependencies.readFamilySource]     Reads this Server's bound source for the captured forge viewer.
+ * @param {Function} [dependencies.readTrustByLogin]     Reads live graph-backed author trust tiers from Memory Core.
+ * @param {Function} [dependencies.readMaintainerLogins] Reads live graph-backed agent maintainer logins from Memory Core.
+ * @param {Object}   [dependencies.guardOptions]         Optional write-identity guard seam for unit tests.
  * @returns {Neo.ai.mcp.ToolService} Passive tool registry; the creating Server owns destruction.
  */
-function createGitHubToolService({readFamilySource, readTrustByLogin} = {}) {
+function createGitHubToolService({readFamilySource, readTrustByLogin, readMaintainerLogins, guardOptions} = {}) {
     const mapping = {
         ...serviceMapping,
+        create_issue               : options => IssueService.createIssue(options, {readMaintainerLogins}),
         get_conversation           : options => getConversationRouter(options, {}, {readFamilySource, readTrustByLogin}),
         get_discussion_conversation: options => DiscussionService.getConversation(options, {readTrustByLogin}),
+        manage_issue_assignees     : options => IssueService.manageIssueAssignees(options, {readMaintainerLogins}),
         manage_pr_review           : options => PullRequestService.managePrReview(options, {
             readFamilySource,
             assertViewer: viewer => resolveGitHubIdentityAssertion({
@@ -570,7 +574,7 @@ function createGitHubToolService({readFamilySource, readTrustByLogin} = {}) {
         compactToolSchemas     : true,
         openApiFilePath,
         // Target validation precedes the public-write identity probe.
-        serviceMapping              : guardRepositoryTargetTools(guardGitHubWriteTools(mapping)),
+        serviceMapping              : guardRepositoryTargetTools(guardGitHubWriteTools(mapping, guardOptions)),
         toolListDescriptionMaxLength: 120
     });
 }

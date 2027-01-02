@@ -63,6 +63,12 @@ test.describe('Memory Core graph unavailable guard', () => {
 
             await expect(WakeSubscriptionService.manage({action: 'list'}))
                 .rejects.toThrow('[WakeSubscriptionService.manage] GraphService unavailable: unit graph mount failed');
+
+            await expect(WakeSubscriptionService.whoIsOnline())
+                .rejects.toThrow('[WakeSubscriptionService.whoIsOnline] GraphService unavailable: unit graph mount failed');
+
+            await expect(WakeSubscriptionService.whoIsOnline({verbose: true}))
+                .rejects.toThrow('[WakeSubscriptionService.whoIsOnline] GraphService unavailable: unit graph mount failed');
         });
     });
 

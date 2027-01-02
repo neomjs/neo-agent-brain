@@ -9,7 +9,7 @@ import {projectConversationTrust}                                               
 import {resolveRepositoryTarget}                                                                                                                                                                                                   from './shared/repositoryTarget.mjs';
 import {checkRepoIssueStockAdmission, evaluateIssueStockAdmission, resolveIssueStockCeiling, validateAdmissionException}                                                                                                           from './shared/issueStockAdmission.mjs';
 import {checkLookBackAdmission, resolveLookBackRegister}                                                                                                                                                                           from './shared/lookBackAdmission.mjs';
-import {appendSelfClaimReasonFooter, evaluatePublicSelfClaim, persistSelfClaimAuditComment, validateSelfClaimReason}                                                                                                               from './shared/selfClaimGuard.mjs';
+import {appendSelfClaimReasonFooter, evaluatePublicSelfClaimWithRoster, persistSelfClaimAuditComment, validateSelfClaimReason}                                                                                                     from './shared/selfClaimGuard.mjs';
 import {GET_ISSUE_LABEL_IDS, GET_PULL_REQUEST_LABEL_IDS, GET_ISSUE_PARENT, GET_BLOCKED_BY, GET_ISSUE_ASSIGNEES, GET_ISSUE_CONVERSATION, GET_REPO_OPEN_STOCK, FETCH_ISSUES_LIST, FETCH_ISSUES_LIST_NO_FILTER, buildIssuesListQuery} from './queries/issueQueries.mjs';
 import {GET_PULL_REQUEST_ID}                                                                                                                                                                                                       from './queries/pullRequestQueries.mjs';
 import {GET_FILE_TEXT}                                                                                                                                                                                                             from './queries/repositoryQueries.mjs';
@@ -381,9 +381,10 @@ class IssueService extends Base {
      * @param {string}   [options.acknowledgedReassign] Reason-bearing override for strict replacement; required when assignees are non-empty and `requireUnassigned: true`.
      * @param {Object}   [options.selfClaimReason] Structured maintainer self-claim reason `{category, detail}` for public-repo non-epic seat assignments.
      * @param {Object}   [options.repositoryTarget] Resolved repository target supplied by `manageIssueAssignees`.
+     * @param {Object}   [dependencies]             Internal dependencies (`readMaintainerLogins`, `maintainerLogins`).
      * @returns {Promise<object>} Success message + `verifiedAssignees` + `selfClaimReason` (when persisted) or `selfClaimAuditWarning` (when comment persistence failed), or structured error.
      */
-    async assignIssue({issue_number, assignees, requireUnassigned = true, acknowledgedReassign, selfClaimReason, repositoryTarget}) {
+    async assignIssue({issue_number, assignees, requireUnassigned = true, acknowledgedReassign, selfClaimReason, repositoryTarget}, dependencies = {}) {
         const target = this.resolveTarget(undefined, repositoryTarget),
               denied = await this.requireWritePermission(target, 'assign');
 
@@ -422,7 +423,7 @@ class IssueService extends Base {
             const isOverride        = currentAssignees.length > 0 && acknowledgedReassign,
                   resolvedAssignees = await this.#resolveAssigneeAliases(assignees),
                   isPrivate         = typeof issueState.isPrivate === 'boolean' ? issueState.isPrivate : RepositoryService.getCachedRepositoryVisibility(target.fullName),
-                  selfClaimVerdict  = evaluatePublicSelfClaim({assignees: resolvedAssignees, existingAssignees: currentAssignees, labels: issueState.labels, isPrivate, selfClaimReason: selfClaimValidation.normalized, repo: target.fullName});
+                  selfClaimVerdict  = await evaluatePublicSelfClaimWithRoster({assignees: resolvedAssignees, existingAssignees: currentAssignees, labels: issueState.labels, isPrivate, selfClaimReason: selfClaimValidation.normalized, repo: target.fullName}, dependencies);
 
             if (!selfClaimVerdict.allowed) return this.buildErrorResult(selfClaimVerdict.error, selfClaimVerdict.code, selfClaimVerdict.message, selfClaimVerdict.details);
 
@@ -625,19 +626,19 @@ class IssueService extends Base {
      * @param {String} [options.repo] Optional bare name or owner/name repository target.
      * @param {Object} [options.admissionException] Optional structured critical exception `{category, reason, owner}` for governed repositories and overdue look backs.
      * @param {Object} [options.selfClaimReason] Optional structured `E.1` maintainer self-claim reason `{category, detail}` for public-repo non-epic seat assignments.
-     * @param {Object} [dependencies] Optional test/seam overrides (`ceilings`, `now`, `registers`).
+     * @param {Object} [dependencies] Optional internal/test seam overrides (`ceilings`, `now`, `registers`, `readMaintainerLogins`, `maintainerLogins`).
      * @returns {Promise<object>} A promise that resolves to the new issue's data or a structured error.
      *     On success: `{ issueNumber, url, admission?, lookBack?, selfClaimReason?, projectAttachments?: Array<{projectNumber, projectId, itemId}>, projectAttachWarnings?: Array<{projectNumber, error}> }`.
      */
-    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException, selfClaimReason}, {ceilings, now, registers} = {}) {
+    async createIssue({title, body='', labels=[], assignees=[], projects=[], repo, admissionException, selfClaimReason}, dependencies = {}) {
         const target = this.resolveTarget(repo);
 
         if (target.error) return target;
 
         logger.info(`Attempting to create GitHub issue in ${target.fullName}: "${title}"`);
 
-        const ceiling             = resolveIssueStockCeiling(target.owner, target.repo, ceilings),
-              register            = resolveLookBackRegister(target.owner, registers),
+        const ceiling             = resolveIssueStockCeiling(target.owner, target.repo, dependencies?.ceilings),
+              register            = resolveLookBackRegister(target.owner, dependencies?.registers),
               selfClaimValidation = validateSelfClaimReason(selfClaimReason);
         let   admission, lookBack, persistedSelfClaimReason, stockRepoIsPrivate = null;
 
@@ -675,7 +676,7 @@ class IssueService extends Base {
 
         if (register) {
             const verdict = await checkLookBackAdmission({
-                admissionException, now, owner: target.owner, register, repo: target.repo,
+                admissionException, now: dependencies?.now, owner: target.owner, register, repo: target.repo,
                 readText: async ({path, repo}) => (await GraphqlService.query(GET_FILE_TEXT, {owner: target.owner, repo, expression: `HEAD:${path}`})).repository.object.text
             });
 
@@ -696,7 +697,7 @@ class IssueService extends Base {
                 payload.assignees = await this.#resolveAssigneeAliases(assignees);
 
                 const isPrivate        = typeof stockRepoIsPrivate === 'boolean' ? stockRepoIsPrivate : RepositoryService.getCachedRepositoryVisibility(target.fullName),
-                      selfClaimVerdict = evaluatePublicSelfClaim({assignees: payload.assignees, labels, isPrivate, selfClaimReason: selfClaimValidation.normalized, repo: target.fullName});
+                      selfClaimVerdict = await evaluatePublicSelfClaimWithRoster({assignees: payload.assignees, labels, isPrivate, selfClaimReason: selfClaimValidation.normalized, repo: target.fullName}, dependencies);
 
                 if (!selfClaimVerdict.allowed) return this.buildErrorResult(selfClaimVerdict.error, selfClaimVerdict.code, selfClaimVerdict.message, selfClaimVerdict.details);
 
@@ -1055,9 +1056,10 @@ class IssueService extends Base {
      * @param {string}   [options.acknowledgedReassign] Reason-bearing override for `action: 'add'`; strict-replacement.
      * @param {Object}   [options.selfClaimReason]      Structured `E.1` reason `{category, detail}` for public-repo non-epic maintainer seat claims.
      * @param {String}   [options.repo]                 Optional bare name or owner/name repository target.
+     * @param {Object}   [dependencies]                 Internal dependencies (`readMaintainerLogins`, `maintainerLogins`).
      * @returns {Promise<object>}
      */
-    async manageIssueAssignees({issue_number, assignees, action, requireUnassigned, acknowledgedReassign, selfClaimReason, repo}) {
+    async manageIssueAssignees({issue_number, assignees, action, requireUnassigned, acknowledgedReassign, selfClaimReason, repo}, dependencies = {}) {
         const target = this.resolveTarget(repo);
         if (target.error) return target;
 
@@ -1065,7 +1067,7 @@ class IssueService extends Base {
         if (actionError) return actionError;
 
         return action === 'add'
-            ? this.assignIssue({issue_number, assignees, requireUnassigned, acknowledgedReassign, selfClaimReason, repositoryTarget: target})
+            ? this.assignIssue({issue_number, assignees, requireUnassigned, acknowledgedReassign, selfClaimReason, repositoryTarget: target}, dependencies)
             : this.unassignIssue({issue_number, assignees, repositoryTarget: target});
     }
 

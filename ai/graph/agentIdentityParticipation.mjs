@@ -12,6 +12,16 @@ import {normalizeAgentIdentityNodeId} from './normalizeAgentIdentityNodeId.mjs';
 const MEMBER_ACCOUNT_TYPES = new Set(['agent', 'human']);
 
 /**
+ * @summary Normalizes a GitHub login or identity handle by trimming, stripping leading `@`, and lowercasing.
+ * @param {*} login Raw login or handle.
+ * @returns {String}
+ * @private
+ */
+const normalizeAgentLogin = login => typeof login === 'string'
+    ? login.trim().replace(/^@+/, '').toLowerCase()
+    : '';
+
+/**
  * @summary Every AgentIdentity node record in a graph store.
  *
  * The predicate is the graph store's `idx_nodes_label` expression, so a poll reads it through that index instead of
@@ -85,13 +95,52 @@ export function memberLoginsOf(nodes, {formerLogins = false} = {}) {
 }
 
 /**
- * @summary Projects an AgentIdentity node's `githubLogin` and string `formerLogins` list for verbose presence transport.
+ * @summary Normalized bare lowercase GitHub logins of the plane's agent seats (`accountType === 'agent'`),
+ * reading either `AgentIdentity` node records (`{id, properties}`) or verbose presence rows (`{identity, accountType, ...}`).
+ * Resolves `githubLogin` (falling back to `id` or `identity`) and, by default, includes `formerLogins`.
+ * Human operators, sentinels, and records lacking `accountType === 'agent'` are excluded.
+ * @param {Object[]} [records=[]]                `AgentIdentity` node records or verbose `who_is_online` rows.
+ * @param {Object}   [options]
+ * @param {Boolean}  [options.formerLogins=true] Include normalized `formerLogins` entries.
+ * @returns {Set<String>}
+ */
+export function agentLoginSetOf(records = [], {formerLogins = true} = {}) {
+    const logins = new Set();
+
+    if (!Array.isArray(records)) return logins;
+
+    for (const record of records) {
+        if (!record || typeof record !== 'object') continue;
+        const props = record.properties && typeof record.properties === 'object' ? record.properties : record;
+        if (props?.accountType !== 'agent') continue;
+
+        const primary = normalizeAgentLogin(props.githubLogin) || normalizeAgentLogin(record.id ?? record.identity);
+        if (primary) logins.add(primary);
+
+        if (formerLogins && Array.isArray(props.formerLogins)) {
+            for (const former of props.formerLogins) {
+                const normalized = normalizeAgentLogin(former);
+                if (normalized) logins.add(normalized);
+            }
+        }
+    }
+
+    return logins;
+}
+
+/**
+ * @summary Projects an AgentIdentity node's `accountType`, `githubLogin`, and string `formerLogins` list for verbose presence transport.
  * @param {Object|null|undefined} node An AgentIdentity `{id, properties}` record.
- * @returns {{githubLogin: (String|null), formerLogins: String[]}}
+ * @returns {{accountType: (String|null), githubLogin: (String|null), formerLogins: String[]}}
  */
 export function identityLoginFieldsOf(node) {
-    const props = node?.properties || {};
+    const props       = node?.properties || {},
+          accountType = typeof props.accountType === 'string' && props.accountType.trim()
+              ? props.accountType.trim()
+              : null;
+
     return {
+        accountType,
         githubLogin : props.githubLogin ?? null,
         formerLogins: Array.isArray(props.formerLogins)
             ? props.formerLogins.filter(login => typeof login === 'string' && login.trim())

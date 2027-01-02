@@ -62,8 +62,9 @@ class Server extends BaseServer {
      */
     getToolService() {
         const service = this.familyToolService ??= createGitHubToolService({
-            readFamilySource: viewer => this.readFamilySourceForViewer(viewer),
-            readTrustByLogin: () => this.readTrustByLogin()
+            readFamilySource    : viewer => this.readFamilySourceForViewer(viewer),
+            readTrustByLogin    : () => this.readTrustByLogin(),
+            readMaintainerLogins: () => this.readMaintainerLogins()
         });
         return {
             buildToolCatalog: service.buildToolCatalog.bind(service),
@@ -137,6 +138,12 @@ class Server extends BaseServer {
     async readTrustByLogin() {
         if (this.isDestroying || this.isDestroyed || !this.identityTrustClient) return null;
         return this.identityTrustClient.readIdentityTrustByLogin();
+    }
+
+    /** @summary Supplies live graph-backed agent maintainer logins from Memory Core, or `null` when unavailable. @returns {Promise<Set<String>|null>} */
+    async readMaintainerLogins() {
+        if (this.isDestroying || this.isDestroyed || !this.identityTrustClient) return null;
+        return this.identityTrustClient.readMaintainerLogins();
     }
 
     /**

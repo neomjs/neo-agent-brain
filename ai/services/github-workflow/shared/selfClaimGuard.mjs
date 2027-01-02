@@ -1,17 +1,27 @@
-import {IDENTITIES} from '../../../graph/identityRoots.mjs';
-
 /**
- * Pure public-repository maintainer self-claim policy.
+ * Pure public-repository maintainer self-claim policy for governed GitHub owners (`neomjs`).
  *
  * Enforces the four-reason self-claim guard at `IssueService#createIssue` and
- * `IssueService#assignIssue`, matching canonical agent-seat logins from
- * `ai/graph/identityRoots.mjs` (`IDENTITIES`), exempting `epic`-labeled issues, private
- * repositories, outside contributors, and pre-existing assignees, failing closed when
- * repository visibility cannot be verified, and formatting GitHub-visible persistence records.
+ * `IssueService#assignIssue` for governed owners (`GOVERNED_SELF_CLAIM_OWNERS`, currently
+ * `['neomjs']`), matching live agent-seat logins supplied from the plane's identity graph
+ * (via Memory Core), exempting unmanaged repository owners, `epic`-labeled issues, private
+ * repositories, outside contributors, and pre-existing assignees, failing closed on governed
+ * public repos when repository visibility or the plane maintainer roster cannot be verified
+ * (while still admitting valid `selfClaimReason` payloads during outages), and formatting
+ * GitHub-visible persistence records.
  *
  * @module ai/services/github-workflow/shared/selfClaimGuard
- * @summary Pure E.1 maintainer self-claim validator, evaluator, and GitHub persistence formatter.
+ * @summary Pure E.1 maintainer self-claim validator, governed-owner evaluator (`neomjs`), and GitHub persistence formatter.
  */
+
+/**
+ * GitHub repository owners governed by the E.1 public-repository self-claim rule.
+ * Repositories under any other owner are admitted without querying the plane maintainer roster.
+ * @type {ReadonlyArray<String>}
+ */
+export const GOVERNED_SELF_CLAIM_OWNERS = Object.freeze([
+    'neomjs'
+]);
 
 export const SELF_CLAIM_REASON_CATEGORIES = Object.freeze([
     'live-blocker',
@@ -24,6 +34,26 @@ const isPlainObject = value => Boolean(value) && typeof value === 'object' && !A
     && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 
 /**
+ * @summary Returns true when `repo` (`owner/name`) belongs to a governed owner (default `['neomjs']`, case-insensitive).
+ * Repositories under other owners, as well as absent or malformed coordinates, return `false`.
+ * @param {String}                            repo                                       Target `owner/name` repository coordinate.
+ * @param {ReadonlyArray<String>|Set<String>} [governedOwners=GOVERNED_SELF_CLAIM_OWNERS] Governed GitHub owner list.
+ * @returns {Boolean}
+ */
+export function isGovernedSelfClaimRepo(repo, governedOwners = GOVERNED_SELF_CLAIM_OWNERS) {
+    if (typeof repo !== 'string') return false;
+    const parts = repo.trim().split('/');
+    if (parts.length !== 2) return false;
+
+    const owner = parts[0].trim().toLowerCase(),
+          name  = parts[1].trim();
+    if (!owner || !name) return false;
+
+    const owners = governedOwners instanceof Set || Array.isArray(governedOwners) ? [...governedOwners] : [];
+    return owners.some(entry => typeof entry === 'string' && entry.trim().toLowerCase() === owner);
+}
+
+/**
  * @summary Normalizes a GitHub login or handle by trimming, stripping leading `@`, and lowercasing.
  * @param {*} login Raw login or handle.
  * @returns {String}
@@ -32,34 +62,6 @@ export function normalizeLogin(login) {
     if (typeof login !== 'string') return '';
     return login.trim().replace(/^@+/, '').toLowerCase();
 }
-
-/**
- * @summary Builds the canonical set of normalized agent-seat GitHub logins from `IDENTITIES`.
- * Includes current `githubLogin` and historical `formerLogins` for `accountType === 'agent'`
- * entries only; excludes human operators, system sentinels, and outside contributors.
- * @param {Array<Object>} [identities=IDENTITIES] Identity seed roster.
- * @returns {Set<String>}
- */
-export function getCanonicalMaintainerLogins(identities = IDENTITIES) {
-    const logins = new Set();
-
-    if (!Array.isArray(identities)) return logins;
-
-    for (const entry of identities) {
-        const props = entry?.properties;
-        if (props?.accountType !== 'agent') continue;
-
-        const candidates = [props.githubLogin, ...(Array.isArray(props.formerLogins) ? props.formerLogins : [])];
-        for (const candidate of candidates) {
-            const normalized = normalizeLogin(candidate);
-            if (normalized) logins.add(normalized);
-        }
-    }
-
-    return logins;
-}
-
-export const CANONICAL_MAINTAINER_LOGINS = getCanonicalMaintainerLogins(IDENTITIES);
 
 /**
  * @summary Returns true when the label list contains an `epic` label (case-insensitive).
@@ -76,32 +78,44 @@ export function isEpicLabelSet(labels = []) {
 }
 
 /**
- * @summary Returns newly assigned canonical maintainer logins from `assignees`.
- * Logins already present in `existingAssignees` are excluded so the guard applies prospectively
- * without retroactively blocking pre-cutover seat assignments.
- * @param {String[]}    [assignees=[]]                             Requested assignee logins (post-`@me` resolution).
- * @param {Object}      [options]
- * @param {String[]}    [options.existingAssignees=[]]             Already-assigned logins on the issue.
- * @param {Set<String>} [options.maintainerLogins=CANONICAL_MAINTAINER_LOGINS] Normalized maintainer login set.
+ * @summary Returns deduplicated newly assigned logins from `assignees` not already in `existingAssignees`.
+ * @param {String[]} [assignees=[]]                 Requested assignee logins (post-`@me` resolution).
+ * @param {Object}   [options]
+ * @param {String[]} [options.existingAssignees=[]] Already-assigned logins on the issue.
  * @returns {String[]}
  */
-export function findMaintainerAssignees(assignees = [], {existingAssignees = [], maintainerLogins = CANONICAL_MAINTAINER_LOGINS} = {}) {
+export function findNewAssignees(assignees = [], {existingAssignees = []} = {}) {
     if (!Array.isArray(assignees) || assignees.length === 0) return [];
 
     const existing = new Set((Array.isArray(existingAssignees) ? existingAssignees : []).map(normalizeLogin).filter(Boolean));
-    const matched  = [];
+    const added    = [];
     const seen     = new Set();
 
     for (const login of assignees) {
         const normalized = normalizeLogin(login);
         if (!normalized || seen.has(normalized) || existing.has(normalized)) continue;
-        if (maintainerLogins.has(normalized)) {
-            seen.add(normalized);
-            matched.push(login);
-        }
+        seen.add(normalized);
+        added.push(login);
     }
 
-    return matched;
+    return added;
+}
+
+/**
+ * @summary Returns newly assigned plane agent-maintainer logins from `assignees`.
+ * Logins already present in `existingAssignees` are excluded so the guard applies prospectively
+ * without retroactively blocking pre-cutover seat assignments.
+ * @param {String[]}         [assignees=[]]                 Requested assignee logins (post-`@me` resolution).
+ * @param {Object}           [options]
+ * @param {String[]}         [options.existingAssignees=[]] Already-assigned logins on the issue.
+ * @param {Set<String>|null} [options.maintainerLogins]     Normalized agent-seat login set from the plane identity graph.
+ * @returns {String[]}
+ */
+export function findMaintainerAssignees(assignees = [], {existingAssignees = [], maintainerLogins = null} = {}) {
+    if (!(maintainerLogins instanceof Set) || maintainerLogins.size === 0) return [];
+
+    return findNewAssignees(assignees, {existingAssignees})
+        .filter(login => maintainerLogins.has(normalizeLogin(login)));
 }
 
 /**
@@ -133,18 +147,23 @@ export function validateSelfClaimReason(selfClaimReason) {
 }
 
 /**
- * @summary Evaluates the `E.1` public-repository maintainer self-claim guard.
- * @param {Object}      [options]
- * @param {String[]}    [options.assignees=[]]         Resolved target assignee logins.
- * @param {String[]}    [options.existingAssignees=[]] Existing assignee logins (prospective cutover).
- * @param {Array}       [options.labels=[]]            Issue labels (strings or `{name}` objects).
- * @param {Boolean|null} [options.isPrivate]           GraphQL `repository.isPrivate`; non-boolean fails closed.
- * @param {*}           [options.selfClaimReason]      Caller-supplied `{category, detail}`.
- * @param {String}      [options.repo]                 Target `owner/name` coordinate for diagnostics.
- * @param {Set<String>} [options.maintainerLogins]     Optional override for testing.
- * @returns {Object} Verdict `{allowed, persist?, selfClaimReason?, matchedMaintainers?, exemptReason?, error?, code?, message?, details?}`.
+ * @summary Evaluates the `E.1` public-repository maintainer self-claim guard for governed owners (`neomjs`) against a supplied agent login set.
+ * Short-circuits on invalid `selfClaimReason`, zero new assignees, unmanaged repository owners, `epic` labels,
+ * and `isPrivate === true`. On governed public or unknown-visibility non-epic assignments, refuses unreasoned
+ * claims fail-closed (`MAINTAINER_ROSTER_UNAVAILABLE`) when `maintainerLogins` is not a `Set` while admitting
+ * and persisting valid `selfClaimReason` payloads conservatively so outages cannot deadlock incident filing.
+ * @param {Object}                            [options]
+ * @param {String[]}                          [options.assignees=[]]         Resolved target assignee logins.
+ * @param {String[]}                          [options.existingAssignees=[]] Existing assignee logins (prospective cutover).
+ * @param {Array}                             [options.labels=[]]            Issue labels (strings or `{name}` objects).
+ * @param {Boolean|null}                      [options.isPrivate]            GraphQL `repository.isPrivate`; non-boolean fails closed.
+ * @param {*}                                 [options.selfClaimReason]      Caller-supplied `{category, detail}`.
+ * @param {String}                            [options.repo]                 Target `owner/name` coordinate for scope check and diagnostics.
+ * @param {Set<String>|null}                  [options.maintainerLogins]     Normalized plane agent login set, or `null` when unavailable.
+ * @param {ReadonlyArray<String>|Set<String>} [options.governedOwners]       Governed owner list (default {@link GOVERNED_SELF_CLAIM_OWNERS}).
+ * @returns {Object} Verdict `{allowed, persist?, selfClaimReason?, matchedMaintainers?, exemptReason?, rosterUnavailable?, error?, code?, message?, details?}`.
  */
-export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo, maintainerLogins = CANONICAL_MAINTAINER_LOGINS} = {}) {
+export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo, maintainerLogins = null, governedOwners = GOVERNED_SELF_CLAIM_OWNERS} = {}) {
     const validation = validateSelfClaimReason(selfClaimReason);
     if (!validation.valid) {
         return {
@@ -156,21 +175,52 @@ export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [],
         };
     }
 
-    const matchedMaintainers = findMaintainerAssignees(assignees, {existingAssignees, maintainerLogins});
-    if (matchedMaintainers.length === 0) {
-        return {allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee', matchedMaintainers};
+    const newAssignees = findNewAssignees(assignees, {existingAssignees});
+    if (newAssignees.length === 0) {
+        return {allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee', matchedMaintainers: []};
+    }
+
+    if (!isGovernedSelfClaimRepo(repo, governedOwners)) {
+        return {allowed: true, persist: false, exemptReason: 'unmanaged-owner', matchedMaintainers: []};
     }
 
     if (isEpicLabelSet(labels)) {
+        const matchedMaintainers = maintainerLogins instanceof Set ? findMaintainerAssignees(newAssignees, {maintainerLogins}) : [];
         return {allowed: true, persist: false, exemptReason: 'epic', matchedMaintainers};
     }
 
     if (isPrivate === true) {
+        const matchedMaintainers = maintainerLogins instanceof Set ? findMaintainerAssignees(newAssignees, {maintainerLogins}) : [];
         return {allowed: true, persist: false, exemptReason: 'private-repo', matchedMaintainers};
     }
 
     const repoLabel = typeof repo === 'string' && repo.trim() ? repo.trim() : 'the target repository';
     const allowed   = SELF_CLAIM_REASON_CATEGORIES.join(', ');
+
+    if (!(maintainerLogins instanceof Set)) {
+        if (!validation.present) {
+            return {
+                allowed: false,
+                error  : 'Maintainer Roster Unavailable',
+                code   : 'MAINTAINER_ROSTER_UNAVAILABLE',
+                message: `Cannot verify whether new assignee(s) [${newAssignees.join(', ')}] in ${repoLabel} belong to the plane's agent maintainer roster because Memory Core identity data is unavailable. Failing closed: leave the issue unassigned or supply selfClaimReason ({category, detail}) with category in [${allowed}].`,
+                details: {repo: repoLabel, newAssignees, allowedCategories: SELF_CLAIM_REASON_CATEGORIES}
+            };
+        }
+
+        return {
+            allowed           : true,
+            persist           : true,
+            selfClaimReason   : validation.normalized,
+            matchedMaintainers: newAssignees,
+            rosterUnavailable : true
+        };
+    }
+
+    const matchedMaintainers = findMaintainerAssignees(newAssignees, {maintainerLogins});
+    if (matchedMaintainers.length === 0) {
+        return {allowed: true, persist: false, exemptReason: 'no-new-maintainer-assignee', matchedMaintainers};
+    }
 
     if (!validation.present) {
         if (typeof isPrivate !== 'boolean') {
@@ -198,6 +248,47 @@ export function evaluatePublicSelfClaim({assignees = [], existingAssignees = [],
         selfClaimReason: validation.normalized,
         matchedMaintainers
     };
+}
+
+/**
+ * @summary Resolves the plane agent maintainer login set on demand and evaluates the public-repository self-claim guard for governed owners (`neomjs`).
+ * Short-circuits before calling `readMaintainerLogins` on invalid `selfClaimReason`, zero new assignees, unmanaged
+ * repository owners, `epic` labels, or private repositories (`isPrivate === true`). Missing, throwing, or non-`Set`
+ * roster reads on governed public repos fail closed to `null`.
+ * @param {Object}                            [options]                           Guard inputs forwarded to {@link evaluatePublicSelfClaim}.
+ * @param {Object}                            [dependencies]                      Internal roster/scope seam (never MCP caller input).
+ * @param {Function}                          [dependencies.readMaintainerLogins] Async `() => Promise<Set<String>|null>` plane roster reader.
+ * @param {Set<String>|null}                  [dependencies.maintainerLogins]     Pre-resolved normalized agent login set for direct seams.
+ * @param {ReadonlyArray<String>|Set<String>} [dependencies.governedOwners]       Optional governed owner override (default {@link GOVERNED_SELF_CLAIM_OWNERS}).
+ * @returns {Promise<Object>} Verdict from {@link evaluatePublicSelfClaim}.
+ */
+export async function evaluatePublicSelfClaimWithRoster(options = {}, dependencies = {}) {
+    const {assignees = [], existingAssignees = [], labels = [], isPrivate, selfClaimReason, repo} = options || {};
+    const governedOwners = dependencies?.governedOwners ?? GOVERNED_SELF_CLAIM_OWNERS;
+
+    if (!validateSelfClaimReason(selfClaimReason).valid
+        || findNewAssignees(assignees, {existingAssignees}).length === 0
+        || !isGovernedSelfClaimRepo(repo, governedOwners)
+        || isEpicLabelSet(labels)
+        || isPrivate === true
+    ) {
+        return evaluatePublicSelfClaim({...options, maintainerLogins: null, governedOwners});
+    }
+
+    let maintainerLogins = null;
+
+    if (typeof dependencies?.readMaintainerLogins === 'function') {
+        try {
+            const resolved = await dependencies.readMaintainerLogins();
+            maintainerLogins = resolved instanceof Set ? resolved : null;
+        } catch {
+            maintainerLogins = null;
+        }
+    } else if (dependencies?.maintainerLogins instanceof Set) {
+        maintainerLogins = dependencies.maintainerLogins;
+    }
+
+    return evaluatePublicSelfClaim({...options, maintainerLogins, governedOwners});
 }
 
 /**

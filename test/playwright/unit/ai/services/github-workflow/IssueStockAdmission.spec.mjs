@@ -414,7 +414,7 @@ test.describe('IssueService.createIssue — governed vs ungoverned queue-stock a
         };
         GraphqlService.query = async () => {
             steps.push('stock');
-            return {repository: {issues: {totalCount: 2}, pullRequests: {totalCount: 2}}}
+            return {repository: {isPrivate: true, issues: {totalCount: 2}, pullRequests: {totalCount: 2}}}
         };
         GraphqlService.rest = async () => {
             steps.push('post');

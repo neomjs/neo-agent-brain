@@ -982,7 +982,11 @@ paths:
                         identity: {type: string}
                         name: {type: string}
                         family: {type: string, nullable: true}
+                        accountType: {type: string, nullable: true}
                         githubLogin: {type: string, nullable: true}
+                        formerLogins:
+                          type: array
+                          items: {type: string}
                         trustTier: {type: string}
                         participationStatus: {type: string}
                         validationState:
