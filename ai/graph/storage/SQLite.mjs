@@ -253,8 +253,25 @@ class SQLite extends Base {
                 result_encoding TEXT,
                 result_staged_at INTEGER,
                 result_acknowledged_at INTEGER,
-                result_last_replayed_at INTEGER
+                result_last_replayed_at INTEGER,
+                finalized_at INTEGER
             );
+        `);
+
+        // Private logical-session bindings keyed by authenticated owner scope, harness namespace,
+        // and server-hashed key digest. Additive table without bumping GRAPH_SCHEMA_VERSION.
+        this.db.exec(`
+            CREATE TABLE IF NOT EXISTS SessionBindings (
+                owner_scope TEXT NOT NULL,
+                harness_namespace TEXT NOT NULL,
+                key_digest TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (owner_scope, harness_namespace, key_digest)
+            );
+            CREATE INDEX IF NOT EXISTS idx_session_bindings_session_id
+                ON SessionBindings(session_id);
         `);
 
         this.migrateLegacySummarizationJobColumns();
@@ -405,7 +422,8 @@ class SQLite extends Base {
             result_encoding        : 'TEXT',
             result_staged_at       : 'INTEGER',
             result_acknowledged_at : 'INTEGER',
-            result_last_replayed_at: 'INTEGER'
+            result_last_replayed_at: 'INTEGER',
+            finalized_at           : 'INTEGER'
         };
 
         for (const [name, type] of Object.entries(columns)) {

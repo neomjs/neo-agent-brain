@@ -417,6 +417,18 @@ paths:
             type: integer
             minimum: 1
             default: 1500
+        - name: writerKey
+          in: query
+          required: false
+          description: "Optional writer key stamped by a harness hook for read-only logical session lookup. Never set by hand."
+          schema:
+            type: string
+        - name: writerTurn
+          in: query
+          required: false
+          description: "Optional turn id stamped by a harness hook for read-only logical session lookup. Never set by hand."
+          schema:
+            type: string
       responses:
         '200':
           description: Server is healthy and database is accessible
@@ -1147,7 +1159,7 @@ paths:
         `memoryWalDrain`: `allWritesSemanticallyQueryable: true` (equivalently
         `pendingDrainDepth: 0`) is the only state meaning every accepted write is in the vector store.
 
-        **Session Isolation:** If `sessionId` is omitted from the payload, it is automatically resolved from the request-bound `Mcp-Session-Id` header (when present).
+        **Session Isolation:** If `sessionId` is omitted, the server resolves one opaque logical session ID from call-carried binding evidence (stamped `writerKey`, A' key, bound `writerTurn`, or proven-exclusive transport) — never turn presence or a shared transport. Unstamped calls receive an isolated unresolved ID echoed back for explicit continuation.
       tags: [Memories]
       requestBody:
         required: true
@@ -2229,18 +2241,18 @@ paths:
 
   /sessions/resume:
     post:
-      summary: "Check read-only whether a candidate sessionId is safe to reconnect; use when validating session state before resume."
+      summary: "Check read-only whether a candidate logical sessionId is safe to continue; use when validating session state before resume."
       operationId: resume_session
       x-neo-tool-tier: extended
       x-pass-as-object: true
       x-annotations:
         readOnlyHint: true
       description: |
-        Validates whether a session ID is in a state safe for the agent to resume by reconnecting with that session ID in their `Mcp-Session-Id` header. Pure read-only query — does NOT modify any server-side session state.
+        Validates read-only whether a logical Memory Core session ID is safe to continue using on subsequent turns. Does NOT modify any server-side session state.
 
-        Use when the agent has a candidate session ID (e.g., from a prior `query_summaries` result or recovered from local context) and needs to confirm it is safe to keep using before reconnecting. The actual session-id binding still happens at the transport layer via the `Mcp-Session-Id` header per the post-#10692 RequestContextService model.
+        Use when checking a candidate logical session ID (from a prior `add_memory` echo, `healthcheck.session.logicalId`, or `query_summaries`) before passing it explicitly or continuing across a transport reconnect. Logical sessions outlive ephemeral HTTP transports and stay resumable across interim summaries until a verified, conversation-scoped permanent retirement sets `finalized_at`.
 
-        Returns a structured success payload with `status: 'resumable'`, `memoryCount`, `lastActivityAt`, and `summarizationStatus` — OR one of four structured errors: `INVALID_SESSION_ID`, `SESSION_NOT_FOUND`, `SESSION_FINALIZED` (already summarized; start fresh), `SESSION_BUSY` (concurrent summarization mid-flight; retry shortly).
+        Returns `{success: true, status: 'resumable', memoryCount, lastActivityAt, summarizationStatus}` — or one of four structured errors: `INVALID_SESSION_ID`, `SESSION_NOT_FOUND`, `SESSION_FINALIZED` (permanently retired; start fresh), `SESSION_BUSY` (summarization lease active; retry shortly).
       tags: [Sessions]
       requestBody:
         required: true
@@ -2285,6 +2297,10 @@ paths:
                   leaseExpiresAt:
                     type: string
                     description: Present only when `code === 'SESSION_BUSY'`.
+                  finalizedAt:
+                    type: string
+                    nullable: true
+                    description: Present only when `code === 'SESSION_FINALIZED'`.
         '400':
           description: Invalid request body
           content:
@@ -5779,8 +5795,19 @@ components:
           properties:
             currentId:
               type: string
-              description: The calling client's Memory Core session, i.e. its request-bound Mcp-Session-Id, else the server's process session.
+              nullable: true
+              description: The calling client's active Memory Core session ID — resolved logical session ID when bound, else the transport or process session ID.
               example: "550e8400-e29b-41d4-a716-446655440000"
+            logicalId:
+              type: string
+              nullable: true
+              description: Resolved logical Memory Core session ID from call-carried or exclusive-transport binding; null when no binding exists.
+              example: "550e8400-e29b-41d4-a716-446655440000"
+            transportId:
+              type: string
+              nullable: true
+              description: Ephemeral MCP transport session ID (Mcp-Session-Id) or process fallback ID.
+              example: "19ffa879-1234-4567-89ab-cdef01234567"
         database:
           type: object
           properties:
@@ -6020,7 +6047,7 @@ components:
           example: "Opened policy PR with green CI and requested cross-family review. After human merge, rebase the pending Dependabot PR, run fresh CI, and verify that merge skips publication and tagging."
         sessionId:
           type: string
-          description: Session ID for grouping related memories. Optional; if omitted, defaults to the request-bound Mcp-Session-Id header (when present) or the process-global currentSessionId.
+          description: Optional logical Memory Core session ID validated inside the authenticated owner scope. If omitted, the server resolves one opaque logical ID from call-carried binding evidence (stamped writerKey, A' conversation key, bound writerTurn, or proven-exclusive transport) — never turn presence or a shared transport; unstamped calls receive an isolated unresolved ID echoed back for explicit continuation.
           example: "550e8400-e29b-41d4-a716-446655440000"
         agent:
           type: string
@@ -6322,6 +6349,11 @@ components:
         sessionId:
           type: string
           example: "550e8400-e29b-41d4-a716-446655440000"
+        groupingStatus:
+          type: string
+          enum: [bound, explicit, unresolved]
+          description: How the write's logical sessionId was resolved (bound via call-carried key, explicit validated id, or isolated unresolved id).
+          example: "bound"
         timestamp:
           type: string
           format: date-time

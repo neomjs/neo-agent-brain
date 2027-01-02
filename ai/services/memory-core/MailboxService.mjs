@@ -2302,7 +2302,7 @@ class MailboxService extends Base {
             userId        : senderUserId,
             sharedEntity  : true,
             ...writerStamp({writerKey, writerTurn}),
-            ...sunsetProperties(db.storage?.db, {from: sentBy, to, taggedConcepts, serverSessionId, wakeAt, wakeEarly, now: nowMs})
+            ...sunsetProperties(db.storage?.db, {from: sentBy, to, taggedConcepts, serverSessionId, originSessionId, wakeAt, wakeEarly, now: nowMs})
         };
 
         if (task !== undefined) {
@@ -2348,7 +2348,7 @@ class MailboxService extends Base {
             broadcastRecipients = to === 'AGENT:*' ? getBroadcastAudience(sentBy) : [],
             endpointFacts       = captureWalEndpointFacts(GraphService.db, [sentBy, to, ...broadcastRecipients]),
             walRecord           = messageWalStore.buildMessageWalRecord({
-                broadcastRecipients, endpointFacts, messageId, messageProperties, originSessionId,
+                broadcastRecipients, endpointFacts, messageId, messageProperties, originSessionId: messageProperties.originSessionId ?? originSessionId,
                 preNormalizeTo, postNormalizeTo, relatedSessions, relatedTickets, sentBy, senderUserId, timestamp, to
             });
 

@@ -296,18 +296,31 @@ class Server extends BaseServer {
     }
 
     /**
-     * @summary Wraps tool dispatch in `RequestContextService.run()` when stdio identity is
-     * resolved. Establishes the AsyncLocalStorage-scoped context that
-     * `MemoryService.addMemory`, etc. read via `getUserId()` to tag ChromaDB writes per
-     * tenant. Streamable HTTP mode leaves `stdioIdentity` null because `TransportService` already wraps
-     * the `/mcp` request with per-request OIDC identity — re-wrapping here would clobber
-     * that context.
+     * @summary Wraps tool dispatch in `RequestContextService.run()` when stdio identity or
+     * per-call MCP `_meta` (A' conversation carriers) is present. Preserves Streamable HTTP's
+     * existing per-request `RequestContextService` identity while attaching read-only `callMeta`
+     * without mutating tool `args`.
      * @param {Function} dispatch
+     * @param {Object} [context]
+     * @param {Object} [context.request] Raw MCP CallTool request.
      */
-    async wrapDispatch(dispatch) {
-        return this.stdioIdentity
-            ? RequestContextService.run(this.stdioIdentity, dispatch)
-            : dispatch();
+    async wrapDispatch(dispatch, {request} = {}) {
+        const rawMeta  = request?.params?._meta;
+        const callMeta = rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? rawMeta : null;
+
+        if (this.stdioIdentity) {
+            return RequestContextService.run(
+                callMeta ? {...this.stdioIdentity, callMeta} : this.stdioIdentity,
+                dispatch
+            );
+        }
+
+        if (callMeta) {
+            const existing = RequestContextService.get();
+            return RequestContextService.run(existing ? {...existing, callMeta} : {callMeta}, dispatch);
+        }
+
+        return dispatch();
     }
 
     /**
@@ -795,13 +808,11 @@ class Server extends BaseServer {
     }
 
     /**
-     * @summary Streamable-HTTP-only hook fired by `TransportService` on session disconnect. Removes the
-     * per-session McpServer from `CoalescingEngineService`'s broadcast set (counterpart to
-     * `createMcpServer`'s `addMcpServer` registration) and, when the session wrote a memory, writes a
-     * cheap idempotent `SummarizationJobs.pending` marker. A session that wrote nothing has nothing to
-     * summarize; its marker would only start a summary pass. The orchestrator `summary` task drains the
-     * marker; this hook never summarizes inline.
-     * @param {String} sessionId
+     * @summary Streamable-HTTP-only hook fired by `TransportService` on transport disconnect.
+     * Cleans up transport-scoped registrations ONLY (`CoalescingEngineService` + transport-exclusivity
+     * tracking). Logical Memory Core sessions outlive ephemeral HTTP transports, so disconnect never
+     * queues or finalizes summary work.
+     * @param {String} sessionId Transport session id (`Mcp-Session-Id`).
      * @param {Object} mcpServerInstance
      */
     onSessionClosed(sessionId, mcpServerInstance) {
@@ -809,9 +820,7 @@ class Server extends BaseServer {
             CoalescingEngineService.removeMcpServer(mcpServerInstance);
         }
 
-        if (SessionService.takeSessionWrite(sessionId)) {
-            SessionService.queueSummarizationJob(sessionId);
-        }
+        SessionService.clearTransportTracking(sessionId);
     }
 
     /**

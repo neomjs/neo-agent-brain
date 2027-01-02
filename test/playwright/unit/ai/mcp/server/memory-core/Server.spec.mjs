@@ -956,7 +956,7 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
         }
     });
 
-    test('#12199: onSessionClosed writes a pending summarization marker without summarizing inline', async () => {
+    test('#1885 AC-4: onSessionClosed cleans up transport registrations only and never queues or finalizes logical session summary work', async () => {
         const SDK               = await import('../../../../../../../ai/services.mjs');
         const serverInstance    = await createServerWithoutBoot();
         const mcpServerInstance = {id: 'mcp-session-server'};
@@ -975,49 +975,15 @@ test.describe('Neo.ai.mcp.server.memory-core.Server', () => {
         };
 
         try {
-            SDK.Memory_SessionService.noteSessionWrite('closed-session-1');
-            serverInstance.onSessionClosed('closed-session-1', mcpServerInstance);
+            SDK.Memory_SessionService.noteTransportConversation('closed-transport-1', 'digest-a');
+            SDK.Memory_SessionService.noteTransportConversation('closed-transport-1', 'digest-b');
+            expect(SDK.Memory_SessionService.isTransportMultiConversation('closed-transport-1')).toBe(true);
 
-            expect(removed).toEqual([mcpServerInstance]);
-            expect(calls).toEqual(['closed-session-1']);
-        } finally {
-            SDK.Memory_SessionService.queueSummarizationJob = originalQueue;
-            SDK.Memory_CoalescingEngineService.removeMcpServer = originalRemove;
-            serverInstance.destroy();
-        }
-    });
+            serverInstance.onSessionClosed('closed-transport-1', mcpServerInstance);
 
-    test('#1349: a transport session that wrote no memory closes without a summarization marker', async () => {
-        const SDK               = await import('../../../../../../../ai/services.mjs');
-        const serverInstance    = await createServerWithoutBoot();
-        const mcpServerInstance = {id: 'mcp-session-server-1349'};
-        const calls             = [];
-        const removed           = [];
-
-        const originalQueue  = SDK.Memory_SessionService.queueSummarizationJob;
-        const originalRemove = SDK.Memory_CoalescingEngineService.removeMcpServer;
-
-        SDK.Memory_SessionService.queueSummarizationJob = (sessionId) => {
-            calls.push(sessionId);
-            return true;
-        };
-        SDK.Memory_CoalescingEngineService.removeMcpServer = (instance) => {
-            removed.push(instance);
-        };
-
-        try {
-            serverInstance.onSessionClosed('transport-without-writes', mcpServerInstance);
-
-            // The broadcast registration is still released; only the marker depends on a write.
             expect(removed).toEqual([mcpServerInstance]);
             expect(calls).toEqual([]);
-
-            SDK.Memory_SessionService.noteSessionWrite('transport-with-a-write');
-            serverInstance.onSessionClosed('transport-with-a-write', mcpServerInstance);
-            serverInstance.onSessionClosed('transport-with-a-write', mcpServerInstance);
-
-            // One marker per recorded write: the close consumes the record.
-            expect(calls).toEqual(['transport-with-a-write']);
+            expect(SDK.Memory_SessionService.isTransportMultiConversation('closed-transport-1')).toBe(false);
         } finally {
             SDK.Memory_SessionService.queueSummarizationJob = originalQueue;
             SDK.Memory_CoalescingEngineService.removeMcpServer = originalRemove;

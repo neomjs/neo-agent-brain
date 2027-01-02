@@ -591,15 +591,13 @@ test.describe('SessionService validateSessionForResume (#10725)', () => {
     });
 
     test('resumable success when memories exist with no SummarizationJobs row', async () => {
-        const sessionId             = `resumable-memories-${crypto.randomUUID()}`;
-        const RequestContextService = (await import('../../../../../../ai/mcp/server/shared/services/RequestContextService.mjs')).default;
+        const sessionId = `resumable-memories-${crypto.randomUUID()}`;
 
-        await RequestContextService.run({sessionId}, async () => {
-            await SDK.Memory_Service.addMemory({
-                prompt         : 'resume validation prompt',
-                response       : 'resume validation response',
-                decisionContext: 'resume validation thought'
-            });
+        await SDK.Memory_Service.addMemory({
+            prompt         : 'resume validation prompt',
+            response       : 'resume validation response',
+            decisionContext: 'resume validation thought',
+            sessionId
         });
 
         const result = await SDK.Memory_SessionService.validateSessionForResume({sessionId});
@@ -612,29 +610,50 @@ test.describe('SessionService validateSessionForResume (#10725)', () => {
         expect(result.lastActivityAt).toBeTruthy();
     });
 
-    test('SESSION_FINALIZED when SummarizationJobs.status === completed', async () => {
-        const sessionId    = `finalized-${crypto.randomUUID()}`;
-        const GraphService = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
+    test('#1885 AC-5: interim completed summary stays resumable while finalized_at IS NULL; finalized_at returns SESSION_FINALIZED', async () => {
+        const interimSessionId   = `interim-${crypto.randomUUID()}`;
+        const finalizedSessionId = `finalized-${crypto.randomUUID()}`;
+        const GraphService       = (await import('../../../../../../ai/services/memory-core/GraphService.mjs')).default;
         await GraphService.ready();
 
         const sqlite = GraphService.db?.storage?.db;
         expect(sqlite).toBeTruthy();
 
-        // Plant a completed-status row directly to simulate a finalized session.
+        await SDK.Memory_Service.addMemory({
+            prompt         : 'interim prompt',
+            response       : 'interim response',
+            decisionContext: 'interim thought',
+            sessionId      : interimSessionId
+        });
+
+        // Interim completed summary (finalized_at IS NULL) must stay resumable.
         sqlite.prepare(`
-            INSERT INTO SummarizationJobs (session_id, status, lease_token, expires_at, retry_count)
-            VALUES (?, 'completed', NULL, NULL, 0)
-        `).run(sessionId);
+            INSERT INTO SummarizationJobs (session_id, status, lease_token, expires_at, retry_count, finalized_at)
+            VALUES (?, 'completed', NULL, NULL, 0, NULL)
+        `).run(interimSessionId);
+
+        // Verified retirement stamps finalized_at -> SESSION_FINALIZED.
+        const finalizedAt = Date.now();
+        sqlite.prepare(`
+            INSERT INTO SummarizationJobs (session_id, status, lease_token, expires_at, retry_count, finalized_at)
+            VALUES (?, 'completed', NULL, NULL, 0, ?)
+        `).run(finalizedSessionId, finalizedAt);
 
         try {
-            const result = await SDK.Memory_SessionService.validateSessionForResume({sessionId});
+            const interimResult = await SDK.Memory_SessionService.validateSessionForResume({sessionId: interimSessionId});
+            expect(interimResult.success).toBe(true);
+            expect(interimResult.status).toBe('resumable');
+            expect(interimResult.sessionId).toBe(interimSessionId);
+            expect(interimResult.summarizationStatus).toBe('completed');
 
-            expect(result.success).toBeUndefined();
-            expect(result.code).toBe('SESSION_FINALIZED');
-            expect(result.sessionId).toBe(sessionId);
-            expect(result.summarizationStatus).toBe('completed');
+            const finalizedResult = await SDK.Memory_SessionService.validateSessionForResume({sessionId: finalizedSessionId});
+            expect(finalizedResult.success).toBeUndefined();
+            expect(finalizedResult.code).toBe('SESSION_FINALIZED');
+            expect(finalizedResult.sessionId).toBe(finalizedSessionId);
+            expect(finalizedResult.summarizationStatus).toBe('completed');
+            expect(finalizedResult.finalizedAt).toBe(new Date(finalizedAt).toISOString());
         } finally {
-            sqlite.prepare('DELETE FROM SummarizationJobs WHERE session_id = ?').run(sessionId);
+            sqlite.prepare('DELETE FROM SummarizationJobs WHERE session_id IN (?, ?)').run(interimSessionId, finalizedSessionId);
         }
     });
 
@@ -675,12 +694,11 @@ test.describe('SessionService validateSessionForResume (#10725)', () => {
         expect(sqlite).toBeTruthy();
 
         // Plant a memory so the resumable path has a non-zero count + last activity.
-        await RequestContextService.run({sessionId}, async () => {
-            await SDK.Memory_Service.addMemory({
-                prompt         : 'expired-lease prompt',
-                response       : 'expired-lease response',
-                decisionContext: 'expired-lease thought'
-            });
+        await SDK.Memory_Service.addMemory({
+            prompt         : 'expired-lease prompt',
+            response       : 'expired-lease response',
+            decisionContext: 'expired-lease thought',
+            sessionId
         });
 
         // Plant an in_progress row with expired lease — should be treated as resumable.

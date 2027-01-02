@@ -12,7 +12,7 @@
     "ai/services/knowledge-base/VectorService.mjs": 1340,
     "ai/services/memory-core/GraphService.mjs": 1232,
     "ai/services/memory-core/MailboxService.mjs": 2815,
-    "ai/services/memory-core/MemoryService.mjs": 1610,
+    "ai/services/memory-core/MemoryService.mjs": 1609,
     "ai/services/memory-core/WakeSubscriptionService.mjs": 1262,
     "ai/services/memory-core/helpers/standaloneSqliteIndex.mjs": 1184
 }

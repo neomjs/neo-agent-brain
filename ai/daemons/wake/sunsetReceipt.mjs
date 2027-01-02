@@ -1,4 +1,5 @@
-import {activeWakeSubscriptionStatusSql} from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
+import {activeWakeSubscriptionStatusSql}    from '../../services/memory-core/wakeSubscriptionStatusPolicy.mjs';
+import {validateExplicitSessionOwnership}   from '../../services/memory-core/helpers/sessionBindingStore.mjs';
 import {
     readActiveSeatSleep,
     readActiveVoluntarySleeps,
@@ -112,16 +113,33 @@ export function writerStamp({writerKey, writerTurn} = {}) {
  * @param {String} message.from Canonical sender.
  * @param {String} message.to Canonical recipient.
  * @param {String[]} message.taggedConcepts
- * @param {String|null} [message.serverSessionId] The request's Memory Core session.
+ * @param {String|null} [message.serverSessionId] The request's resolved logical Memory Core session.
+ * @param {String|null} [message.originSessionId] Caller-supplied originSessionId (kept under Option C when owner-validated and `serverSessionId` is absent).
  * @param {String} [message.wakeAt] {@link parseWakeAt}'s `value`.
  * @param {Boolean} [message.wakeEarly] `false` when no message may wake the seat before `wakeAt`.
  * @param {Number} message.now The plane's clock.
  * @returns {{originSessionId?: String, wakeAt?: String, wakeEarly?: Boolean}}
  */
-export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId, wakeAt: requested, wakeEarly, now}) {
+export function sunsetProperties(db, {from, to, taggedConcepts, serverSessionId, originSessionId, wakeAt: requested, wakeEarly, now}) {
     const own        = from === to,
           isHandover = own && hasConceptTag(taggedConcepts, SUNSET_HANDOVER_TAG),
-          session    = serverSessionId && (isHandover || own && hasConceptTag(taggedConcepts, SUNSET_SUCCESSOR_TAG)) ? {originSessionId: serverSessionId} : {};
+          isSunset   = isHandover || own && hasConceptTag(taggedConcepts, SUNSET_SUCCESSOR_TAG);
+
+    let resolvedSessionId = serverSessionId || null;
+
+    if (!resolvedSessionId && isSunset && typeof originSessionId === 'string' && originSessionId.trim()) {
+        const candidate  = originSessionId.trim(),
+              ownerScope = typeof from === 'string' ? from.replace(/^@/, '') : null,
+              ownership  = validateExplicitSessionOwnership(db, {ownerScope, sessionId: candidate});
+
+        if (!ownership.ok) {
+            throw new Error(ownership.message || `Cannot attribute sunset message to foreign originSessionId '${candidate}'.`);
+        }
+
+        resolvedSessionId = candidate;
+    }
+
+    const session = resolvedSessionId && isSunset ? {originSessionId: resolvedSessionId} : {};
 
     if (requested === undefined && wakeEarly === undefined) return session;
 

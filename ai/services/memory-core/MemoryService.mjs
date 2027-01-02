@@ -506,19 +506,17 @@ class MemoryService extends Base {
             }
 
             const combinedText = composeTurnDocumentText({prompt, thought: decisionContext, response});
-            const now          = Date.now();
-            const timestamp    = new Date(now).toISOString();
-            const memoryId     = crypto.randomUUID();
-
-            if (!sessionId) {
-                sessionId = SessionService.currentSessionId;
-            }
+            const now          = Date.now(), timestamp = new Date(now).toISOString(), memoryId = crypto.randomUUID();
+            const resolved     = SessionService.resolveSessionForMemoryWrite({sessionId, writerKey, writerTurn});
+            if (resolved.error) return resolved;
+            sessionId = resolved.sessionId;
 
             const metadata = {
                 prompt,
                 response,
                 thought: decisionContext,
                 sessionId,
+                ...resolved.groupingMetadata,
                 // Deliberate dual timestamp representation: Chroma metadata.timestamp = epoch-ms
                 // (numeric where-range filtering); the graph row's properties.timestamp below =
                 // ISO string (drives validateSessionForResume.lastActivityAt).
@@ -559,7 +557,8 @@ class MemoryService extends Base {
                 ...(userId ? { userId } : {}),
                 sessionId,
                 timestamp,
-                ...stamp
+                ...stamp,
+                ...resolved.groupingMetadata
             };
             const stageTimings = {};
             const walStartedAt = Date.now();
@@ -580,7 +579,6 @@ class MemoryService extends Base {
             );
 
             stageTimings.walMs = Date.now() - walStartedAt;
-            SessionService.noteSessionWrite(sessionId);
             const postWalStartedAt = Date.now();
 
             this._scheduleMemoryGraphProjection({
@@ -692,7 +690,7 @@ class MemoryService extends Base {
             stageTimings.postWalMs       = Date.now() - postWalStartedAt;
             stageTimings.postWalBudgetMs = POST_WAL_RESPONSE_BUDGET_MS;
 
-            return {id: memoryId, sessionId, timestamp, message: MEMORY_ACCEPTED_MESSAGE, visibility, mailbox, stageTimings};
+            return {id: memoryId, sessionId, groupingStatus: resolved.groupingStatus, timestamp, message: MEMORY_ACCEPTED_MESSAGE, visibility, mailbox, stageTimings};
         } catch (error) {
             // Reaches here only for WAL acceptance or validation-adjacent failures. Graph
             // projection, embed, and every model-dependent step are off this path by construction.
