@@ -39,6 +39,7 @@ import {readAgentIdentityNodes}                                   from '../../gr
 import {SYSTEM_SENDER}                                            from '../../graph/mailboxRoots.mjs';
 import {normalizeAgentIdentityNodeId}                             from '../../graph/normalizeAgentIdentityNodeId.mjs';
 import {SQLITE_IN_CLAUSE_BATCH_SIZE}                              from '../../graph/storage/constants.mjs';
+import {openP0Field}                                              from '../graph/datedItemsSection.mjs';
 import {createTenantFamilyResolver, readTenantFamilyRosterSource} from '../graph/tenantFamilyRoster.mjs';
 import {getMissingMemoryWalLeaves}                                from './helpers/memoryWalStore.mjs';
 import {sunsetProperties, writerStamp}                            from '../../daemons/wake/sunsetReceipt.mjs';
@@ -2888,6 +2889,8 @@ class MailboxService extends Base {
      *   `nextOffset` (where to continue, or `null`). Absence is only demonstrable when
      *   `totalCount` is `0` — an empty `messages` array on its own means "nothing in this window",
      *   which for a newest-first listing over a deep mailbox is a statement about the window.
+     *   Over the caller's own inbox every projection begins with `openP0: {id, item}` while an open P0
+     *   binds the caller. A session that the plane didn't open gets no first prompt, but it asks for its mail.
      */
     async listMessages(args = {}, { recordSeen = false } = {}) {
         // Explicit observation has its own bounded projection and admission. It must leave before
@@ -2925,9 +2928,12 @@ class MailboxService extends Base {
 
         assertCanReadInbox(me, target);
 
-        const db           = GraphService.requireDb('MailboxService.listMessages');
-        const numericLimit = Number(limit),
-            numericOffset   = Number(offset || 0);
+        const
+            db            = GraphService.requireDb('MailboxService.listMessages'),
+            isOwnInbox    = box === 'inbox' && sameMailboxIdentity(target, me),
+            openP0        = isOwnInbox ? openP0Field({identity: me, sourcePath: aiConfig.datedItemsSourcePath}) : {},
+            numericLimit  = Number(limit),
+            numericOffset = Number(offset || 0);
 
         // Rejected rather than clamped, because the continuation this method now advertises is a
         // PROMISE OF PROGRESS. A `limit` of 0 slices an empty page while rows remain, so the
@@ -3018,17 +3024,16 @@ class MailboxService extends Base {
                     WHERE +json_extract(n.data, '$.label') = 'MESSAGE'
                     ORDER BY ${orderBy}`).all(viewParams);
 
-            const countsResult = {
-                ...this._buildCountsProjection({matchedRows, resolvedIdentityAliases}),
-                ...(expiredSince ? {expiredSince} : {})
-            };
-
-            if (box === 'inbox' && status === 'unread' && sameMailboxIdentity(target, me) &&
+            if (isOwnInbox && status === 'unread' &&
                 !fromIdentity && !threadId && !requestedTaggedConceptGroups.length && !taskView && !normalizedSince) {
                 this._settleWakeReads(me);
             }
 
-            return countsResult;
+            return {
+                ...openP0,
+                ...this._buildCountsProjection({matchedRows, resolvedIdentityAliases}),
+                ...(expiredSince ? {expiredSince} : {})
+            };
         }
 
         const
@@ -3089,6 +3094,7 @@ class MailboxService extends Base {
             nextOffset = truncated ? numericOffset + pageRows.length : null;
 
         return {
+            ...openP0,
             _channelSeparation: CHANNEL_SEPARATION_NOTICE,
             messages          : projectedMessages,
             totalCount,
@@ -3701,10 +3707,10 @@ class MailboxService extends Base {
      *   genuinely wants the old semantics; validated with the same boolean strictness as `all`, and
      *   BEFORE the `all` branch, so a fat-fingered value is reported rather than silently ignored.
      * @param {Boolean} [args.includeUnseenBroadcasts=false] Widen the `all` snapshot to include
-     *   unseen receipt-backed broadcasts while still withholding unseen direct messages.
+     *   unseen receipt-backed broadcasts, except `high` ones, while still withholding unseen direct messages.
      * @returns {Promise<Object>} Single form: `{messageId, readAt, status}` (plus
      *   `{durable: false, warning}` when storage is absent); array form: `{results: [...]}`;
-     *   all form: compact aggregate counts plus exceptional rows.
+     *   all form: compact aggregate counts plus exceptional rows, begun by `openP0` as in {@link listMessages}.
      */
     async markRead({messageId, all = false, includeUnseen = false, includeUnseenBroadcasts = false} = {}, {_skipSettle = false} = {}) {
         // Validated with the same boolean strictness `all` already uses, and BEFORE the `all` branch,
@@ -3922,13 +3928,12 @@ class MailboxService extends Base {
      *   of `seenAt`. The default narrows to seen rows only, so a bulk drain cannot clear directed
      *   mail the caller was never shown.
      * @param {Boolean} [args.includeUnseenBroadcasts=false] Drain every unread broadcast delivered to
-     *   the caller regardless of `seenAt`, while keeping unseen direct messages withheld.
+     *   the caller regardless of `seenAt`, while keeping unseen direct messages and unseen `high` broadcasts withheld.
      * @returns {Promise<Object>} Aggregate snapshot receipt with matched/read/durable/failure counts,
-     *   plus `withheldUnseenCount` naming what the narrow default held back.
+     *   plus `withheldUnseenCount` naming what was held back.
      * @private
      */
     async _markUnreadSnapshotRead({includeUnseen = false, includeUnseenBroadcasts = false} = {}) {
-        readStateClassifier.assertExclusiveUnseenFlags(includeUnseen, includeUnseenBroadcasts);
         const
             me                                = requireBoundMailboxIdentity('mark all messages read'),
             db                                = GraphService.requireDb('MailboxService.markRead(all)'),
@@ -3940,8 +3945,8 @@ class MailboxService extends Base {
         }
 
         const
-            snapshotAt                                    = new Date().toISOString(),
-            {unreadSql, withheldSql, withheldBranchCount} = readStateClassifier.buildUnreadMailboxSnapshotQueries(
+            snapshotAt               = new Date().toISOString(),
+            {unreadSql, withheldSql} = readStateClassifier.buildUnreadMailboxSnapshotQueries(
                 targetStorageVariants.length,
                 {includeUnseen, includeUnseenBroadcasts}
             ),
@@ -4016,16 +4021,12 @@ class MailboxService extends Base {
                 : failures.length === 0 && nonDurable.length === 0 && notApplied.length === 0
                     ? 'read'
                     : 'partial',
-            withheldParams      = withheldBranchCount === 2
-                ? [...targetStorageVariants, ...targetStorageVariants]
-                : targetStorageVariants,
-            withheldUnseenCount = withheldSql
-                ? (sqlite.prepare(withheldSql).get(...withheldParams)?.count ?? 0)
-                : 0;
+            withheldUnseenCount = sqlite.prepare(withheldSql).get(...targetStorageVariants, ...targetStorageVariants).count;
 
         if (settledIds.length || status === 'noop') this._settleWakeReads(me, settledIds);
 
         return {
+            ...openP0Field({identity: me, sourcePath: aiConfig.datedItemsSourcePath}),
             status,
             snapshotAt,
             matchedCount   : targets.length,

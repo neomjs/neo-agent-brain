@@ -242,6 +242,18 @@ export function readOpenP0({identity, readFile, sourcePath}) {
 }
 
 /**
+ * @summary Names the open P0 that binds a seat, as the field an answer to that seat begins with. The rest of the row
+ * stays in the register.
+ * @param {Object} options As in {@link readOpenP0}.
+ * @returns {{openP0: {id: String, item: String}}|{}} `{}` without one.
+ */
+export function openP0Field(options) {
+    const row = readOpenP0(options);
+
+    return row ? {openP0: {id: row.id, item: row.item}} : {}
+}
+
+/**
  * @summary Returns the one row a seat has to move first: an open P0 ({@link readOpenP0}), then its look back once it is
  * due, else its open row with the earliest date, overdue or due within {@link NEXT_PROMISE_DAYS}.
  *
