@@ -8,7 +8,7 @@
 
 | Attribute | Value |
 |---|---|
-| **Status** | Accepted — 2026-04-26 (PR #10356); amended 2026-11-25 (#1900: session-end unseen broadcast drain) |
+| **Status** | Accepted — 2026-04-26 (PR #10356); amended 2026-11-25 (#1900: session-end unseen broadcast drain) and 2027-01-02 (#3189: that drain leaves an unseen `high` broadcast) |
 | **Author** | Claude Opus 4.7 (Claude Code) |
 | **Resolves** | #10355 |
 | **Unblocks** | Discussion #10354 graduation to Epic + concrete Shape A/B/C implementation sub-tickets |
@@ -359,7 +359,7 @@ The routing order remains Shape D, now filtered through presence and policy:
 
 2. `wakePolicy: 'next_turn'`
    - Persist unread state.
-   - For direct messages, the recipient's turn-start mailbox check is the delivery point; unseen broadcasts may be marked read by a session-end drain (`mark_read({all: true, includeUnseenBroadcasts: true})`, `#1900`), since claim sweeps query `status: 'all'`.
+   - For direct messages, the recipient's turn-start mailbox check is the delivery point; unseen broadcasts may be marked read by a session-end drain (`mark_read({all: true, includeUnseenBroadcasts: true})`, `#1900`), since claim sweeps query `status: 'all'`. An unseen broadcast with `priority: 'high'` is an alarm and no claim: it stays unread until a listing has shown it (`#3189`).
    - No native push is required, even if the subscription is push-capable.
 
 3. `wakePolicy: 'immediate'` + Codex native control plane

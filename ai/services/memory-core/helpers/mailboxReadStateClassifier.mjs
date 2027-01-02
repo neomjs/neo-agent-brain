@@ -750,16 +750,24 @@ export function classifyMailboxReadState({
  * `archivedAt`, and `seenAt` on the `MESSAGE` node (`'Nodes'`), while receipt-backed broadcasts carry
  * them on the caller's `DELIVERED_TO` edge (`'Edges'`). Pure SQL string assembly — performs no I/O.
  *
+ * Each carrier has one condition for what the snapshot takes, and what it withholds is the negation of that: no unread
+ * row can be in both or in neither. `IS NOT` answers a missing `seenAt` or `priority` with yes or no, never with `NULL`.
+ *
  * @param {Number}  variantCount Number of identity storage variants bound to each `IN (...)` clause.
  * @param {Object}  [options]
  * @param {Boolean} [options.includeUnseen=false] Include unseen direct messages and unseen broadcasts.
- * @param {Boolean} [options.includeUnseenBroadcasts=false] Include unseen broadcasts while withholding unseen DMs.
- * @returns {{unreadSql: String, withheldSql: String|null, withheldBranchCount: Number}}
+ * @param {Boolean} [options.includeUnseenBroadcasts=false] Include unseen broadcasts except `high` ones, while
+ *   withholding unseen DMs.
+ * @returns {{unreadSql: String, withheldSql: String}} Both bind the variants twice.
  */
 export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen = false, includeUnseenBroadcasts = false} = {}) {
     const
-        placeholders = sqlPlaceholders(variantCount),
-        directBranch = seenFilter => `
+        placeholders   = sqlPlaceholders(variantCount),
+        isSeen         = alias => `json_extract(${alias}.data, '$.properties.seenAt') IS NOT NULL`,
+        isNoAlarm      = `json_extract(n.data, '$.properties.priority') IS NOT 'high'`,
+        takesDirect    = includeUnseen ? '1' : isSeen('n'),
+        takesBroadcast = includeUnseen ? '1' : includeUnseenBroadcasts ? `${isSeen('e')} OR ${isNoAlarm}` : isSeen('e'),
+        directBranch   = condition => `
             SELECT n.id AS messageId, 'Nodes' AS carrier, n.id AS recordId, 1 AS priority
             FROM Edges e INDEXED BY idx_edges_direct_message
             CROSS JOIN Nodes n INDEXED BY idx_nodes_unread_message ON n.id = e.source AND n.id LIKE 'MESSAGE:%'
@@ -768,8 +776,8 @@ export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen =
               AND +json_extract(n.data, '$.label') = 'MESSAGE'
               AND json_extract(n.data, '$.properties.readAt') IS NULL
               AND json_extract(n.data, '$.properties.archivedAt') IS NULL
-              ${seenFilter}`,
-        broadcastBranch = seenFilter => `
+              AND (${condition})`,
+        broadcastBranch = condition => `
             SELECT n.id AS messageId, 'Edges' AS carrier, e.id AS recordId, 0 AS priority
             FROM Edges e INDEXED BY idx_edges_unread_receipt
             CROSS JOIN Nodes n ON n.id = e.source
@@ -777,28 +785,25 @@ export function buildUnreadMailboxSnapshotQueries(variantCount, {includeUnseen =
               AND e.target IN (${placeholders})
               AND json_extract(e.data, '$.properties.readAt') IS NULL
               AND json_extract(e.data, '$.properties.archivedAt') IS NULL
-              ${seenFilter}
-              AND +json_extract(n.data, '$.label') = 'MESSAGE'`,
-        unreadSql       = `
+              AND (${condition})
+              AND +json_extract(n.data, '$.label') = 'MESSAGE'`;
+
+    return {
+        unreadSql  : `
             WITH unread_messages AS (
-                ${directBranch(includeUnseen ? '' : "AND json_extract(n.data, '$.properties.seenAt') IS NOT NULL")}
+                ${directBranch(takesDirect)}
                 UNION ALL
-                ${broadcastBranch((includeUnseen || includeUnseenBroadcasts) ? '' : "AND json_extract(e.data, '$.properties.seenAt') IS NOT NULL")}
+                ${broadcastBranch(takesBroadcast)}
             )
             SELECT messageId, carrier, recordId
             FROM unread_messages
             ORDER BY messageId, priority`,
-        unseenUnion     = includeUnseen
-            ? null
-            : includeUnseenBroadcasts
-                ? directBranch("AND json_extract(n.data, '$.properties.seenAt') IS NULL")
-                : `${directBranch("AND json_extract(n.data, '$.properties.seenAt') IS NULL")}
-                   UNION ALL
-                   ${broadcastBranch("AND json_extract(e.data, '$.properties.seenAt') IS NULL")}`;
-
-    return {
-        unreadSql,
-        withheldSql        : unseenUnion ? `SELECT COUNT(DISTINCT messageId) AS count FROM (${unseenUnion})` : null,
-        withheldBranchCount: includeUnseen ? 0 : (includeUnseenBroadcasts ? 1 : 2)
+        withheldSql: `
+            SELECT COUNT(DISTINCT messageId) AS count
+            FROM (
+                ${directBranch(`NOT (${takesDirect})`)}
+                UNION ALL
+                ${broadcastBranch(`NOT (${takesBroadcast})`)}
+            )`
     }
 }

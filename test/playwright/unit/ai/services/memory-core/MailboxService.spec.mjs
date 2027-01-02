@@ -6741,6 +6741,99 @@ test.describe('Neo.ai.services.memory-core.MailboxService', () => {
             expect(storedDeliveryReadAt(unseenBcast, '@bob')).toBeTruthy();
         });
     });
+
+    test.describe('the first mail call of a session', () => {
+        const
+            as    = (identity, tool, args) => RequestContextService.run({agentIdentityNodeId: identity}, () => callMemoryCoreTool(tool, args)),
+            drain = (identity = '@bob') => as(identity, 'mark_read', {all: true, includeUnseenBroadcasts: true}),
+            send  = (subject, priority) => RequestContextService.run({agentIdentityNodeId: '@alice'}, () =>
+                MailboxService.addMessage({to: 'AGENT:*', subject, body: subject, priority, wakeSuppressed: true})
+            ),
+            listUnread = async () => (await as('@bob', 'list_messages', {status: 'unread', projection: 'compact'})).messages.map(row => row.subject);
+
+        test('the blind drain leaves an urgent broadcast that nobody has seen, and takes it once a listing has shown it', async () => {
+            await send('alarm', 'high');
+            await send('ordinary', 'normal');
+            await send('quiet', 'low');
+
+            // a Codex seat counts first: numbers show nobody the alarm
+            expect((await as('@bob', 'list_messages', {status: 'unread', projection: 'counts'})).unreadCount).toBe(3);
+
+            expect(await drain()).toMatchObject({status: 'read', readCount: 2, withheldUnseenCount: 1});
+            expect(await drain()).toMatchObject({status: 'noop', readCount: 0, withheldUnseenCount: 1});
+            expect(await listUnread()).toEqual(['alarm']);
+            expect(await drain()).toMatchObject({status: 'read', readCount: 1, withheldUnseenCount: 0});
+            expect(await listUnread()).toEqual([]);
+        });
+
+        test('the other two drains treat an urgent broadcast like any other', async () => {
+            await send('alarm', 'high');
+
+            expect(await as('@bob', 'mark_read', {all: true})).toMatchObject({readCount: 0, withheldUnseenCount: 1});
+            expect(await as('@bob', 'mark_read', {all: true, includeUnseen: true})).toMatchObject({readCount: 1, withheldUnseenCount: 0});
+        });
+
+        test('an open P0 stands first in every answer about the own inbox of a seat it binds, and nowhere else', async () => {
+            const
+                {snapshotAiConfig} = await import('./util.mjs'),
+                {listTools}        = await import('../../../../../../ai/mcp/server/memory-core/toolService.mjs'),
+                {tools}            = listTools(),
+                validator          = new AjvJsonSchemaValidator(),
+                isValid            = (tool, answer) => validator.getValidator(tools.find(({name}) => name === tool).outputSchema)(answer).valid,
+                p0                 = {id: 'p0-1', item: 'the house is on fire'},
+                dir                = fs.mkdtempSync(path.join(os.tmpdir(), 'open-p0-')),
+                register           = path.join(dir, 'dated-items.json'),
+                ownInbox           = async identity => [
+                    ['list_messages', await as(identity, 'list_messages', {status: 'unread', projection: 'counts'})],
+                    ['list_messages', await as(identity, 'list_messages', {status: 'unread', projection: 'compact'})],
+                    ['list_messages', await as(identity, 'list_messages', {})],
+                    ['mark_read',     await drain(identity)]
+                ],
+                withoutP0          = await ownInbox('@bob'),
+                restore            = snapshotAiConfig(mailboxAiConfig, {datedItemsSourcePath: register});
+
+            try {
+                GraphService.upsertNode({id: '@carol', type: 'AgentIdentity', name: 'Carol', properties: {accountType: 'agent'}});
+                await RequestContextService.run({agentIdentityNodeId: '@carol'}, () =>
+                    PermissionService.grantPermission({to: '@bob', scope: 'CAN_READ_INBOX_OF'})
+                );
+
+                fs.writeJsonSync(register, {schema: 'dated-items.v1', rows: [
+                    {...p0, kind: 'p0', state: 'open', due: null, owner: 'alice', seats: ['bob'], surface: 'not for an answer'}
+                ]});
+
+                for (const [index, [tool, {openP0, ...rest}]] of (await ownInbox('@bob')).entries()) {
+                    expect(openP0).toEqual(p0);
+                    expect(Object.keys(rest)).toEqual(Object.keys(withoutP0[index][1]));
+                    expect(isValid(tool, {openP0, ...rest}), tool).toBe(true);
+                }
+
+                for (const [, answer] of await ownInbox('@alice')) {
+                    expect(Object.keys(answer)[0], 'its driver is bound as well').toBe('openP0')
+                }
+
+                const elsewhere = [
+                    ...(await ownInbox('@carol')).map(([, answer]) => answer),
+                    await as('@bob', 'list_messages', {to: '@carol'}),
+                    await as('@bob', 'list_messages', {to: '@carol', projection: 'counts'}),
+                    await as('@bob', 'list_messages', {box: 'outbox'}),
+                    await as('@bob', 'list_messages', {observer: {scope: 'own'}})
+                ];
+
+                fs.writeFileSync(register, '{');
+                elsewhere.push(...(await ownInbox('@bob')).map(([, answer]) => answer));
+                fs.removeSync(dir);
+                elsewhere.push(...(await ownInbox('@bob')).map(([, answer]) => answer));
+
+                for (const answer of elsewhere) {
+                    expect(answer).not.toHaveProperty('openP0')
+                }
+            } finally {
+                restore();
+                fs.removeSync(dir)
+            }
+        });
+    });
 });
 
 /**

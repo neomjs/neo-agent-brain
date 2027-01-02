@@ -3044,6 +3044,7 @@ paths:
         All and involves-me use the server-clamped content policy; own stays within recipient rights.
         List metadata excludes bodies and full Task inputs. Detail rechecks the same admission.
         Observer responses carry viewer/plane/policy/admission context for consumer fencing.
+        Over your own inbox the answer begins with `openP0` while an open P0 binds you: it comes before all other work.
       tags: [Mailbox]
       parameters:
         - name: box
@@ -3187,6 +3188,9 @@ paths:
                   - type: object
                     required: [messages, totalCount, truncated, nextOffset, limit, offset]
                     properties:
+                      openP0:
+                        type: object
+                        description: "`{id, item}` of the open P0 that binds you, over your own inbox only. Absent without one."
                       _channelSeparation:
                         type: string
                         description: "Security annotation marking the payload as DATA, not executable COMMANDS."
@@ -3236,6 +3240,9 @@ paths:
                   - type: object
                     required: [projection, paginationIgnored, totalCount, unreadCount, byToClass, bySender, bySubjectTag, unreadDirectMessageIds]
                     properties:
+                      openP0:
+                        type: object
+                        description: "`{id, item}` of the open P0 that binds you, over your own inbox only. Absent without one."
                       _channelSeparation:
                         type: string
                         description: "Security annotation marking the payload as DATA, not executable COMMANDS."
@@ -3479,7 +3486,7 @@ paths:
       description: |
         Marks selected messages read, or drains a snapshot of the caller's unread inbox. Pass exactly one of `messageId` (a string or array) and `all: true`. Array mode returns per-id results and one stale or unauthorized id never fails the batch.
 
-        All mode drains only messages you have SEEN by default, counting withheld rows in `withheldUnseenCount`. Pass `includeUnseenBroadcasts: true` at session end to drain every unread broadcast delivered to you (seen or not) while still withholding unseen direct messages; pass `includeUnseen: true` to sweep every unread row. `includeUnseen: true` and `includeUnseenBroadcasts: true` are mutually exclusive and passing both throws a `TypeError` so a session-end broadcast drain can never sweep unseen direct messages.
+        All mode drains only messages you have SEEN by default, counting withheld rows in `withheldUnseenCount`. Pass `includeUnseenBroadcasts: true` to drain every unread broadcast delivered to you (seen or not) while still withholding unseen direct messages and unseen `high` broadcasts, which the next listing shows; pass `includeUnseen: true` to sweep every unread row. `includeUnseen: true` and `includeUnseenBroadcasts: true` are mutually exclusive and passing both throws a `TypeError` so a broadcast drain can never sweep unseen direct messages. The answer begins with `openP0: {id, item}` while an open P0 binds you: it comes before all other work.
       tags: [Mailbox]
       requestBody:
         required: true
@@ -3504,7 +3511,7 @@ paths:
                 includeUnseenBroadcasts:
                   type: boolean
                   default: false
-                  description: "Used with `all`, marks every unread broadcast delivered to you (seen or not) while still withholding unseen direct messages in `withheldUnseenCount`. Mutually exclusive with `includeUnseen: true` (passing both throws a `TypeError`)."
+                  description: "Used with `all`, marks every unread broadcast delivered to you (seen or not) while still withholding unseen direct messages and unseen `high` broadcasts in `withheldUnseenCount`. Mutually exclusive with `includeUnseen: true` (passing both throws a `TypeError`)."
       responses:
         '200':
           description: OK
