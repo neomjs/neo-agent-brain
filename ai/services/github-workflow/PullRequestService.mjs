@@ -81,9 +81,10 @@ import {
     verifyArchitectureDebtRoutes,
     verifyUpdatePrReviewDebt
 } from './shared/prReviewArchitectureDebt.mjs';
-import {parseSeatedReviewerState, reservedInvitations} from './shared/reviewerRequests.mjs';
-import {resolveRepositoryTarget} from './shared/repositoryTarget.mjs';
-import nullIfNotFound            from './shared/nullIfNotFound.mjs';
+import {extractRequiredActions, REQUIRED_ACTIONS_HEADING} from './shared/prReviewRequiredActions.mjs';
+import {parseSeatedReviewerState, reservedInvitations}    from './shared/reviewerRequests.mjs';
+import {resolveRepositoryTarget}                          from './shared/repositoryTarget.mjs';
+import nullIfNotFound                                     from './shared/nullIfNotFound.mjs';
 
 const execAsync                        = promisify(exec);
 const execFileAsync                    = promisify(execFile);
@@ -1333,31 +1334,6 @@ function getRound2BodyFailure(body, state = 'APPROVED') {
     const unrouted = state === 'APPROVED' && round2DeclaredStatus(body) === 'approved' && unroutedDefect(body);
 
     return unrouted ? templateFailure(`This approving Round 2 is refused: ${unrouted}.\n\n${REMEDIES.NAMED_DEFECT_UNROUTED}`) : null;
-}
-
-/**
- * @summary Extracts a review's Required Actions as ordered verbatim strings.
- *
- * The canonical and follow-up templates both carry actions as a `- [ ]` checklist under a Required
- * Actions heading, so the checklist IS the action packet. Everything after the heading up to the next
- * one is in scope, because an action's text can wrap. The micro form has no such heading: its checklist
- * sits under the bold `**Findings:**` label and ends at the next column-zero bold label, including bulleted metadata.
- * @param {String} body A prior review body.
- * @returns {String[]} Action texts, in the order the round raised them.
- */
-function extractRequiredActions(body) {
-    const
-        text    = String(body || ''),
-        section = text.split(/^#{1,6}[ \t].*Required Actions.*$/im)[1]?.split(/^#{1,6}[ \t]/m)[0] ??
-            text.split(/^\*\*Findings:\*\*.*$/im)[1]?.split(/^#{1,6}[ \t]|^(?:[-*][ \t]+)?\*\*[^*\n]+:\*\*/m)[0];
-
-    if (!section) return [];
-
-    return section
-        .split('\n')
-        .filter(line => /^[ \t]*[-*][ \t]+\[[ x]\]/i.test(line))
-        .map(line => line.replace(/^[ \t]*[-*][ \t]+\[[ x]\][ \t]*/i, '').trim())
-        .filter(Boolean)
 }
 
 const ROUND_2_ROW_LABEL_PATTERN = /^(?:§|#)?[ \t]*(?:RA[ _-]?)?\d+[a-z]?\.?$/i;
@@ -3427,7 +3403,7 @@ class PullRequestService extends Base {
         try {
             if (action === 'add') {
                 const reserved = await reservedInvitations({
-                    owner: target.owner, reviewers: reviewerList, reviewPurpose,
+                    owner        : target.owner, reviewers: reviewerList, reviewPurpose,
                     readReviewers: async () => (await execFn(
                         `gh api repos/${target.fullName}/pulls/${pr_number}/reviews --paginate --jq '.[] | select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "COMMENTED") | .user.login // empty'`,
                         {cwd: aiConfig.projectRoot}
@@ -3536,5 +3512,5 @@ const PullRequestServiceSingleton = Neo.setupClass(PullRequestService);
 
 // Named for the spec: the relation is a pure function of (body, prior reviews, state), so it is
 // worth driving directly rather than only through a stubbed GraphQL round-trip.
-export {buildCheckoutPullRequest, getRound2DispositionRelationFailure};
+export {buildCheckoutPullRequest, extractRequiredActions, getRound2DispositionRelationFailure, REQUIRED_ACTIONS_HEADING};
 export default PullRequestServiceSingleton;

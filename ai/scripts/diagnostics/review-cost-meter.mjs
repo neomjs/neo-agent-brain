@@ -1,13 +1,15 @@
-import {execFileSync}  from 'child_process';
+import {execFileSync}             from 'child_process';
 import {
     BUDGET_BYPASS,
     BUDGET_MANAGED,
     BUDGET_OVERRIDE,
     DROP_SUPERSEDE_FIELDS,
     DROP_SUPERSEDE_KINDS,
-    resolveActivation
+    resolveActivation,
+    unfencedLines
 } from 'neo-agent-skills/pr-review-policy';
-import {isEntryModule} from '../../services/shared/isEntryModule.mjs';
+import {REQUIRED_ACTIONS_HEADING} from '../../services/github-workflow/shared/prReviewRequiredActions.mjs';
+import {isEntryModule}            from '../../services/shared/isEntryModule.mjs';
 
 const GH_PR_FIELDS = [
     'author',
@@ -142,30 +144,32 @@ function normalizeFinding(line) {
         .trim()
 }
 
+/**
+ * @summary Extracts unchecked Required Actions and Micro-Delta hygiene findings outside fenced code blocks.
+ * @param {String} [body=''] Review body Markdown.
+ * @returns {String[]} Normalized finding descriptions.
+ */
 function extractFindings(body = '') {
-    const findings            = [];
-    let   inRequiredActions   = false;
-    let   inMechanicalHygiene = false;
+    const findings          = [];
+    let   inRequiredActions = false, inMechanicalHygiene = false;
 
-    body.split('\n').forEach(line => {
+    for (const line of unfencedLines(body)) {
         if (/^\s*#{1,6}\s+/.test(line)) {
-            inRequiredActions = /Required Actions/i.test(line);
+            inRequiredActions   = REQUIRED_ACTIONS_HEADING.test(line.trim());
             inMechanicalHygiene = /Remaining Mechanical-Hygiene/i.test(line);
-            return
+            continue
         }
 
-        if (/^\s*[-*]\s+\[[xX]\]/.test(line)) return;
+        if (/^\s*[-*]\s+\[[xX]\]/.test(line)) continue;
 
-        const checkboxFinding = /^\s*[-*]\s+\[ \]/.test(line);
-        const microDeltaIssue = inMechanicalHygiene &&
-            /^\s*[-*]\s+(?:\*{0,2})?Issue\s+\d+[*:.-]/i.test(line);
+        const checkboxFinding = /^\s*[-*]\s+\[ \]/.test(line),
+              microDeltaIssue = inMechanicalHygiene && /^\s*[-*]\s+(?:\*{0,2})?Issue\s+\d+[*:.-]/i.test(line);
 
         if ((inRequiredActions && checkboxFinding) || microDeltaIssue) {
             const finding = normalizeFinding(line);
-
             if (finding) findings.push(finding)
         }
-    });
+    }
 
     return findings
 }
