@@ -43,7 +43,9 @@ const
         agent_message_chunk: Object.freeze({kind: 'message', role: 'agent'}),
         agent_thought_chunk: Object.freeze({kind: 'thought', role: null}),
         user_message_chunk : Object.freeze({kind: 'message', role: 'user'})
-    });
+    }),
+    preservedEntryKeys       = new Set(['actor', 'agentId', 'author', 'cancelledBy', 'category', 'changeKind', 'count', 'interrupted', 'kind', 'optionId', 'reason', 'replayed', 'role', 'seq', 'sessionId', 'source', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
+    spillableEntryFields     = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
 
 /**
  * @summary Reports whether a session update kind is pure protocol chatter dropped from transcripts.
@@ -263,6 +265,148 @@ export function cutLargeResult(value, {force=false, maxBytes=16 * 1024, previewB
         preview  : sliceUtf8(serialized, bound),
         truncated: true
     }
+}
+
+/**
+ * @summary Spills oversized `blocks` items (such as base64 images or large embedded resources)
+ * through `spill` while preserving block type metadata and exact byte counts inline.
+ * @param {Array}    blocks
+ * @param {Number}   maxBytes
+ * @param {Function} spill
+ * @returns {Array|Object}
+ * @private
+ */
+function boundLargeBlocks(blocks, maxBytes, spill) {
+    if (Buffer.byteLength(JSON.stringify(blocks), 'utf8') <= maxBytes) return blocks;
+
+    const bounded = blocks.map((block, index) => {
+        if (block === null || block === undefined) return block;
+
+        if (Buffer.byteLength(JSON.stringify(block), 'utf8') <= Math.floor(maxBytes / 2)) {
+            return block
+        }
+
+        const pointer = spill(block, `block-${index}`, {force: true});
+
+        return {
+            ...(block && typeof block === 'object' && typeof block.type     === 'string' ? {type    : block.type}     : {}),
+            ...(block && typeof block === 'object' && typeof block.mimeType === 'string' ? {mimeType: block.mimeType} : {}),
+            ...pointer
+        }
+    });
+
+    if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= maxBytes) return bounded;
+
+    return {
+        count: blocks.length,
+        ...spill(blocks, 'blocks', {force: true})
+    }
+}
+
+/**
+ * @summary Bounds every inline field and total serialized JSONL line size of one redacted
+ * transcript entry through `spill`. `message` and `thought` text stay whole up to `messageMaxBytes`
+ * and keep their UTF-8-safe prefix up to that bound with full size and `truncated: true` above it,
+ * while tool results, non-text blocks, and all other fields remain bounded by `resultMaxBytes`.
+ * @param {Object}   redacted
+ * @param {Object}   options
+ * @param {Function} options.buildEntry
+ * @param {Number}   options.messageMaxBytes
+ * @param {Number}   options.resultMaxBytes
+ * @param {Function} options.spill
+ * @returns {{entry: Object, line: Buffer}}
+ */
+export function boundTranscriptEntry(redacted, {buildEntry, messageMaxBytes, resultMaxBytes, spill}) {
+    const
+        isTextEntry   = redacted.kind === 'message' || redacted.kind === 'thought',
+        rawText       = isTextEntry && typeof redacted.text === 'string' ? redacted.text : null,
+        textEntryCap  = Math.min(
+            MAX_TRANSCRIPT_READ_BYTES - 32 * 1024,
+            messageMaxBytes + Math.max(4096, Math.min(64 * 1024, Math.floor(messageMaxBytes / 2)))
+        ),
+        maxEntryBytes = Math.min(
+            MAX_TRANSCRIPT_READ_BYTES - 1024,
+            Math.max(resultMaxBytes + 4096, isTextEntry ? textEntryCap : 0, 2048)
+        );
+
+    for (const field of spillableEntryFields) {
+        if (Object.hasOwn(redacted, field) && redacted[field] !== null && redacted[field] !== undefined) {
+            const count = field === 'entries' && Array.isArray(redacted.entries) ? redacted.entries.length : null;
+
+            redacted[field] = isTextEntry && field === 'text'
+                ? spill(redacted[field], field, {maxBytes: messageMaxBytes, previewBytes: messageMaxBytes})
+                : spill(redacted[field], field);
+
+            if (count !== null && redacted[field]?.truncated) {
+                redacted.count = count
+            }
+        }
+    }
+
+    if (Array.isArray(redacted.blocks)) {
+        redacted.blocks = boundLargeBlocks(redacted.blocks, resultMaxBytes, spill)
+    }
+
+    let entry = buildEntry(redacted),
+        line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
+
+    if (line.length > maxEntryBytes) {
+        const extraKeys = Object.keys(redacted)
+            .filter(key => !preservedEntryKeys.has(key) && !(isTextEntry && key === 'text') && redacted[key] !== null && redacted[key] !== undefined && !redacted[key]?.truncated)
+            .map(key => ({bytes: Buffer.byteLength(JSON.stringify(redacted[key]), 'utf8'), key}))
+            .sort((a, b) => b.bytes - a.bytes);
+
+        for (const {bytes, key} of extraKeys) {
+            if (line.length <= maxEntryBytes) break;
+            if (bytes <= 256) break;
+
+            redacted[key] = spill(redacted[key], key, {force: true});
+            entry         = buildEntry(redacted);
+            line          = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
+        }
+    }
+
+    if (line.length > maxEntryBytes && rawText !== null) {
+        let previewBudget = Math.min(messageMaxBytes, Buffer.byteLength(rawText, 'utf8'));
+
+        while (line.length > maxEntryBytes && previewBudget > 64) {
+            const
+                targetBytes = Math.max(64, maxEntryBytes - 1024),
+                currentLen  = typeof redacted.text === 'string'
+                    ? Buffer.byteLength(redacted.text, 'utf8')
+                    : Buffer.byteLength(redacted.text?.preview ?? '', 'utf8'),
+                scaled      = Math.floor(currentLen * (targetBytes / line.length));
+
+            previewBudget = Math.max(64, Math.min(previewBudget - 1, scaled));
+            redacted.text = spill(rawText, 'text', {
+                force       : true,
+                maxBytes    : messageMaxBytes,
+                previewBytes: previewBudget
+            });
+            entry = buildEntry(redacted);
+            line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
+        }
+    }
+
+    if (line.length > maxEntryBytes) {
+        const compact = {
+            kind   : redacted.kind ?? 'entry',
+            payload: spill(redacted, 'payload', {force: true})
+        };
+
+        if (redacted.role)        compact.role        = redacted.role;
+        if (redacted.author)      compact.author      = redacted.author;
+        if (redacted.source)      compact.source      = redacted.source;
+        if (redacted.reason)      compact.reason      = redacted.reason;
+        if (redacted.cancelledBy) compact.cancelledBy = redacted.cancelledBy;
+        if (redacted.interrupted) compact.interrupted = true;
+        if (redacted.replayed)    compact.replayed    = true;
+
+        entry = buildEntry(compact);
+        line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
+    }
+
+    return {entry, line}
 }
 
 /**

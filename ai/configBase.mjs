@@ -793,6 +793,16 @@ class ConfigBase extends ConfigProvider {
                      */
                     stopGraceMs: leaf(2000, 'NEO_FLEET_ACP_STOP_GRACE_MS', 'number'),
                     /**
+                     * Byte ceiling for an inline `message` or `thought` text payload inside a single
+                     * transcript JSONL line. Text up to this bound stays whole as a plain string;
+                     * larger text keeps its UTF-8-safe prefix up to this bound alongside its full byte
+                     * size and `truncated: true`, while the full redacted text is stored beside the
+                     * transcript file. Tool results and other fields stay bounded by
+                     * `transcriptResultMaxBytes`.
+                     * @type {number}
+                     */
+                    transcriptMessageMaxBytes: leaf(128 * 1024, 'NEO_FLEET_ACP_TRANSCRIPT_MESSAGE_MAX_BYTES', 'positiveInt'),
+                    /**
                      * Byte ceiling for an inline tool result or content payload inside a single transcript
                      * JSONL line. Larger payloads are cut to a preview and written beside the transcript file
                      * with their byte size recorded on the entry.

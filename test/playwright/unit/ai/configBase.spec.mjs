@@ -433,3 +433,50 @@ test.describe('orchestrator.wakeDispatch.pollIntervalMs — a multiplicand, not 
         }
     })
 });
+
+test.describe('fleet.acp.transcriptMessageMaxBytes — dedicated 128 KB bound for message and thought text', () => {
+    const messageMaxLeaf = () => ConfigBase.config.data.fleet.acp.transcriptMessageMaxBytes;
+
+    test('declares the positiveInt domain, 128 KB default, and dedicated env binding beside transcriptResultMaxBytes', () => {
+        expect(messageMaxLeaf().default).toBe(128 * 1024);
+        expect(messageMaxLeaf().type).toBe('positiveInt');
+        expect(messageMaxLeaf().env).toBe('NEO_FLEET_ACP_TRANSCRIPT_MESSAGE_MAX_BYTES');
+        expect(ConfigBase.config.data.fleet.acp.transcriptResultMaxBytes.default).toBe(16 * 1024);
+    });
+
+    test('valid positive integer overrides resolve and malformed shapes fall back to the 128 KB default', () => {
+        const resolve = raw => messageMaxLeaf().parse('NEO_FLEET_ACP_TRANSCRIPT_MESSAGE_MAX_BYTES', {
+            env : {NEO_FLEET_ACP_TRANSCRIPT_MESSAGE_MAX_BYTES: raw},
+            warn: () => {}
+        });
+
+        expect(resolve('65536')).toBe(65536);
+        expect(resolve('131072')).toBe(131072);
+        expect(resolve('262144')).toBe(262144);
+
+        for (const malformed of ['0', '-1', '-131072', '1.5', 'Infinity', '-Infinity', 'NaN', 'abc', '']) {
+            expect(
+                resolve(malformed),
+                `NEO_FLEET_ACP_TRANSCRIPT_MESSAGE_MAX_BYTES="${malformed}" must fall back to default`
+            ).toBeUndefined();
+        }
+    });
+
+    test('delta-only subclass overlays inherit fleet.acp.transcriptMessageMaxBytes and accept env overrides without mutating shared config', () => {
+        const cls = Neo.setupClass(class extends ConfigBase {
+            static config = {
+                className: 'Neo.ai.unittest.TranscriptMessageMaxBytesOverlayFixture'
+            }
+        });
+        const instance = Neo.create(cls);
+        const proxy    = createConfigProxy(instance);
+
+        try {
+            expect(proxy.fleet.acp.transcriptMessageMaxBytes).toBe(128 * 1024);
+            proxy.setEnvOverride('NEO_FLEET_ACP_TRANSCRIPT_MESSAGE_MAX_BYTES', 98304);
+            expect(proxy.fleet.acp.transcriptMessageMaxBytes).toBe(98304);
+        } finally {
+            instance.destroy()
+        }
+    })
+});

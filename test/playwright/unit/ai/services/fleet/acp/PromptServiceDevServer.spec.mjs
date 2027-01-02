@@ -414,5 +414,160 @@ test.describe('devFleetServer real-server ACP promptSeat + cancelSeatTurn + SSE 
             source: 'cockpit',
             text  : 'say returned-on-stop'
         }])
+    });
+
+    test('real devFleetServer keeps a 20,018-character streamed agent answer and 20,018-character prompt whole across live SSE, readTranscript, and the JSONL file', async () => {
+        const
+            dir         = fs.mkdtempSync(path.join(root, 'run-long-answer-')),
+            fleetDir    = path.join(dir, 'fleet'),
+            agentsRoot  = path.join(fleetDir, 'agents'),
+            installRoot = path.join(dir, 'acp-agents'),
+            port        = await allocatePort(),
+            bearer      = generateLocalBearerToken(),
+            seatId      = 'seat-dev-long-answer',
+            env         = {
+                PATH                      : process.env.PATH,
+                HOME                      : process.env.HOME,
+                TMPDIR                    : os.tmpdir(),
+                LANG                      : 'C.UTF-8',
+                UNIT_TEST_MODE            : '1',
+                NEO_AI_DEPLOYMENT_MODE    : 'local',
+                NEO_PLANE_DATA_ROOT       : path.join(dir, 'plane'),
+                NEO_AI_DB_PATH            : path.join(dir, 'sqlite', 'memory-core-graph.sqlite'),
+                NEO_MEMORY_DB_PATH_TEST   : path.join(dir, 'sqlite', 'memory-core-graph.sqlite'),
+                NEO_AI_ORCHESTRATOR_DIR   : path.join(dir, 'orchestrator'),
+                NEO_BACKUP_PATH           : path.join(dir, 'backups'),
+                NEO_CHROMA_DATA_DIR_TEST  : path.join(dir, 'chroma'),
+                NEO_REM_RUN_STATE_DIR     : path.join(dir, 'rem-runs'),
+                NEO_FLEET_DATA_DIR        : fleetDir,
+                NEO_FLEET_AGENTS_ROOT     : agentsRoot,
+                NEO_FLEET_ACP_INSTALL_ROOT: installRoot,
+                NEO_FLEET_PORT            : String(port),
+                NEO_FLEET_BEARER          : bearer,
+                NEO_FLEET_SIGNING_KEY     : privateKey.export({type: 'pkcs8', format: 'pem'}),
+                NEO_AGENT_IDENTITY        : VIEWER,
+                NEO_NL_PORT               : String(nlPort)
+            };
+
+        fs.mkdirSync(fleetDir,   {recursive: true});
+        fs.mkdirSync(agentsRoot, {recursive: true});
+        installFakeAcpAgent(installRoot, 'amp-acp', '0.14.0');
+        seedSeatCheckout({agentId: seatId, managedRoot: agentsRoot, repoSlug: 'dev/seat'});
+
+        const seeded = spawnSync(process.execPath, ['--input-type=module', '-e', [
+            "import Neo from 'neo.mjs/src/Neo.mjs';",
+            "import * as core from 'neo.mjs/src/core/_export.mjs';",
+            "import InstanceManager from 'neo.mjs/src/manager/Instance.mjs';",
+            "import {seedAgentIdentities} from './ai/scripts/setup/seedAgentIdentities.mjs';",
+            `await seedAgentIdentities({identities: [{id: ${JSON.stringify(VIEWER)}, name: 'ACP dev viewer', type: 'AgentIdentity', description: 'ACP dev server test viewer', properties: {accountType: 'agent', displayName: 'ACP dev viewer', githubLogin: ${JSON.stringify(VIEWER)}}}], log: () => {}});`,
+            'process.exit(0);'
+        ].join('\n')], {cwd: BRAIN_ROOT, env, encoding: 'utf8', timeout: 60_000});
+
+        expect(seeded.status, seeded.stderr).toBe(0);
+
+        const
+            output = [],
+            child  = spawn(process.execPath, [path.join(BRAIN_ROOT, 'ai/services/fleet/devFleetServer.mjs')], {
+                cwd  : BRAIN_ROOT,
+                env,
+                stdio: ['ignore', 'pipe', 'pipe']
+            });
+
+        child.stdout.on('data', chunk => output.push(String(chunk)));
+        child.stderr.on('data', chunk => output.push(String(chunk)));
+        children.push(child);
+
+        await expect.poll(() => output.join(''), {timeout: 60_000, message: () => output.join('').slice(-3000)})
+            .toContain('[fleet] authenticated app<->fleet transport listening');
+
+        const
+            baseUrl = `http://127.0.0.1:${port}`,
+            call    = async (method, params) => (await fetch(`${baseUrl}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest(method, params)),
+                headers: {Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            })).json();
+
+        expect((await call('defineAgent', {
+            acpAgent      : 'amp-acp',
+            acpVersion    : '0.14.0',
+            credential    : 'ghp_fixture_only',
+            gitEmail      : 'dev-acp@example.invalid',
+            gitName       : 'Dev ACP',
+            githubUsername: seatId,
+            harnessType   : 'acp',
+            id            : seatId,
+            launchOwner   : 'fleet',
+            mcpServers    : {'github-workflow': false, 'knowledge-base': false, 'memory-core': false, 'neural-link': false}
+        })).ok).toBe(true);
+
+        expect((await call('setRepo', {
+            cloneUrl: 'https://example.invalid/dev/seat.git',
+            id      : seatId,
+            repoSlug: 'dev/seat'
+        })).ok).toBe(true);
+
+        expect((await call('startAgent', seatId)).result).toMatchObject({id: seatId, running: true, state: 'running'});
+
+        const sse = await openSseClient(`${baseUrl}/fleet/seats/${seatId}/stream`, {
+            Authorization: `Bearer ${bearer}`
+        });
+
+        sseClients.push(sse);
+        expect(sse.status).toBe(200);
+
+        const
+            lineChunk   = 'Real devFleetServer long answer line with markdown `code` and unicode — ok.\n',
+            longAnswer  = (lineChunk.repeat(Math.ceil(20018 / lineChunk.length))).slice(0, 20018),
+            promptBody  = ('Long operator prompt paragraph with detail.\n'.repeat(500)).slice(0, 20014),
+            longPrompt  = `say ${promptBody}`;
+
+        expect(longAnswer.length).toBe(20018);
+        expect(longPrompt.length).toBe(20018);
+
+        // Turn 1: fixture `say` streams the 20,018-character answer back in pieces.
+        expect((await call('promptSeat', {agentId: seatId, text: `say ${longAnswer}`})).result).toEqual({
+            agentId: seatId,
+            ok     : true,
+            status : 'started'
+        });
+
+        await expect.poll(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 1), {timeout: 10_000}).toBe(true);
+
+        // Turn 2: exact 20,018-character user prompt.
+        expect((await call('promptSeat', {agentId: seatId, text: longPrompt})).result).toEqual({
+            agentId: seatId,
+            ok     : true,
+            status : 'started'
+        });
+
+        await expect.poll(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 2), {timeout: 10_000}).toBe(true);
+
+        const
+            sessionId     = sse.entries.find(e => e.sessionId)?.sessionId,
+            readBack      = await call('readTranscript', {agentId: seatId, sessionId}),
+            transcriptDir = path.join(agentsRoot, seatId, 'transcripts'),
+            fileEntries   = fs.readFileSync(path.join(transcriptDir, `${sessionId}.jsonl`), 'utf8')
+                .trim()
+                .split('\n')
+                .map(line => JSON.parse(line));
+
+        expect(readBack.ok, JSON.stringify(readBack)).toBe(true);
+
+        for (const [label, list] of [['live SSE', sse.entries], ['readTranscript', readBack.result.entries], ['jsonl file', fileEntries]]) {
+            const
+                turn1Agent = list.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 1),
+                turn2User  = list.find(e => e.kind === 'message' && e.role === 'user'  && e.turn === 2);
+
+            expect(typeof turn1Agent.text, `${label} turn 1 agent text`).toBe('string');
+            expect(turn1Agent.text.length, `${label} turn 1 agent length`).toBe(20018);
+            expect(turn1Agent.text, `${label} turn 1 agent content`).toBe(longAnswer);
+
+            expect(typeof turn2User.text, `${label} turn 2 user text`).toBe('string');
+            expect(turn2User.text.length, `${label} turn 2 user length`).toBe(20018);
+            expect(turn2User.text, `${label} turn 2 user content`).toBe(longPrompt)
+        }
+
+        expect(fs.readdirSync(transcriptDir).some(name => name.includes('.text.'))).toBe(false)
     })
 });

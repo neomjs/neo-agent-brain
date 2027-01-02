@@ -4,11 +4,11 @@ import AiConfig                 from '../../../config.mjs';
 import Base                     from 'neo.mjs/src/core/Base.mjs';
 import {formatPermissionPrompt} from './permissionFormatting.mjs';
 import {
+    boundTranscriptEntry,
     cutLargeResult,
     describeStreamChunk,
     isDroppedUpdateKind,
     joinStreamChunk,
-    MAX_TRANSCRIPT_READ_BYTES,
     mergeToolCallUpdate,
     redactValue,
     sessionFileStem,
@@ -24,10 +24,7 @@ import {
     restoreArchivedSession
 } from './transcriptStore.mjs';
 
-const
-    FILE_MODE        = 0o600,
-    PRESERVED_KEYS   = new Set(['actor', 'agentId', 'author', 'cancelledBy', 'category', 'changeKind', 'count', 'interrupted', 'kind', 'optionId', 'reason', 'replayed', 'role', 'seq', 'sessionId', 'source', 'status', 'stopReason', 'toolCallId', 'ts', 'turn']),
-    SPILLABLE_FIELDS = ['content', 'entries', 'rawInput', 'rawOutput', 'result', 'text'];
+const FILE_MODE = 0o600;
 
 /**
  * @summary Durable, append-only JSONL transcript writer for one ACP seat.
@@ -40,8 +37,11 @@ const
  * cancelled, fails, or stops.
  *
  * Every value passes through the shared credential redactor before any byte reaches disk (including
- * large results spilled beside the `.jsonl` file). The folder is created owner-only (`0o700`) and
- * files `0o600`. When a seat's folder grows past `AiConfig.fleet.acp.transcriptSeatMaxBytes`, the
+ * large payloads spilled beside the `.jsonl` file). Message and thought text stay whole inline up
+ * to `AiConfig.fleet.acp.transcriptMessageMaxBytes` (keeping a UTF-8-safe prefix up to that bound
+ * with full byte size and `truncated: true` above it), while tool results and other fields stay
+ * bounded by `AiConfig.fleet.acp.transcriptResultMaxBytes`. The folder is created owner-only
+ * (`0o700`) and files `0o600`. When a seat's folder grows past `AiConfig.fleet.acp.transcriptSeatMaxBytes`, the
  * oldest closed `.jsonl` sessions are gzip-compressed without ever cutting a session in the middle.
  * @class Neo.ai.services.fleet.acp.Transcript
  * @extends Neo.core.Base
@@ -70,6 +70,12 @@ class Transcript extends Base {
          * @member {String|null} dir=null
          */
         dir: null,
+        /**
+         * Optional per-instance byte ceiling for inline `message` and `thought` text (overrides
+         * `AiConfig.fleet.acp.transcriptMessageMaxBytes` when set, primarily for focused tests).
+         * @member {Number|null} messageMaxBytes=null
+         */
+        messageMaxBytes: null,
         /**
          * Optional per-instance byte ceiling for inline results (overrides
          * `AiConfig.fleet.acp.transcriptResultMaxBytes` when set, primarily for focused tests).
@@ -1326,25 +1332,28 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Redacts an oversized field and spills its full payload beside the `.jsonl` file when
-     * it exceeds the configured byte bound (or when `force` is true), returning an inline pointer
-     * with exact byte size.
-     * @param {*}       value
-     * @param {Number}  seq
-     * @param {String}  field
-     * @param {Object}  [options={}]
-     * @param {Boolean} [options.force=false]
+     * @summary Spills an oversized redacted field beside the `.jsonl` file when it exceeds the
+     * configured byte bound (or when `force` is true), returning an inline pointer with exact byte
+     * size and a UTF-8-safe preview cut through {@link cutLargeResult}.
+     * @param {*}           value
+     * @param {Number}      seq
+     * @param {String}      field
+     * @param {Object}      [options={}]
+     * @param {Boolean}     [options.force=false]
+     * @param {Number|null} [options.maxBytes=null]
+     * @param {Number|null} [options.previewBytes=null]
      * @returns {*}
      * @protected
      */
-    spillIfLarge(value, seq, field, {force=false}={}) {
+    spillIfLarge(value, seq, field, {force=false, maxBytes=null, previewBytes=null}={}) {
         let me = this;
 
         if (value === null || value === undefined) return value;
 
         const
-            maxBytes = me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
-            cut      = cutLargeResult(value, {force, maxBytes});
+            bound      = maxBytes ?? me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
+            cutOptions = previewBytes == null ? {force, maxBytes: bound} : {force, maxBytes: bound, previewBytes},
+            cut        = cutLargeResult(value, cutOptions);
 
         if (!cut.truncated) return value;
 
@@ -1365,46 +1374,6 @@ class Transcript extends Base {
     }
 
     /**
-     * @summary Spills oversized `blocks` items (such as base64 images or large embedded resources)
-     * beside the `.jsonl` file while keeping block type metadata and exact byte counts inline.
-     * @param {Array}  blocks
-     * @param {Number} seq
-     * @param {Number} maxBytes
-     * @returns {Array|Object}
-     * @protected
-     */
-    spillLargeBlocks(blocks, seq, maxBytes) {
-        let me = this;
-
-        if (Buffer.byteLength(JSON.stringify(blocks), 'utf8') <= maxBytes) return blocks;
-
-        const bounded = blocks.map((block, index) => {
-            if (block === null || block === undefined) return block;
-
-            if (Buffer.byteLength(JSON.stringify(block), 'utf8') <= Math.floor(maxBytes / 2)) {
-                return block
-            }
-
-            const pointer = me.spillIfLarge(block, seq, `block-${index}`, {force: true});
-
-            return {
-                ...(block && typeof block === 'object' && typeof block.type     === 'string' ? {type    : block.type}     : {}),
-                ...(block && typeof block === 'object' && typeof block.mimeType === 'string' ? {mimeType: block.mimeType} : {}),
-                ...pointer
-            }
-        });
-
-        if (Buffer.byteLength(JSON.stringify(bounded), 'utf8') <= maxBytes) return bounded;
-
-        const pointer = me.spillIfLarge(blocks, seq, 'blocks', {force: true});
-
-        return {
-            count: blocks.length,
-            ...pointer
-        }
-    }
-
-    /**
      * @summary Redacts, bounds every inline field and total encoded JSONL line size, serializes,
      * and appends one complete JSONL line atomically via `O_APPEND`.
      * @param {Object} payload
@@ -1418,72 +1387,21 @@ class Transcript extends Base {
 
         const
             seq           = ++me.seq,
-            maxBytes      = me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
-            maxEntryBytes = Math.min(MAX_TRANSCRIPT_READ_BYTES - 1024, Math.max(maxBytes + 4096, 2048)),
             baseRedacted  = redactValue(payload),
-            redacted      = me.seat?.redact ? me.seat.redact(baseRedacted) : baseRedacted;
-
-        for (const field of SPILLABLE_FIELDS) {
-            if (Object.hasOwn(redacted, field) && redacted[field] !== null && redacted[field] !== undefined) {
-                const count = field === 'entries' && Array.isArray(redacted.entries) ? redacted.entries.length : null;
-
-                redacted[field] = me.spillIfLarge(redacted[field], seq, field);
-
-                if (count !== null && redacted[field]?.truncated) {
-                    redacted.count = count
-                }
-            }
-        }
-
-        if (Array.isArray(redacted.blocks)) {
-            redacted.blocks = me.spillLargeBlocks(redacted.blocks, seq, maxBytes)
-        }
-
-        const buildEntry = body => ({
-            agentId  : me.agentId ?? null,
-            seq,
-            sessionId: me.sessionId,
-            ts       : new Date().toISOString(),
-            turn     : me.turn,
-            ...body
-        });
-
-        let entry = buildEntry(redacted),
-            line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8');
-
-        if (line.length > maxEntryBytes) {
-            const extraKeys = Object.keys(redacted)
-                .filter(key => !PRESERVED_KEYS.has(key) && redacted[key] !== null && redacted[key] !== undefined && !redacted[key]?.truncated)
-                .map(key => ({bytes: Buffer.byteLength(JSON.stringify(redacted[key]), 'utf8'), key}))
-                .sort((a, b) => b.bytes - a.bytes);
-
-            for (const {bytes, key} of extraKeys) {
-                if (line.length <= maxEntryBytes) break;
-                if (bytes <= 256) break;
-
-                redacted[key] = me.spillIfLarge(redacted[key], seq, key, {force: true});
-                entry         = buildEntry(redacted);
-                line          = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
-            }
-        }
-
-        if (line.length > maxEntryBytes) {
-            const compact = {
-                kind   : redacted.kind ?? 'entry',
-                payload: me.spillIfLarge(redacted, seq, 'payload', {force: true})
-            };
-
-            if (redacted.role)        compact.role        = redacted.role;
-            if (redacted.author)      compact.author      = redacted.author;
-            if (redacted.source)      compact.source      = redacted.source;
-            if (redacted.reason)      compact.reason      = redacted.reason;
-            if (redacted.cancelledBy) compact.cancelledBy = redacted.cancelledBy;
-            if (redacted.interrupted) compact.interrupted = true;
-            if (redacted.replayed)    compact.replayed    = true;
-
-            entry = buildEntry(compact);
-            line  = Buffer.from(`${JSON.stringify(entry)}\n`, 'utf8')
-        }
+            redacted      = me.seat?.redact ? me.seat.redact(baseRedacted) : baseRedacted,
+            {entry, line} = boundTranscriptEntry(redacted, {
+                buildEntry     : body => ({
+                    agentId  : me.agentId ?? null,
+                    seq,
+                    sessionId: me.sessionId,
+                    ts       : new Date().toISOString(),
+                    turn     : me.turn,
+                    ...body
+                }),
+                messageMaxBytes: me.messageMaxBytes ?? AiConfig.fleet.acp.transcriptMessageMaxBytes,
+                resultMaxBytes : me.resultMaxBytes ?? AiConfig.fleet.acp.transcriptResultMaxBytes,
+                spill          : (value, field, opts) => me.spillIfLarge(value, seq, field, opts)
+            });
 
         fs.writeSync(me.fd, line);
 

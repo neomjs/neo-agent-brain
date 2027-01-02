@@ -1324,5 +1324,287 @@ process.kill(process.pid, 'SIGKILL');
             [4, 2, 'message',  null],
             [5, 2, 'turn_end', 'end_turn']
         ])
+    });
+
+    test('message and thought text up to 128 KB stay whole across entry events, readTranscript, and disk while 20 KB tool results still spill at 16 KB', () => {
+        const
+            dir           = mkDir('long-message-vs-tool'),
+            sessionId     = 'session-long-text',
+            transcript    = trackTranscript({agentId: 'neo-long', dir}),
+            emitted       = [],
+            answerBlock   = 'Section summary — verified transcript integrity.\n',
+            longAnswer    = (answerBlock.repeat(Math.ceil(20018 / answerBlock.length))).slice(0, 20018),
+            longPrompt    = ('User prompt payload — please inspect every section.\n'.repeat(400)).slice(0, 20018),
+            longThought   = ('Reasoning step with details.\n'.repeat(700)).slice(0, 20018),
+            longToolOut   = 'tool-output-row-'.repeat(1300);
+
+        expect(longAnswer.length).toBe(20018);
+        expect(longPrompt.length).toBe(20018);
+        expect(longThought.length).toBe(20018);
+        expect(Buffer.byteLength(longToolOut, 'utf8')).toBeGreaterThan(20018);
+
+        transcript.on('entry', ({entry}) => emitted.push(entry));
+        transcript.openSession(sessionId);
+
+        // Turn 1: 20,018-char prompt + 20,018-char streamed thought + 20 KB tool output + 20,018-char streamed agent answer
+        transcript.onTurnStart({content: longPrompt, sessionId});
+
+        for (let offset = 0; offset < longThought.length; offset += 512) {
+            transcript.onUpdate({
+                sessionId,
+                update: {
+                    content      : {text: longThought.slice(offset, offset + 512), type: 'text'},
+                    sessionUpdate: 'agent_thought_chunk'
+                }
+            })
+        }
+
+        transcript.onUpdate({
+            sessionId,
+            update: {
+                content      : longToolOut,
+                rawOutput    : longToolOut,
+                sessionUpdate: 'tool_call',
+                status       : 'completed',
+                title        : 'Large command output',
+                toolCallId   : 'call-large-output'
+            }
+        });
+
+        for (let offset = 0; offset < longAnswer.length; offset += 389) {
+            transcript.onUpdate({
+                sessionId,
+                update: {
+                    content      : {text: longAnswer.slice(offset, offset + 389), type: 'text'},
+                    sessionUpdate: 'agent_message_chunk'
+                }
+            })
+        }
+
+        transcript.onTurnEnd({sessionId, stopReason: 'end_turn'});
+
+        const
+            fromDisk = fs.readFileSync(path.join(dir, `${sessionId}.jsonl`), 'utf8').trim().split('\n').map(line => JSON.parse(line)),
+            fromRead = readTranscript({agentId: 'neo-long', dir, sessionId});
+
+        for (const [label, list] of [['entry event', emitted], ['readTranscript', fromRead.entries], ['jsonl file', fromDisk]]) {
+            const
+                userEntry    = list.find(e => e.kind === 'message' && e.role === 'user'),
+                thoughtEntry = list.find(e => e.kind === 'thought'),
+                agentEntry   = list.find(e => e.kind === 'message' && e.role === 'agent'),
+                toolEntry    = list.find(e => e.kind === 'tool_call');
+
+            expect(typeof userEntry.text, `${label} user prompt must stay a plain string`).toBe('string');
+            expect(userEntry.text, `${label} user prompt`).toBe(longPrompt);
+
+            expect(typeof thoughtEntry.text, `${label} thought must stay a plain string`).toBe('string');
+            expect(thoughtEntry.text, `${label} thought`).toBe(longThought);
+
+            expect(typeof agentEntry.text, `${label} agent answer must stay a plain string`).toBe('string');
+            expect(agentEntry.text, `${label} agent answer`).toBe(longAnswer);
+
+            // Tool results stay cut at the 16 KB result bound with a compact 1 KB preview and sidecar artifact.
+            expect(toolEntry.rawOutput, `${label} tool rawOutput`).toMatchObject({
+                bytes    : Buffer.byteLength(longToolOut, 'utf8'),
+                truncated: true
+            });
+            expect(Buffer.byteLength(toolEntry.rawOutput.preview, 'utf8')).toBeLessThanOrEqual(1024);
+            expect(toolEntry.content, `${label} tool content`).toMatchObject({
+                bytes    : Buffer.byteLength(longToolOut, 'utf8'),
+                truncated: true
+            });
+            expect(Buffer.byteLength(toolEntry.content.preview, 'utf8')).toBeLessThanOrEqual(1024)
+        }
+
+        const sidecars = fs.readdirSync(dir).filter(name => !name.endsWith('.jsonl'));
+
+        expect(sidecars.some(name => name.includes('.text.'))).toBe(false);
+        expect(sidecars.some(name => name.includes('.rawOutput.'))).toBe(true);
+        expect(sidecars.some(name => name.includes('.content.'))).toBe(true)
+    });
+
+    test('a 300 KB answer keeps its UTF-8-safe prefix up to the 128 KB bound, records full size, and loads on a page together with its neighbours', () => {
+        const
+            dir        = mkDir('over-128kb-answer'),
+            sessionId  = 'session-300kb',
+            transcript = trackTranscript({agentId: 'neo-300kb', dir}),
+            boundBytes = 128 * 1024;
+
+        transcript.openSession(sessionId);
+
+        // Preceding neighbour turn
+        transcript.onTurnStart({content: 'Earlier question before the long answer', sessionId});
+        transcript.onUpdate({
+            sessionId,
+            update: {content: {text: 'Earlier short reply', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        transcript.onTurnEnd({sessionId, stopReason: 'end_turn'});
+
+        // Place a 4-byte emoji surrogate pair and 3-byte CJK character right across the 128 KB byte boundary.
+        const
+            prefixAscii    = 'A'.repeat(boundBytes - 2),
+            boundaryBridge = '😀日本語',
+            tailPadding    = 'Z'.repeat(300 * 1024 - boundBytes),
+            hugeAnswer     = `${prefixAscii}${boundaryBridge}${tailPadding}`,
+            fullBytes      = Buffer.byteLength(hugeAnswer, 'utf8');
+
+        expect(fullBytes).toBeGreaterThan(300 * 1024);
+
+        transcript.onTurnStart({content: 'Write a 300 KB report', sessionId});
+        transcript.onUpdate({
+            sessionId,
+            update: {content: {text: hugeAnswer, type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        transcript.onTurnEnd({sessionId, stopReason: 'end_turn'});
+
+        // Following neighbour turn
+        transcript.onTurnStart({content: 'Follow-up question after the long answer', sessionId});
+        transcript.onUpdate({
+            sessionId,
+            update: {content: {text: 'Follow-up short reply', type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        transcript.onTurnEnd({sessionId, stopReason: 'end_turn'});
+
+        // Every read mode returns the truncated 300 KB entry together with both preceding and following neighbours.
+        const
+            tailPage    = readTranscript({agentId: 'neo-300kb', dir, sessionId}),
+            forwardPage = readTranscript({after: 0, agentId: 'neo-300kb', dir, sessionId}),
+            beforeLast  = readTranscript({agentId: 'neo-300kb', before: 9, dir, sessionId}),
+            turn2Page   = readTranscript({agentId: 'neo-300kb', dir, sessionId, turn: 2});
+
+        expect(tailPage.entries.map(e => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        expect(forwardPage.entries.map(e => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        expect(beforeLast.entries.map(e => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+        expect(turn2Page.entries.map(e => e.seq)).toEqual([4, 5, 6]);
+        expect(tailPage.bytes).toBeLessThanOrEqual(MAX_TRANSCRIPT_READ_BYTES);
+
+        const hugeEntry = tailPage.entries.find(e => e.seq === 5);
+
+        expect(hugeEntry.text).toMatchObject({
+            bytes    : fullBytes,
+            truncated: true
+        });
+        expect(typeof hugeEntry.text.preview).toBe('string');
+
+        const keptBytes = Buffer.byteLength(hugeEntry.text.preview, 'utf8');
+
+        expect(keptBytes).toBeGreaterThan(boundBytes - 4);
+        expect(keptBytes).toBeLessThanOrEqual(boundBytes);
+        expect(hugeAnswer.startsWith(hugeEntry.text.preview)).toBe(true);
+
+        // No character or UTF-16 surrogate pair cut in half: UTF-8 round-trip is exact and no trailing high surrogate exists.
+        expect(Buffer.from(hugeEntry.text.preview, 'utf8').toString('utf8')).toBe(hugeEntry.text.preview);
+        expect(hugeEntry.text.preview).not.toContain('\uFFFD');
+
+        const lastCodeUnit = hugeEntry.text.preview.charCodeAt(hugeEntry.text.preview.length - 1);
+
+        expect(lastCodeUnit < 0xD800 || lastCodeUnit > 0xDBFF).toBe(true);
+        expect(hugeEntry.text.preview).toBe(prefixAscii);
+
+        // Sidecar preserves the full 300 KB text cleanly.
+        expect(fs.readFileSync(path.join(dir, hugeEntry.text.artifact), 'utf8')).toBe(hugeAnswer);
+
+        // Pathological JSON escaping (300 KB of newlines, 2x expansion when serialized) still fits beside neighbours.
+        const escapeSession = 'session-300kb-escaped';
+
+        transcript.openSession(escapeSession);
+        transcript.onTurnStart({content: 'Before escaped wall', sessionId: escapeSession});
+        transcript.onUpdate({
+            sessionId: escapeSession,
+            update   : {content: {text: '\n'.repeat(300 * 1024), type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        transcript.onTurnEnd({sessionId: escapeSession, stopReason: 'end_turn'});
+        transcript.onTurnStart({content: 'After escaped wall', sessionId: escapeSession});
+        transcript.onTurnEnd({sessionId: escapeSession, stopReason: 'end_turn'});
+
+        const escapedPage = readTranscript({agentId: 'neo-300kb', dir, sessionId: escapeSession});
+
+        expect(escapedPage.entries.map(e => e.seq)).toEqual([1, 2, 3, 4, 5]);
+        expect(escapedPage.bytes).toBeLessThanOrEqual(MAX_TRANSCRIPT_READ_BYTES);
+        expect(escapedPage.entries[1].text).toMatchObject({
+            bytes    : 300 * 1024,
+            truncated: true
+        });
+        expect(escapedPage.entries[1].text.preview.length).toBeGreaterThan(64 * 1024)
+    });
+
+    test('secrets embedded inside long whole answers and 300 KB spilled answers never reach events, readTranscript, or disk', () => {
+        const
+            dir        = mkDir('long-answer-secrets'),
+            sessionId  = 'session-long-secrets',
+            transcript = trackTranscript({agentId: 'neo-long-secret', dir}),
+            emitted    = [],
+            secrets    = [
+                `ghp_${'M'.repeat(36)}`,
+                `sk-proj-${'N'.repeat(44)}`,
+                `sk-ant-api03-${'P'.repeat(84)}`,
+                `AKIA${'9'.repeat(16)}`
+            ],
+            // 20,018+ char answer with secrets split across streaming chunks past the 16 KB mark
+            wholeWithSecrets = `${'safe-line '.repeat(1800)}tokenA=${secrets[0]} tokenB=${secrets[1]} ${'tail '.repeat(600)}`,
+            // 300 KB answer with secrets both inside the kept 128 KB prefix AND inside the spilled tail beyond 128 KB
+            hugeWithSecrets  = `${'prefix '.repeat(2000)}prefixSecret=${secrets[2]}\n${'mid '.repeat(40000)}tailSecret=${secrets[3]}\n${'end '.repeat(40000)}`;
+
+        expect(wholeWithSecrets.length).toBeGreaterThan(20018);
+        expect(Buffer.byteLength(hugeWithSecrets, 'utf8')).toBeGreaterThan(300 * 1024);
+
+        transcript.on('entry', ({entry}) => emitted.push(entry));
+        transcript.openSession(sessionId);
+
+        // Stream the 20 KB answer in small pieces so secrets cross chunk boundaries.
+        transcript.onTurnStart({content: `prompt carrying ${secrets[0]} ${'q'.repeat(20000)}`, sessionId});
+
+        for (let offset = 0; offset < wholeWithSecrets.length; offset += 257) {
+            transcript.onUpdate({
+                sessionId,
+                update: {
+                    content      : {text: wholeWithSecrets.slice(offset, offset + 257), type: 'text'},
+                    sessionUpdate: 'agent_message_chunk'
+                }
+            })
+        }
+
+        transcript.onTurnEnd({sessionId, stopReason: 'end_turn'});
+
+        // Second turn: 300 KB answer with secrets in both kept prefix and spilled tail
+        transcript.onTurnStart({content: 'send huge secret report', sessionId});
+        transcript.onUpdate({
+            sessionId,
+            update: {content: {text: hugeWithSecrets, type: 'text'}, sessionUpdate: 'agent_message_chunk'}
+        });
+        transcript.onTurnEnd({sessionId, stopReason: 'end_turn'});
+        transcript.destroy();
+
+        const
+            readBack    = readTranscript({agentId: 'neo-long-secret', dir, sessionId}),
+            wholeAgent  = readBack.entries.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 1),
+            hugeAgent   = readBack.entries.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 2),
+            filesOnDisk = fs.readdirSync(dir);
+
+        expect(typeof wholeAgent.text).toBe('string');
+        expect(wholeAgent.text.length).toBeGreaterThan(20018);
+        expect(hugeAgent.text.truncated).toBe(true);
+        expect(filesOnDisk.some(name => name.includes('.text.'))).toBe(true);
+
+        const serializedEmitted = JSON.stringify(emitted);
+        const serializedRead    = JSON.stringify(readBack.entries);
+
+        for (const secret of secrets) {
+            expect(serializedEmitted).not.toContain(secret);
+            expect(serializedRead).not.toContain(secret)
+        }
+
+        expect(findSecrets(serializedEmitted)).toEqual([]);
+        expect(findSecrets(serializedRead)).toEqual([]);
+
+        for (const name of filesOnDisk) {
+            const raw = fs.readFileSync(path.join(dir, name), 'utf8');
+
+            for (const secret of secrets) {
+                expect(raw, `${name} leaked secret`).not.toContain(secret)
+            }
+
+            expect(findSecrets(raw), `${name} triggered repository secret scanner`).toEqual([])
+        }
     })
 });
