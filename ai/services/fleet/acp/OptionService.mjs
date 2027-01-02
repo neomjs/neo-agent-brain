@@ -1,30 +1,13 @@
-import SeatService          from './SeatService.mjs';
+import SeatService, {
+    isNonEmptyString,
+    isPlainObject
+}                               from './SeatService.mjs';
 import {
     hasForgedOptionProvenanceKey,
     isValidOptionValue
 } from './optionHelpers.mjs';
 
 const ALLOWED_SET_KEYS = new Set(['agentId', 'confirmed', 'optionId', 'value']);
-
-/**
- * @summary Checks whether `value` is a plain JSON object.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-/**
- * @summary Checks whether `value` is a non-empty trimmed string.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isNonEmptyString(value) {
-    return typeof value === 'string' && value.trim().length > 0
-}
 
 /**
  * @summary Host-side coordinator for ACP seat config options (`model`, `mode`, `thought_level`,
@@ -66,25 +49,6 @@ class OptionService extends SeatService {
          * @protected
          */
         singleton: true
-    }
-
-    /**
-     * Registered live ACP seats keyed by `seatId` (`{cleanup, id, seat}`).
-     * @member {Map<String, Object>} seats
-     * @protected
-     */
-    seats = new Map()
-
-    /**
-     * @summary Detaches all registered seats on destroy.
-     * @param {...*} args
-     */
-    destroy(...args) {
-        for (const seatId of [...this.seats.keys()]) {
-            this.unregisterSeat(seatId)
-        }
-
-        super.destroy(...args)
     }
 
     /**
@@ -132,23 +96,13 @@ class OptionService extends SeatService {
     }
 
     /**
-     * @summary Registers a live ACP seat for option coordination and forwards `optionChange` events.
-     * Replacing an existing registration cleanly detaches the previous listener; the returned
-     * cleanup hook releases strictly this registration.
-     * @param {String}                         seatId
-     * @param {Neo.ai.services.fleet.acp.Seat} seat
-     * @returns {Function} Idempotent registration-scoped unregister hook.
+     * @summary Subscribes `optionChange` forwarding when {@link #registerSeat} attaches a seat.
+     * @param {{id: String, seat: Neo.ai.services.fleet.acp.Seat}} entry
+     * @returns {Function} Listener cleanup closure.
+     * @protected
      */
-    registerSeat(seatId, seat) {
-        if (!isNonEmptyString(seatId) || !seat) {
-            throw new TypeError('OptionService.registerSeat requires a non-empty seatId and a Seat instance')
-        }
-
-        const id = seatId.trim();
-
-        this.unregisterSeat(id);
-
-        let entry;
+    onSeatRegistered(entry) {
+        const {id, seat} = entry;
 
         const onOptionChange = event => {
             if (this.isDestroyed || seat.isDestroyed || this.seats.get(id) !== entry) return;
@@ -167,20 +121,13 @@ class OptionService extends SeatService {
             })
         };
 
-        entry = {
-            cleanup: () => {
-                if (!seat.isDestroyed) {
-                    seat.un('optionChange', onOptionChange)
-                }
-            },
-            id,
-            seat
-        };
-
         seat.on('optionChange', onOptionChange);
-        this.seats.set(id, entry);
 
-        return () => this.unregisterSeat(id, entry)
+        return () => {
+            if (!seat.isDestroyed) {
+                seat.un('optionChange', onOptionChange)
+            }
+        }
     }
 
     /**
@@ -280,23 +227,6 @@ class OptionService extends SeatService {
             agentId: seatId,
             ...wireSafe
         }
-    }
-
-    /**
-     * @summary Unregisters a seat from option coordination and removes its listener. When
-     * `expectedEntry` is provided, a stale cleanup hook cannot detach a successor registration.
-     * @param {String}      seatId
-     * @param {Object|null} [expectedEntry=null]
-     */
-    unregisterSeat(seatId, expectedEntry=null) {
-        if (this.isDestroyed || !this.seats) return;
-
-        const entry = this.seats.get(seatId);
-
-        if (!entry || (expectedEntry && entry !== expectedEntry)) return;
-
-        this.seats.delete(seatId);
-        entry.cleanup()
     }
 }
 

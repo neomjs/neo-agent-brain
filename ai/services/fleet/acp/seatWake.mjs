@@ -274,6 +274,7 @@ export function dispatchSeatWakeQueue(seat, emptyFn) {
         content  : [{type: 'text', text}],
         reject   : emptyFn,
         resolve  : emptyFn,
+        source   : 'wake',
         wakeBatch: batch
     });
 

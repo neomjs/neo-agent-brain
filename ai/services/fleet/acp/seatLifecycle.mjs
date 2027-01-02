@@ -15,6 +15,7 @@ import InstallService                                                           
 import LoginService                                                             from './LoginService.mjs';
 import OptionService                                                            from './OptionService.mjs';
 import PermissionService                                                        from './PermissionService.mjs';
+import PromptService                                                            from './PromptService.mjs';
 import AcpRegistryService                                                       from './RegistryService.mjs';
 import Seat                                                                     from './Seat.mjs';
 import WakeService                                                              from './WakeService.mjs';
@@ -291,6 +292,7 @@ export function resolveAcpHostServices(lifecycle) {
         loginService     : overrides.loginService      ?? LoginService,
         optionService    : overrides.optionService     ?? OptionService,
         permissionService: overrides.permissionService ?? PermissionService,
+        promptService    : overrides.promptService     ?? PromptService,
         registryService  : overrides.registryService   ?? AcpRegistryService,
         resolveLaunch    : overrides.resolveLaunch     ?? null,
         seatStreamHub    : overrides.seatStreamHub     ?? lifecycle?.seatStreamHub ?? null,
@@ -808,10 +810,12 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         pinnedVersion = launch.version || null,
         unobservers   = [];
 
-    let cleaned           = false,
-        detachStream      = null,
-        unregisterLogin   = null,
-        unregisterOptions = null;
+    let cleaned                = false,
+        detachStream           = null,
+        pendingTerminalCleanup = null,
+        unregisterLogin        = null,
+        unregisterOptions      = null,
+        unregisterPrompt       = null;
 
     if (pinnedVersion) {
         services.installService.pinSeat(id, {id: agent.acpAgent, version: pinnedVersion});
@@ -830,6 +834,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
 
     unregisterLogin   = services.loginService.registerSeat(id, seat);
     unregisterOptions = services.optionService.registerSeat(id, seat);
+    unregisterPrompt  = services.promptService.registerSeat(id, seat);
 
     const onLog = ({text}) => {
         if (lifecycle.processes.get(id) === record) {
@@ -837,9 +842,19 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         }
     };
 
+    const onSeatExit = () => {
+        if (pendingTerminalCleanup && lifecycle.processes.get(id) === record) {
+            const terminalState = pendingTerminalCleanup;
+
+            pendingTerminalCleanup = null;
+            cleanup({terminalState})
+        }
+    };
+
     const cleanup = ({destroySeat = false, terminalState = null} = {}) => {
         if (!cleaned) {
-            cleaned = true;
+            cleaned                = true;
+            pendingTerminalCleanup = null;
 
             for (const unobserve of unobservers) {
                 try { unobserve() } catch {}
@@ -847,7 +862,8 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             unobservers.length = 0;
 
             if (!seat.isDestroyed) {
-                try { seat.un('log', onLog) } catch {}
+                try { seat.un('log',  onLog)      } catch {}
+                try { seat.un('exit', onSeatExit) } catch {}
             }
 
             const wakeTerminal = terminalState ?? (record.state === 'failed' ? 'failed' : record.state === 'stopped' ? 'stopped' : null);
@@ -856,6 +872,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             try { detachStream?.() } catch {}
             try { unregisterLogin?.() } catch {}
             try { unregisterOptions?.() } catch {}
+            try { unregisterPrompt?.() } catch {}
 
             if (pinnedVersion && activePinGeneration.get(id) === generation) {
                 activePinGeneration.delete(id);
@@ -907,7 +924,8 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         }
     };
 
-    seat.on('log', onLog);
+    seat.on('log',  onLog);
+    seat.on('exit', onSeatExit);
 
     unobservers.push(
         seat.observeConfig(seat, 'sessionId', value => persistSessionId(value)),
@@ -930,14 +948,22 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             }
 
             if (value === 'failed') {
+                const terminalState = canceled ? 'stopped' : 'failed';
+
                 Object.assign(record, {
                     acpAuthRequired: null,
                     exitedAt       : record.exitedAt ?? new Date().toISOString(),
                     failureReason  : canceled ? null : (seat.exitReason || 'the ACP agent process ended unexpectedly'),
                     pid            : null,
-                    state          : canceled ? 'stopped' : 'failed'
+                    state          : terminalState
                 });
-                cleanup({terminalState: canceled ? 'stopped' : 'failed'});
+                // Defer teardown until Seat#onExit finishes emitting promptUndelivered so live SSE
+                // streams receive undelivered entries before SeatStreamHub detaches.
+                if (seat.exiting) {
+                    pendingTerminalCleanup = terminalState
+                } else {
+                    cleanup({terminalState})
+                }
                 return
             }
 
@@ -955,7 +981,11 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
                     pid            : null,
                     state          : 'stopped'
                 });
-                cleanup({terminalState: 'stopped'})
+                if (seat.exiting) {
+                    pendingTerminalCleanup = 'stopped'
+                } else {
+                    cleanup({terminalState: 'stopped'})
+                }
             }
         })
     );

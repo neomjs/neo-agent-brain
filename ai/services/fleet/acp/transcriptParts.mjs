@@ -305,3 +305,18 @@ export function parseTranscriptLine(line) {
         return null
     }
 }
+
+/**
+ * @summary Splits prompt content (string or ACP content-block array) into concatenated plain text
+ * and any trailing non-text blocks.
+ * @param {String|Object[]} content
+ * @returns {{extras: Object[], text: String}}
+ */
+export function splitPromptContent(content) {
+    const blocks = Array.isArray(content) ? content : [{text: String(content ?? ''), type: 'text'}];
+
+    return {
+        extras: blocks.filter(block => block?.type !== 'text'),
+        text  : blocks.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('')
+    }
+}

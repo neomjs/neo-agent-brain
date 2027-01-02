@@ -5,6 +5,7 @@ import GalleryService                                            from './acp/Gal
 import LoginService                                              from './acp/LoginService.mjs';
 import OptionService                                             from './acp/OptionService.mjs';
 import PermissionService                                         from './acp/PermissionService.mjs';
+import PromptService                                             from './acp/PromptService.mjs';
 import {listSeatTranscriptsFromHost, readSeatTranscriptFromHost} from './acp/transcriptStore.mjs';
 import {readSeatUsageFromHost}                                   from './acp/usageStore.mjs';
 import boundRosterRead                                           from './boundRosterRead.mjs';
@@ -2424,6 +2425,24 @@ class FleetControlBridge extends Base {
      * @returns {Promise<Object>}
      */
     setSeatOption(params = {}, admission = null) { return (this.optionService ?? OptionService).setSeatOption(params, admission, {registry: this.getRegistry()}) }
+
+    /**
+     * @summary LIFECYCLE-WRITE: sends a person's prompt text to an ACP seat under server-stamped
+     * operator admission, answering immediately with `started` or `queued` (`ahead`).
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` or local custody admission.
+     * @returns {Object}
+     */
+    promptSeat(params = {}, admission = null) { return (this.promptService ?? PromptService).promptSeat(params, admission, {registry: this.getRegistry()}) }
+
+    /**
+     * @summary LIFECYCLE-WRITE: cancels the running turn on an ACP seat under server-stamped
+     * operator admission without stopping the agent process.
+     * @param {Object}      [params={}]
+     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` or local custody admission.
+     * @returns {Object}
+     */
+    cancelSeatTurn(params = {}, admission = null) { return (this.promptService ?? PromptService).cancelSeatTurn(params, admission, {registry: this.getRegistry()}) }
 
     /**
      * @summary READ-OBSERVE: lists the ACP registry gallery catalog enriched with offline install

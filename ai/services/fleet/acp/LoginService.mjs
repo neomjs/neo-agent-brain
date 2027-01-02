@@ -1,8 +1,11 @@
-import {spawn}              from 'node:child_process';
-import fs                   from 'node:fs';
-import os                   from 'node:os';
-import path                 from 'node:path';
-import SeatService          from './SeatService.mjs';
+import {spawn} from 'node:child_process';
+import fs      from 'node:fs';
+import os      from 'node:os';
+import path    from 'node:path';
+import SeatService, {
+    isNonEmptyString,
+    isPlainObject
+}                               from './SeatService.mjs';
 import {
     buildDarwinTerminalEntryScript,
     buildDarwinTerminalRunnerSource,
@@ -20,26 +23,6 @@ const
     CANCEL_NEXT_STEP         = 'Login was cancelled and the seat is stopped. Start the seat again and run startSeatLogin when ready to sign in.',
     TERMINAL_UNAVAILABLE_MSG = 'Interactive terminal login requires an attached TTY or a configured terminalLauncher on this platform.',
     TERMINAL_NEXT_STEP       = 'Run Fleet from an interactive terminal or configure a terminal launcher to use this login method.';
-
-/**
- * @summary Checks whether `value` is a plain JSON object.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isPlainObject(value) {
-    return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
-}
-
-/**
- * @summary Checks whether `value` is a non-empty trimmed string.
- * @param {*} value
- * @returns {Boolean}
- * @private
- */
-function isNonEmptyString(value) {
-    return typeof value === 'string' && value.trim().length > 0
-}
 
 /**
  * @summary Sends `signal` to a numeric PID if alive, ignoring already-exited processes.
@@ -145,12 +128,6 @@ class LoginService extends SeatService {
      * @protected
      */
     inFlight = new Map()
-    /**
-     * Registered live ACP seats keyed by `seatId` (`{cleanup, id, seat}`).
-     * @member {Map<String, Object>} seats
-     * @protected
-     */
-    seats = new Map()
 
     /**
      * @summary Cancels any in-flight login for `agentId`, stops the seat, and sets a clear next step.
@@ -299,11 +276,6 @@ class LoginService extends SeatService {
         }
 
         this.inFlight.clear();
-
-        for (const seatId of [...this.seats.keys()]) {
-            this.unregisterSeat(seatId)
-        }
-
         super.destroy(...args)
     }
 
@@ -750,23 +722,15 @@ class LoginService extends SeatService {
     }
 
     /**
-     * @summary Registers a live ACP seat for login coordination and forwards `stateChange` / `authUrl`
-     * signals into observable `loginChange` / `loginUrl` events. Replacing an existing registration
-     * invalidates its pending login, and the returned cleanup releases strictly this registration.
-     * @param {String}                         seatId
-     * @param {Neo.ai.services.fleet.acp.Seat} seat
-     * @returns {Function} Idempotent registration-scoped unregister hook.
+     * @summary Subscribes `stateChange` and `authUrl` listeners when {@link #registerSeat} attaches
+     * a seat, forwarding observable `loginChange` / `loginUrl` signals and invalidating any pending
+     * attempt when the seat stops, fails, or leaves `login` externally.
+     * @param {{id: String, seat: Neo.ai.services.fleet.acp.Seat}} entry
+     * @returns {Function} Listener cleanup closure.
+     * @protected
      */
-    registerSeat(seatId, seat) {
-        if (!isNonEmptyString(seatId) || !seat) {
-            throw new TypeError('LoginService.registerSeat requires a non-empty seatId and a Seat instance')
-        }
-
-        const id = seatId.trim();
-
-        this.unregisterSeat(id);
-
-        let entry;
+    onSeatRegistered(entry) {
+        const {id, seat} = entry;
 
         const
             onStateChange = () => {
@@ -802,22 +766,28 @@ class LoginService extends SeatService {
                 classified && this.handleAuthUrl(seat, id, methodId, classified).catch(Neo.emptyFn)
             };
 
-        entry = {
-            cleanup: () => {
-                if (!seat.isDestroyed) {
-                    seat.un('stateChange', onStateChange);
-                    seat.un('authUrl',     onAuthUrl)
-                }
-            },
-            id,
-            seat
-        };
-
         seat.on('stateChange', onStateChange);
         seat.on('authUrl',     onAuthUrl);
-        this.seats.set(id, entry);
 
-        return () => this.unregisterSeat(id, entry)
+        return () => {
+            if (!seat.isDestroyed) {
+                seat.un('stateChange', onStateChange);
+                seat.un('authUrl',     onAuthUrl)
+            }
+        }
+    }
+
+    /**
+     * @summary Invalidates any pending login attempt owned by `entry` when unregistered.
+     * @param {{id: String, seat: Neo.ai.services.fleet.acp.Seat}} entry
+     * @protected
+     */
+    onSeatUnregistered(entry) {
+        const active = this.inFlight.get(entry.id);
+
+        if (active && active.entry === entry) {
+            this.invalidateAttempt(entry.id, active, 'seat-unregistered')
+        }
     }
 
     /**
@@ -1182,31 +1152,6 @@ class LoginService extends SeatService {
                 this.inFlight.delete(seatId)
             }
         }
-    }
-
-    /**
-     * @summary Unregisters a seat from login coordination, invalidates any pending attempt owned by
-     * that registration, and removes its event listeners. When `expectedEntry` is provided, a stale
-     * cleanup hook cannot remove a successor registration for the same `seatId`.
-     * @param {String}      seatId
-     * @param {Object|null} [expectedEntry=null]
-     */
-    unregisterSeat(seatId, expectedEntry=null) {
-        if (this.isDestroyed || !this.seats) return;
-
-        const entry = this.seats.get(seatId);
-
-        if (!entry || (expectedEntry && entry !== expectedEntry)) return;
-
-        this.seats.delete(seatId);
-
-        const active = this.inFlight.get(seatId);
-
-        if (active && active.entry === entry) {
-            this.invalidateAttempt(seatId, active, 'seat-unregistered')
-        }
-
-        entry.cleanup()
     }
 }
 

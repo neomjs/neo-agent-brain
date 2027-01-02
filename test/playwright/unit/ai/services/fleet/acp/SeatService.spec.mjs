@@ -17,7 +17,11 @@ import {unwiredManualFamilyActResponse} from '../../../../../../../ai/services/f
 import LoginService                     from '../../../../../../../ai/services/fleet/acp/LoginService.mjs';
 import OptionService                    from '../../../../../../../ai/services/fleet/acp/OptionService.mjs';
 import PermissionService                from '../../../../../../../ai/services/fleet/acp/PermissionService.mjs';
-import SeatService                      from '../../../../../../../ai/services/fleet/acp/SeatService.mjs';
+import PromptService                    from '../../../../../../../ai/services/fleet/acp/PromptService.mjs';
+import SeatService, {
+    isNonEmptyString,
+    isPlainObject
+}                                         from '../../../../../../../ai/services/fleet/acp/SeatService.mjs';
 
 const
     A     = 'owner:conn-1:1001',
@@ -94,10 +98,85 @@ test.describe('Neo.ai.services.fleet.acp.SeatService', () => {
         }
     });
 
-    test('answering, signing in and setting options ask this one rule', () => {
-        for (const each of [LoginService, OptionService, PermissionService]) {
+    test('answering, signing in, setting options and prompting ask this one rule and share one seat registry', () => {
+        for (const each of [LoginService, OptionService, PermissionService, PromptService]) {
             expect(each).toBeInstanceOf(SeatService);
             expect(each.decidesForSeat).toBe(SeatService.prototype.decidesForSeat)
+        }
+
+        for (const each of [LoginService, OptionService, PromptService]) {
+            expect(each.registerSeat).toBe(SeatService.prototype.registerSeat);
+            expect(each.unregisterSeat).toBe(SeatService.prototype.unregisterSeat);
+            expect(each.getSeat).toBe(SeatService.prototype.getSeat)
+        }
+    });
+
+    test('shared seat registry validates inputs, runs lifecycle hooks, isolates stale cleanups, and cleans up on destroy', () => {
+        const events = [];
+
+        class HookedSeatService extends SeatService {
+            static config = {
+                className: 'Test.Unit.Acp.HookedSeatService'
+            }
+
+            onSeatRegistered(entry) {
+                events.push(`reg:${entry.id}:${entry.seat.tag}`);
+                return () => events.push(`clean:${entry.id}:${entry.seat.tag}`)
+            }
+
+            onSeatUnregistered(entry) {
+                events.push(`unreg:${entry.id}:${entry.seat.tag}`)
+            }
+        }
+
+        Neo.setupClass(HookedSeatService);
+
+        const
+            hooked = Neo.create(HookedSeatService, {registry}),
+            seat1  = {tag: 'one'},
+            seat2  = {tag: 'two'},
+            seat3  = {tag: 'three'};
+
+        try {
+            expect(isPlainObject({a: 1})).toBe(true);
+            expect(isPlainObject(null)).toBe(false);
+            expect(isPlainObject([])).toBe(false);
+            expect(isNonEmptyString(' ok ')).toBe(true);
+            expect(isNonEmptyString('   ')).toBe(false);
+            expect(isNonEmptyString(42)).toBe(false);
+
+            expect(() => hooked.registerSeat('', seat1)).toThrow(TypeError);
+            expect(() => hooked.registerSeat('seat-a', null)).toThrow(TypeError);
+
+            const unreg1 = hooked.registerSeat(' seat-a ', seat1);
+
+            expect(hooked.getSeat('seat-a')).toBe(seat1);
+            expect(hooked.getSeat(' seat-a ')).toBe(seat1);
+            expect(events).toEqual(['reg:seat-a:one']);
+
+            // Replacing detaches seat1; calling stale unreg1 must not detach seat2.
+            const unreg2 = hooked.registerSeat('seat-a', seat2);
+
+            expect(hooked.getSeat('seat-a')).toBe(seat2);
+            expect(events).toEqual(['reg:seat-a:one', 'unreg:seat-a:one', 'clean:seat-a:one', 'reg:seat-a:two']);
+
+            unreg1();
+            expect(hooked.getSeat('seat-a')).toBe(seat2);
+
+            unreg2();
+            unreg2(); // idempotent
+            expect(hooked.getSeat('seat-a')).toBeNull();
+            expect(events).toEqual([
+                'reg:seat-a:one', 'unreg:seat-a:one', 'clean:seat-a:one',
+                'reg:seat-a:two', 'unreg:seat-a:two', 'clean:seat-a:two'
+            ]);
+
+            // Destroy unregisters all remaining seats cleanly.
+            hooked.registerSeat('seat-b', seat3);
+            hooked.destroy();
+            expect(events.slice(-3)).toEqual(['reg:seat-b:three', 'unreg:seat-b:three', 'clean:seat-b:three'])
+        } finally {
+            hooked.isDestroyed || hooked.destroy()
         }
     })
 });

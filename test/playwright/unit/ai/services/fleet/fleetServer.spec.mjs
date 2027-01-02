@@ -1046,6 +1046,7 @@ test.describe('Fleet S1 wire policy', () => {
             'confirmSeatFamily', 'correctSeatFamily', 'fleetSeatFamilyDetail',
             'listPermissionRequests', 'answerPermission',
             'startSeatLogin', 'setSeatOption',
+            'promptSeat', 'cancelSeatTurn',
             'listAcpRegistryAgents', 'inspectAcpRegistryAgent', 'getAcpRegistryIcon'
         ]);
 
