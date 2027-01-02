@@ -272,7 +272,7 @@ export const ExtractorCatalogue = createExtractorCatalogue([{
     }
 }, {
     extractorId      : 'ApiSource',
-    version          : '1.0.0',
+    version          : '1.1.0',
     deltaSafe        : false,
     requiresHierarchy: true,
     normalizeOptions : normalizeApiSourceOptions,

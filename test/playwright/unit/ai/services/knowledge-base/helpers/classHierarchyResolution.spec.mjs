@@ -30,9 +30,9 @@ test.describe('classHierarchyResolution — Neo-free versioned superclass resolu
 
         expect(importNodes.map(node => node.source.value)).toEqual(['node:path']);
         expect(REPOSITORY_CLASS_HIERARCHY_RESOLVER_ID).toBe('repository-class-hierarchy');
-        expect(REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION).toBe('1.0.0');
+        expect(REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION).toBe('1.1.0');
         expect(REPOSITORY_SOURCE_PATH_CLASS_HIERARCHY_RESOLVER_ID).toBe('repository-source-path-class-hierarchy');
-        expect(REPOSITORY_SOURCE_PATH_CLASS_HIERARCHY_RESOLVER_VERSION).toBe('1.0.0');
+        expect(REPOSITORY_SOURCE_PATH_CLASS_HIERARCHY_RESOLVER_VERSION).toBe('1.1.0');
 
         const probe = spawnSync(process.execPath, [
             '--input-type=module',

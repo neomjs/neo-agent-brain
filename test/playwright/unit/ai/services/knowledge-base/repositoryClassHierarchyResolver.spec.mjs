@@ -84,7 +84,7 @@ test.describe('repository class-hierarchy resolver (#263)', () => {
 
     test('exposes one immutable, versioned repository capability', () => {
         expect(REPOSITORY_CLASS_HIERARCHY_RESOLVER_ID).toBe('repository-class-hierarchy');
-        expect(REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION).toBe('1.0.0');
+        expect(REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION).toBe('1.1.0');
         expect(RepositoryClassHierarchyResolver).toMatchObject({
             id     : REPOSITORY_CLASS_HIERARCHY_RESOLVER_ID,
             version: REPOSITORY_CLASS_HIERARCHY_RESOLVER_VERSION
@@ -175,7 +175,7 @@ test.describe('repository class-hierarchy resolver (#263)', () => {
         const hierarchy = await RepositorySourcePathClassHierarchyResolver.resolve({repositoryReader: reader});
 
         expect(RepositorySourcePathClassHierarchyResolver).toMatchObject({
-            id: 'repository-source-path-class-hierarchy', version: '1.0.0'
+            id: 'repository-source-path-class-hierarchy', version: '1.1.0'
         });
         expect(hierarchy).toEqual({
             'examples/ConfigurationViewport.mjs': {
@@ -199,6 +199,52 @@ test.describe('repository class-hierarchy resolver (#263)', () => {
 
         expect(error).toMatchObject({code: 'KB_SOURCE_PARSE_FAILED'});
         expect(error.message).toContain('ai/Broken.mjs');
+    });
+
+    test('resolves export class declarations and every class in multi-class modules across both resolvers', async () => {
+        const reader = createReader({
+            'ai/BaseService.mjs': `import Base from 'neo.mjs/src/core/Base.mjs';
+export class BaseService extends Base {
+    static config = {className: 'Neo.ai.BaseService'}
+}
+export default Neo.setupClass(BaseService);
+`,
+            'ai/PolicyService.mjs': `import BaseService from './BaseService.mjs';
+export class PolicyRefusedError extends Error {}
+class PolicyService extends BaseService {
+    static config = {className: 'Neo.ai.PolicyService'}
+}
+export default Neo.setupClass(PolicyService);
+`
+        });
+
+        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: reader}))
+            .resolves.toEqual({
+                'Neo.ai.BaseService'  : 'Neo.core.Base',
+                'Neo.ai.PolicyService': 'Neo.ai.BaseService',
+                PolicyRefusedError    : 'Error'
+            });
+
+        await expect(RepositorySourcePathClassHierarchyResolver.resolve({repositoryReader: reader}))
+            .resolves.toEqual({
+                'ai/BaseService.mjs': {
+                    'Neo.ai.BaseService': 'Neo.core.Base'
+                },
+                'ai/PolicyService.mjs': {
+                    PolicyRefusedError    : 'Error',
+                    'Neo.ai.PolicyService': 'Neo.ai.BaseService'
+                }
+            });
+    });
+
+    test('fails closed on duplicate class identities even when colliding inside a multi-class module', async () => {
+        const reader = createReader({
+            'ai/First.mjs' : 'export class SharedError extends Error {}\nexport class PrimaryA {}\n',
+            'ai/Second.mjs': 'export class SharedError extends Error {}\n'
+        });
+
+        await expect(RepositoryClassHierarchyResolver.resolve({repositoryReader: reader}))
+            .rejects.toMatchObject({code: 'KB_REPOSITORY_HIERARCHY_DUPLICATE_CLASS'});
     });
 
     test('refuses a reader that is not a repository-bound hierarchy capability', async () => {

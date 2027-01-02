@@ -562,6 +562,167 @@ function collectUnindexedClasses(rootAst, indexedClassNode, topLevelClassNodes, 
 }
 
 /**
+ * @summary Finds the nearest preceding leading JSDoc block comment separated from `nodeStart`
+ * only by whitespace.
+ * @param {String} content Raw module source.
+ * @param {Array<Object>} comments Acorn comment records in ascending source order.
+ * @param {Number} nodeStart Character offset of the target AST node.
+ * @returns {Readonly<{start: Number, end: Number, line: Number, endLine: Number}>|null}
+ */
+export function findLeadingJsDoc(content, comments, nodeStart) {
+    if (!Array.isArray(comments) || comments.length === 0 || nodeStart <= 0) {
+        return null
+    }
+
+    let low  = 0,
+        high = comments.length - 1,
+        best = -1;
+
+    while (low <= high) {
+        const mid = (low + high) >> 1;
+
+        if (comments[mid].end <= nodeStart) {
+            best = mid;
+            low  = mid + 1;
+        } else {
+            high = mid - 1;
+        }
+    }
+
+    if (best === -1) {
+        return null
+    }
+
+    const comment = comments[best];
+
+    if (
+        comment.type !== 'Block'
+        || !comment.value.startsWith('*')
+        || /^\*+$/u.test(comment.value.trim())
+    ) {
+        return null
+    }
+
+    if (!/^\s*$/u.test(content.slice(comment.end, nodeStart))) {
+        return null
+    }
+
+    return Object.freeze({
+        start  : comment.start,
+        end    : comment.end,
+        line   : comment.loc.start.line,
+        endLine: comment.loc.end.line
+    })
+}
+
+/**
+ * @summary Resolves leading JSDoc attached either before an `export` wrapper statement or directly
+ * before its unwrapped declaration node.
+ * @param {String} content Raw module source.
+ * @param {Array<Object>} comments Acorn comment records.
+ * @param {Object} stmtNode Outer top-level statement node.
+ * @param {Object} [declNode=stmtNode] Inner declaration node.
+ * @returns {Readonly<{start: Number, end: Number, line: Number, endLine: Number}>|null}
+ */
+function resolveLeadingJsDoc(content, comments, stmtNode, declNode = stmtNode) {
+    return findLeadingJsDoc(content, comments, stmtNode.start)
+        || (declNode !== stmtNode ? findLeadingJsDoc(content, comments, declNode.start) : null)
+}
+
+/**
+ * @summary Extracts one top-level class descriptor including its own config, properties, methods,
+ * static mixins, and leading JSDoc.
+ * @param {Object} stmtNode Outer top-level statement node (`ClassDeclaration` or export wrapper).
+ * @param {Object} classDecl ESTree `ClassDeclaration` node.
+ * @param {String} content Raw module source.
+ * @param {Array<Object>} comments Acorn comment records.
+ * @returns {Object}
+ */
+function extractClassDescriptor(stmtNode, classDecl, content, comments) {
+    const
+        propertyNodes   = [],
+        methodNodes     = [],
+        staticMixins    = [],
+        classStart      = classDecl.start,
+        stmtStart       = stmtNode.start,
+        classDefinition = content.substring(classDecl.start, classDecl.body.start + 1),
+        declaresSuper   = Boolean(classDecl.superClass),
+        jsdoc           = resolveLeadingJsDoc(content, comments, stmtNode, classDecl);
+    let
+        className           = classDecl.id?.name || '',
+        hasConfigClassName  = false,
+        configNode          = null,
+        superClassReference = null;
+
+    if (classDecl.superClass?.type === 'Identifier') {
+        superClassReference = Object.freeze({
+            kind: 'identifier',
+            name: classDecl.superClass.name
+        });
+    } else if (classDecl.superClass) {
+        superClassReference = Object.freeze({
+            kind : 'expression',
+            value: content.substring(classDecl.superClass.start, classDecl.superClass.end).trim()
+        });
+    }
+
+    classDecl.body.body.forEach(member => {
+        if (member.type === 'MethodDefinition') {
+            methodNodes.push(member);
+        } else if (member.type === 'PropertyDefinition') {
+            const memberKey = readStaticKey(member.key, member.computed);
+
+            if (memberKey === 'config' && member.static) {
+                configNode = member;
+
+                if (member.value?.type === 'ObjectExpression') {
+                    const classNameProp = member.value.properties
+                        .find(property => readStaticKey(property.key, property.computed) === 'className');
+
+                    if (classNameProp?.value?.type === 'Literal' && typeof classNameProp.value.value === 'string') {
+                        className          = classNameProp.value.value;
+                        hasConfigClassName = true;
+                    }
+                }
+            } else {
+                propertyNodes.push(member);
+
+                if (
+                    member.static
+                    && memberKey === 'observable'
+                    && member.value?.type === 'Literal'
+                    && member.value.value === true
+                ) {
+                    staticMixins.push(Object.freeze({
+                        kind : 'literal',
+                        value: 'Neo.core.Observable',
+                        via  : 'static-observable',
+                        line : member.loc.start.line
+                    }));
+                }
+            }
+        }
+    });
+
+    return Object.freeze({
+        classNode         : classDecl,
+        stmtNode,
+        stmtStart,
+        classStart,
+        classDefinition,
+        className,
+        hasConfigClassName,
+        declaresSuper,
+        superClassReference,
+        configNode,
+        propertyNodes,
+        methodNodes,
+        staticMixins,
+        jsdoc
+    })
+}
+
+/**
  * @summary Parses one source module into the single class-description universe shared by chunking,
  * repository hierarchy derivation, and source-tree indexing.
  *
@@ -581,10 +742,16 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
         content = content.replace(/^#!.*\n/u, '');
     }
 
-    let ast;
+    const comments = [];
+    let   ast;
 
     try {
-        ast = acorn.parse(content, {sourceType: 'module', locations: true, ecmaVersion: 'latest'});
+        ast = acorn.parse(content, {
+            sourceType : 'module',
+            locations  : true,
+            ecmaVersion: 'latest',
+            onComment  : comments
+        });
     } catch (cause) {
         if (strict) {
             const error = new Error(`Repository source '${filePath}' could not be parsed.`);
@@ -605,21 +772,10 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
 
     const
         contextNodes       = [],
-        propertyNodes      = [],
-        methodNodes        = [],
+        classes            = [],
+        functionNodes      = [],
         imports            = [],
         topLevelClassNodes = new Set();
-    let
-        activeClassNode     = null,
-        activeConfigNode    = null,
-        activeMethodNodes   = [],
-        activeStaticMixins  = [],
-        classStart          = 0,
-        classDefinition     = '',
-        className           = '',
-        configNode          = null,
-        declaresSuper       = false,
-        superClassReference = null;
 
     ast.body.forEach(node => {
         if (node.type === 'ImportDeclaration' || node.type === 'VariableDeclaration') {
@@ -647,81 +803,126 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
                     }))
                 })
             }
-        } else if (node.type === 'ClassDeclaration' || node.type === 'ExportDefaultDeclaration') {
-            const classDecl = node.type === 'ExportDefaultDeclaration' ? node.declaration : node;
+        } else if (node.type === 'FunctionDeclaration') {
+            functionNodes.push(Object.freeze({
+                name      : node.id?.name || 'anonymous',
+                node,
+                declNode  : node,
+                isExported: false,
+                isDefault : false,
+                jsdoc     : findLeadingJsDoc(content, comments, node.start)
+            }));
+        } else if (node.type === 'ClassDeclaration') {
+            topLevelClassNodes.add(node);
+            classes.push(extractClassDescriptor(node, node, content, comments));
+        } else if (node.type === 'ExportDefaultDeclaration') {
+            const decl = node.declaration;
 
-            if (classDecl.type !== 'ClassDeclaration') {
-                return
+            if (decl?.type === 'ClassDeclaration') {
+                topLevelClassNodes.add(decl);
+                classes.push(extractClassDescriptor(node, decl, content, comments));
+            } else if (
+                decl?.type === 'FunctionDeclaration'
+                || decl?.type === 'FunctionExpression'
+                || decl?.type === 'ArrowFunctionExpression'
+            ) {
+                functionNodes.push(Object.freeze({
+                    name      : decl.id?.name || 'default',
+                    node,
+                    declNode  : decl,
+                    isExported: true,
+                    isDefault : true,
+                    jsdoc     : resolveLeadingJsDoc(content, comments, node, decl)
+                }));
             }
+        } else if (node.type === 'ExportNamedDeclaration') {
+            const decl = node.declaration;
 
-            topLevelClassNodes.add(classDecl);
-            activeClassNode     = classDecl;
-            classStart          = classDecl.start;
-            classDefinition     = content.substring(classDecl.start, classDecl.body.start + 1);
-            className           = classDecl.id?.name || '';
-            declaresSuper       = Boolean(classDecl.superClass);
-            superClassReference = null;
-            activeConfigNode    = null;
-            activeMethodNodes   = [];
-            activeStaticMixins  = [];
+            if (decl?.type === 'ClassDeclaration') {
+                topLevelClassNodes.add(decl);
+                classes.push(extractClassDescriptor(node, decl, content, comments));
+            } else if (decl?.type === 'FunctionDeclaration') {
+                functionNodes.push(Object.freeze({
+                    name      : decl.id?.name || 'anonymous',
+                    node,
+                    declNode  : decl,
+                    isExported: true,
+                    isDefault : false,
+                    jsdoc     : resolveLeadingJsDoc(content, comments, node, decl)
+                }));
+            } else if (decl?.type === 'VariableDeclaration') {
+                const
+                    fnDeclarators    = [],
+                    nonFnDeclarators = [];
 
-            if (classDecl.superClass?.type === 'Identifier') {
-                superClassReference = Object.freeze({
-                    kind: 'identifier',
-                    name: classDecl.superClass.name
-                });
-            } else if (classDecl.superClass) {
-                superClassReference = Object.freeze({
-                    kind : 'expression',
-                    value: content.substring(classDecl.superClass.start, classDecl.superClass.end).trim()
-                });
-            }
+                decl.declarations.forEach((declarator, index) => {
+                    const isFunctionInit = declarator.id?.type === 'Identifier'
+                        && (
+                            declarator.init?.type === 'ArrowFunctionExpression'
+                            || declarator.init?.type === 'FunctionExpression'
+                        );
 
-            classDecl.body.body.forEach(member => {
-                if (member.type === 'MethodDefinition') {
-                    methodNodes.push(member);
-                    activeMethodNodes.push(member);
-                } else if (member.type === 'PropertyDefinition') {
-                    const memberKey = readStaticKey(member.key, member.computed);
+                    if (isFunctionInit) {
+                        const spanNode = decl.declarations.length === 1 ? node : declarator;
+                        const jsdoc    = index === 0
+                            ? resolveLeadingJsDoc(content, comments, node, declarator)
+                            : findLeadingJsDoc(content, comments, declarator.start);
 
-                    if (memberKey === 'config' && member.static) {
-                        configNode       = member;
-                        activeConfigNode = member;
-
-                        if (member.value?.type === 'ObjectExpression') {
-                            const classNameProp = member.value.properties
-                                .find(property => readStaticKey(property.key, property.computed) === 'className');
-
-                            if (classNameProp?.value?.type === 'Literal') {
-                                className = classNameProp.value.value;
-                            }
-                        }
+                        fnDeclarators.push(declarator);
+                        functionNodes.push(Object.freeze({
+                            name      : declarator.id.name,
+                            node      : spanNode,
+                            declNode  : declarator,
+                            isExported: true,
+                            isDefault : false,
+                            jsdoc
+                        }));
                     } else {
-                        propertyNodes.push(member);
+                        nonFnDeclarators.push(declarator);
+                    }
+                });
 
-                        if (
-                            member.static
-                            && memberKey === 'observable'
-                            && member.value?.type === 'Literal'
-                            && member.value.value === true
-                        ) {
-                            activeStaticMixins.push(Object.freeze({
-                                kind : 'literal',
-                                value: 'Neo.core.Observable',
-                                via  : 'static-observable',
-                                line : member.loc.start.line
-                            }));
-                        }
+                if (nonFnDeclarators.length > 0) {
+                    if (fnDeclarators.length === 0) {
+                        contextNodes.push(node);
+                    } else {
+                        contextNodes.push(...nonFnDeclarators);
                     }
                 }
-            })
+            }
         }
     });
+
+    let primaryClass = null;
+
+    for (const entry of classes) {
+        if (!primaryClass || entry.hasConfigClassName || !primaryClass.hasConfigClassName) {
+            primaryClass = entry;
+        }
+    }
+
+    const
+        activeClassNode     = primaryClass?.classNode ?? null,
+        activeConfigNode    = primaryClass?.configNode ?? null,
+        activeMethodNodes   = primaryClass?.methodNodes ?? [],
+        activeStaticMixins  = primaryClass?.staticMixins ?? [],
+        propertyNodes       = primaryClass?.propertyNodes ?? [],
+        configNode          = primaryClass?.configNode ?? null,
+        methodNodes         = primaryClass?.methodNodes ?? [],
+        classStart          = primaryClass?.classStart ?? 0,
+        classDefinition     = primaryClass?.classDefinition ?? '',
+        className           = primaryClass?.className ?? '',
+        declaresSuper       = primaryClass?.declaresSuper ?? false,
+        superClassReference = primaryClass?.superClassReference ?? null;
 
     const baseResult = {
         ast,
         content,
+        comments     : Object.freeze(comments),
         contextNodes,
+        classes      : Object.freeze(classes),
+        primaryClass,
+        functionNodes: Object.freeze(functionNodes),
         propertyNodes,
         configNode,
         methodNodes,
@@ -730,7 +931,7 @@ export function inspectSourceModule(content, filePath, {strict = false, extractC
         className,
         declaresSuper,
         superClassReference,
-        imports: Object.freeze(imports)
+        imports      : Object.freeze(imports)
     };
 
     if (!extractCalls) {

@@ -1,10 +1,10 @@
-import * as acorn            from 'acorn';
-import {spawnSync}           from 'node:child_process';
-import fs                    from 'node:fs';
-import path                  from 'node:path';
-import process               from 'node:process';
-import {test, expect}        from '@playwright/test';
-import {inspectSourceModule} from '../../../../../../../ai/services/knowledge-base/helpers/inspectSourceModule.mjs';
+import * as acorn                              from 'acorn';
+import {spawnSync}                             from 'node:child_process';
+import fs                                      from 'node:fs';
+import path                                    from 'node:path';
+import process                                 from 'node:process';
+import {test, expect}                          from '@playwright/test';
+import {findLeadingJsDoc, inspectSourceModule} from '../../../../../../../ai/services/knowledge-base/helpers/inspectSourceModule.mjs';
 
 const repoRoot   = path.resolve(import.meta.dirname, '../../../../../../..');
 const helperPath = path.join(repoRoot, 'ai/services/knowledge-base/helpers/inspectSourceModule.mjs');
@@ -233,5 +233,93 @@ test.describe('inspectSourceModule — pure acorn module inspector', () => {
                 reason       : 'nested-class-declaration'
             }
         ]);
+    });
+
+    test('recognizes export class as top-level, isolates multi-class members, and prefers static config.className as primary', () => {
+        const source = [
+            "import Base from './Base.mjs';",
+            '/**',
+            ' * @summary Guard error.',
+            ' */',
+            'export class GuardError extends Error {',
+            '    code = "GUARD"',
+            '    constructor(msg) { super(msg) }',
+            '}',
+            '/**',
+            ' * @summary Guard service.',
+            ' */',
+            'export class GuardService extends Base {',
+            '    static config = {',
+            "        className: 'App.GuardService'",
+            '    }',
+            '    check() { return true }',
+            '}',
+            'export class TrailingHelper {',
+            '    assist() { return 1 }',
+            '}'
+        ].join('\n');
+
+        const result = inspectSourceModule(source, 'ai/GuardService.mjs', {extractCalls: true});
+
+        expect(result.className).toBe('App.GuardService');
+        expect(result.classes.map(cls => cls.className)).toEqual([
+            'GuardError',
+            'App.GuardService',
+            'TrailingHelper'
+        ]);
+        expect(result.classes[0].jsdoc?.line).toBe(2);
+        expect(result.classes[0].propertyNodes).toHaveLength(1);
+        expect(result.classes[0].methodNodes).toHaveLength(1);
+        expect(result.classes[1].jsdoc?.line).toBe(9);
+        expect(result.classes[1].configNode).not.toBeNull();
+        expect(result.classes[1].methodNodes).toHaveLength(1);
+        expect(result.classes[2].methodNodes).toHaveLength(1);
+        expect(result.methodNodes).toHaveLength(1);
+        expect(result.unindexedClasses).toEqual([
+            expect.objectContaining({name: 'GuardError',     reason: 'secondary-class-in-module'}),
+            expect.objectContaining({name: 'TrailingHelper', reason: 'secondary-class-in-module'})
+        ]);
+    });
+
+    test('collects top-level functions, exported function helpers, non-function export consts, and leading JSDoc accurately', () => {
+        const source = [
+            'export const LIMIT = 10;',
+            '',
+            '/** @summary Bare helper */',
+            'function bareFn() { return 1 }',
+            '',
+            '/** @summary Exported async helper */',
+            'export async function exportedAsync() { return 2 }',
+            '',
+            '/** @summary Exported arrow helper */',
+            'export const arrowFn = x => x + 1;',
+            '',
+            '/** @summary Exported function expression */',
+            'export const exprFn = function(x) { return x };',
+            '',
+            'export const MIXED_CONST = 5, mixedArrow = () => 6;',
+            '',
+            '/* plain block comment is not JSDoc */',
+            'export default function() { return 7 }'
+        ].join('\n');
+
+        const result = inspectSourceModule(source, 'ai/helpers.mjs');
+
+        expect(result.functionNodes.map(fn => ({
+            name      : fn.name,
+            isExported: fn.isExported,
+            isDefault : fn.isDefault,
+            hasJsDoc  : Boolean(fn.jsdoc)
+        }))).toEqual([
+            {name: 'bareFn',        isExported: false, isDefault: false, hasJsDoc: true},
+            {name: 'exportedAsync', isExported: true,  isDefault: false, hasJsDoc: true},
+            {name: 'arrowFn',       isExported: true,  isDefault: false, hasJsDoc: true},
+            {name: 'exprFn',        isExported: true,  isDefault: false, hasJsDoc: true},
+            {name: 'mixedArrow',    isExported: true,  isDefault: false, hasJsDoc: false},
+            {name: 'default',       isExported: true,  isDefault: true,  hasJsDoc: false}
+        ]);
+        expect(result.contextNodes).toHaveLength(2);
+        expect(findLeadingJsDoc(source, result.comments, result.functionNodes[1].node.start)?.line).toBe(6);
+        expect(findLeadingJsDoc(source, result.comments, result.functionNodes[5].node.start)).toBeNull();
     });
 });

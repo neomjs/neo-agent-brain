@@ -83,7 +83,7 @@ test.describe('immutable extractor catalogue (#261)', () => {
             requiresHierarchy: false
         }, {
             extractorId      : 'ApiSource',
-            version          : '1.0.0',
+            version          : '1.1.0',
             deltaSafe        : false,
             requiresHierarchy: true
         }, {

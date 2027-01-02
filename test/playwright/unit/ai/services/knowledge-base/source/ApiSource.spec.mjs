@@ -327,4 +327,92 @@ export default Neo.setupClass(MainContainer);`
         })).rejects.toMatchObject({code: 'KB_REPOSITORY_HIERARCHY_SOURCE_PATH_MISSING'});
         expect(writes).toEqual([]);
     });
+
+    test('source-path hierarchy validates every class in multi-class and export-class modules and emits function-only modules cleanly', async () => {
+        const
+            {RepositorySourcePathClassHierarchyResolver} = await import(
+                '../../../../../../../ai/services/knowledge-base/helpers/repositoryClassHierarchyResolver.mjs'
+            ),
+            files = {
+                'ai/helpers.mjs': `/**
+ * @summary Doubles a value.
+ */
+export function doubleValue(n) { return n * 2; }
+`,
+                'ai/PolicyService.mjs': `import Base from 'neo.mjs/src/core/Base.mjs';
+
+/**
+ * @summary Refusal error.
+ */
+export class PolicyRefusedError extends Error {
+    constructor(msg) { super(msg); }
+}
+
+/**
+ * @summary Policy service.
+ */
+export class PolicyService extends Base {
+    static config = {className: 'Fixture.PolicyService'}
+    check() { return true; }
+}
+`
+            },
+            assignments = Object.keys(files).sort().map(sourcePath => ({
+                root: 'ai', relativePath: sourcePath.slice(3), entry: {sourcePath}
+            })),
+            repositoryReader = {
+                tenantId: 'neo-shared',
+                repoSlug: 'neo-agent-brain',
+                revision: 'f'.repeat(40),
+                async listRegularEntries() {
+                    return Object.keys(files).sort().map((sourcePath, i) => ({
+                        sourcePath, mode: '100644', type: 'blob', oid: String(i + 1).padStart(40, '0')
+                    }))
+                },
+                async prefetch() {},
+                async readText(sourcePath) { return files[sourcePath] }
+            },
+            writes = [];
+
+        const result = await ApiSource.extractFromRepository({
+            context: {
+                tenantId         : 'neo-shared',
+                repoSlug         : 'neo-agent-brain',
+                revision         : 'f'.repeat(40),
+                repositoryReader,
+                territory        : {assignments},
+                hierarchyResolver: RepositorySourcePathClassHierarchyResolver
+            },
+            options     : {type: 'ai-infrastructure', hierarchyScope: 'source-path'},
+            writeStream : {write: value => writes.push(JSON.parse(value))},
+            createHashFn: chunk => `hash:${chunk.kind}:${chunk.name}`
+        });
+
+        expect(result.yieldedSourcePaths).toEqual(['ai/PolicyService.mjs', 'ai/helpers.mjs']);
+        expect(result.coverage.ai).toEqual({declared: 2, resolved: 2});
+        expect(writes.find(c => c.kind === 'function' && c.name === 'ai/helpers.mjs - doubleValue()'))
+            .toMatchObject({className: '', extends: ''});
+        expect(writes.find(c => c.kind === 'method' && c.className === 'PolicyRefusedError'))
+            .toMatchObject({extends: 'Error'});
+        expect(writes.find(c => c.kind === 'method' && c.className === 'Fixture.PolicyService'))
+            .toMatchObject({extends: 'Neo.core.Base'});
+
+        const partialWrites = [];
+        await expect(ApiSource.extractFromRepository({
+            context: {
+                tenantId : 'neo-shared',
+                repoSlug : 'neo-agent-brain',
+                revision : 'f'.repeat(40),
+                repositoryReader,
+                territory: {assignments},
+                hierarchy: {
+                    'ai/PolicyService.mjs': {'Fixture.PolicyService': 'Neo.core.Base'}
+                }
+            },
+            options     : {type: 'ai-infrastructure', hierarchyScope: 'source-path'},
+            writeStream : {write: value => partialWrites.push(value)},
+            createHashFn: () => 'hash'
+        })).rejects.toMatchObject({code: 'KB_REPOSITORY_HIERARCHY_SOURCE_PATH_MISSING'});
+        expect(partialWrites).toEqual([]);
+    });
 });
