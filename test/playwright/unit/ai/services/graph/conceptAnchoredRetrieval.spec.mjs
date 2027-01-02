@@ -12,6 +12,7 @@ setup({
 });
 
 import {test, expect} from '@playwright/test';
+import Database       from 'better-sqlite3';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 
@@ -21,8 +22,6 @@ import {
     MEMORY_TERMINAL_EDGE_TYPES,
     RETRIEVAL_EVENT_SCHEMA,
     WALK_BUDGET,
-    buildCanonicalCandidateKey,
-    dedupeCandidatesByCanonicalKey,
     describeHopProvenance,
     enrichWithConceptWalk,
     resolveConcepts,
@@ -146,11 +145,29 @@ test.describe('Neo.ai.services.graph.conceptAnchoredRetrieval (#14504)', () => {
 });
 
 /**
- * Full read-only graph seam: the resolver reads `listNodeRecordsByType`; the walk reads RAW edges via
- * `db.storage.db.prepare().all()` and node labels via `db.getNode()` — both faked here (the raw
- * read bypasses the weight-only projection by design), keeping the enrichment test hermetic.
+ * Full read-only graph seam backed by in-memory SQLite: the resolver reads `listNodeRecordsByType`;
+ * the walk reads RAW edges through SQLite `UNION` pushdown and node labels via `db.getNode()`.
  */
 function fixtureGraph({concepts = [], edges = [], nodes = {}}) {
+    const sqlite = new Database(':memory:');
+
+    sqlite.exec(`
+        CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT);
+        CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT);
+    `);
+
+    const
+        insertNode = sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)'),
+        insertEdge = sqlite.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)');
+
+    for (const [id, node] of Object.entries(nodes)) {
+        insertNode.run(id, JSON.stringify({id, label: node.label, properties: node.properties || {}}))
+    }
+
+    for (const e of edges) {
+        insertEdge.run(e.id, e.source, e.target, e.type, JSON.stringify({properties: e.properties || {}}))
+    }
+
     return {
         listNodeRecordsByType({type}) {
             return {records: concepts.filter(c => c.type === type).map(c => ({id: c.id}))}
@@ -158,23 +175,7 @@ function fixtureGraph({concepts = [], edges = [], nodes = {}}) {
         db: {
             getNode: id => nodes[id] || null,
             storage: {
-                db: {
-                    prepare() {
-                        return {
-                            all(nodeId) {
-                                return edges
-                                    .filter(e => e.source === nodeId || e.target === nodeId)
-                                    .map(e => ({
-                                        id    : e.id,
-                                        source: e.source,
-                                        target: e.target,
-                                        type  : e.type,
-                                        data  : JSON.stringify({properties: e.properties || {}})
-                                    }))
-                            }
-                        }
-                    }
-                }
+                db: sqlite
             }
         }
     }
@@ -917,47 +918,6 @@ test.describe('Neo.ai.services.graph.conceptAnchoredRetrieval — enrichWithConc
         expect(exactWithSeenTrailing.event.hopTruncated).toBe(false);
         expect(exactWithSeenTrailing.event.hydrationTruncated).toBe(false);
         expect(exactWithSeenTrailing.event.truncated).toBe(false);
-    });
-
-    test('canonical (canonicalSource, sectionKey) deduplication collapses workspace-prefixed twins while keeping distinct sections and original source paths', () => {
-        const bareIntro = {
-            source  : 'learn/agentos/NeuralLink.md',
-            metadata: {name: 'NeuralLink - Introduction', repoSlug: 'neo'}
-        };
-        const prefixedIntro = {
-            source  : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
-            metadata: {
-                source    : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
-                sourcePath: 'learn/agentos/NeuralLink.md',
-                rootKind  : 'neo-workspace',
-                repoSlug  : 'neo',
-                name      : 'NeuralLink - Introduction'
-            }
-        };
-        const prefixedArchitecture = {
-            source  : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
-            metadata: {
-                source    : 'node_modules/neo.mjs/learn/agentos/NeuralLink.md',
-                sourcePath: 'learn/agentos/NeuralLink.md',
-                rootKind  : 'neo-workspace',
-                repoSlug  : 'neo',
-                name      : 'NeuralLink - Architecture'
-            }
-        };
-
-        expect(buildCanonicalCandidateKey(bareIntro, {defaultRepoSlug: 'neo'}))
-            .toBe(buildCanonicalCandidateKey(prefixedIntro, {defaultRepoSlug: 'neo'}));
-        expect(buildCanonicalCandidateKey(bareIntro, {defaultRepoSlug: 'neo'}))
-            .not.toBe(buildCanonicalCandidateKey(prefixedArchitecture, {defaultRepoSlug: 'neo'}));
-
-        const deduped = dedupeCandidatesByCanonicalKey(
-            [prefixedIntro, bareIntro, prefixedArchitecture],
-            {defaultRepoSlug: 'neo'}
-        );
-
-        expect(deduped).toHaveLength(2);
-        expect(deduped[0].source).toBe('node_modules/neo.mjs/learn/agentos/NeuralLink.md');
-        expect(deduped[1].metadata.name).toBe('NeuralLink - Architecture');
     });
 });
 

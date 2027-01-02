@@ -43,175 +43,50 @@ export function conceptClusterKey(id) {
 }
 
 /**
- * @summary Distinguishes a real SQLite connection handle from a minimal unit-test fixture double.
- * @param {*} sqliteDb Candidate `graphService.db.storage.db` handle.
- * @returns {Boolean} True when the handle exposes the SQLite driver methods required for SQL pushdown.
- */
-function isSqliteHandle(sqliteDb) {
-    return Boolean(
-        sqliteDb
-        && typeof sqliteDb.prepare === 'function'
-        && typeof sqliteDb.pragma === 'function'
-        && typeof sqliteDb.transaction === 'function'
-        && typeof sqliteDb.open === 'boolean'
-    )
-}
-
-/**
- * @summary Normalizes paired `(edgeTypes, nodeLabels)` eligibility filters into an executable form.
- * @param {Array<{edgeTypes?: String[]|null, nodeLabels?: String[]|null}>|null|undefined} eligiblePairs
- * @returns {{mode: 'unconstrained'|'empty'|'filtered', pairs: Array<{edgeTypes: String[]|null, nodeLabels: String[]|null}>|null}}
- */
-function normalizeEligiblePairs(eligiblePairs) {
-    if (eligiblePairs == null) {
-        return {mode: 'unconstrained', pairs: null}
-    }
-
-    const active = [];
-
-    for (const pair of eligiblePairs) {
-        if (!pair) continue;
-
-        const
-            edgeTypes  = Array.isArray(pair.edgeTypes) ? [...new Set(pair.edgeTypes.filter(Boolean))] : null,
-            nodeLabels = Array.isArray(pair.nodeLabels) ? [...new Set(pair.nodeLabels.filter(Boolean))] : null;
-
-        if ((edgeTypes && edgeTypes.length === 0) || (nodeLabels && nodeLabels.length === 0)) {
-            continue
-        }
-
-        if (!edgeTypes && !nodeLabels) {
-            return {mode: 'unconstrained', pairs: null}
-        }
-
-        active.push({edgeTypes, nodeLabels})
-    }
-
-    return active.length === 0
-        ? {mode: 'empty', pairs: []}
-        : {mode: 'filtered', pairs: active}
-}
-
-/**
- * @summary Evaluates paired `(edgeType, neighborLabel)` eligibility rules in JS for non-SQLite fixture doubles.
- * @param {String} edgeType Edge type string.
- * @param {String} neighborLabel Resolved neighbor node label.
- * @param {Array<{edgeTypes: String[]|null, nodeLabels: String[]|null}>} pairs Active eligibility pairs.
- * @returns {Boolean}
- */
-function matchesEligiblePairs(edgeType, neighborLabel, pairs) {
-    return pairs.some(pair =>
-        (!pair.edgeTypes || pair.edgeTypes.includes(edgeType)) &&
-        (!pair.nodeLabels || pair.nodeLabels.includes(neighborLabel))
-    )
-}
-
-/**
- * @summary Builds a SQL placeholder list matching `values.length`.
- * @param {Array} values Bound SQL parameter list.
- * @returns {String} Comma-separated `?` placeholders.
- */
-function sqlPlaceholders(values) {
-    return values.map(() => '?').join(', ')
-}
-
-/**
- * @summary Builds the deterministic `UNION ALL` SQL query for incident edges with optional paired pushdown.
+ * @summary Reads the RAW edge rows incident to a node — full stored property set, no projection, no RLS.
  *
- * Outgoing edges (`e.source = ?`) join `Nodes n ON n.id = e.target` and incoming edges
- * (`e.target = ? AND e.source != ?`) join `Nodes n ON n.id = e.source`. When every pair constrains
- * `edgeTypes`, an explicit top-level `e.type IN (...)` guard lets SQLite seek two columns on both
- * `idx_edges_source(source, type, target)` and `idx_edges_target(target, type, source)`.
+ * Diagnostic-substrate seam: reaches the SQLite handle the same way the route-ledger sibling does,
+ * running one `UNION` per paired `(edgeTypes, nodeLabels)` filter and direction with deterministic
+ * `ORDER BY id` so SQLite seeks both `idx_edges_source` and `idx_edges_target` on `(node, type)`
+ * without loading ineligible rows into JS. Callers own the privacy contract on anything they render.
  *
- * @param {String} nodeId Incident node id.
- * @param {Array<{edgeTypes: String[]|null, nodeLabels: String[]|null}>|null} pairs Normalized active pairs, or null.
- * @returns {{sql: String, params: Array}}
+ * @param {Object} options
+ * @param {Object} options.graphService Bound GraphService instance.
+ * @param {String} options.nodeId Node id whose incident edges to read.
+ * @param {Array<{edgeTypes?: String[]|null, nodeLabels?: String[]|null}>|null} [options.eligiblePairs=null]
+ *     Optional paired `(edge.type, neighbor.label)` eligibility filter.
+ * @returns {Object[]} Rows `{id, source, target, type, weight, propertyKeys, properties, readAt}`.
  */
-function buildRawNodeEdgesSql(nodeId, pairs) {
-    if (!pairs) {
-        return {
-            sql: `
-                SELECT id, source, target, type, data FROM (
-                    SELECT e.id, e.source, e.target, e.type, e.data
-                    FROM Edges e
-                    WHERE e.source = ?
-                    UNION ALL
-                    SELECT e.id, e.source, e.target, e.type, e.data
-                    FROM Edges e
-                    WHERE e.target = ? AND e.source != ?
-                )
-                ORDER BY id
-            `,
-            params: [nodeId, nodeId, nodeId]
-        }
-    }
+export function readRawNodeEdges({graphService, nodeId, eligiblePairs = null}) {
+    const sqliteDb = graphService?.db?.storage?.db;
+
+    if (!sqliteDb) return [];
 
     const
-        allTypesConstrained  = pairs.every(pair => Array.isArray(pair.edgeTypes)),
-        anyLabelsConstrained = pairs.some(pair => Array.isArray(pair.nodeLabels)),
-        allLabelsConstrained = pairs.every(pair => Array.isArray(pair.nodeLabels)),
-        allEdgeTypes         = allTypesConstrained ? [...new Set(pairs.flatMap(pair => pair.edgeTypes))] : null,
-        joinKind             = allLabelsConstrained ? 'INNER JOIN' : 'LEFT JOIN',
-        pairClauses          = [],
-        pairParams           = [];
+        pairs   = eligiblePairs ? eligiblePairs.filter(Boolean) : [{}],
+        params  = [],
+        isIn    = (column, values) => values ? ` AND ${column} IN (${values.map(() => '?').join(', ')})` : '',
+        selects = [];
 
-    for (const pair of pairs) {
-        const subClauses = [];
+    for (const {edgeTypes = null, nodeLabels = null} of pairs) {
+        if ((edgeTypes && !edgeTypes.length) || (nodeLabels && !nodeLabels.length)) continue;
 
-        if (pair.edgeTypes) {
-            subClauses.push(`e.type IN (${sqlPlaceholders(pair.edgeTypes)})`);
-            pairParams.push(...pair.edgeTypes)
-        }
-
-        if (pair.nodeLabels) {
-            subClauses.push(`json_extract(n.data, '$.label') IN (${sqlPlaceholders(pair.nodeLabels)})`);
-            pairParams.push(...pair.nodeLabels)
-        }
-
-        pairClauses.push(`(${subClauses.join(' AND ')})`)
-    }
-
-    const
-        typeGuardSql    = allEdgeTypes ? `AND e.type IN (${sqlPlaceholders(allEdgeTypes)})` : '',
-        typeGuardParams = allEdgeTypes || [],
-        pairedWhereSql  = `AND (${pairClauses.join(' OR ')})`,
-        outJoinSql      = anyLabelsConstrained ? `${joinKind} Nodes n ON n.id = e.target` : '',
-        inJoinSql       = anyLabelsConstrained ? `${joinKind} Nodes n ON n.id = e.source` : '';
-
-    return {
-        sql: `
-            SELECT id, source, target, type, data FROM (
-                SELECT e.id, e.source, e.target, e.type, e.data
-                FROM Edges e
-                ${outJoinSql}
-                WHERE e.source = ?
-                  ${typeGuardSql}
-                  ${pairedWhereSql}
-                UNION ALL
-                SELECT e.id, e.source, e.target, e.type, e.data
-                FROM Edges e
-                ${inJoinSql}
-                WHERE e.target = ?
-                  AND e.source != ?
-                  ${typeGuardSql}
-                  ${pairedWhereSql}
+        for (const [near, far] of [['source', 'target'], ['target', 'source']]) {
+            params.push(nodeId, ...(edgeTypes || []), ...(nodeLabels || []));
+            selects.push(
+                `SELECT e.id AS id, e.source, e.target, e.type, e.data FROM Edges e` +
+                `${nodeLabels ? ` JOIN Nodes n ON n.id = e.${far}` : ''}` +
+                ` WHERE e.${near} = ?${isIn('e.type', edgeTypes)}${isIn(`json_extract(n.data, '$.label')`, nodeLabels)}`
             )
-            ORDER BY id
-        `,
-        params: [
-            nodeId, ...typeGuardParams, ...pairParams,
-            nodeId, nodeId, ...typeGuardParams, ...pairParams
-        ]
+        }
     }
-}
 
-/**
- * @summary Parses raw SQLite edge rows into the probe's stamped edge objects.
- * @param {Object[]} rows Raw `{id, source, target, type, data}` rows.
- * @param {String} readAt ISO read timestamp.
- * @returns {Object[]}
- */
-function mapRawEdgeRows(rows, readAt) {
+    if (!selects.length) return [];
+
+    const
+        rows   = sqliteDb.prepare(`${selects.join(' UNION ')} ORDER BY id`).all(...params),
+        readAt = new Date().toISOString();
+
     return rows.map(row => {
         let properties = {};
 
@@ -231,82 +106,6 @@ function mapRawEdgeRows(rows, readAt) {
             properties,
             readAt
         }
-    })
-}
-
-/**
- * @summary Resolves depth-scoped eligibility pairs for one BFS frontier depth.
- * @param {Array|Object|null} eligiblePairs Uniform pair array or `{expansion, terminal}` pair groups.
- * @param {Number} depth Current 1-based walk depth.
- * @param {Number} maxHops Maximum walk depth.
- * @returns {Array|null}
- */
-function resolveDepthEligiblePairs(eligiblePairs, depth, maxHops) {
-    if (!eligiblePairs) return null;
-    if (Array.isArray(eligiblePairs)) return eligiblePairs;
-
-    const
-        expansion = Array.isArray(eligiblePairs.expansion) ? eligiblePairs.expansion : [],
-        terminal  = Array.isArray(eligiblePairs.terminal) ? eligiblePairs.terminal : null;
-
-    if (depth < maxHops) {
-        return terminal ? [...expansion, ...terminal] : expansion
-    }
-
-    return terminal ?? expansion
-}
-
-/**
- * @summary Reads the RAW edge rows incident to a node — full stored property set, no projection, no RLS.
- *
- * Diagnostic-substrate seam: reaches the SQLite handle the same way the route-ledger sibling does.
- * On real SQLite connections, paired `(edgeType, neighborLabel)` filters and deterministic `ORDER BY id`
- * execute inside SQLite over `UNION ALL`; minimal fixture doubles fall back to the legacy query plus
- * equivalent JS filtering. Callers own the privacy contract on anything they render from the result.
- *
- * @param {Object} options
- * @param {Object} options.graphService Bound GraphService instance.
- * @param {String} options.nodeId Node id whose incident edges to read.
- * @param {Array<{edgeTypes?: String[]|null, nodeLabels?: String[]|null}>|null} [options.eligiblePairs=null]
- *     Optional paired `(edge.type, neighbor.label)` eligibility filter.
- * @returns {Object[]} Rows `{id, source, target, type, weight, propertyKeys, properties, readAt}`.
- */
-export function readRawNodeEdges({graphService, nodeId, eligiblePairs = null}) {
-    const sqliteDb = graphService?.db?.storage?.db;
-
-    if (!sqliteDb) return [];
-
-    const normalized = normalizeEligiblePairs(eligiblePairs);
-
-    if (normalized.mode === 'empty') return [];
-
-    const readAt = new Date().toISOString();
-
-    if (isSqliteHandle(sqliteDb)) {
-        const
-            {sql, params} = buildRawNodeEdgesSql(nodeId, normalized.mode === 'filtered' ? normalized.pairs : null),
-            rows          = sqliteDb.prepare(sql).all(...params);
-
-        return mapRawEdgeRows(rows, readAt)
-    }
-
-    const
-        stmt   = sqliteDb.prepare('SELECT id, source, target, type, data FROM Edges WHERE source = ? OR target = ?'),
-        rows   = stmt.all(nodeId, nodeId),
-        mapped = mapRawEdgeRows(rows, readAt);
-
-    if (normalized.mode !== 'filtered') {
-        return mapped
-    }
-
-    const needsLabel = normalized.pairs.some(pair => Array.isArray(pair.nodeLabels));
-
-    return mapped.filter(edge => {
-        const
-            neighborId    = edge.source === nodeId ? edge.target : edge.source,
-            neighborLabel = needsLabel ? (graphService?.db?.getNode?.(neighborId)?.label || 'UNKNOWN') : 'UNKNOWN';
-
-        return matchesEligiblePairs(edge.type, neighborLabel, normalized.pairs)
     })
 }
 
@@ -357,15 +156,17 @@ export function detectAxisPresence(properties = {}) {
  *     false the edge is skipped ENTIRELY (never a hop / parent / path, never expands or hydrates), because
  *     node-RLS on the endpoints does not authorize the connecting relation. Default null = no edge gate
  *     (probe full-graph reachability). Distinct from `rlsPredicate` (which gates NODE traversal).
- * @param {Array|Object|null} [options.eligiblePairs=null] Opt-in paired `(edge.type, neighbor.label)` eligibility
- *     filter pushed down to SQLite on real handles (and mirrored in JS for fixture doubles). Accepts either an
- *     array of `{edgeTypes, nodeLabels}` pairs or `{expansion, terminal}` depth-aware pair groups.
+ * @param {{edgeTypes?: String[]|null, nodeLabels?: String[]|null}|null} [options.terminalPair=null] Opt-in
+ *     terminal `(edge.type, neighbor.label)` eligibility pair pushed down to SQLite alongside expansion edges
+ *     on interior hops (and alone on the final hop where nothing expands further).
+ * @param {Array<{edgeTypes?: String[]|null, nodeLabels?: String[]|null}>|null} [options.eligiblePairs=null]
+ *     Optional explicit paired `(edge.type, neighbor.label)` SQLite filter overriding `terminalPair`.
  * @returns {Object} `{root, hops: [{fromId, edge, neighborId, neighborLabel, axisPresence}], truncated, edgesExamined}`
  */
 export function walkConceptNeighborhood({
     graphService, conceptId, maxHops = 2, hopBudget = 80, traversableLabels = null,
-    traversableEdgeTypes = null, eligiblePairs = null, edgeRlsPredicate = null, rlsPredicate = null,
-    admitConcept = null, includeFileRoots = false
+    traversableEdgeTypes = null, terminalPair = null, eligiblePairs = null, edgeRlsPredicate = null,
+    rlsPredicate = null, admitConcept = null, includeFileRoots = false
 }) {
     if (rlsPredicate || admitConcept) {
         const rootNode  = graphService?.db?.getNode?.(conceptId),
@@ -385,10 +186,14 @@ export function walkConceptNeighborhood({
         edgesExamined = 0,
         truncated     = false;
 
+    const expansionPair = {edgeTypes: traversableEdgeTypes, nodeLabels: traversableLabels};
+
     for (let depth = 1; depth <= maxHops && frontier.length > 0; depth++) {
         const
             next               = [],
-            depthEligiblePairs = resolveDepthEligiblePairs(eligiblePairs, depth, maxHops);
+            depthEligiblePairs = eligiblePairs ?? (terminalPair
+                ? [terminalPair, ...(depth < maxHops ? [expansionPair] : [])]
+                : null);
 
         for (const fromId of frontier) {
             const edges = readRawNodeEdges({graphService, nodeId: fromId, eligiblePairs: depthEligiblePairs});

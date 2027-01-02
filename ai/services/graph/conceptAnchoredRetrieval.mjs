@@ -5,11 +5,12 @@ import {isEntityTenantVisible}                      from '../memory-core/helpers
  * @module ai/services/graph/conceptAnchoredRetrieval
  * @summary Concept-anchored retrieval enrichment wrapper over the flat embedding path.
  *
- * Owner contract: WRAP, never replace — the flat embedding path stays byte-identical when the
- * `conceptWalk` flag is absent; this module only ADDS walk-derived candidates that have re-entered
- * the caller's own RLS/tenant/trust filter chain. Resolver design is LEXICAL-FIRST by measured
- * necessity: only 8.2% of live CONCEPT nodes carry a `semanticVectorId` (probe artifact,
- * 2026-07-02), so cluster-key matching over node ids is the full-coverage first slice; semantic
+ * Owner contract: WRAP, never replace — when `conceptWalk` is absent, `enrichWithConceptWalk` returns the
+ * caller's flat candidates untouched (caller-owned flat deduplication, such as `SearchService.ask`'s
+ * duplicate-file collapse, runs before the wrap); when opted in, this module only ADDS walk-derived
+ * candidates that have re-entered the caller's own RLS/tenant/trust filter chain. Resolver design is
+ * LEXICAL-FIRST by measured necessity: only 8.2% of live CONCEPT nodes carry a `semanticVectorId` (probe
+ * artifact, 2026-07-02), so cluster-key matching over node ids is the full-coverage first slice; semantic
  * assist over the vectored subset is the recall-extender once the canonical spine lands.
  *
  * Alias tolerance (mechanical scope): resolution groups CONCEPT/CLASS ids that share a NORMALIZED
@@ -83,169 +84,6 @@ export const PUBLIC_TRAVERSABLE_LABELS = Object.freeze(['CONCEPT', 'FILE']);
 export const CONCEPT_EXPANSION_EDGE_TYPES = Object.freeze(['PARENT_CONCEPT', 'RELATES_TO', 'ANALOGOUS_TO', 'REQUIRES']);
 export const KB_TERMINAL_EDGE_TYPES        = Object.freeze(['IMPLEMENTED_BY', 'EXPLAINED_BY', 'EXEMPLIFIED_BY']);
 export const MEMORY_TERMINAL_EDGE_TYPES    = Object.freeze(['MENTIONED_IN', 'TAGGED_CONCEPT']);
-
-const ENGINE_WORKSPACE_PREFIX_RE = /^node_modules\/neo\.mjs\//;
-
-/**
- * @summary Normalizes a candidate's source path for deduplication key comparison without mutating stored paths.
- *
- * Strips `node_modules/neo.mjs/` (or resolves `metadata.sourcePath` on `neo-workspace` rows) strictly
- * for dedup identity comparison so legacy bare paths and installed package paths match on the same
- * canonical file while preserving their original `source` fields. When `defaultRepoSlug` is provided,
- * explicit non-default repositories stay scoped separately so same-path files in different repos never collide.
- *
- * @param {Object} [candidate={}] Retrieval candidate carrying `source` and optional `metadata`.
- * @param {Object} [options={}]
- * @param {String|null} [options.defaultRepoSlug=null] Repository slug treated as the shared default scope.
- * @returns {String} Canonical source path for comparison, or empty string when absent.
- */
-export function normalizeCanonicalSource(candidate = {}, {defaultRepoSlug = null} = {}) {
-    const
-        metadata  = candidate?.metadata || {},
-        rawSource = String(candidate?.source || metadata.source || '')
-            .replaceAll('\\', '/')
-            .replace(/^(?:\.\/)+/, ''),
-        sourcePath = typeof metadata.sourcePath === 'string' && metadata.sourcePath.trim()
-            ? metadata.sourcePath.trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '')
-            : '',
-        normalized = sourcePath && (metadata.rootKind === 'neo-workspace' || ENGINE_WORKSPACE_PREFIX_RE.test(rawSource))
-            ? sourcePath
-            : rawSource.replace(ENGINE_WORKSPACE_PREFIX_RE, '');
-
-    if (!normalized) return '';
-
-    const repoSlug = typeof metadata.repoSlug === 'string' ? metadata.repoSlug.trim() : '';
-
-    if (defaultRepoSlug && repoSlug && repoSlug !== defaultRepoSlug) {
-        return `${repoSlug}::${normalized}`
-    }
-
-    return normalized
-}
-
-/**
- * @summary Reduces a title or filename stem to its alphanumeric skeleton for heading prefix checks.
- * @param {String} value Raw title or filename stem.
- * @returns {String}
- * @private
- */
-function toAlnumSkeleton(value) {
-    return String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
-}
-
-/**
- * @summary Normalizes a heading or section label into a stable comparison token.
- * @param {String} value Raw section/heading text.
- * @returns {String}
- * @private
- */
-function normalizeSectionText(value) {
-    return String(value || '')
-        .trim()
-        .replace(/^#+\s*/, '')
-        .replace(/\s+/g, ' ')
-        .toLowerCase()
-}
-
-/**
- * @summary Extracts a stable section/passage identity from a candidate's metadata so distinct sections of
- * the same file remain distinct while equivalent representations of the same section collapse together.
- * @param {Object} [candidate={}] Retrieval candidate carrying optional `metadata`.
- * @param {String} [canonicalSource=''] Canonicalized source path used to recognize bare filename titles.
- * @returns {String} Normalized section key, or empty string for whole-document identity.
- */
-export function extractCandidateSectionKey(candidate = {}, canonicalSource = '') {
-    const
-        metadata    = candidate?.metadata || {},
-        explicitRaw = metadata.sectionKey ?? metadata.section ?? metadata.heading ?? metadata.chunkName
-            ?? candidate?.sectionKey ?? candidate?.section ?? candidate?.heading,
-        explicitNorm = normalizeSectionText(explicitRaw);
-
-    if (explicitNorm) {
-        return explicitNorm
-    }
-
-    const
-        pathOnly     = String(canonicalSource || '').split('::').pop() || '',
-        fileBase     = pathOnly.split('/').pop().toLowerCase(),
-        fileStem     = fileBase.replace(/\.[^.]+$/, ''),
-        stemSkeleton = toAlnumSkeleton(fileStem),
-        rawName      = normalizeSectionText(metadata.name);
-
-    if (rawName && rawName !== fileBase && rawName !== fileStem) {
-        const separatorIndex = rawName.indexOf(' - ');
-
-        if (separatorIndex > 0) {
-            const prefix = rawName.slice(0, separatorIndex);
-
-            if (stemSkeleton && toAlnumSkeleton(prefix) === stemSkeleton) {
-                const suffix = rawName.slice(separatorIndex + 3).trim();
-
-                if (suffix) return suffix
-            }
-        }
-
-        return rawName
-    }
-
-    if (typeof metadata.content === 'string' && metadata.content) {
-        for (const match of metadata.content.matchAll(/^\s*#+\s+(.+?)\s*$/gm)) {
-            const heading = normalizeSectionText(match[1]);
-
-            if (heading && (!stemSkeleton || toAlnumSkeleton(heading) !== stemSkeleton)) {
-                return heading
-            }
-        }
-    }
-
-    if (metadata.line_start != null) {
-        return `lines:${metadata.line_start}-${metadata.line_end ?? ''}`
-    }
-
-    return ''
-}
-
-/**
- * @summary Builds the canonical `(canonicalSource, sectionKey)` deduplication key for a candidate.
- *
- * Source-bearing candidates return `${canonicalSource}\u001f${sectionKey}` so bare and package-prefixed
- * paths of the same section match while distinct sections of the same file stay separate. Candidates
- * without a source path fall back to `candidate.id`.
- *
- * @param {Object} [candidate={}] Retrieval candidate.
- * @param {Object} [options={}] Forwarded to {@link normalizeCanonicalSource}.
- * @returns {String|null}
- */
-export function buildCanonicalCandidateKey(candidate = {}, options = {}) {
-    const canonicalSource = normalizeCanonicalSource(candidate, options);
-
-    if (!canonicalSource) {
-        return candidate?.id ?? null
-    }
-
-    return `${canonicalSource}\u001f${extractCandidateSectionKey(candidate, canonicalSource)}`
-}
-
-/**
- * @summary Deduplicates an ordered candidate list by canonical `(canonicalSource, sectionKey)` identity
- * while preserving the first occurrence and its original stored `source` untouched.
- * @param {Object[]} [candidates=[]] Ranked candidate objects.
- * @param {Object} [options={}] Forwarded to {@link buildCanonicalCandidateKey}.
- * @returns {Object[]}
- */
-export function dedupeCandidatesByCanonicalKey(candidates = [], options = {}) {
-    const seen = new Set();
-
-    return candidates.filter(candidate => {
-        const key = buildCanonicalCandidateKey(candidate, options);
-
-        if (!key) return true;
-        if (seen.has(key)) return false;
-
-        seen.add(key);
-        return true
-    })
-}
 
 /**
  * @summary Tokenizes a retrieval query into candidate cluster-key fragments.
@@ -508,7 +346,7 @@ export async function enrichWithConceptWalk({
     conceptWalk    = false,
     admitConcept   = null,
     resolveCandidate,
-    getCandidateId = candidate => buildCanonicalCandidateKey(candidate),
+    getCandidateId = candidate => candidate?.id ?? null,
     emit,
     now                  = () => Date.now(),
     traversableNodeLabels = null,
@@ -555,13 +393,12 @@ export async function enrichWithConceptWalk({
     }
 
     const
-        seen          = new Set(candidates.map(getCandidateId).filter(Boolean)),
-        walkVisited   = new Set(),
-        added         = [],
-        eligiblePairs = {
-            expansion: [{edgeTypes: traversableEdgeTypes, nodeLabels: traversableLabels}],
-            terminal : [{edgeTypes: terminalEdgeTypes,    nodeLabels: traversableNodeLabels}]
-        };
+        seen         = new Set(candidates.map(getCandidateId).filter(Boolean)),
+        walkVisited  = new Set(),
+        added        = [],
+        terminalPair = (terminalEdgeTypes || traversableNodeLabels)
+            ? {edgeTypes: terminalEdgeTypes, nodeLabels: traversableNodeLabels}
+            : null;
 
     let filteredOut        = 0,
         edgesExamined      = 0,
@@ -602,7 +439,7 @@ export async function enrichWithConceptWalk({
             try {
                 walk = walkConceptNeighborhood({
                     graphService, conceptId: memberId, maxHops, hopBudget: remainingHopBudget,
-                    traversableLabels, traversableEdgeTypes, eligiblePairs, admitConcept,
+                    traversableLabels, traversableEdgeTypes, terminalPair, admitConcept,
                     includeFileRoots: traversableNodeLabels?.includes('FILE'),
                     edgeRlsPredicate: effectiveEdgeRlsPredicate, rlsPredicate: effectiveRlsPredicate
                 })

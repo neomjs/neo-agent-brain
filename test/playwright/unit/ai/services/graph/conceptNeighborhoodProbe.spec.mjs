@@ -12,6 +12,7 @@ setup({
 });
 
 import {test, expect} from '@playwright/test';
+import Database       from 'better-sqlite3';
 import Neo            from 'neo.mjs/src/Neo.mjs';
 import * as core      from 'neo.mjs/src/core/_export.mjs';
 import CoreDatabase   from '../../../../../../ai/graph/Database.mjs';
@@ -30,36 +31,37 @@ import {
 } from '../../../../../../ai/services/graph/conceptNeighborhoodProbe.mjs';
 
 /**
- * Hermetic GraphService fake exposing exactly the seams the probe consumes. `nodes` start in the cache;
- * `stored` nodes are in storage only until `db.getNode` reads one and caches it, as the real Database does.
- * Any write-path access fails the test, enforcing the probe's zero-write contract.
+ * Hermetic in-memory SQLite GraphService fixture exposing exactly the seams the probe consumes. `nodes`
+ * start in the cache; `stored` nodes are in storage only until `db.getNode` reads one and caches it, as
+ * the real Database does. Any write-path access fails the test, enforcing the probe's zero-write contract.
  */
 function createGraphServiceFixture({edges = [], nodes = [], stored = [], failOnWrite = null} = {}) {
     const
         nodeMap   = new Map(nodes.map(n => [n.id, n])),
-        storedMap = new Map(stored.map(n => [n.id, n]));
+        storedMap = new Map(stored.map(n => [n.id, n])),
+        sqlite    = new Database(':memory:');
+
+    sqlite.exec(`
+        CREATE TABLE Nodes (id TEXT PRIMARY KEY, user_id TEXT, data TEXT);
+        CREATE TABLE Edges (id TEXT PRIMARY KEY, user_id TEXT, source TEXT, target TEXT, type TEXT, data TEXT);
+    `);
+
+    const
+        insertNode = sqlite.prepare('INSERT OR REPLACE INTO Nodes (id, user_id, data) VALUES (?, NULL, ?)'),
+        insertEdge = sqlite.prepare('INSERT INTO Edges (id, user_id, source, target, type, data) VALUES (?, NULL, ?, ?, ?, ?)');
+
+    for (const n of [...nodes, ...stored]) {
+        insertNode.run(n.id, JSON.stringify({id: n.id, label: n.label, properties: n.properties || {}}))
+    }
+
+    for (const e of edges) {
+        insertEdge.run(e.id, e.source, e.target, e.type, JSON.stringify({properties: e.properties || {}}))
+    }
 
     return {
         db: {
             storage: {
-                db: {
-                    prepare(sql) {
-                        if (!/^SELECT id, source, target, type, data FROM Edges/.test(sql)) {
-                            throw new Error(`Unexpected SQL from read-only probe: ${sql}`)
-                        }
-                        return {
-                            all: (a, b) => edges
-                                .filter(e => e.source === a || e.target === b || e.source === b || e.target === a)
-                                .map(e => ({
-                                    id    : e.id,
-                                    source: e.source,
-                                    target: e.target,
-                                    type  : e.type,
-                                    data  : JSON.stringify({properties: e.properties || {}})
-                                }))
-                        }
-                    }
-                }
+                db: sqlite
             },
             nodes: {
                 get: id => nodeMap.get(id) || null
@@ -180,11 +182,11 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
             graphService: fixture, conceptId: 'c-root', maxHops: 2, traversableLabels: ['CONCEPT']
         });
 
-        // the second hop is the walk's usual edge back to the root
+        // deterministic ORDER BY id orders depth-2 edge 'a1' (file-deep) before 'r1' (back to root)
         expect(walk.hops.map(h => [h.neighborId, h.neighborLabel])).toEqual([
             ['c-sib',     'CONCEPT'],
-            ['c-root',    'CONCEPT'],
-            ['file-deep', 'FILE']
+            ['file-deep', 'FILE'],
+            ['c-root',    'CONCEPT']
         ]);
     });
 
@@ -356,7 +358,7 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
         expect(md).not.toContain('mem-1');
     });
 
-    test('readRawNodeEdges returns empty for a missing store and applies JS paired filtering on legacy fixture doubles', () => {
+    test('readRawNodeEdges returns empty for a missing store and filters paired (edgeType, neighborLabel) rules in SQLite', () => {
         expect(readRawNodeEdges({graphService: null, nodeId: 'golden-path'})).toEqual([]);
         expect(readRawNodeEdges({graphService: {db: {storage: {}}}, nodeId: 'golden-path'})).toEqual([]);
 
@@ -382,13 +384,13 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
             {edgeTypes: ['IMPLEMENTED_BY'], nodeLabels: ['FILE']}
         ];
 
-        // Paired filter keeps only (RELATES_TO, CONCEPT) and (IMPLEMENTED_BY, FILE), dropping cross-pairs.
+        // Paired SQLite filter keeps only (RELATES_TO, CONCEPT) and (IMPLEMENTED_BY, FILE), dropping cross-pairs.
         const filtered = readRawNodeEdges({graphService: fixture, nodeId: 'c-root', eligiblePairs: pairs});
 
         expect(filtered.map(edge => edge.id)).toEqual(['e4', 'e5']);
     });
 
-    test('real SQLite pushes paired UNION ALL eligibility + ORDER BY id and preserves all 4 KB FILE edges among 417 incident edges across index states', async () => {
+    test('real SQLite pushes paired UNION eligibility + ORDER BY id and preserves all 4 KB FILE edges among 417 incident edges across index states', async () => {
         const storage = Neo.create(SQLite, {dbPath: ':memory:'});
 
         await storage.ready();
@@ -488,7 +490,7 @@ test.describe('Neo.ai.services.graph.conceptNeighborhoodProbe (#14474)', () => {
             storage.db.prepare = sql => {
                 const stmt = realPrepare(sql);
 
-                if (sql.includes('UNION ALL')) {
+                if (sql.includes('UNION')) {
                     const realAll = stmt.all.bind(stmt);
 
                     return {

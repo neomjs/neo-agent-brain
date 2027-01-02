@@ -324,7 +324,7 @@ test.describe('SearchService.ask — canonical source + section deduplication un
         ChromaManager.getKnowledgeBaseCollection = originalGetCollection;
     });
 
-    test('deduplicates bare and workspace-prefixed twins of the same section so the deciding Server.mjs passage survives the 48,000-char synthesis prompt budget', async () => {
+    test('suppresses walk duplicates when a flat legacy Engine guide row (bare path, no extractionIdentity) hydrates whole from disk, keeping Server.mjs in the 48k prompt', async () => {
         const storage = Neo.create(SQLite, {dbPath: ':memory:'});
         await storage.ready();
         const db = Neo.create(CoreDatabase, {storage});
@@ -338,7 +338,6 @@ test.describe('SearchService.ask — canonical source + section deduplication un
                 neuralLinkBare     = 'learn/agentos/NeuralLink.md',
                 neuralLinkPrefixed = `node_modules/neo.mjs/${neuralLinkBare}`,
                 serverSource       = 'ai/mcp/server/neural-link/Server.mjs',
-                introPassage       = '# Neural Link\n\n## Introduction\n' + 'Neural Link overview narrative. '.repeat(380),
                 decidingPassage    = 'DECIDING_SERVER_PASSAGE: the stdio MCP transport is connected EARLY before ConnectionService is awaited.',
                 serverBody         = `// Neural Link Server\nexport function bootstrap() {\n    return '${decidingPassage}';\n}\n`;
 
@@ -360,23 +359,20 @@ test.describe('SearchService.ask — canonical source + section deduplication un
                 properties: {targetRoot: 'neo-agent-brain', projectionSource: 'concept-ontology-jsonl'}
             });
 
-            // Flat results occupy ~36,000 chars (3 x 12k): bare NeuralLink Introduction + 2 large guides.
-            // Without deduplicating the workspace-prefixed NeuralLink Introduction surfaced first by the
-            // concept walk, that duplicate fills slot 4 (~48,000 chars) and Server.mjs is omitted entirely.
+            // Flat hit 1 is a real legacy row (bare path, repository 'neo', NO extractionIdentity) — SearchService
+            // reads its whole file from disk (~12k). The walk returns a current profile chunk from a DIFFERENT section
+            // (`NeuralLink - Introduction`) under `node_modules/neo.mjs/` WITH `extractionIdentity`. Because the flat
+            // row already hydrates the whole file, the walk chunk must NOT be added a second time.
             QueryService.queryDocuments = async () => ({
                 results: [
                     {
                         source  : neuralLinkBare,
                         score   : '1200',
                         metadata: {
-                            tenantId          : 'neo-shared',
-                            repoSlug          : 'neo',
-                            rootKind          : 'neo-workspace',
-                            extractionIdentity: 'a'.repeat(64),
-                            type              : 'guide',
-                            name              : 'NeuralLink - Introduction',
-                            source            : neuralLinkBare,
-                            content           : introPassage
+                            repository: 'neo',
+                            type      : 'guide',
+                            name      : 'NeuralLink - Bridge Lifecycle',
+                            source    : neuralLinkBare
                         }
                     },
                     {
@@ -417,7 +413,7 @@ test.describe('SearchService.ask — canonical source + section deduplication un
                             name              : 'NeuralLink - Introduction',
                             source            : neuralLinkPrefixed,
                             sourcePath        : neuralLinkBare,
-                            content           : introPassage
+                            content           : '# Neural Link\n\n## Introduction\n' + 'Overview narrative. '.repeat(380)
                         }
                     }
                 }
@@ -470,7 +466,85 @@ test.describe('SearchService.ask — canonical source + section deduplication un
         }
     });
 
-    test('retains two distinct sections of the same file instead of collapsing by file path alone', async () => {
+    test('suppresses walk duplicates when a flat legacy Brain guide row (no extractionIdentity) hydrates whole from disk', async () => {
+        const storage = Neo.create(SQLite, {dbPath: ':memory:'});
+        await storage.ready();
+        const db = Neo.create(CoreDatabase, {storage});
+
+        let capturedPrompt = '';
+
+        try {
+            GraphService.db = db;
+
+            const brainGuide = 'learn/agentos/DreamPipeline.md';
+
+            db.addNode({id: 'CONCEPT:dream-pipeline', label: 'CONCEPT', properties: {validated: true}});
+            db.addNode({id: `file-${brainGuide}`, label: 'FILE'});
+            db.addEdge({
+                id        : 'edge-01-brain-guide',
+                source    : 'CONCEPT:dream-pipeline',
+                target    : `file-${brainGuide}`,
+                type      : 'EXPLAINED_BY',
+                properties: {targetRoot: 'neo-agent-brain', projectionSource: 'concept-ontology-jsonl'}
+            });
+
+            // Flat hit is a legacy Brain guide row (repository 'neo', NO extractionIdentity -> read whole from disk);
+            // the walk returns a current chunked row with a different section `name` and `repoSlug: 'neo-agent-brain'`.
+            QueryService.queryDocuments = async () => ({
+                results: [{
+                    source  : brainGuide,
+                    score   : '1200',
+                    metadata: {
+                        repository: 'neo',
+                        type      : 'guide',
+                        name      : 'DreamPipeline - Consolidation Phase',
+                        source    : brainGuide
+                    }
+                }]
+            });
+
+            QueryService.findDocBySource = async source => {
+                if (source !== brainGuide) return null;
+
+                return {
+                    name    : 'DreamPipeline.md',
+                    source  : brainGuide,
+                    score   : null,
+                    metadata: {
+                        tenantId          : 'neo-shared',
+                        repoSlug          : 'neo-agent-brain',
+                        extractionIdentity: 'e'.repeat(64),
+                        type              : 'guide',
+                        name              : 'DreamPipeline - Overview',
+                        source            : brainGuide,
+                        content           : '# Dream Pipeline\n\n## Overview\nDuplicate section chunk.'
+                    }
+                }
+            };
+
+            SearchService.model = {
+                generateContent: async prompt => {
+                    capturedPrompt = prompt;
+                    return {response: {text: () => 'synthesized-brain'}}
+                }
+            };
+
+            const result = await SearchService.ask({
+                query      : 'Explain the dream pipeline stages',
+                conceptWalk: true
+            });
+
+            expect(result.references.map(ref => ref.source)).toEqual([brainGuide]);
+            expect(result.conceptWalk.candidatesAdded).toBe(0);
+            expect(capturedPrompt.match(/--- DOCUMENT \d+ \(DreamPipeline\.md/g)).toHaveLength(1);
+        } finally {
+            db.destroy();
+            storage.db?.close();
+            storage.destroy?.()
+        }
+    });
+
+    test('retains two distinct sections of a revision-bound chunked guide instead of collapsing by file path alone', async () => {
         const storage = Neo.create(SQLite, {dbPath: ':memory:'});
         await storage.ready();
         const db = Neo.create(CoreDatabase, {storage});
@@ -496,9 +570,11 @@ test.describe('SearchService.ask — canonical source + section deduplication un
                 properties: {targetRoot: 'neo.mjs', projectionSource: 'concept-ontology-jsonl'}
             });
 
+            // Both flat and walk rows are current revision-bound profile chunks (prefixed path + extractionIdentity),
+            // each carrying a distinct section `name`, so both sections remain distinct in synthesis context.
             QueryService.queryDocuments = async () => ({
                 results: [{
-                    source  : neuralLinkBare,
+                    source  : neuralLinkPrefixed,
                     score   : '1200',
                     metadata: {
                         tenantId          : 'neo-shared',
@@ -507,7 +583,8 @@ test.describe('SearchService.ask — canonical source + section deduplication un
                         extractionIdentity: 'a'.repeat(64),
                         type              : 'guide',
                         name              : 'NeuralLink - Introduction',
-                        source            : neuralLinkBare,
+                        source            : neuralLinkPrefixed,
+                        sourcePath        : neuralLinkBare,
                         content           : `## Introduction\n${sectionAPassage}`
                     }
                 }]
@@ -546,8 +623,7 @@ test.describe('SearchService.ask — canonical source + section deduplication un
                 conceptWalk: true
             });
 
-            // Original stored paths stay intact (prefix is never stripped) and both distinct sections survive.
-            expect(result.references.map(ref => ref.source)).toEqual([neuralLinkBare, neuralLinkPrefixed]);
+            expect(result.references.map(ref => ref.source)).toEqual([neuralLinkPrefixed, neuralLinkPrefixed]);
             expect(result.conceptWalk.candidatesAdded).toBe(1);
             expect(capturedPrompt).toContain(sectionAPassage);
             expect(capturedPrompt).toContain(sectionBPassage);
@@ -558,8 +634,9 @@ test.describe('SearchService.ask — canonical source + section deduplication un
         }
     });
 
-    test('deduplicates bare and workspace-prefixed twins within flat results while keeping stored prefix of the winning hit', async () => {
-        let capturedPrompt = '';
+    test('deduplicates bare and workspace-prefixed twins on the default flat path while over-fetching to preserve limit sources', async () => {
+        let capturedPrompt = '',
+            observedLimit  = null;
 
         const
             neuralLinkBare     = 'learn/agentos/NeuralLink.md',
@@ -568,70 +645,79 @@ test.describe('SearchService.ask — canonical source + section deduplication un
             introPassage       = '# Neural Link\n\n## Introduction\n' + 'Neural Link overview narrative. '.repeat(380),
             decidingPassage    = 'FLAT_DEDUP_DECIDING_PASSAGE: Server.mjs bridges AI agents via WebSocket.';
 
-        QueryService.queryDocuments = async () => ({
-            results: [
-                {
-                    source  : neuralLinkPrefixed,
-                    score   : '1300',
-                    metadata: {
-                        tenantId          : 'neo-shared',
-                        repoSlug          : 'neo',
-                        rootKind          : 'neo-workspace',
-                        extractionIdentity: 'c'.repeat(64),
-                        type              : 'guide',
-                        name              : 'NeuralLink - Introduction',
-                        source            : neuralLinkPrefixed,
-                        sourcePath        : neuralLinkBare,
-                        content           : introPassage
-                    }
-                },
-                {
-                    source  : neuralLinkBare,
-                    score   : '1250',
-                    metadata: {
-                        tenantId          : 'neo-shared',
-                        repoSlug          : 'neo',
-                        rootKind          : 'neo-workspace',
-                        extractionIdentity: 'd'.repeat(64),
-                        type              : 'guide',
-                        name              : 'NeuralLink - Introduction',
-                        source            : neuralLinkBare,
-                        content           : introPassage
-                    }
-                },
-                {
-                    source  : 'learn/agentos/FillerGamma.md',
-                    score   : '1100',
-                    metadata: {
-                        tenantId: 'fixture-budget',
-                        type    : 'guide',
-                        name    : 'FillerGamma',
-                        content : 'GAMMA_FILLER_'.repeat(1000)
-                    }
-                },
-                {
-                    source  : 'learn/agentos/FillerDelta.md',
-                    score   : '1000',
-                    metadata: {
-                        tenantId: 'fixture-budget',
-                        type    : 'guide',
-                        name    : 'FillerDelta',
-                        content : 'DELTA_FILLER_'.repeat(1000)
-                    }
-                },
-                {
-                    source  : serverSource,
-                    score   : '900',
-                    metadata: {
-                        tenantId: 'fixture-budget',
-                        type    : 'ai-infrastructure',
-                        name    : 'Server.mjs',
+        QueryService.queryDocuments = async ({limit}) => {
+            observedLimit = limit;
+            return {
+                results: [
+                    {
+                        source  : neuralLinkPrefixed,
+                        score   : '1300',
+                        metadata: {
+                            tenantId          : 'neo-shared',
+                            repoSlug          : 'neo',
+                            rootKind          : 'neo-workspace',
+                            extractionIdentity: 'c'.repeat(64),
+                            type              : 'guide',
+                            name              : 'NeuralLink - Introduction',
+                            source            : neuralLinkPrefixed,
+                            sourcePath        : neuralLinkBare,
+                            content           : introPassage
+                        }
+                    },
+                    {
+                        source  : neuralLinkBare,
+                        score   : '1250',
+                        metadata: {
+                            repository: 'neo',
+                            type      : 'guide',
+                            name      : 'NeuralLink - Bridge Lifecycle',
+                            source    : neuralLinkBare
+                        }
+                    },
+                    {
+                        source  : 'learn/agentos/FillerGamma.md',
+                        score   : '1100',
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'guide',
+                            name    : 'FillerGamma',
+                            content : 'GAMMA_FILLER_'.repeat(200)
+                        }
+                    },
+                    {
+                        source  : 'learn/agentos/FillerDelta.md',
+                        score   : '1000',
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'guide',
+                            name    : 'FillerDelta',
+                            content : 'DELTA_FILLER_'.repeat(200)
+                        }
+                    },
+                    {
+                        source  : 'learn/agentos/FillerEpsilon.md',
+                        score   : '950',
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'guide',
+                            name    : 'FillerEpsilon',
+                            content : 'EPSILON_FILLER_'.repeat(200)
+                        }
+                    },
+                    {
                         source  : serverSource,
-                        content : `export const note = '${decidingPassage}';`
+                        score   : '900',
+                        metadata: {
+                            tenantId: 'fixture-budget',
+                            type    : 'ai-infrastructure',
+                            name    : 'Server.mjs',
+                            source  : serverSource,
+                            content : `export const note = '${decidingPassage}';`
+                        }
                     }
-                }
-            ]
-        });
+                ]
+            }
+        };
 
         SearchService.model = {
             generateContent: async prompt => {
@@ -642,15 +728,17 @@ test.describe('SearchService.ask — canonical source + section deduplication un
 
         const result = await SearchService.ask({
             query      : 'How does neural link bridge AI agents?',
+            limit      : 5,
             conceptWalk: false
         });
 
-        // Winning prefixed path keeps its `node_modules/neo.mjs/` prefix untouched; bare duplicate collapses;
-        // slot 4 stays free for Server.mjs so its deciding passage survives inside the 48k prompt budget.
+        // Over-fetching 2x lets SearchService drop the legacy bare-path twin and still deliver 5 distinct sources.
+        expect(observedLimit).toBe(10);
         expect(result.references.map(ref => ref.source)).toEqual([
             neuralLinkPrefixed,
             'learn/agentos/FillerGamma.md',
             'learn/agentos/FillerDelta.md',
+            'learn/agentos/FillerEpsilon.md',
             serverSource
         ]);
         expect(capturedPrompt).toContain(decidingPassage);
