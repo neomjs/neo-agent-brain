@@ -743,6 +743,7 @@ export function evaluateAdrCandidateConflicts({
                 const conflictingAlias = otherRecord.aliasBindings?.find(
                     b => b.forge === forge &&
                          b.namespace.toLowerCase() === lowerNamespace &&
+                         Boolean(b.repositoryId) &&
                          b.repositoryId !== repositoryId &&
                          ((b.kind === 'slug' && b.value === adr.currentSlug) ||
                           (b.kind === 'legacy-number' && b.value === adr.adrNumber && specRepo.inheritReservedNamespace === true))

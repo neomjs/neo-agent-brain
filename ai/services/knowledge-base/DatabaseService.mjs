@@ -785,7 +785,8 @@ class DatabaseService extends Base {
             dataPath,
             prepared,
             tenantId,
-            createHashFn: (chunk, context) => this.createContentHash(chunk, context)
+            createHashFn: (chunk, context) => this.createContentHash(chunk, context),
+            logger
         });
 
         logger.log(result.message);

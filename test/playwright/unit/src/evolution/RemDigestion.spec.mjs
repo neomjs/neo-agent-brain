@@ -2582,6 +2582,102 @@ test.describe('Neo.brain.evolution.RemDigestion', () => {
         }
     });
 
+    test('processUndigestedSessions passes explicit multi-repo KNOWN_CUT_REPOSITORIES sources to adrIngestor.syncAdrsToGraph (#3161)', async () => {
+        const AdrIngestor              = (await import('../../../../../ai/services/ingestion/AdrIngestor.mjs')).default;
+        const ConceptIngestor          = (await import('../../../../../ai/services/ingestion/ConceptIngestor.mjs')).default;
+        const FileSystemIngestor       = (await import('../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
+        const TopologyInferenceEngine  = (await import('../../../../../ai/services/graph/TopologyInferenceEngine.mjs')).default;
+        const {KNOWN_CUT_REPOSITORIES} = await import('../../../../../ai/services/shared/adrIdentityCodec.mjs');
+
+        const capturedCalls = [];
+        const mockSession   = {
+            id      : 'sess-adr-sources-1',
+            document: 'mock-document',
+            meta    : {sessionId: 'sess-adr-sources-1', title: 'Mock ADR Sync Session'}
+        };
+
+        const orig = {
+            findUndigested    : RemDigestion.findUndigestedSessions,
+            sessionsCollection: RemDigestion.sessionsCollection,
+            inferTest         : RemDigestion.inferTestGapsFromSession,
+            executeNlDigest   : RemDigestion.executeNLActionDigest,
+            inferConcept      : RemDigestion.inferConceptGraphGaps,
+            runGarbageCol     : RemDigestion.runGarbageCollection,
+            triVector         : SemanticGraphExtractor.executeTriVectorExtraction,
+            syncSession       : MemorySessionIngestor.syncSessionToGraph,
+            syncAdrs          : AdrIngestor.syncAdrsToGraph,
+            syncConcepts      : ConceptIngestor.syncConceptsToGraph,
+            syncFs            : FileSystemIngestor.syncWorkspaceToGraph,
+            extractTopo       : TopologyInferenceEngine.extractTopology,
+            getMemory         : StorageRouter.getMemoryCollection,
+            isProcessing      : RemDigestion.isProcessing
+        };
+
+        try {
+            RemDigestion.isProcessing             = false;
+            RemDigestion.findUndigestedSessions   = async () => [mockSession];
+            RemDigestion.sessionsCollection       = {update: async () => {}};
+            RemDigestion.inferTestGapsFromSession = async () => {};
+            RemDigestion.executeNLActionDigest    = async () => ({status: 'completed'});
+            RemDigestion.inferConceptGraphGaps    = async () => {};
+            RemDigestion.runGarbageCollection     = async () => {};
+
+            SemanticGraphExtractor.executeTriVectorExtraction = async () => ({session_artifact: {graph: {nodes: [], edges: []}}});
+            MemorySessionIngestor.syncSessionToGraph          = async () => ({errors: [], memoriesSkipped: 0, memoriesUpserted: 0});
+            AdrIngestor.syncAdrsToGraph                       = async opts => {
+                capturedCalls.push(opts);
+                return {adrsProcessed: 0, adrsUpserted: 0, errors: []};
+            };
+            ConceptIngestor.syncConceptsToGraph     = async () => ({});
+            FileSystemIngestor.syncWorkspaceToGraph = async () => {};
+            TopologyInferenceEngine.extractTopology = async () => {};
+            StorageRouter.getMemoryCollection       = async () => null;
+
+            await RemDigestion.processUndigestedSessions({
+                fetchProviderModelIds: async () => []
+            });
+
+            expect(capturedCalls).toHaveLength(1);
+            const {sources} = capturedCalls[0] || {};
+            expect(Array.isArray(sources)).toBe(true);
+            expect(sources.length).toBeGreaterThanOrEqual(1);
+
+            const expectedBrain  = KNOWN_CUT_REPOSITORIES.find(repo => repo.namespace === 'neomjs/neo-agent-brain');
+            const expectedEngine = KNOWN_CUT_REPOSITORIES.find(repo => repo.namespace === 'neomjs/neo');
+
+            expect(sources[0]).toEqual({
+                decisionsDir: 'learn/agentos/decisions',
+                sourceRoot  : path.resolve(aiConfig.neoRootDir),
+                repository  : expectedBrain
+            });
+
+            const engineDecisionsDir = path.resolve(aiConfig.neoRootDir, 'node_modules/neo.mjs/learn/agentos/decisions');
+            if (fs.existsSync(engineDecisionsDir)) {
+                expect(sources).toHaveLength(2);
+                expect(sources[1]).toEqual({
+                    decisionsDir: 'learn/agentos/decisions',
+                    sourceRoot  : path.resolve(aiConfig.neoRootDir, 'node_modules/neo.mjs'),
+                    repository  : expectedEngine
+                });
+            }
+        } finally {
+            RemDigestion.findUndigestedSessions               = orig.findUndigested;
+            RemDigestion.sessionsCollection                   = orig.sessionsCollection;
+            RemDigestion.inferTestGapsFromSession             = orig.inferTest;
+            RemDigestion.executeNLActionDigest                = orig.executeNlDigest;
+            RemDigestion.inferConceptGraphGaps                = orig.inferConcept;
+            RemDigestion.runGarbageCollection                 = orig.runGarbageCol;
+            SemanticGraphExtractor.executeTriVectorExtraction = orig.triVector;
+            MemorySessionIngestor.syncSessionToGraph          = orig.syncSession;
+            AdrIngestor.syncAdrsToGraph                       = orig.syncAdrs;
+            ConceptIngestor.syncConceptsToGraph               = orig.syncConcepts;
+            FileSystemIngestor.syncWorkspaceToGraph           = orig.syncFs;
+            TopologyInferenceEngine.extractTopology           = orig.extractTopo;
+            StorageRouter.getMemoryCollection                 = orig.getMemory;
+            RemDigestion.isProcessing                         = orig.isProcessing;
+        }
+    });
+
     test('spec has zero shared-config mutations under the B4 lint gate (#1098)', () => {
         const source = fs.readFileSync(__filename, 'utf8');
         expect(findSharedConfigMutations(source)).toEqual([]);

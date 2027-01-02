@@ -5,13 +5,16 @@ import aiConfig                      from '../../mcp/server/knowledge-base/confi
 import Base                          from 'neo.mjs/src/core/Base.mjs';
 import ChromaManager                 from './ChromaManager.mjs';
 import {describeRetrievalProvenance} from './retrievalProvenance.mjs';
-import {coreRepoForFileRoot}         from './helpers/coreCorpusProfilePlan.mjs';
 import RequestContextService         from '../../mcp/server/shared/services/RequestContextService.mjs';
 import {normalizeTenantId}           from '../shared/conceptIdentity.mjs';
 import {withQueryInstruction}        from '../shared/vector/embeddingQueryInstruction.mjs';
 import dotenv                        from 'dotenv';
 import path                          from 'path';
 import KBRecorderService             from './KBRecorderService.mjs';
+import {
+    EVIDENCED_ADR_TERRITORY_ROOTS,
+    coreRepoForFileRoot
+} from './helpers/coreCorpusProfilePlan.mjs';
 
 const {queryScoreWeights} = aiConfig;
 
@@ -1111,10 +1114,20 @@ class QueryService extends Base {
 
     /**
      * @summary Infers the public KB type for a local source path.
+     *
+     * Checks evidenced ADR territories (`learn/agentos/decisions/`, `learn/decisions/`, and their
+     * installed `node_modules/neo.mjs/` projections) before the broader `learn/` guide fallback so
+     * ADR files are classified as `'adr'` rather than `'guide'`.
+     *
      * @param {String} source Source path relative to `neoRootDir` or the declared corpus root.
      * @returns {String} Best-effort content type.
      */
     inferSourceType(source) {
+        if (EVIDENCED_ADR_TERRITORY_ROOTS.some(root =>
+            source.startsWith(`${root}/`) || source.startsWith(`node_modules/neo.mjs/${root}/`)
+        )) {
+            return 'adr';
+        }
         if (source.startsWith('learn/')) return 'guide';
         if (source.startsWith('.agents/skills/')) return 'skill';
         if (source.startsWith('test/')) return 'test';

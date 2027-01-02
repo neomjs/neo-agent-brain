@@ -99,6 +99,52 @@ test.describe('Neo.ai.services.knowledge-base.QueryService#queryDocuments', () =
         expect(QueryService.inferSourceType('unknown/place.txt')).toBe('raw')
     });
 
+    test('inferSourceType and lexical rescue classify ADR decision paths as adr instead of guide (#3161)', async () => {
+        expect(QueryService.inferSourceType('learn/agentos/decisions/0044-an-acp-agent-takes-a-seat.md')).toBe('adr');
+        expect(QueryService.inferSourceType('learn/decisions/0001-the-engine-contract.md')).toBe('adr');
+        expect(QueryService.inferSourceType('node_modules/neo.mjs/learn/agentos/decisions/0044-design-system.md')).toBe('adr');
+        expect(QueryService.inferSourceType('node_modules/neo.mjs/learn/decisions/0001-example.md')).toBe('adr');
+        expect(QueryService.inferSourceType('learn/guides/testing/UnitTesting.md')).toBe('guide');
+        expect(QueryService.inferSourceType('learn/agentos/KnowledgeBase.md')).toBe('guide');
+        expect(QueryService.inferSourceType('learn/agentos/decisions-overview.md')).toBe('guide');
+
+        const
+            adrRel       = 'learn/agentos/decisions/0044-an-acp-agent-takes-a-seat.md',
+            guideRel     = 'learn/agentos/KnowledgeBase.md',
+            virtualFiles = new Set([path.resolve(adrRel), path.resolve(guideRel)]);
+
+        fs.pathExists = async target => virtualFiles.has(path.resolve(target));
+        fs.stat       = async target => ({
+            isFile     : () => virtualFiles.has(path.resolve(target)),
+            isDirectory: () => false
+        });
+        QueryService.findFilesByBasename = async () => [];
+
+        const adrRescues = await QueryService.getLexicalRescueCandidates({
+            query     : `Inspect ${adrRel} and ${guideRel}`,
+            queryLower: `inspect ${adrRel} and ${guideRel}`.toLowerCase(),
+            queryWords: ['inspect', 'learn', 'agentos', 'decisions', '0044', 'knowledgebase'],
+            type      : 'adr'
+        });
+        expect(adrRescues.find(item => item.source === adrRel)).toMatchObject({
+            source: adrRel,
+            type  : 'adr'
+        });
+        expect(adrRescues.find(item => item.source === guideRel)).toBeUndefined();
+
+        const guideRescues = await QueryService.getLexicalRescueCandidates({
+            query     : `Inspect ${adrRel} and ${guideRel}`,
+            queryLower: `inspect ${adrRel} and ${guideRel}`.toLowerCase(),
+            queryWords: ['inspect', 'learn', 'agentos', 'decisions', '0044', 'knowledgebase'],
+            type      : 'guide'
+        });
+        expect(guideRescues.find(item => item.source === guideRel)).toMatchObject({
+            source: guideRel,
+            type  : 'guide'
+        });
+        expect(guideRescues.find(item => item.source === adrRel)).toBeUndefined();
+    });
+
     test('passes a type where-clause to Chroma for typed searches', async () => {
         const capture = {};
         installQueryStub([{

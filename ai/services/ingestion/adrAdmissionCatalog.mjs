@@ -637,7 +637,9 @@ export function resolveSharedAdrReference(reference, context = {}) {
     }
 
     if (lowerTargetNs && currentOccupantId) {
-        const conflictingHistorical = namespaceBindings.filter(entry => entry.binding.repositoryId !== currentOccupantId);
+        const conflictingHistorical = namespaceBindings.filter(
+            entry => Boolean(entry.binding.repositoryId) && entry.binding.repositoryId !== currentOccupantId
+        );
         if (conflictingHistorical.length > 0) {
             const candidateSet = new Set();
             for (const entry of [...conflictingHistorical, ...namespaceBindings.filter(e => e.binding.repositoryId === currentOccupantId)]) {
@@ -661,7 +663,8 @@ export function resolveSharedAdrReference(reference, context = {}) {
 
     let matchedEntries = [];
     if (lowerTargetNs) {
-        matchedEntries = namespaceBindings;
+        const boundNamespaceBindings = namespaceBindings.filter(entry => Boolean(entry.binding.repositoryId));
+        matchedEntries = boundNamespaceBindings.length > 0 ? boundNamespaceBindings : namespaceBindings;
         if (matchedEntries.length === 0 && currentOccupantId && adapterResolution) {
             matchedEntries = repoIdBindings.filter(entry =>
                 entry.record.provenance?.repositoryRenames?.some(

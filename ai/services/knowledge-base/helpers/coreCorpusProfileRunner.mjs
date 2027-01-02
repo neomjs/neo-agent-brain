@@ -145,10 +145,20 @@ export async function prepareCoreCorpusProfiles({
  * @param {Object[]} options.prepared From {@link prepareCoreCorpusProfiles}.
  * @param {String} options.tenantId
  * @param {Function} options.createHashFn Hashes a chunk under explicit tenant/repo/profile identity.
+ * @param {Object} [options.logger=console] Structured logger used to warn when ADR admission is unavailable.
  * @returns {Promise<Object>} Durable manifest and summary.
  */
-export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantId, createHashFn} = {}) {
+export async function materializeCoreCorpusProfiles({
+    dataPath,
+    prepared,
+    tenantId,
+    createHashFn,
+    logger = console
+} = {}) {
     const manifestPath = coreCorpusManifestPath(dataPath);
+    const warn         = typeof logger?.warn === 'function'
+        ? message => logger.warn(message)
+        : message => console.warn(message);
 
     if (
         !Array.isArray(prepared) || prepared.length !== CORE_CORPUS_REPO_SLUGS.length
@@ -238,6 +248,32 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
                     item.compiled.profile.routes.map(route => deriveRouteExtractionIdentity(route, item.compiled))
                 )].sort();
 
+                const
+                    adrRoutes                 = (execution.routeResults || []).filter(route => route.extractorId === 'AdrSource'),
+                    adrSourcePathCount        = adrRoutes.reduce((sum, route) => sum + route.sourcePathCount, 0),
+                    adrChunkCount             = adrRoutes.reduce((sum, route) => sum + route.count, 0),
+                    admissionUnavailablePaths = Array.isArray(execution.admissionUnavailablePaths)
+                        ? [...execution.admissionUnavailablePaths]
+                        : [],
+                    redirectSkipCount         = (execution.extractorSkippedPaths || [])
+                        .filter(skip => skip.reason === 'redirect').length,
+                    nonRedirectAdrPathCount   = Math.max(0, adrSourcePathCount - redirectSkipCount),
+                    emptyAdrAdmission         = nonRedirectAdrPathCount > 0 && adrChunkCount === 0,
+                    admissionAvailable        = execution.admissionAvailable !== false &&
+                        admissionUnavailablePaths.length === 0 &&
+                        !emptyAdrAdmission;
+
+                if (!admissionAvailable) {
+                    const preview = admissionUnavailablePaths.slice(0, 5).join(', ');
+                    warn(
+                        `[coreCorpusProfileRunner] ADR admission unavailable for '${item.repoSlug}': ` +
+                        `admitted ${adrChunkCount}/${nonRedirectAdrPathCount} non-redirect ADR(s)` +
+                        (admissionUnavailablePaths.length > 0
+                            ? `; ${admissionUnavailablePaths.length} unavailable path(s) (${preview}${admissionUnavailablePaths.length > 5 ? ', ...' : ''})`
+                            : '')
+                    );
+                }
+
                 artifacts.push({
                     tenantId,
                     repoSlug          : item.repoSlug,
@@ -247,7 +283,9 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
                     path              : artifactPath,
                     sha256,
                     count             : execution.count,
-                    yieldedSourcePaths: execution.yieldedSourcePaths.length
+                    yieldedSourcePaths: execution.yieldedSourcePaths.length,
+                    admissionAvailable,
+                    admissionUnavailablePaths
                 })
             } catch (error) {
                 stream.destroy();
@@ -256,18 +294,31 @@ export async function materializeCoreCorpusProfiles({dataPath, prepared, tenantI
             }
         }
 
-        const manifest = {
-            schemaVersion: CORE_CORPUS_MANIFEST_SCHEMA,
-            artifacts
-        };
+        const
+            admissionAvailable        = artifacts.every(artifact => artifact.admissionAvailable !== false),
+            admissionUnavailablePaths = [...new Set(
+                artifacts.flatMap(artifact => artifact.admissionUnavailablePaths || [])
+            )].sort(),
+            unavailableRepos          = artifacts
+                .filter(artifact => artifact.admissionAvailable === false)
+                .map(artifact => artifact.repoSlug),
+            totalCount                = artifacts.reduce((sum, item) => sum + item.count, 0),
+            manifest                  = {
+                schemaVersion: CORE_CORPUS_MANIFEST_SCHEMA,
+                admissionAvailable,
+                admissionUnavailablePaths,
+                artifacts
+            };
 
         await writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n', {mode: 0o644});
 
         return {
             ...manifest,
             manifestPath,
-            count  : artifacts.reduce((sum, item) => sum + item.count, 0),
-            message: `Knowledge base profiles created with ${artifacts.reduce((sum, item) => sum + item.count, 0)} chunks.`
+            count  : totalCount,
+            message: admissionAvailable
+                ? `Knowledge base profiles created with ${totalCount} chunks.`
+                : `Knowledge base profiles created with ${totalCount} chunks (WARNING: ADR admission unavailable for ${unavailableRepos.join(', ')}; ${admissionUnavailablePaths.length} unavailable path(s)).`
         }
     } finally {
         await Promise.all(temporaryPaths.map(file => fs.rm(file, {force: true})))
@@ -286,6 +337,11 @@ export async function readCoreCorpusManifest(dataPath) {
 
     if (
         manifest?.schemaVersion !== CORE_CORPUS_MANIFEST_SCHEMA
+        || (manifest.admissionAvailable !== undefined && typeof manifest.admissionAvailable !== 'boolean')
+        || (manifest.admissionUnavailablePaths !== undefined && (
+            !Array.isArray(manifest.admissionUnavailablePaths)
+            || manifest.admissionUnavailablePaths.some(sourcePath => typeof sourcePath !== 'string')
+        ))
         || !Array.isArray(manifest.artifacts)
         || manifest.artifacts.length !== expected.length
         || manifest.artifacts.some((item, index) =>
@@ -299,6 +355,11 @@ export async function readCoreCorpusManifest(dataPath) {
                 !Array.isArray(item.routeExtractionIdentities)
                 || item.routeExtractionIdentities.length === 0
                 || item.routeExtractionIdentities.some(id => !/^[a-f0-9]{64}$/u.test(id))
+            ))
+            || (item.admissionAvailable !== undefined && typeof item.admissionAvailable !== 'boolean')
+            || (item.admissionUnavailablePaths !== undefined && (
+                !Array.isArray(item.admissionUnavailablePaths)
+                || item.admissionUnavailablePaths.some(sourcePath => typeof sourcePath !== 'string')
             ))
             || !/^[a-f0-9]{64}$/u.test(item.sha256)
             || !Number.isSafeInteger(item.count) || item.count < 0
