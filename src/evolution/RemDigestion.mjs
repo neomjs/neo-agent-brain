@@ -1,12 +1,7 @@
-import fs                from 'fs';
-import path              from 'path';
-import * as yaml         from 'js-yaml';
-import { fileURLToPath } from 'url';
-import crypto            from 'crypto';
-import Base              from 'neo.mjs/src/core/Base.mjs';
-import Json              from 'neo.mjs/src/util/Json.mjs';
-import AiConfig          from '../../ai/config.mjs';
-import EvolutionConfig   from './config.mjs';
+import crypto          from 'crypto';
+import Base            from 'neo.mjs/src/core/Base.mjs';
+import AiConfig        from '../../ai/config.mjs';
+import EvolutionConfig from './config.mjs';
 import {
     createRemPhaseState,
     createRemRunStateEntry
@@ -22,11 +17,9 @@ import {
     CORPUS_PROJECTION_CONSUMER,
     evaluateCorpusProjectionAdmission
 } from '../../ai/services/graph/corpusProjectionContract.mjs';
+import {buildCoreAdrSyncSources, summarizeAdrIngestPhaseOutcome} from '../../ai/services/ingestion/helpers/adrSyncSources.mjs';
 import {summarizeConceptKbProjectionPhaseOutcome} from '../../ai/services/knowledge-base/helpers/conceptKbProjection.mjs';
 import {isLmsChatLaneOperatorPaused}              from '../../ai/services/graph/lmsModelLaneGate.mjs';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname  = path.dirname(__filename);
 
 function estimatePayloadTokens(payload) {
     const text = payload === undefined || payload === null ? '' : String(payload);
@@ -525,8 +518,13 @@ class RemDigestion extends Base {
                 // extraction while keeping ADRs out of the Tri-Vector VALID_TYPES enum.
                 const adrIngestStart = this.nowFn();
                 try {
-                    await this.adrIngestor.syncAdrsToGraph();
-                    perPhaseStates.push(this.finishPhase('adrIngest', adrIngestStart, 'completed'));
+                    const adrSources   = buildCoreAdrSyncSources({brainRoot: AiConfig.neoRootDir});
+                    const adrSyncStats = adrSources.length > 0
+                        ? await this.adrIngestor.syncAdrsToGraph({sources: adrSources})
+                        : null;
+                    const {phaseStatus, warningMessage, details} = summarizeAdrIngestPhaseOutcome(adrSyncStats, adrSources);
+                    if (warningMessage) this.logger.warn(warningMessage);
+                    perPhaseStates.push(this.finishPhase('adrIngest', adrIngestStart, phaseStatus, details));
                 } catch (e) {
                     perPhaseStates.push(this.finishPhase('adrIngest', adrIngestStart, 'failed', {
                         error: toErrorMessage(e)

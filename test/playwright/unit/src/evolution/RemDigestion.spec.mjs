@@ -2582,6 +2582,368 @@ test.describe('Neo.brain.evolution.RemDigestion', () => {
         }
     });
 
+    test('processUndigestedSessions passes explicit multi-repo KNOWN_CUT_REPOSITORIES sources to adrIngestor.syncAdrsToGraph (#3161)', async () => {
+        const AdrIngestor              = (await import('../../../../../ai/services/ingestion/AdrIngestor.mjs')).default;
+        const ConceptIngestor          = (await import('../../../../../ai/services/ingestion/ConceptIngestor.mjs')).default;
+        const FileSystemIngestor       = (await import('../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
+        const TopologyInferenceEngine  = (await import('../../../../../ai/services/graph/TopologyInferenceEngine.mjs')).default;
+        const {KNOWN_CUT_REPOSITORIES} = await import('../../../../../ai/services/shared/adrIdentityCodec.mjs');
+
+        const capturedCalls = [];
+        const mockSession   = {
+            id      : 'sess-adr-sources-1',
+            document: 'mock-document',
+            meta    : {sessionId: 'sess-adr-sources-1', title: 'Mock ADR Sync Session'}
+        };
+
+        const orig = {
+            findUndigested    : RemDigestion.findUndigestedSessions,
+            sessionsCollection: RemDigestion.sessionsCollection,
+            inferTest         : RemDigestion.inferTestGapsFromSession,
+            executeNlDigest   : RemDigestion.executeNLActionDigest,
+            inferConcept      : RemDigestion.inferConceptGraphGaps,
+            runGarbageCol     : RemDigestion.runGarbageCollection,
+            triVector         : SemanticGraphExtractor.executeTriVectorExtraction,
+            syncSession       : MemorySessionIngestor.syncSessionToGraph,
+            syncAdrs          : AdrIngestor.syncAdrsToGraph,
+            syncConcepts      : ConceptIngestor.syncConceptsToGraph,
+            syncFs            : FileSystemIngestor.syncWorkspaceToGraph,
+            extractTopo       : TopologyInferenceEngine.extractTopology,
+            getMemory         : StorageRouter.getMemoryCollection,
+            isProcessing      : RemDigestion.isProcessing
+        };
+
+        try {
+            RemDigestion.isProcessing             = false;
+            RemDigestion.findUndigestedSessions   = async () => [mockSession];
+            RemDigestion.sessionsCollection       = {update: async () => {}};
+            RemDigestion.inferTestGapsFromSession = async () => {};
+            RemDigestion.executeNLActionDigest    = async () => ({status: 'completed'});
+            RemDigestion.inferConceptGraphGaps    = async () => {};
+            RemDigestion.runGarbageCollection     = async () => {};
+
+            SemanticGraphExtractor.executeTriVectorExtraction = async () => ({session_artifact: {graph: {nodes: [], edges: []}}});
+            MemorySessionIngestor.syncSessionToGraph          = async () => ({errors: [], memoriesSkipped: 0, memoriesUpserted: 0});
+            AdrIngestor.syncAdrsToGraph                       = async opts => {
+                capturedCalls.push(opts);
+                return {adrsProcessed: 0, adrsUpserted: 0, errors: []};
+            };
+            ConceptIngestor.syncConceptsToGraph     = async () => ({});
+            FileSystemIngestor.syncWorkspaceToGraph = async () => {};
+            TopologyInferenceEngine.extractTopology = async () => {};
+            StorageRouter.getMemoryCollection       = async () => null;
+
+            await RemDigestion.processUndigestedSessions({
+                fetchProviderModelIds: async () => []
+            });
+
+            expect(capturedCalls).toHaveLength(1);
+            const {sources} = capturedCalls[0] || {};
+            expect(Array.isArray(sources)).toBe(true);
+            expect(sources.length).toBeGreaterThanOrEqual(1);
+
+            const expectedBrain  = KNOWN_CUT_REPOSITORIES.find(repo => repo.namespace === 'neomjs/neo-agent-brain');
+            const expectedEngine = KNOWN_CUT_REPOSITORIES.find(repo => repo.namespace === 'neomjs/neo');
+
+            expect(sources[0]).toEqual({
+                decisionsDir: 'learn/agentos/decisions',
+                sourceRoot  : path.resolve(aiConfig.neoRootDir),
+                repository  : expectedBrain
+            });
+
+            const engineDecisionsDir = path.resolve(aiConfig.neoRootDir, 'node_modules/neo.mjs/learn/agentos/decisions');
+            if (fs.existsSync(engineDecisionsDir)) {
+                expect(sources).toHaveLength(2);
+                expect(sources[1]).toEqual({
+                    decisionsDir: 'learn/agentos/decisions',
+                    sourceRoot  : path.resolve(aiConfig.neoRootDir, 'node_modules/neo.mjs'),
+                    repository  : expectedEngine
+                });
+            }
+        } finally {
+            RemDigestion.findUndigestedSessions               = orig.findUndigested;
+            RemDigestion.sessionsCollection                   = orig.sessionsCollection;
+            RemDigestion.inferTestGapsFromSession             = orig.inferTest;
+            RemDigestion.executeNLActionDigest                = orig.executeNlDigest;
+            RemDigestion.inferConceptGraphGaps                = orig.inferConcept;
+            RemDigestion.runGarbageCollection                 = orig.runGarbageCol;
+            SemanticGraphExtractor.executeTriVectorExtraction = orig.triVector;
+            MemorySessionIngestor.syncSessionToGraph          = orig.syncSession;
+            AdrIngestor.syncAdrsToGraph                       = orig.syncAdrs;
+            ConceptIngestor.syncConceptsToGraph               = orig.syncConcepts;
+            FileSystemIngestor.syncWorkspaceToGraph           = orig.syncFs;
+            TopologyInferenceEngine.extractTopology           = orig.extractTopo;
+            StorageRouter.getMemoryCollection                 = orig.getMemory;
+            RemDigestion.isProcessing                         = orig.isProcessing;
+        }
+    });
+
+    test('adrIngest phase reports per-repository admitted/refused/failed counts to finishPhase and marks failed on refusals or errors (#3161 RA-2)', async () => {
+        const AdrIngestor             = (await import('../../../../../ai/services/ingestion/AdrIngestor.mjs')).default;
+        const ConceptIngestor         = (await import('../../../../../ai/services/ingestion/ConceptIngestor.mjs')).default;
+        const FileSystemIngestor      = (await import('../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
+        const TopologyInferenceEngine = (await import('../../../../../ai/services/graph/TopologyInferenceEngine.mjs')).default;
+
+        const warnings    = [];
+        const mockSession = {
+            id      : 'sess-adr-phase-counts',
+            document: 'mock-document',
+            meta    : {sessionId: 'sess-adr-phase-counts', title: 'Mock ADR Phase Counts Session'}
+        };
+
+        const orig = {
+            findUndigested    : RemDigestion.findUndigestedSessions,
+            sessionsCollection: RemDigestion.sessionsCollection,
+            inferTest         : RemDigestion.inferTestGapsFromSession,
+            executeNlDigest   : RemDigestion.executeNLActionDigest,
+            inferConcept      : RemDigestion.inferConceptGraphGaps,
+            runGarbageCol     : RemDigestion.runGarbageCollection,
+            triVector         : SemanticGraphExtractor.executeTriVectorExtraction,
+            syncSession       : MemorySessionIngestor.syncSessionToGraph,
+            syncAdrs          : AdrIngestor.syncAdrsToGraph,
+            syncConcepts      : ConceptIngestor.syncConceptsToGraph,
+            syncFs            : FileSystemIngestor.syncWorkspaceToGraph,
+            extractTopo       : TopologyInferenceEngine.extractTopology,
+            getMemory         : StorageRouter.getMemoryCollection,
+            loggerWarn        : RemDigestion.logger.warn,
+            isProcessing      : RemDigestion.isProcessing
+        };
+
+        try {
+            RemDigestion.isProcessing             = false;
+            RemDigestion.findUndigestedSessions   = async () => [mockSession];
+            RemDigestion.sessionsCollection       = {update: async () => {}};
+            RemDigestion.inferTestGapsFromSession = async () => {};
+            RemDigestion.executeNLActionDigest    = async () => ({status: 'completed'});
+            RemDigestion.inferConceptGraphGaps    = async () => {};
+            RemDigestion.runGarbageCollection     = async () => {};
+
+            SemanticGraphExtractor.executeTriVectorExtraction = async () => ({session_artifact: {graph: {nodes: [], edges: []}}});
+            MemorySessionIngestor.syncSessionToGraph          = async () => ({errors: [], memoriesSkipped: 0, memoriesUpserted: 0});
+            ConceptIngestor.syncConceptsToGraph               = async () => ({});
+            FileSystemIngestor.syncWorkspaceToGraph           = async () => {};
+            TopologyInferenceEngine.extractTopology           = async () => {};
+            StorageRouter.getMemoryCollection                 = async () => null;
+            RemDigestion.logger.warn                          = (...args) => { warnings.push(args.join(' ')); };
+
+            // 1. Sync with refused & failed ADRs across repositories -> phase status is 'failed' (never bare 'completed') with per-repo numbers.
+            AdrIngestor.syncAdrsToGraph = async () => ({
+                adrsProcessed: 48,
+                adrsUpserted : 45,
+                adrsSkipped  : 1,
+                refused      : [{
+                    file     : '0044-bad-alias.md',
+                    namespace: 'neomjs/neo',
+                    code     : 'ADR_PARSE_ERROR',
+                    message  : 'invalid alias'
+                }],
+                errors       : ['[0044-bad-alias.md] invalid alias', '[0045-write.md] graph write failed'],
+                perRepository: {
+                    'neomjs/neo-agent-brain': {
+                        namespace   : 'neomjs/neo-agent-brain',
+                        repositoryId: '1344062228',
+                        processed   : 33,
+                        admitted    : 32,
+                        upserted    : 31,
+                        skipped     : 1,
+                        refused     : 0,
+                        failed      : 1
+                    },
+                    'neomjs/neo': {
+                        namespace   : 'neomjs/neo',
+                        repositoryId: '220867748',
+                        processed   : 15,
+                        admitted    : 14,
+                        upserted    : 14,
+                        skipped     : 0,
+                        refused     : 1,
+                        failed      : 0
+                    }
+                }
+            });
+
+            const failedRun   = await RemDigestion.processUndigestedSessions({fetchProviderModelIds: async () => []});
+            const failedPhase = failedRun.perPhaseStates.find(phase => phase.phase === 'adrIngest');
+
+            expect(failedPhase).toMatchObject({
+                phase  : 'adrIngest',
+                status : 'failed',
+                details: {
+                    processed : 48,
+                    admitted  : 46,
+                    upserted  : 45,
+                    skipped   : 1,
+                    refused   : 1,
+                    failed    : 1,
+                    errorCount: 2,
+                    perRepository: {
+                        'neomjs/neo-agent-brain': {admitted: 32, refused: 0, failed: 1},
+                        'neomjs/neo'            : {admitted: 14, refused: 1, failed: 0}
+                    }
+                }
+            });
+            expect(warnings.some(msg => msg.includes('ADR graph sync reported refusals/failures'))).toBe(true);
+
+            // 2. Clean sync -> phase status is 'completed' and still carries per-repository counts.
+            warnings.length = 0;
+            AdrIngestor.syncAdrsToGraph = async () => ({
+                adrsProcessed: 48,
+                adrsUpserted : 48,
+                adrsSkipped  : 0,
+                refused      : [],
+                errors       : [],
+                perRepository: {
+                    'neomjs/neo-agent-brain': {
+                        namespace   : 'neomjs/neo-agent-brain',
+                        repositoryId: '1344062228',
+                        processed   : 33,
+                        admitted    : 33,
+                        upserted    : 33,
+                        skipped     : 0,
+                        refused     : 0,
+                        failed      : 0
+                    },
+                    'neomjs/neo': {
+                        namespace   : 'neomjs/neo',
+                        repositoryId: '220867748',
+                        processed   : 15,
+                        admitted    : 15,
+                        upserted    : 15,
+                        skipped     : 0,
+                        refused     : 0,
+                        failed      : 0
+                    }
+                }
+            });
+
+            const cleanRun   = await RemDigestion.processUndigestedSessions({fetchProviderModelIds: async () => []});
+            const cleanPhase = cleanRun.perPhaseStates.find(phase => phase.phase === 'adrIngest');
+
+            expect(cleanPhase).toMatchObject({
+                phase  : 'adrIngest',
+                status : 'completed',
+                details: {
+                    processed: 48,
+                    admitted : 48,
+                    refused  : 0,
+                    failed   : 0,
+                    perRepository: {
+                        'neomjs/neo-agent-brain': {admitted: 33, refused: 0, failed: 0},
+                        'neomjs/neo'            : {admitted: 15, refused: 0, failed: 0}
+                    }
+                }
+            });
+        } finally {
+            RemDigestion.findUndigestedSessions               = orig.findUndigested;
+            RemDigestion.sessionsCollection                   = orig.sessionsCollection;
+            RemDigestion.inferTestGapsFromSession             = orig.inferTest;
+            RemDigestion.executeNLActionDigest                = orig.executeNlDigest;
+            RemDigestion.inferConceptGraphGaps                = orig.inferConcept;
+            RemDigestion.runGarbageCollection                 = orig.runGarbageCol;
+            SemanticGraphExtractor.executeTriVectorExtraction = orig.triVector;
+            MemorySessionIngestor.syncSessionToGraph          = orig.syncSession;
+            AdrIngestor.syncAdrsToGraph                       = orig.syncAdrs;
+            ConceptIngestor.syncConceptsToGraph               = orig.syncConcepts;
+            FileSystemIngestor.syncWorkspaceToGraph           = orig.syncFs;
+            TopologyInferenceEngine.extractTopology           = orig.extractTopo;
+            StorageRouter.getMemoryCollection                 = orig.getMemory;
+            RemDigestion.logger.warn                          = orig.loggerWarn;
+            RemDigestion.isProcessing                         = orig.isProcessing;
+        }
+    });
+
+    test('adrIngest phase marks skipped with reason when zero ADR sources exist on disk (#3161 RA-2)', async () => {
+        const tier1AiConfig           = (await import('../../../../../ai/config.template.mjs')).default;
+        const AdrIngestor             = (await import('../../../../../ai/services/ingestion/AdrIngestor.mjs')).default;
+        const ConceptIngestor         = (await import('../../../../../ai/services/ingestion/ConceptIngestor.mjs')).default;
+        const FileSystemIngestor      = (await import('../../../../../ai/services/memory-core/FileSystemIngestor.mjs')).default;
+        const TopologyInferenceEngine = (await import('../../../../../ai/services/graph/TopologyInferenceEngine.mjs')).default;
+
+        const emptyBrainRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'neo-rem-no-adrs-'));
+        const warnings       = [];
+        let   syncCalls      = 0;
+        const mockSession    = {
+            id      : 'sess-adr-no-sources',
+            document: 'mock-document',
+            meta    : {sessionId: 'sess-adr-no-sources', title: 'Mock No ADR Sources Session'}
+        };
+
+        const orig = {
+            findUndigested    : RemDigestion.findUndigestedSessions,
+            sessionsCollection: RemDigestion.sessionsCollection,
+            inferTest         : RemDigestion.inferTestGapsFromSession,
+            executeNlDigest   : RemDigestion.executeNLActionDigest,
+            inferConcept      : RemDigestion.inferConceptGraphGaps,
+            runGarbageCol     : RemDigestion.runGarbageCollection,
+            triVector         : SemanticGraphExtractor.executeTriVectorExtraction,
+            syncSession       : MemorySessionIngestor.syncSessionToGraph,
+            syncAdrs          : AdrIngestor.syncAdrsToGraph,
+            syncConcepts      : ConceptIngestor.syncConceptsToGraph,
+            syncFs            : FileSystemIngestor.syncWorkspaceToGraph,
+            extractTopo       : TopologyInferenceEngine.extractTopology,
+            getMemory         : StorageRouter.getMemoryCollection,
+            loggerWarn        : RemDigestion.logger.warn,
+            isProcessing      : RemDigestion.isProcessing
+        };
+
+        const restoreRoot = snapshotAiConfig(tier1AiConfig, {neoRootDir: emptyBrainRoot});
+
+        try {
+            RemDigestion.isProcessing             = false;
+            RemDigestion.findUndigestedSessions   = async () => [mockSession];
+            RemDigestion.sessionsCollection       = {update: async () => {}};
+            RemDigestion.inferTestGapsFromSession = async () => {};
+            RemDigestion.executeNLActionDigest    = async () => ({status: 'completed'});
+            RemDigestion.inferConceptGraphGaps    = async () => {};
+            RemDigestion.runGarbageCollection     = async () => {};
+
+            SemanticGraphExtractor.executeTriVectorExtraction = async () => ({session_artifact: {graph: {nodes: [], edges: []}}});
+            MemorySessionIngestor.syncSessionToGraph          = async () => ({errors: [], memoriesSkipped: 0, memoriesUpserted: 0});
+            AdrIngestor.syncAdrsToGraph                       = async () => { syncCalls++; return {}; };
+            ConceptIngestor.syncConceptsToGraph               = async () => ({});
+            FileSystemIngestor.syncWorkspaceToGraph           = async () => {};
+            TopologyInferenceEngine.extractTopology           = async () => {};
+            StorageRouter.getMemoryCollection                 = async () => null;
+            RemDigestion.logger.warn                          = (...args) => { warnings.push(args.join(' ')); };
+
+            const run   = await RemDigestion.processUndigestedSessions({fetchProviderModelIds: async () => []});
+            const phase = run.perPhaseStates.find(item => item.phase === 'adrIngest');
+
+            expect(syncCalls).toBe(0);
+            expect(phase).toMatchObject({
+                phase  : 'adrIngest',
+                status : 'skipped',
+                details: {
+                    reason       : 'no-adr-sources',
+                    reasonCode   : 'no-adr-sources',
+                    admitted     : 0,
+                    refused      : 0,
+                    failed       : 0,
+                    perRepository: {}
+                }
+            });
+            expect(warnings.some(msg => msg.includes('no-adr-sources'))).toBe(true);
+        } finally {
+            restoreRoot();
+            RemDigestion.findUndigestedSessions               = orig.findUndigested;
+            RemDigestion.sessionsCollection                   = orig.sessionsCollection;
+            RemDigestion.inferTestGapsFromSession             = orig.inferTest;
+            RemDigestion.executeNLActionDigest                = orig.executeNlDigest;
+            RemDigestion.inferConceptGraphGaps                = orig.inferConcept;
+            RemDigestion.runGarbageCollection                 = orig.runGarbageCol;
+            SemanticGraphExtractor.executeTriVectorExtraction = orig.triVector;
+            MemorySessionIngestor.syncSessionToGraph          = orig.syncSession;
+            AdrIngestor.syncAdrsToGraph                       = orig.syncAdrs;
+            ConceptIngestor.syncConceptsToGraph               = orig.syncConcepts;
+            FileSystemIngestor.syncWorkspaceToGraph           = orig.syncFs;
+            TopologyInferenceEngine.extractTopology           = orig.extractTopo;
+            StorageRouter.getMemoryCollection                 = orig.getMemory;
+            RemDigestion.logger.warn                          = orig.loggerWarn;
+            RemDigestion.isProcessing                         = orig.isProcessing;
+            fs.rmSync(emptyBrainRoot, {recursive: true, force: true});
+        }
+    });
+
     test('spec has zero shared-config mutations under the B4 lint gate (#1098)', () => {
         const source = fs.readFileSync(__filename, 'utf8');
         expect(findSharedConfigMutations(source)).toEqual([]);

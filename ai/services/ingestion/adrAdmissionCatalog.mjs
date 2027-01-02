@@ -561,7 +561,8 @@ function resolvedRefResult(record) {
 /**
  * @summary Resolves a human or machine ADR citation against the shared admitted catalog using
  * evidenced citation context, forge-adapter repository identity lookup, rename/reuse conflict rules,
- * and reader authorization.
+ * and reader authorization. Unmigrated legacy records without a stamped `repositoryId` never answer
+ * a repository-qualified or repository-scoped reference.
  * @param {String} reference
  * @param {Object} [context={}]
  * @returns {Object}
@@ -629,7 +630,9 @@ export function resolveSharedAdrReference(reference, context = {}) {
         repoIdBindings    = [];
 
     for (const record of catalog.values()) {
+        if (!record.sourceTuple?.repositoryId && !record.assignmentEvidence?.repositoryId) continue;
         for (const binding of record.aliasBindings || []) {
+            if (!binding.repositoryId) continue;
             if (binding.forge !== effectiveForge || binding.kind !== targetKind || binding.value !== targetValue) continue;
             if (lowerTargetNs && binding.namespace.toLowerCase() === lowerTargetNs) namespaceBindings.push({binding, record});
             if (currentOccupantId && binding.repositoryId === currentOccupantId) repoIdBindings.push({binding, record});

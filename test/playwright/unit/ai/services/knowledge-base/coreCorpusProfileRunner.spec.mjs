@@ -607,7 +607,7 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
                 brainReaderFactory : readerAt(BRAIN_REVISION),
                 vectorService      : VectorService
             });
-            expect(steadyRun.results[0].result.embedded).toBe(1);
+        expect(steadyRun.results[0].result.embedded).toBe(1);
             expect(steadyRun.results[0].result.deleted).toBe(0);
             expect(store.has(newBase.id)).toBe(true);
             expect(store.has(legacyRowId)).toBe(true)
@@ -615,5 +615,149 @@ test.describe('shared core profile publication and additive embed (#282)', () =>
             ChromaManager.getKnowledgeBaseCollection = origGetCollection;
             TextEmbeddingService.embedTexts          = origEmbedTexts
         }
+    });
+
+    test('surfaces admissionAvailable:false, admissionUnavailablePaths, and explicit warnings when AdrSource yields 0 admitted chunks (#3161)', async () => {
+        const makeCase = async ({admit}) => {
+            const adrFiles = {
+                neo              : ['learn/agentos/decisions/0044-design-system.md'],
+                'neo-agent-brain': ['learn/agentos/decisions/0044-an-acp-agent-takes-a-seat.md']
+            };
+            const catalogue = createExtractorCatalogue([
+                {
+                    extractorId: 'AdrSource',
+                    version    : '1.0.0',
+                    extract    : async ({context, writeStream}) => {
+                        const paths = context.territory.assignments.map(a => a.entry.sourcePath);
+                        if (!admit) {
+                            return {
+                                count             : 0,
+                                admissionAvailable: false,
+                                yieldedSourcePaths: [],
+                                skippedSourcePaths: paths.map(sourcePath => ({
+                                    sourcePath,
+                                    reason: 'ADR_ADMISSION_EVIDENCE_UNAVAILABLE'
+                                }))
+                            };
+                        }
+                        for (const sourcePath of paths) {
+                            writeStream.write(JSON.stringify({
+                                type   : 'adr',
+                                kind   : 'adr',
+                                name   : path.posix.basename(sourcePath, '.md'),
+                                content: '# ADR 0044',
+                                source : sourcePath
+                            }) + '\n');
+                        }
+                        return {
+                            count             : paths.length,
+                            admissionAvailable: true,
+                            yieldedSourcePaths: paths,
+                            skippedSourcePaths: []
+                        };
+                    }
+                },
+                {
+                    extractorId: 'ApiSource',
+                    version    : '1.0.0',
+                    extract    : async ({context, writeStream}) => {
+                        const paths = context.territory.assignments.map(a => a.entry.sourcePath);
+                        for (const sourcePath of paths) {
+                            writeStream.write(JSON.stringify({
+                                type   : 'src',
+                                kind   : 'class',
+                                name   : sourcePath,
+                                content: 'export default class Stub {}',
+                                source : sourcePath
+                            }) + '\n');
+                        }
+                        return {count: paths.length, yieldedSourcePaths: paths, skippedSourcePaths: []};
+                    }
+                }
+            ]);
+
+            const profile = {
+                profileSchemaVersion: 1,
+                routes              : [
+                    {extractorId: 'ApiSource', territory: {roots: ['src'], include: ['**/*.mjs']}},
+                    {extractorId: 'AdrSource', territory: {roots: ['learn/agentos/decisions'], include: ['[0-9][0-9][0-9][0-9]-*.md']}}
+                ],
+                fallback: {action: 'exclude'}
+            };
+
+            const prepared = [];
+            for (const [repoSlug, revision] of [['neo', ENGINE_REVISION], ['neo-agent-brain', BRAIN_REVISION]]) {
+                const entries = ['src/Stub.mjs', ...adrFiles[repoSlug]];
+                const reader  = createRepositoryRevisionReader({
+                    gitMirror: {
+                        async listRevisionEntries() {
+                            return entries.map(sourcePath => ({sourcePath, mode: '100644', type: 'blob', oid: 'f'.repeat(40)}));
+                        },
+                        async readRevisionBlob({sourcePath}) { return Buffer.from(`# ${sourcePath}`); },
+                        async prefetchRevisionBlobs() { return {status: 'local'}; }
+                    },
+                    mirrorRoot: directory,
+                    tenantId  : 'neo-shared',
+                    repoSlug,
+                    revision
+                });
+                const compiled = await compileExtractionProfile({profile, catalogue, repositoryReader: reader});
+                prepared.push({repoSlug, reader, compiled, extractionIdentity: IDENTITY});
+            }
+
+            const subDir   = await fs.mkdtemp(path.join(directory, admit ? 'admitted-' : 'unavailable-'));
+            const dataPath = path.join(subDir, 'core.jsonl');
+            const warnings = [];
+            const result   = await materializeCoreCorpusProfiles({
+                dataPath,
+                prepared,
+                tenantId    : 'neo-shared',
+                createHashFn: chunk => `hash:${chunk.sourcePath}`,
+                logger      : {warn: msg => warnings.push(msg)}
+            });
+            const manifest = await readCoreCorpusManifest(dataPath);
+
+            return {result, manifest, warnings};
+        };
+
+        const unavailable = await makeCase({admit: false});
+        expect(unavailable.result.admissionAvailable).toBe(false);
+        expect(unavailable.result.admissionUnavailablePaths).toEqual([
+            'learn/agentos/decisions/0044-an-acp-agent-takes-a-seat.md',
+            'learn/agentos/decisions/0044-design-system.md'
+        ]);
+        expect(unavailable.result.message).toContain('WARNING: ADR admission unavailable');
+        expect(unavailable.manifest.admissionAvailable).toBe(false);
+        expect(unavailable.manifest.admissionUnavailablePaths).toEqual([
+            'learn/agentos/decisions/0044-an-acp-agent-takes-a-seat.md',
+            'learn/agentos/decisions/0044-design-system.md'
+        ]);
+        expect(unavailable.manifest.artifacts.map(a => ({
+            repoSlug                 : a.repoSlug,
+            admissionAvailable       : a.admissionAvailable,
+            admissionUnavailablePaths: a.admissionUnavailablePaths
+        }))).toEqual([
+            {
+                repoSlug                 : 'neo',
+                admissionAvailable       : false,
+                admissionUnavailablePaths: ['learn/agentos/decisions/0044-design-system.md']
+            },
+            {
+                repoSlug                 : 'neo-agent-brain',
+                admissionAvailable       : false,
+                admissionUnavailablePaths: ['learn/agentos/decisions/0044-an-acp-agent-takes-a-seat.md']
+            }
+        ]);
+        expect(unavailable.warnings).toHaveLength(2);
+        expect(unavailable.warnings[0]).toContain("ADR admission unavailable for 'neo'");
+        expect(unavailable.warnings[1]).toContain("ADR admission unavailable for 'neo-agent-brain'");
+
+        const admitted = await makeCase({admit: true});
+        expect(admitted.result.admissionAvailable).toBe(true);
+        expect(admitted.result.admissionUnavailablePaths).toEqual([]);
+        expect(admitted.manifest.admissionAvailable).toBe(true);
+        expect(admitted.manifest.admissionUnavailablePaths).toEqual([]);
+        expect(admitted.manifest.artifacts.every(a => a.admissionAvailable === true)).toBe(true);
+        expect(admitted.warnings).toEqual([]);
     });
 });

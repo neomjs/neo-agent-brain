@@ -1065,7 +1065,7 @@ test.describe('conceptKbProjection — end-to-end projection, readback, withdraw
                 lifecycleService  : {ready: async () => {}},
                 graphService      : {db: null},
                 logger            : {debug() {}, error() {}, info() {}, warn: msg => warnings.push(String(msg))},
-                adrIngestor       : {syncAdrsToGraph: async () => events.push('adrIngest')},
+                adrIngestor       : {syncAdrsToGraph: async () => { events.push('adrIngest'); return {adrsProcessed: 1, adrsUpserted: 1, adrsSkipped: 0, refused: [], errors: [], perRepository: {}}; }},
                 conceptIngestor   : {syncConceptsToGraph: async () => events.push('conceptIngest')},
                 fileSystemIngestor: {syncWorkspaceToGraph: async () => events.push('workspaceIngest')},
                 gapInferenceEngine: {
