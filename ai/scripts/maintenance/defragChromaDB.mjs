@@ -429,7 +429,7 @@ export function resolveLiveSegmentIds({dbPath, execFn = execFileSync} = {}) {
         return new Set();
     }
 
-    const raw = execFn('sqlite3', ['-readonly', sqlitePath, 'SELECT id FROM segments;'], {
+    const raw = execFn('sqlite3', ['-readonly', '-cmd', '.timeout 5000', sqlitePath, 'SELECT id FROM segments;'], {
         encoding : 'utf8',
         maxBuffer: 64 * 1024 * 1024
     });

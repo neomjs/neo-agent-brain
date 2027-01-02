@@ -615,19 +615,21 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
             INSERT INTO segments VALUES ('seg-v','VECTOR','kb-id'), ('seg-m','METADATA','kb-id');
         `);
 
-        // 1. Delayed visibility + transient SQLITE_BUSY: appears on the 3rd probe read.
+        // 1. Delayed visibility: appears on the 3rd probe read; every registry read sets sqlite3's busy timeout.
         let   pendingInsert = null, probeReadCount = 0;
-        const delayedClient = createSqliteBackedProbeClient({
-            file,
-            target,
-            onCreate({id, name}) {
-                pendingInsert = () => sql(`INSERT INTO collections VALUES ('${id}','${name}','main',3);`);
-            }
-        });
+        const observedArgs  = [],
+              delayedClient = createSqliteBackedProbeClient({
+                  file,
+                  target,
+                  onCreate({id, name}) {
+                      pendingInsert = () => sql(`INSERT INTO collections VALUES ('${id}','${name}','main',3);`);
+                  }
+              });
         const execWithDelay = async (cmd, args) => {
+            expect(cmd).toBe('sqlite3');
+            observedArgs.push(args);
             if (pendingInsert) {
                 probeReadCount++;
-                if (probeReadCount === 1) throw new Error('Error: database is locked');
                 if (probeReadCount === 3) {
                     pendingInsert();
                     pendingInsert = null;
@@ -647,6 +649,10 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
         });
         expect(result.siblings.size).toBe(0);
         expect(probeReadCount).toBe(3);
+        expect(observedArgs.length).toBe(4);
+        for (const args of observedArgs) {
+            expect(args.slice(0, 5)).toEqual(['-readonly', '-json', '-cmd', '.timeout 5000', file]);
+        }
         expect(delayedClient.calls.del).toEqual(delayedClient.calls.create);
         expect(delayedClient.probes.size).toBe(0);
 
@@ -706,13 +712,21 @@ test.describe('defragChromaDB segment cleanup — unified-store-safe keep-set (#
 
     test('resolveLiveSegmentIds parses multiline sqlite output, trimming blanks and whitespace', async () => {
         // Existence guard requires a real chroma.sqlite3 file present before execFn runs.
-        await fs.writeFile(path.join(tmpRoot, 'chroma.sqlite3'), 'sqlite-marker');
+        const sqlitePath = path.join(tmpRoot, 'chroma.sqlite3');
+        await fs.writeFile(sqlitePath, 'sqlite-marker');
 
+        let calledCmd, calledArgs;
         const result = resolveLiveSegmentIds({
             dbPath: tmpRoot,
-            execFn: () => 'seg-a\n  seg-b  \n\n\nseg-c\n'
+            execFn: (cmd, args) => {
+                calledCmd  = cmd;
+                calledArgs = args;
+                return 'seg-a\n  seg-b  \n\n\nseg-c\n';
+            }
         });
 
+        expect(calledCmd).toBe('sqlite3');
+        expect(calledArgs).toEqual(['-readonly', '-cmd', '.timeout 5000', sqlitePath, 'SELECT id FROM segments;']);
         expect(result).toBeInstanceOf(Set);
         expect([...result].sort()).toEqual(['seg-a', 'seg-b', 'seg-c']);
     });

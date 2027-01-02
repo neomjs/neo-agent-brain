@@ -150,6 +150,12 @@ async function runStep(label, fn) {
     }
 }
 
+/**
+ * @summary Coerces a positive numeric sample size or returns the fallback.
+ * @param {*} value
+ * @param {Number} fallback
+ * @returns {Number}
+ */
 const normalizeSampleSize = (value, fallback) => {
     const parsed = Number(value);
     return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback
@@ -185,6 +191,7 @@ export function parseSqliteJsonRows(stdout) {
 /**
  * @summary Checks a writable local store against the current endpoint before copying (including
  * a disposable write-ownership probe to reject physical copies) and again before KB cleanup.
+ * Callers still need quiescent writers throughout maintenance.
  * @param {Object} options
  * @param {String} options.dbPath Local Chroma persist directory.
  * @param {Object} options.client Client for the intended endpoint.
@@ -257,12 +264,8 @@ export async function inspectDefragStore({
 
             for (let attempt = 0; probe?.id && attempt < attempts && !seen; attempt++) {
                 if (attempt > 0 && probeDelayMs > 0) await new Promise(resolve => setTimeout(resolve, probeDelayMs));
-                try {
-                    const probeRows = await readCollectionSegmentRows({snapshotPath, collectionNames: [probeName], execFn});
-                    seen = probeRows.some(row => row.collectionId === probe.id && row.collectionName === probeName);
-                } catch (error) {
-                    if (attempt + 1 >= attempts || !/database is locked|SQLITE_BUSY/i.test(error.message)) throw error;
-                }
+                const probeRows = await readCollectionSegmentRows({snapshotPath, collectionNames: [probeName], execFn});
+                seen = probeRows.some(row => row.collectionId === probe.id && row.collectionName === probeName);
             }
 
             if (!seen) {
@@ -315,7 +318,7 @@ export async function readCollectionSegmentRows({
         order by c.name, c.id
     `;
 
-    const {stdout} = await execFn('sqlite3', ['-readonly', '-json', snapshotPath, sql], {
+    const {stdout} = await execFn('sqlite3', ['-readonly', '-json', '-cmd', '.timeout 5000', snapshotPath, sql], {
         maxBuffer: 64 * 1024 * 1024
     });
 
