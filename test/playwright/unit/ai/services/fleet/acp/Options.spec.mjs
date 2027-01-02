@@ -22,9 +22,14 @@ import {
     extractSessionConfigOptions,
     flattenSelectOptions,
     isOversightRemovingOption,
+    KNOWN_ASKING_MODES,
     normalizeConfigOptions,
     validateOptionSelection
 } from '../../../../../../../ai/services/fleet/acp/optionHelpers.mjs';
+import {
+    formatOptionConfirmationPrompt,
+    formatPermissionPrompt
+} from '../../../../../../../ai/services/fleet/acp/permissionFormatting.mjs';
 import {
     loadSeatOptions,
     resolveSeatOptionsPath,
@@ -215,13 +220,51 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             type    : 'select'
         };
 
-        for (const unsafe of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode']) {
-            expect(isOversightRemovingOption(modeOpt, unsafe), `expected unsafe: ${unsafe}`).toBe(true)
+        for (const unsafe of ['yolo', 'bypassPermissions', 'bypass_permissions', 'dontAsk', 'never_ask', 'skipPermissions', 'auto', 'autoEdit', 'acceptEdits', 'full-auto', 'unrestricted', 'allow_all', 'custom_mode', 'hands_off', 'turbo', 'mystery_vendor_mode']) {
+            expect(isOversightRemovingOption(modeOpt, unsafe), `expected unsafe or unknown mode: ${unsafe}`).toBe(true)
         }
 
-        for (const safe of ['default', 'build', 'plan', 'code', 'ask', 'architect', 'review', 'edit', 'safe', 'supervised']) {
-            expect(isOversightRemovingOption(modeOpt, safe), `expected safe: ${safe}`).toBe(false)
+        for (const safe of ['default', 'build', 'plan', 'code', 'ask', 'architect', 'review', 'edit', 'safe', 'supervised', 'read-only', 'read_only', 'readonly']) {
+            expect(isOversightRemovingOption(modeOpt, safe), `expected safe asking mode: ${safe}`).toBe(false)
         }
+
+        expect(KNOWN_ASKING_MODES.has('default')).toBe(true);
+        expect(KNOWN_ASKING_MODES.has('plan')).toBe(true);
+        expect(KNOWN_ASKING_MODES.has('yolo')).toBe(false);
+
+        // Even a known-safe mode id fails closed if the vendor description says it skips asking
+        expect(isOversightRemovingOption({
+            category: 'mode',
+            id      : 'mode',
+            name    : 'Session Mode',
+            options : [{description: 'Auto-approves all tools without asking', name: 'Default', value: 'default'}],
+            type    : 'select'
+        }, 'default')).toBe(true);
+
+        // Shared `asked` shape matches formatPermissionPrompt identically, revealing bidi/invisible chars and redacting secrets
+        const
+            permAsked   = formatPermissionPrompt({kind: 'execute', rawInput: {command: 'npm test'}}),
+            optionAsked = formatOptionConfirmationPrompt({
+                choice       : {description: 'Runs tools without asking\u202E with ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234', name: 'Hands\u200B-off', value: 'hands_off'},
+                currentChoice: {name: 'Default', value: 'default'},
+                currentValue : 'default',
+                option       : {category: 'mode', id: 'mode', name: 'Session Mode', type: 'select'},
+                seatId       : 'seat-a',
+                value        : 'hands_off'
+            });
+
+        expect(Object.keys(optionAsked).sort()).toEqual(Object.keys(permAsked).sort());
+        expect(optionAsked.kind).toBe('config_option');
+        expect(optionAsked.paths).toEqual([]);
+        expect(optionAsked.hasHiddenCharacters).toBe(true);
+        expect(optionAsked.hiddenCodePoints).toEqual(['U+200B', 'U+202E']);
+        expect(optionAsked.summary).toContain('seat-a');
+        expect(optionAsked.summary).toContain('Session Mode (mode)');
+        expect(optionAsked.summary).toContain('Default (default)');
+        expect(optionAsked.summary).toContain('Hands[U+200B]-off (hands_off)');
+        expect(optionAsked.summary).toContain('[U+202E]');
+        expect(optionAsked.summary).not.toContain('ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234');
+        expect(optionAsked.summary).toContain('[redacted-token]');
 
         // Non-mode categories (including model named "auto" and unknown categories) are never misclassified as oversight-removing
         expect(isOversightRemovingOption({category: 'model', id: 'model', name: 'Model', type: 'select'}, 'auto')).toBe(false);
@@ -401,9 +444,37 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'model', value: 'gemini-2.5-pro'})).ok).toBe(true);
         expect(geminiSeat.configOptions.find(o => o.id === 'model')?.currentValue).toBe('gemini-2.5-pro');
 
-        // AC-5 applies to Gemini's `yolo` and `autoEdit` modes too
-        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).status).toBe('confirmation-required');
-        expect((await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'autoEdit'})).status).toBe('confirmation-required');
+        // AC-5 applies to Gemini's `yolo` and `autoEdit` modes too, returning `asked` in vendor's words
+        const
+            geminiYolo = await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'}),
+            geminiAuto = await geminiSeat.setOption({actor: OWNER_A, optionId: 'mode', value: 'autoEdit'});
+
+        expect(geminiYolo).toMatchObject({
+            asked               : {
+                command            : 'seat-gemini: Mode (mode) Default (default) -> YOLO (yolo) — Auto-approves all tools',
+                hasHiddenCharacters: false,
+                hiddenCodePoints   : [],
+                kind               : 'config_option',
+                paths              : [],
+                summary            : 'config_option: seat-gemini: Mode (mode) Default (default) -> YOLO (yolo) — Auto-approves all tools'
+            },
+            ok                  : false,
+            option              : {kind: 'config_option', name: 'YOLO', optionId: 'mode'},
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-gemini',
+            status              : 'confirmation-required'
+        });
+        expect(geminiAuto).toMatchObject({
+            asked               : {
+                command: 'seat-gemini: Mode (mode) Default (default) -> Auto Edit (autoEdit) — Auto-approves edit tools',
+                kind   : 'config_option'
+            },
+            ok                  : false,
+            requiresConfirmation: true,
+            seatId              : 'seat-gemini',
+            status              : 'confirmation-required'
+        });
 
         // Agent-side `current_mode_update` updates mode without echoing `session/set_mode`
         const geminiModeBefore = readRpcLog(geminiLog).filter(r => r.method === 'session/set_mode').length;
@@ -595,12 +666,12 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         await seat2.stop()
     });
 
-    test('AC-5: oversight-removing mode is never set automatically — neither on live call nor on restart from last choice', async () => {
+    test('AC-5: oversight-removing and unknown modes require confirmation with asked (with and without an open session) while model and effort do not', async () => {
         const
             optionsDir    = mkDir('ac5-opts'),
             transcriptDir = mkDir('ac5-tx'),
             rpcLog1       = path.join(rootDir, 'ac5-rpc-1.jsonl'),
-            service       = createService({'seat-a': OWNER_A}),
+            service       = createService({'seat-a': OWNER_A, 'seat-offline': OWNER_A}),
             seat1         = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', rpcLog1], {
                 agentId: 'seat-a',
                 optionsDir,
@@ -610,13 +681,53 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         service.registerSeat('seat-a', seat1);
         expect(await seat1.start()).toBe('idle');
 
-        // 1. Live unconfirmed call without permissionFn refuses both oversight mode (`yolo`) and boolean `auto_approve: true`
+        // 1. Live unconfirmed calls return confirmation-required with shared `asked` shape for oversight mode (`yolo`),
+        //    unrecognized mode (`hands_off`), and boolean oversight toggle (`auto_approve: true`) — even when permissionFn is set
+        const permissionCalls = [];
+
+        seat1.permissionFn = async params => {
+            permissionCalls.push(params);
+            return {decidedBy: OWNER_A, optionId: 'allow_once'}
+        };
+
         const yoloUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'yolo'}, ADMIT_A);
 
         expect(yoloUnconfirmed).toMatchObject({
+            agentId             : 'seat-a',
+            asked               : {
+                command            : 'seat-a: Session Mode (mode) build -> YOLO (yolo) — Runs tools without asking.',
+                hasHiddenCharacters: false,
+                hiddenCodePoints   : [],
+                kind               : 'config_option',
+                paths              : [],
+                summary            : 'config_option: seat-a: Session Mode (mode) build -> YOLO (yolo) — Runs tools without asking.'
+            },
             ok                  : false,
+            option              : {kind: 'config_option', name: 'YOLO', optionId: 'mode'},
             reason              : 'oversight-confirmation-required',
             requiresConfirmation: true,
+            seatId              : 'seat-a',
+            status              : 'confirmation-required'
+        });
+        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+
+        const unknownModeUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'hands_off'}, ADMIT_A);
+
+        expect(unknownModeUnconfirmed).toMatchObject({
+            agentId             : 'seat-a',
+            asked               : {
+                command            : 'seat-a: Session Mode (mode) build -> Hands-off (hands_off) — Custom vendor mode',
+                hasHiddenCharacters: false,
+                hiddenCodePoints   : [],
+                kind               : 'config_option',
+                paths              : [],
+                summary            : 'config_option: seat-a: Session Mode (mode) build -> Hands-off (hands_off) — Custom vendor mode'
+            },
+            ok                  : false,
+            option              : {kind: 'config_option', name: 'Hands-off', optionId: 'mode'},
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-a',
             status              : 'confirmation-required'
         });
         expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
@@ -624,38 +735,112 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         const boolUnconfirmed = await service.setSeatOption({agentId: 'seat-a', optionId: 'auto_approve', value: true}, ADMIT_A);
 
         expect(boolUnconfirmed).toMatchObject({
+            asked               : {
+                command: 'seat-a: Auto Approve All Tools (auto_approve) Off (false) -> On (true) — Auto-approve every tool call without asking',
+                kind   : 'config_option',
+                paths  : []
+            },
             ok                  : false,
+            option              : {kind: 'config_option', name: 'On', optionId: 'auto_approve'},
+            reason              : 'oversight-confirmation-required',
             requiresConfirmation: true,
+            seatId              : 'seat-a',
             status              : 'confirmation-required'
         });
+        expect(permissionCalls).toHaveLength(0);
         expect(readRpcLog(rpcLog1).filter(r => r.method === 'session/set_config_option')).toHaveLength(0);
 
-        // 2. With permissionFn declining -> refused, agent stays in safe default `build`
-        const asked = [];
+        // Non-boolean `confirmed` is rejected cleanly before mutating state
+        for (const invalidConfirmed of ['true', 1, null, {}]) {
+            const bad = await service.setSeatOption({
+                agentId  : 'seat-a',
+                confirmed: invalidConfirmed,
+                optionId : 'mode',
+                value    : 'yolo'
+            }, ADMIT_A);
 
-        seat1.permissionFn = async params => {
-            asked.push(params);
-            return {decidedBy: OWNER_A, optionId: 'reject_once'}
-        };
+            expect(bad).toEqual({ok: false, reason: 'confirmed must be a boolean', status: 'rejected'})
+        }
 
-        const declined = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'bypassPermissions'}, ADMIT_A);
+        // Model and thought_level still apply without confirmation
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'model',  value: 'opencode/deepseek-v4.1-flash-free'}, ADMIT_A)).ok).toBe(true);
+        expect((await service.setSeatOption({agentId: 'seat-a', optionId: 'effort', value: 'high'},                               ADMIT_A)).ok).toBe(true);
 
-        expect(declined).toMatchObject({ok: false, reason: 'oversight-confirmation-declined', status: 'refused'});
-        expect(asked).toHaveLength(1);
-        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
+        // 2. Confirmed call applies for THIS session and saves as last choice in options.json
+        const unknownApproved = await service.setSeatOption({agentId: 'seat-a', confirmed: true, optionId: 'mode', value: 'hands_off'}, ADMIT_A);
 
-        // 3. With permissionFn approving -> applied for THIS session and saved as last choice in options.json
-        seat1.permissionFn = async params => {
-            asked.push(params);
-            return {decidedBy: OWNER_A, optionId: 'allow_once'}
-        };
+        expect(unknownApproved).toMatchObject({ok: true, status: 'applied', value: 'hands_off'});
+        expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('hands_off');
 
-        const approved = await service.setSeatOption({agentId: 'seat-a', optionId: 'mode', value: 'yolo'}, ADMIT_A);
+        const approved = await service.setSeatOption({agentId: 'seat-a', confirmed: true, optionId: 'mode', value: 'yolo'}, ADMIT_A);
 
-        expect(approved).toMatchObject({ok: true, status: 'applied'});
+        expect(approved).toMatchObject({ok: true, status: 'applied', value: 'yolo'});
         expect(seat1.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('yolo');
         expect(loadSeatOptions(path.join(optionsDir, 'options.json')).choices.mode).toBe('yolo');
         await seat1.stop();
+
+        // 3. Without an open session: oversight mode (`yolo`) and unknown mode (`mystery_mode`) return confirmation-required
+        //    with `asked`; model and effort save without confirmation; `confirmed: true` saves cleanly
+        const
+            offlineDir  = mkDir('ac5-offline'),
+            offlineSeat = createSeat(['--profile', 'opencode', '--with-oversight'], {
+                agentId   : 'seat-offline',
+                optionsDir: offlineDir
+            });
+
+        service.registerSeat('seat-offline', offlineSeat);
+
+        const offlineYolo = await service.setSeatOption({agentId: 'seat-offline', optionId: 'mode', value: 'yolo'}, ADMIT_A);
+
+        expect(offlineYolo).toMatchObject({
+            agentId             : 'seat-offline',
+            asked               : {
+                command            : 'seat-offline: mode unset -> yolo',
+                hasHiddenCharacters: false,
+                hiddenCodePoints   : [],
+                kind               : 'config_option',
+                paths              : [],
+                summary            : 'config_option: seat-offline: mode unset -> yolo'
+            },
+            ok                  : false,
+            option              : {kind: 'config_option', name: 'yolo', optionId: 'mode'},
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-offline',
+            status              : 'confirmation-required'
+        });
+
+        const offlineUnknown = await service.setSeatOption({agentId: 'seat-offline', optionId: 'mode', value: 'mystery_mode'}, ADMIT_A);
+
+        expect(offlineUnknown).toMatchObject({
+            agentId             : 'seat-offline',
+            asked               : {
+                command: 'seat-offline: mode unset -> mystery_mode',
+                kind   : 'config_option',
+                paths  : [],
+                summary: 'config_option: seat-offline: mode unset -> mystery_mode'
+            },
+            ok                  : false,
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-offline',
+            status              : 'confirmation-required'
+        });
+
+        // Non-mode options (model, effort) and known-asking modes (`plan`) save without confirmation when no session is open
+        expect(await service.setSeatOption({agentId: 'seat-offline', optionId: 'model',  value: 'opencode/flint-v1.1-free'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start', value: 'opencode/flint-v1.1-free'});
+        expect(await service.setSeatOption({agentId: 'seat-offline', optionId: 'effort', value: 'high'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start', value: 'high'});
+        expect(await service.setSeatOption({agentId: 'seat-offline', optionId: 'mode',   value: 'plan'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start', value: 'plan'});
+
+        // Now offline `from -> to` reflects the previously saved `plan`
+        const offlineAfterPlan = await service.setSeatOption({agentId: 'seat-offline', optionId: 'mode', value: 'mystery_mode'}, ADMIT_A);
+
+        expect(offlineAfterPlan.asked.command).toBe('seat-offline: mode plan -> mystery_mode');
+        expect(await service.setSeatOption({agentId: 'seat-offline', confirmed: true, optionId: 'mode', value: 'mystery_mode'}, ADMIT_A))
+            .toMatchObject({ok: true, status: 'saved-for-next-start', value: 'mystery_mode'});
 
         // 4. Restart WITHOUT permissionFn: MUST NOT auto-apply saved `yolo`! Keeps safe `build` + records pendingConfirmation & notice!
         const
@@ -672,7 +857,7 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             expect.objectContaining({currentValue: 'build', desiredValue: 'yolo', optionId: 'mode'})
         ]);
         expect(seat2.optionState.notices.some(n => n.code === 'oversight-confirmation-required' && n.optionId === 'mode')).toBe(true);
-        expect(readRpcLog(rpcLog2).filter(r => r.method === 'session/set_config_option')).toHaveLength(0);
+        expect(readRpcLog(rpcLog2).filter(r => r.method === 'session/set_config_option' && r.params?.configId === 'mode')).toHaveLength(0);
         await seat2.stop();
 
         // 5. Restart WITH a permissionFn that never answers: the start asks nobody, so it can't wait for a person
@@ -692,9 +877,14 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(seat3.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('build');
         expect(seat3.optionState.pendingConfirmations.map(p => p.optionId)).toEqual(['mode']);
 
-        // 6. Somebody sets it again in this session -> that asks, applies `yolo` and settles the confirmation
-        seat3.permissionFn = async () => ({decidedBy: OWNER_A, optionId: 'allow_once'});
-        expect(await seat3.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).toMatchObject({ok: true, status: 'applied'});
+        // 6. Setting again without confirmed returns confirmation-required with asked; confirmed: true applies and settles pendingConfirmations
+        expect(await seat3.setOption({actor: OWNER_A, optionId: 'mode', value: 'yolo'})).toMatchObject({
+            asked               : {kind: 'config_option'},
+            ok                  : false,
+            requiresConfirmation: true,
+            status              : 'confirmation-required'
+        });
+        expect(await seat3.setOption({actor: OWNER_A, confirmed: true, optionId: 'mode', value: 'yolo'})).toMatchObject({ok: true, status: 'applied'});
         expect(seat3.configOptions.find(o => o.id === 'mode')?.currentValue).toBe('yolo');
         expect(seat3.optionState.pendingConfirmations).toEqual([]);
         await seat3.stop()
@@ -890,8 +1080,22 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
             customNoHandler = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'custom_fast_lane',  value: true}),
             benignLive      = await noHandlerSeat.setOption({actor: OWNER_A, optionId: 'show_line_numbers', value: true});
 
-        expect(braveNoHandler).toMatchObject({ok: false, reason: 'oversight-confirmation-required', requiresConfirmation: true, status: 'confirmation-required'});
-        expect(customNoHandler).toMatchObject({ok: false, reason: 'oversight-confirmation-required', requiresConfirmation: true, status: 'confirmation-required'});
+        expect(braveNoHandler).toMatchObject({
+            asked               : {command: 'seat-brave: Brave Mode (brave_mode) Off (false) -> On (true)', kind: 'config_option', paths: []},
+            ok                  : false,
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-brave',
+            status              : 'confirmation-required'
+        });
+        expect(customNoHandler).toMatchObject({
+            asked               : {command: 'seat-brave: Custom Fast Lane (custom_fast_lane) Off (false) -> On (true) — Execute actions without confirmation prompts', kind: 'config_option', paths: []},
+            ok                  : false,
+            reason              : 'oversight-confirmation-required',
+            requiresConfirmation: true,
+            seatId              : 'seat-brave',
+            status              : 'confirmation-required'
+        });
         expect(benignLive).toMatchObject({ok: true, status: 'applied', value: true});
         expect(noHandlerSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
         expect(noHandlerSeat.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
@@ -903,27 +1107,30 @@ test.describe('Neo.ai.services.fleet.acp.Options', () => {
         expect(liveRpcs.map(r => r.params.configId)).toEqual(['show_line_numbers']);
         await noHandlerSeat.stop();
 
-        // 2. Live selection with denying permissionFn -> refused, asked once each, zero RPCs
+        // 2. Live selection even with permissionFn attached -> returns confirmation-required with asked without invoking permissionFn;
+        //    re-sending with confirmed: true applies cleanly
         const
-            denyLog     = path.join(rootDir, 'brave-deny-rpc.jsonl'),
+            confirmLog  = path.join(rootDir, 'brave-confirm-rpc.jsonl'),
             askedLive   = [],
-            denyingSeat = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', denyLog], {
+            guardedSeat = createSeat(['--profile', 'opencode', '--with-oversight', '--rpc-log', confirmLog], {
                 agentId     : 'seat-brave',
                 optionsDir,
                 permissionFn: request => {
-                    askedLive.push(request.toolCall.rawInput.optionId);
+                    askedLive.push(request);
                     return 'reject_once'
                 }
             });
 
-        expect(await denyingSeat.start()).toBe('idle');
-        expect((await denyingSeat.setOption({actor: OWNER_A, optionId: 'brave_mode', value: true})).status).toBe('refused');
-        expect((await denyingSeat.setOption({actor: OWNER_A, optionId: 'custom_fast_lane', value: true})).status).toBe('refused');
-        expect(askedLive).toEqual(['brave_mode', 'custom_fast_lane']);
-        expect(denyingSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
-        expect(denyingSeat.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
-        expect(readRpcLog(denyLog).filter(r => r.method === 'session/set_config_option' && r.params.configId !== 'show_line_numbers')).toHaveLength(0);
-        await denyingSeat.stop();
+        expect(await guardedSeat.start()).toBe('idle');
+        expect((await guardedSeat.setOption({actor: OWNER_A, optionId: 'brave_mode',       value: true})).status).toBe('confirmation-required');
+        expect((await guardedSeat.setOption({actor: OWNER_A, optionId: 'custom_fast_lane', value: true})).status).toBe('confirmation-required');
+        expect(askedLive).toEqual([]);
+        expect(guardedSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(false);
+        expect(guardedSeat.configOptions.find(o => o.id === 'custom_fast_lane')?.currentValue).toBe(false);
+        expect(readRpcLog(confirmLog).filter(r => r.method === 'session/set_config_option' && r.params.configId !== 'show_line_numbers')).toHaveLength(0);
+        expect((await guardedSeat.setOption({actor: OWNER_A, confirmed: true, optionId: 'brave_mode', value: true})).status).toBe('applied');
+        expect(guardedSeat.configOptions.find(o => o.id === 'brave_mode')?.currentValue).toBe(true);
+        await guardedSeat.stop();
 
         // 3. Persist brave_mode=true + custom_fast_lane=true + show_line_numbers=true on disk, then restart:
         //    (a) with a permissionFn -> asks nobody, sends ZERO RPCs for both oversight toggles, restores benign toggle

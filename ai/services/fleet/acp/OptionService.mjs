@@ -36,8 +36,9 @@ function isNonEmptyString(value) {
  *   stamped as the change actor and recorded in the seat's transcript.
  * - **Authorization:** every read or write asks {@link #decidesForSeat} before reaching the
  *   registered seat.
- * - **Oversight protection:** oversight-removing modes are delegated to `seat.setOption`, which
- *   never auto-enables them without confirmation.
+ * - **Oversight protection:** oversight-removing and unrecognized modes are delegated to
+ *   `seat.setOption`, which returns `status: 'confirmation-required'` with the formatted `asked`
+ *   payload unless `confirmed: true` is passed.
  * - **Mid-turn safety:** changes issued while a seat is `busy` or `asks` return immediately with
  *   `status: 'queued'` and apply cleanly once the running turn ends, before the next prompt.
  *
@@ -185,8 +186,9 @@ class OptionService extends SeatService {
 
     /**
      * @summary Fleet wire verb `setSeatOption({agentId, optionId, value, confirmed?})`: sets one
-     * config option on an admitted operator's ACP seat. Strips internal non-serializable fields so
-     * the returned payload is strictly wire-safe JSON.
+     * config option on an admitted operator's ACP seat. Oversight-removing and unknown modes require
+     * `confirmed: true`, returning `status: 'confirmation-required'` with `asked` otherwise. Strips
+     * internal non-serializable fields so the returned payload is strictly wire-safe JSON.
      * @param {Object}      [params={}]
      * @param {String}       params.agentId
      * @param {Boolean}     [params.confirmed=false]

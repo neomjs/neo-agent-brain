@@ -139,12 +139,21 @@ class PermissionService extends SeatService {
 
     /**
      * @summary Answers one waiting ACP permission request for whoever may decide for its seat.
-     * First answer wins synchronously; any later answer receives what was decided and by whom. Whom
-     * {@link #decidesForSeat} refuses learns no prior outcome and changes nothing in the queue.
+     * Checks caller validity, admission/seat authority, prior settlement, and offered option lookup
+     * first (in that order). A one-time refusal (`option.kind === 'reject_once'`) settles immediately;
+     * every other offered option (`allow_once`, `allow_always`, `reject_always`, or any unknown kind)
+     * requires `confirmed: true`, otherwise leaves the request pending and returns
+     * `status: 'confirmation-required'` with the formatted `asked` payload and resolved `option`.
+     * First confirmed answer wins synchronously; any later answer receives what was decided and by
+     * whom. Whom {@link #decidesForSeat} refuses learns no prior outcome or question text and changes
+     * nothing in the queue.
      * @param {Object}      [params={}]
-     * @param {String}       params.optionId  One of the offered option IDs on the waiting request.
-     * @param {String}       params.requestId Identifier returned by {@link #listPermissionRequests}.
-     * @param {Object|null} [admission=null]  Server-stamped, see {@link #actorOf}.
+     * @param {Boolean}     [params.confirmed=false] Explicit person confirmation required for any option other than `reject_once`.
+     * @param {String}       params.optionId         One of the offered option IDs on the waiting request.
+     * @param {String}       params.requestId        Identifier returned by {@link #listPermissionRequests}.
+     * @param {Object|null} [admission=null]         Server-stamped, see {@link #actorOf}.
+     * @param {Object}      [options={}]
+     * @param {Object|null} [options.registry=null]
      * @returns {Object}
      */
     answerPermission(params={}, admission=null, {registry=null}={}) {
@@ -156,10 +165,14 @@ class PermissionService extends SeatService {
             return {ok: false, reason: 'invalid-params', status: 'rejected'}
         }
 
-        const {optionId, requestId} = params;
+        const {confirmed, optionId, requestId} = params;
 
         if (!isNonEmptyString(requestId) || !isNonEmptyString(optionId)) {
             return {ok: false, reason: 'requestId and optionId must be non-empty strings', status: 'rejected'}
+        }
+
+        if (confirmed !== undefined && typeof confirmed !== 'boolean') {
+            return {ok: false, reason: 'confirmed must be a boolean', status: 'rejected'}
         }
 
         const
@@ -204,6 +217,19 @@ class PermissionService extends SeatService {
 
         if (!option) {
             return {ok: false, reason: 'invalid-option', requestId: id, seatId, status: 'rejected'}
+        }
+
+        if (option.kind !== 'reject_once' && confirmed !== true) {
+            return {
+                asked               : pendingEntry.request.asked,
+                ok                  : false,
+                option,
+                reason              : 'confirmation-required',
+                requestId           : id,
+                requiresConfirmation: true,
+                seatId,
+                status              : 'confirmation-required'
+            }
         }
 
         const settled = me.settlePending(id, {
@@ -514,8 +540,16 @@ class PermissionService extends SeatService {
         me.ensureLoaded();
 
         const
-            asked             = formatPermissionPrompt(toolCall),
-            normalizedOptions = normalizePermissionOptions(options),
+            scrubbedToolCall  = redactValue(toolCall),
+            scrubbedOptions   = Array.isArray(options)
+                ? options.map(item => (
+                    item && typeof item === 'object'
+                        ? {...item, ...(typeof item.name === 'string' ? {name: redactValue(item.name)} : {})}
+                        : item
+                ))
+                : [],
+            asked             = formatPermissionPrompt(scrubbedToolCall),
+            normalizedOptions = normalizePermissionOptions(scrubbedOptions),
             requestId         = `perm-${crypto.randomUUID()}`,
             since             = new Date().toISOString(),
             effectiveTimeout  = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null,

@@ -214,7 +214,8 @@ function buildConfigOptions(state) {
         modeOptions.push(
             {description: 'Skips permission checks for all tools.', name: 'Bypass Permissions', value: 'bypassPermissions'},
             {description: 'Runs tools without asking.',             name: 'YOLO',               value: 'yolo'},
-            {description: 'Never asks for approval.',               name: 'Dont Ask',           value: 'dontAsk'}
+            {description: 'Never asks for approval.',               name: 'Dont Ask',           value: 'dontAsk'},
+            {description: 'Custom vendor mode',                     name: 'Hands-off',          value: 'hands_off'}
         )
     }
 

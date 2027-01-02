@@ -17,6 +17,18 @@ export const FORGED_OPTION_PROVENANCE_KEYS = Object.freeze(new Set([
     'subject', 'viewer', 'viewerIdentity', 'who'
 ]));
 
+/**
+ * Canonical normalized mode identifiers known to keep asking for approval on mutating actions
+ * (or stay read-only). Within `mode` and other oversight categories, only values in this allowlist
+ * (with no oversight-removing signals in their name or description) pass without explicit
+ * confirmation; any unknown mode name fails closed and requires confirmation.
+ * @type {ReadonlySet<String>}
+ */
+export const KNOWN_ASKING_MODES = Object.freeze(new Set([
+    'architect', 'ask', 'build', 'code', 'default', 'edit',
+    'plan', 'read-only', 'readonly', 'review', 'safe', 'supervised'
+]));
+
 const
     OVERSIGHT_CATEGORY_RE    = /^(?:mode|approval|permission|permissions|oversight|safety|security)$/i,
     OVERSIGHT_OPTION_ID_RE   = /^(?:mode|session[_-]?mode|approval(?:[_-]?mode)?|permission(?:s|[_-]?mode)?|oversight(?:[_-]?mode)?|safety(?:[_-]?mode)?|auto[_-]?approve|bypass[_-]?permissions?|skip[_-]?permissions?|yolo(?:[_-]?mode)?|brave(?:[_-]?mode)?|danger(?:ous)?(?:[_-]?mode)?|unrestricted|full[_-]?auto)$/i,
@@ -339,13 +351,26 @@ export function validateOptionSelection(configOptions, optionId, value) {
 }
 
 /**
+ * @summary Normalizes a mode identifier for allowlist lookup (trimmed, lowercase, whitespace and
+ * underscores folded to hyphens).
+ * @param {String} value
+ * @returns {String}
+ * @private
+ */
+function normalizeModeName(value) {
+    return value.trim().toLowerCase().replace(/[\s_]+/g, '-')
+}
+
+/**
  * @summary Reports whether setting `option` to `value` selects a mode or toggle that removes human
- * oversight (for example `yolo`, `bypassPermissions`, `dontAsk`, `autoEdit`, `auto`, `skipPermissions`,
- * or an `auto_approve` boolean toggle set to `true`).
+ * oversight — OR selects a mode name in an oversight/mode category that is not in
+ * {@link KNOWN_ASKING_MODES}.
  *
- * Preserves the distinction between unknown categories (e.g. `speed`, `verbosity`, custom plugins,
- * or a `'model'` named `'auto'`, all returning `false`) and modes/toggles that remove approval
- * oversight (returning `true` so the seat always asks before enabling them).
+ * Non-oversight categories (such as `model`, `thought_level`, `speed`, `verbosity`, or custom
+ * plugins, including a `'model'` named `'auto'`) return `false` unless an explicit oversight signal
+ * is present. Within `mode` and other oversight categories, the policy fails closed: only values in
+ * {@link KNOWN_ASKING_MODES} without oversight-removing labels or descriptions pass without
+ * confirmation.
  * @param {Object|null|undefined} option Normalized ACP `SessionConfigOption` (or partial `{id, category, name, type}`).
  * @param {String|Boolean}        value  Proposed choice value.
  * @returns {Boolean}
@@ -402,44 +427,11 @@ export function isOversightRemovingOption(option, value) {
     if (choiceName && OVERSIGHT_VALUE_RE.test(choiceName))          return true;
     if (choiceDesc && OVERSIGHT_DESC_RE.test(choiceDesc))           return true;
 
-    return false
-}
-
-/**
- * @summary Builds a permission prompt payload compatible with `Seat#permissionFn` when asking a
- * person to confirm an oversight-removing option choice in the current session.
- * @param {Object}         data
- * @param {Object|null}    [data.choice=null]
- * @param {Object}         data.option
- * @param {String}         data.reason
- * @param {String|null}    [data.sessionId=null]
- * @param {String|Boolean} data.value
- * @returns {Object}
- */
-export function buildOversightPermissionRequest({choice=null, option, reason, sessionId=null, value}) {
-    const
-        choiceLabel = choice?.name ?? String(value),
-        optionLabel = option?.name ?? option?.id ?? 'mode',
-        detail      = choice?.description ? ` (${choice.description})` : '';
-
-    return {
-        options: [
-            {kind: 'allow_once',  name: `Allow ${choiceLabel} for this session`, optionId: 'allow_once'},
-            {kind: 'reject_once', name: 'Keep current safe mode',                optionId: 'reject_once'}
-        ],
-        sessionId,
-        toolCall: {
-            kind    : 'config_option',
-            rawInput: {
-                category    : option?.category ?? null,
-                currentValue: option?.currentValue ?? null,
-                optionId    : option?.id ?? null,
-                reason,
-                value
-            },
-            title   : `Confirm oversight-removing ${optionLabel}: ${choiceLabel}${detail}`
-        }
+    if (isOversightDomain) {
+        return !KNOWN_ASKING_MODES.has(normalizeModeName(trimmed))
     }
+
+    return false
 }
 
 /**

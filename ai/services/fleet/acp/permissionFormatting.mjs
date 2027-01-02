@@ -1,10 +1,12 @@
 /**
  * @module ai/services/fleet/acp/permissionFormatting
  * @summary Pure display formatter and invisible/direction-changing character revealer for ACP
- * permission requests. Composes what a person sees strictly from structured `kind`, `command`,
- * and `paths` (never the agent-authored `title`) so the cockpit and durable transcripts present
- * identical, tamper-resistant descriptions of the requested act.
+ * permission and option-confirmation requests. Composes what a person sees strictly from structured
+ * fields (never the agent-authored `title`) so the cockpit, confirmation dialogs, and durable
+ * transcripts present identical, tamper-resistant descriptions of the requested act.
  */
+
+import {redactValue} from './transcriptParts.mjs';
 
 const
     EXPLICIT_INVISIBLE_CODEPOINTS = new Set([
@@ -265,6 +267,74 @@ export function formatPermissionPrompt(toolCall) {
         paths              : Object.freeze(paths),
         summary
     })
+}
+
+/**
+ * @summary Formats one ACP config option choice scalar using the vendor's display label when present.
+ * @param {*}           value
+ * @param {Object|null} [choice=null]
+ * @returns {String}
+ * @private
+ */
+function formatOptionChoiceLabel(value, choice=null) {
+    if (value === null || value === undefined || value === '') {
+        return 'unset'
+    }
+
+    if (typeof value === 'boolean') {
+        return value ? 'On (true)' : 'Off (false)'
+    }
+
+    const
+        raw        = String(value),
+        choiceName = typeof choice?.name === 'string' && choice.name.trim().length > 0 ? choice.name.trim() : null;
+
+    return choiceName && choiceName !== raw ? `${choiceName} (${raw})` : raw
+}
+
+/**
+ * @summary Composes a confirmation-prompt description for a `setSeatOption` change in the exact
+ * same frozen shape as {@link formatPermissionPrompt}: `{command, hasHiddenCharacters,
+ * hiddenCodePoints, kind, paths, summary}`. Includes which seat, which option, from what to what,
+ * and the vendor's own option/choice words, with secrets redacted and invisible or direction-changing
+ * characters revealed as `[U+XXXX]` so one client renderer draws both permission and option prompts.
+ * @param {Object}        params
+ * @param {Object|null}   [params.choice=null]        Vendor select/boolean choice entry for `value`.
+ * @param {Object|null}   [params.currentChoice=null] Vendor select/boolean choice entry for `currentValue`.
+ * @param {*}             [params.currentValue=null]  Current active or saved option value, or `null`.
+ * @param {Object|null}   [params.option=null]        Normalized ACP `SessionConfigOption` (or partial `{id, name, type, description}`).
+ * @param {String|null}   [params.seatId=null]        Seat identifier whose option would change.
+ * @param {String|Boolean} params.value               Proposed option value.
+ * @returns {Readonly<{command: String|null, hasHiddenCharacters: Boolean, hiddenCodePoints: String[], kind: String, paths: String[], summary: String}>}
+ */
+export function formatOptionConfirmationPrompt({
+    choice        = null,
+    currentChoice = null,
+    currentValue  = null,
+    option        = null,
+    seatId        = null,
+    value
+}={}) {
+    const
+        seatLabel   = typeof seatId === 'string' && seatId.trim().length > 0 ? seatId.trim() : null,
+        optionId    = typeof option?.id === 'string' && option.id.trim().length > 0 ? option.id.trim() : 'option',
+        optionName  = typeof option?.name === 'string' && option.name.trim().length > 0 ? option.name.trim() : optionId,
+        optionLabel = optionName !== optionId ? `${optionName} (${optionId})` : optionName,
+        fromLabel   = formatOptionChoiceLabel(currentValue, currentChoice),
+        toLabel     = formatOptionChoiceLabel(value, choice),
+        choiceDesc  = typeof choice?.description === 'string' && choice.description.trim().length > 0 ? choice.description.trim() : null,
+        optionDesc  = (typeof value === 'boolean' || option?.type === 'boolean') && typeof option?.description === 'string' && option.description.trim().length > 0
+            ? option.description.trim()
+            : null,
+        vendorDesc  = choiceDesc ?? optionDesc,
+        prefix      = seatLabel ? `${seatLabel}: ` : '',
+        suffix      = vendorDesc ? ` — ${vendorDesc}` : '',
+        command     = `${prefix}${optionLabel} ${fromLabel} -> ${toLabel}${suffix}`;
+
+    return formatPermissionPrompt(redactValue({
+        kind    : 'config_option',
+        rawInput: {command}
+    }))
 }
 
 /**
