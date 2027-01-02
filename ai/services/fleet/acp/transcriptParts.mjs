@@ -451,6 +451,53 @@ export function parseTranscriptLine(line) {
 }
 
 /**
+ * @summary Builds one `turn_end` payload when a live ACP seat exits (`stopped` or `failed`)
+ * mid-turn. Stopped seats emit an interrupted `turn_end` without an `error`; failed seats carry
+ * the exit reason under `stopReason: 'error'`.
+ * @param {'failed'|'stopped'} state
+ * @param {String|null}        [exitReason=null]
+ * @returns {Object}
+ */
+export function buildSeatExitTurnEnd(state, exitReason=null) {
+    if (state === 'failed') {
+        const error = typeof exitReason === 'string' && exitReason.trim()
+            ? exitReason.trim()
+            : 'the agent process ended unexpectedly';
+
+        return {error, interrupted: true, kind: 'turn_end', stopReason: 'error'}
+    }
+
+    return {interrupted: true, kind: 'turn_end', stopReason: 'interrupted'}
+}
+
+/**
+ * @summary Builds one normalized `turn_end` entry payload and interruption flag from a settled
+ * turn outcome.
+ * @param {Object}      [options={}]
+ * @param {String|null} [options.cancelledBy=null]
+ * @param {String|null} [options.error=null]
+ * @param {String|null} [options.stopReason='end_turn']
+ * @param {Object|null} [options.usage=null]
+ * @returns {{interrupted: Boolean, payload: Object}}
+ */
+export function buildTurnEndEntry({cancelledBy=null, error=null, stopReason='end_turn', usage=null}={}) {
+    const
+        resolvedStop = stopReason ?? 'end_turn',
+        interrupted  = Boolean(error) || resolvedStop === 'cancelled' || resolvedStop === 'interrupted',
+        payload      = {
+            kind      : 'turn_end',
+            stopReason: resolvedStop
+        };
+
+    if (cancelledBy) payload.cancelledBy = cancelledBy;
+    if (usage)       payload.usage       = usage;
+    if (error)       payload.error       = error;
+    if (interrupted) payload.interrupted = true;
+
+    return {interrupted, payload}
+}
+
+/**
  * @summary Splits prompt content (string or ACP content-block array) into concatenated plain text
  * and any trailing non-text blocks.
  * @param {String|Object[]} content

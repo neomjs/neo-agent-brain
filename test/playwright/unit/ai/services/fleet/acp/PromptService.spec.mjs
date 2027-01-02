@@ -1127,10 +1127,22 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
             const stopRecorded = readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: stopSessionId});
 
             expect(stopRecorded.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedStopped);
-            // Turn 1 ran and is recorded as a user message, never as undelivered.
+            // Turn 1 ran and is recorded as a user message, never as undelivered, with one interrupted turn_end
+            // matching between the live SSE stream and the persisted JSONL file.
             expect(stopRecorded.entries.filter(e => e.kind === 'message' && e.role === 'user')).toMatchObject([
                 {author: 'local:@operator-ra1', role: 'user', source: 'cockpit', text: `hold ${gateFile}`}
             ]);
+            const stopTurnEnds = stopRecorded.entries.filter(e => e.kind === 'turn_end');
+
+            expect(stopTurnEnds).toHaveLength(1);
+            expect(stopTurnEnds[0]).toMatchObject({
+                interrupted: true,
+                kind       : 'turn_end',
+                stopReason : 'interrupted',
+                turn       : 1
+            });
+            expect(stopTurnEnds[0].error).toBeUndefined();
+            expect(sseStop.entries).toEqual(stopRecorded.entries);
             sseStop.close();
 
             // Reopening the same session after trailing `undelivered` must not emit a spurious `turn_end`.
@@ -1181,9 +1193,20 @@ test.describe('Neo.ai.services.fleet.acp.PromptService', () => {
                 {author: 'local:@operator-ra1', kind: 'undelivered', reason: 'crashed', role: 'user', source: 'cockpit', text: 'say lost-on-crash'}
             ];
 
+            const crashRecorded  = readTranscript({agentId: 'seat-a', dir: crashTranscriptDir, sessionId: crashSessionId});
+            const crashTurnEnds  = crashRecorded.entries.filter(e => e.kind === 'turn_end');
+
             expect(sseCrash.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedCrashed);
-            expect(readTranscript({agentId: 'seat-a', dir: crashTranscriptDir, sessionId: crashSessionId})
-                .entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedCrashed);
+            expect(crashRecorded.entries.filter(e => e.kind === 'undelivered')).toMatchObject(expectedCrashed);
+            expect(crashTurnEnds).toHaveLength(1);
+            expect(crashTurnEnds[0]).toMatchObject({
+                interrupted: true,
+                kind       : 'turn_end',
+                stopReason : 'error',
+                turn       : 1
+            });
+            expect(crashTurnEnds[0].error).toContain('SIGKILL');
+            expect(sseCrash.entries).toEqual(crashRecorded.entries);
 
             await new Promise(resolve => setTimeout(resolve, 40));
             expect(unhandled).toEqual([])

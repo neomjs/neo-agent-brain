@@ -1035,7 +1035,7 @@ class Seat extends Base {
             child.stdout.destroy();
             child.stderr.destroy();
 
-            me.isDestroyed || me.onExit(`${me.connection.closeReason?.message ?? 'the agent is gone'}; it ended with ${signal ?? `code ${code}`}`)
+            me.isDestroyed || me.onExit(`${me.connection?.closeReason?.message ?? 'the agent is gone'}; it ended with ${signal ?? `code ${code}`}`)
         });
 
         try {
@@ -1067,10 +1067,14 @@ class Seat extends Base {
         me.exiting = true;
 
         try {
+            const rawReason = me.endState === 'stopped'
+                ? 'the seat was stopped'
+                : (typeof message === 'string' && message.trim() ? message.trim() : 'the agent process ended unexpectedly');
+
             Object.assign(me, {
                 child           : null,
                 connection      : null,
-                exitReason      : me.redact(me.endState === 'stopped' ? 'the seat was stopped' : message),
+                exitReason      : me.redact(rawReason),
                 lastForeignLines: connection?.foreignLines ?? 0,
                 pendingReload   : null,
                 queue           : preservingForReconnect ? queue : [],

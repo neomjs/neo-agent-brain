@@ -5,6 +5,8 @@ import Base                     from 'neo.mjs/src/core/Base.mjs';
 import {formatPermissionPrompt} from './permissionFormatting.mjs';
 import {
     boundTranscriptEntry,
+    buildSeatExitTurnEnd,
+    buildTurnEndEntry,
     cutLargeResult,
     describeStreamChunk,
     isDroppedUpdateKind,
@@ -177,6 +179,13 @@ class Transcript extends Base {
      */
     turn = 0
     /**
+     * Whether the current turn already emitted a `turn_end` record so trailing `turnEnd` events
+     * after seat exit, session close, or crash recovery never duplicate it.
+     * @member {Boolean} turnEnded=false
+     * @protected
+     */
+    turnEnded = false
+    /**
      * Whether a live turn started via {@link #onTurnStart} has not yet emitted a `turn_end` record.
      * @member {Boolean} turnOpen=false
      * @protected
@@ -201,7 +210,8 @@ class Transcript extends Base {
             me.flushAll({interrupted});
 
             if (interrupted && me.turnOpen) {
-                me.turnOpen = false;
+                me.turnOpen  = false;
+                me.turnEnded = true;
                 me.writeEntry({interrupted: true, kind: 'turn_end', stopReason: 'interrupted'})
             }
         }
@@ -224,9 +234,10 @@ class Transcript extends Base {
         me.openPlans.clear();
         me.openStreams           = [];
         me.sessionId             = null;
-        me.seq                    = 0;
-        me.turn                   = 0;
-        me.turnOpen               = false
+        me.seq                   = 0;
+        me.turn                  = 0;
+        me.turnEnded             = false;
+        me.turnOpen              = false
     }
 
     /**
@@ -666,11 +677,16 @@ class Transcript extends Base {
 
         if (state === 'failed' || state === 'stopped') {
             me.flushAll({interrupted: true});
+            me.inReplay = false;
 
             if (me.turnOpen) {
-                me.turnOpen = false;
-                me.writeEntry({interrupted: true, kind: 'turn_end', stopReason: 'interrupted'})
+                me.turnOpen  = false;
+                me.turnEnded = true;
+                me.writeEntry(buildSeatExitTurnEnd(state, me.seat?.exitReason));
+                me.enforceRetention()
             }
+
+            if (me.seq > 0) me.hasPriorEntries = true
         } else if (state === 'idle' && me.inReplay) {
             me.flushAll({interrupted: false});
             me.inReplay = false
@@ -724,25 +740,17 @@ class Transcript extends Base {
      * @protected
      */
     onTurnEnd({background=false, cancelledBy=null, error=null, sessionId, stopReason='end_turn', usage=null}={}) {
-        let me          = this,
-            interrupted = Boolean(error) || stopReason === 'cancelled';
+        let me = this;
 
         if (!me.ensureSession(sessionId)) return;
+        if (me.turnEnded && !me.turnOpen) return;
+
+        const {interrupted, payload} = buildTurnEndEntry({cancelledBy, error, stopReason, usage});
 
         me.flushAll({includeTools: !background || interrupted, interrupted});
-        me.inReplay = false;
-        me.turnOpen = false;
-
-        const payload = {
-            kind      : 'turn_end',
-            stopReason: stopReason ?? 'end_turn'
-        };
-
-        if (cancelledBy) payload.cancelledBy = cancelledBy;
-        if (usage)       payload.usage       = usage;
-        if (error)       payload.error       = error;
-        if (interrupted) payload.interrupted = true;
-
+        me.inReplay  = false;
+        me.turnEnded = true;
+        me.turnOpen  = false;
         me.writeEntry(payload);
         me.enforceRetention()
     }
@@ -787,6 +795,7 @@ class Transcript extends Base {
         me.flushedPrompt         = null;
         me.inReplay              = false;
         me.turn++;
+        me.turnEnded             = false;
         me.turnOpen              = true;
 
         const
@@ -973,7 +982,8 @@ class Transcript extends Base {
                     me.flushAll({interrupted: false});
                     me.activePromptMessageId = eventId;
                     me.flushedPrompt         = null;
-                    me.turn++
+                    me.turn++;
+                    me.turnEnded             = false
                 } else {
                     if (me.turn === 0) me.turn = 1;
 
@@ -1134,7 +1144,8 @@ class Transcript extends Base {
                 me.flushAll({interrupted: false});
                 me.activePromptMessageId = null;
                 me.flushedPrompt         = null;
-                me.turn++
+                me.turn++;
+                me.turnEnded             = false
             } else {
                 if (me.turn === 0) me.turn = 1;
 
@@ -1304,9 +1315,11 @@ class Transcript extends Base {
         me.sessionId       = sessionId;
         me.seq             = lastSeq;
         me.turn            = lastTurn;
+        me.turnEnded       = lastKind === 'turn_end' || lastKind === 'undelivered';
         me.turnOpen        = false;
 
-        if (lastSeq > 0 && lastTurn > 0 && lastKind !== 'turn_end' && lastKind !== 'undelivered' && !lastReplayed) {
+        if (lastSeq > 0 && lastTurn > 0 && !me.turnEnded && !lastReplayed) {
+            me.turnEnded = true;
             me.writeEntry({
                 interrupted: true,
                 kind       : 'turn_end',

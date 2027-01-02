@@ -402,7 +402,7 @@ class Usage extends Base {
             })
         } else {
             const
-                cleanCompletion = !error && stopReason !== 'cancelled' && stopReason !== 'max_tokens',
+                cleanCompletion = !error && stopReason !== 'cancelled' && stopReason !== 'interrupted' && stopReason !== 'max_tokens',
                 contextCapacity = contextChanged && me.context
                     ? {
                         context   : {percentUsed: me.context.percentUsed, size: me.context.size, used: me.context.used},
