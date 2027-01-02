@@ -509,12 +509,12 @@ test.describe('devFleetServer real-server ACP promptSeat + cancelSeatTurn + SSE 
 
         expect((await call('startAgent', seatId)).result).toMatchObject({id: seatId, running: true, state: 'running'});
 
-        const sse = await openSseClient(`${baseUrl}/fleet/seats/${seatId}/stream`, {
-            Authorization: `Bearer ${bearer}`
-        });
+        const
+            sse  = await openSseClient(`${baseUrl}/fleet/seats/${seatId}/stream`, {Authorization: `Bearer ${bearer}`}),
+            sse2 = await openSseClient(`${baseUrl}/fleet/seats/${seatId}/stream`, {Authorization: `Bearer ${bearer}`});
 
-        sseClients.push(sse);
-        expect(sse.status).toBe(200);
+        sseClients.push(sse, sse2);
+        expect([sse.status, sse2.status]).toEqual([200, 200]);
 
         const
             lineChunk   = 'Real devFleetServer long answer line with markdown `code` and unicode — ok.\n',
@@ -525,26 +525,33 @@ test.describe('devFleetServer real-server ACP promptSeat + cancelSeatTurn + SSE 
         expect(longAnswer.length).toBe(20018);
         expect(longPrompt.length).toBe(20018);
 
-        // Turn 1: fixture `say` streams the 20,018-character answer back in pieces.
+        // Turn 1: both concurrent SSE streams for the same viewer receive live chunks and entries.
         expect((await call('promptSeat', {agentId: seatId, text: `say ${longAnswer}`})).result).toEqual({
             agentId: seatId,
             ok     : true,
             status : 'started'
         });
 
-        await expect.poll(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 1), {timeout: 10_000}).toBe(true);
+        await expect.poll(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 1),  {timeout: 10_000}).toBe(true);
+        await expect.poll(() => sse2.entries.some(e => e.kind === 'turn_end' && e.turn === 1), {timeout: 10_000}).toBe(true);
+        expect(sse.chunks.length).toBeGreaterThan(0);
+        expect(sse2.chunks.length).toBeGreaterThan(0);
 
-        // Turn 2: exact 20,018-character user prompt.
+        // Closing the first stream leaves the second stream open and live for Turn 2.
+        sse.close();
+
+        // Turn 2: exact 20,018-character user prompt observed live on the surviving second stream.
         expect((await call('promptSeat', {agentId: seatId, text: longPrompt})).result).toEqual({
             agentId: seatId,
             ok     : true,
             status : 'started'
         });
 
-        await expect.poll(() => sse.entries.some(e => e.kind === 'turn_end' && e.turn === 2), {timeout: 10_000}).toBe(true);
+        await expect.poll(() => sse2.entries.some(e => e.kind === 'turn_end' && e.turn === 2), {timeout: 10_000}).toBe(true);
+        expect(sse.entries.some(e => e.turn === 2)).toBe(false);
 
         const
-            sessionId     = sse.entries.find(e => e.sessionId)?.sessionId,
+            sessionId     = sse2.entries.find(e => e.sessionId)?.sessionId,
             readBack      = await call('readTranscript', {agentId: seatId, sessionId}),
             transcriptDir = path.join(agentsRoot, seatId, 'transcripts'),
             fileEntries   = fs.readFileSync(path.join(transcriptDir, `${sessionId}.jsonl`), 'utf8')
@@ -554,14 +561,16 @@ test.describe('devFleetServer real-server ACP promptSeat + cancelSeatTurn + SSE 
 
         expect(readBack.ok, JSON.stringify(readBack)).toBe(true);
 
-        for (const [label, list] of [['live SSE', sse.entries], ['readTranscript', readBack.result.entries], ['jsonl file', fileEntries]]) {
-            const
-                turn1Agent = list.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 1),
-                turn2User  = list.find(e => e.kind === 'message' && e.role === 'user'  && e.turn === 2);
+        for (const [label, list] of [['live SSE #1 (turn 1)', sse.entries], ['live SSE #2', sse2.entries], ['readTranscript', readBack.result.entries], ['jsonl file', fileEntries]]) {
+            const turn1Agent = list.find(e => e.kind === 'message' && e.role === 'agent' && e.turn === 1);
 
             expect(typeof turn1Agent.text, `${label} turn 1 agent text`).toBe('string');
             expect(turn1Agent.text.length, `${label} turn 1 agent length`).toBe(20018);
             expect(turn1Agent.text, `${label} turn 1 agent content`).toBe(longAnswer);
+
+            if (label === 'live SSE #1 (turn 1)') continue;
+
+            const turn2User = list.find(e => e.kind === 'message' && e.role === 'user' && e.turn === 2);
 
             expect(typeof turn2User.text, `${label} turn 2 user text`).toBe('string');
             expect(turn2User.text.length, `${label} turn 2 user length`).toBe(20018);

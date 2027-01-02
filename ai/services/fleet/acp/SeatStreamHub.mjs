@@ -146,7 +146,7 @@ class SeatStreamHub extends Base {
          */
         now: Date.now,
         /**
-         * Stalled-drain and post-eviction wedged-socket grace window (ms).
+         * Post-gap wedged-socket eviction grace window (ms).
          * @member {Number} stallEvictMs=5000
          */
         stallEvictMs: 5_000
