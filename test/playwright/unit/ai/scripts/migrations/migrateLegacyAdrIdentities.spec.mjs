@@ -38,6 +38,7 @@ let
     AdrSource,
     GRAPH_NODE_WRITER_INVENTORY,
     MIGRATION_PHASES,
+    SQLiteStorage,
     composeDefaultMigrationStores,
     computeMigrationContentHash,
     createAdrMigrationBackup,
@@ -281,16 +282,16 @@ function createMockChromaClient(options = {}) {
 }
 
 /** @summary Seeds a disposable SQLite database, vectorStore Map, and kbStore Map with the 41-record pre-migration census state. */
-function createSeededDisposableStores() {
+function createSeededDisposableStores({db = null, seedDefaultEdges = true} = {}) {
     const
-        db          = new Database(':memory:'),
+        targetDb    = db || new Database(':memory:'),
         vectorStore = new Map(),
         kbStore     = new Map();
 
-    ensureMigrationTables(db);
+    if (!db) ensureMigrationTables(targetDb);
     const
-        insertNode = db.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)'),
-        insertEdge = db.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)');
+        insertNode = targetDb.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)'),
+        insertEdge = targetDb.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)');
 
     const nonAdrNodes = [
         {id: 'session:neo_recovery', label: 'SESSION', type: 'SESSION', semanticVectorId: SHARED_SUMMARY, properties: {title: 'Recovery Session'}},
@@ -336,46 +337,49 @@ function createSeededDisposableStores() {
     vectorStore.set(SHARED_SUMMARY, {id: SHARED_SUMMARY, embedding: [0.5, 0.6, 0.7], ownerId: 'session:neo_recovery'});
     kbStore.set('guide:unrelated-doc', {id: 'guide:unrelated-doc', embedding: [0.2, 0.3, 0.4], type: 'guide', title: 'Unrelated Guide'});
 
-    const adr0006Canonical = REVIEWED_41_ADR_MIGRATION_MANIFEST.find(e => e.adrNumber === '0006').canonicalKey;
-    insertEdge.run('edge-legacy-0006-1', 'adr-0006', 'ISSUE:neomjs/neo#11377', 'GOVERNS', JSON.stringify({
-        id        : 'edge-legacy-0006-1',
-        source    : 'adr-0006',
-        target    : 'ISSUE:neomjs/neo#11377',
-        type      : 'GOVERNS',
-        weight    : 1,
-        properties: {origin: '#11377', provenance: [{step: 'legacy-ingest-1'}]}
-    }));
-    insertEdge.run('edge-existing-canonical-0006', adr0006Canonical, 'ISSUE:neomjs/neo#11377', 'GOVERNS', JSON.stringify({
-        id        : 'edge-existing-canonical-0006',
-        source    : adr0006Canonical,
-        target    : 'ISSUE:neomjs/neo#11377',
-        type      : 'GOVERNS',
-        weight    : 2,
-        properties: {origin: 'ISSUE:neomjs/neo#11377', provenance: [{step: 'pre-existing-canonical'}]}
-    }));
-    insertEdge.run('edge-0018-cites-0006', 'adr-0018', 'adr-0006', 'CITES_AUTHORITY', JSON.stringify({
-        id        : 'edge-0018-cites-0006',
-        source    : 'adr-0018',
-        target    : 'adr-0006',
-        type      : 'CITES_AUTHORITY',
-        weight    : 1,
-        properties: {origin: 'adr-0018', provenance: [{step: 'citation-extract'}]}
-    }));
-    insertEdge.run('edge-unrelated', 'session:neo_recovery', 'vessel-workspace', 'MENTIONS', JSON.stringify({
-        id        : 'edge-unrelated',
-        source    : 'session:neo_recovery',
-        target    : 'vessel-workspace',
-        type      : 'MENTIONS',
-        weight    : 1,
-        properties: {keep: true}
-    }));
+    if (seedDefaultEdges) {
+        const adr0006Canonical = REVIEWED_41_ADR_MIGRATION_MANIFEST.find(e => e.adrNumber === '0006').canonicalKey;
+        insertEdge.run('edge-legacy-0006-1', 'adr-0006', 'ISSUE:neomjs/neo#11377', 'GOVERNS', JSON.stringify({
+            id        : 'edge-legacy-0006-1',
+            source    : 'adr-0006',
+            target    : 'ISSUE:neomjs/neo#11377',
+            type      : 'GOVERNS',
+            weight    : 1,
+            properties: {origin: '#11377', provenance: [{step: 'legacy-ingest-1'}]}
+        }));
+        insertEdge.run('edge-existing-canonical-0006', adr0006Canonical, 'ISSUE:neomjs/neo#11377', 'GOVERNS', JSON.stringify({
+            id        : 'edge-existing-canonical-0006',
+            source    : adr0006Canonical,
+            target    : 'ISSUE:neomjs/neo#11377',
+            type      : 'GOVERNS',
+            weight    : 2,
+            properties: {origin: 'ISSUE:neomjs/neo#11377', provenance: [{step: 'pre-existing-canonical'}]}
+        }));
+        insertEdge.run('edge-0018-cites-0006', 'adr-0018', 'adr-0006', 'CITES_AUTHORITY', JSON.stringify({
+            id        : 'edge-0018-cites-0006',
+            source    : 'adr-0018',
+            target    : 'adr-0006',
+            type      : 'CITES_AUTHORITY',
+            weight    : 1,
+            properties: {origin: 'adr-0018', provenance: [{step: 'citation-extract'}]}
+        }));
+        insertEdge.run('edge-unrelated', 'session:neo_recovery', 'vessel-workspace', 'MENTIONS', JSON.stringify({
+            id        : 'edge-unrelated',
+            source    : 'session:neo_recovery',
+            target    : 'vessel-workspace',
+            type      : 'MENTIONS',
+            weight    : 1,
+            properties: {keep: true}
+        }));
+    }
 
-    return {db, vectorStore, kbStore};
+    return {db: targetDb, vectorStore, kbStore};
 }
 
 test.describe('migrateLegacyAdrIdentities (#1014 / #1237)', () => {
     test.beforeAll(async () => {
-        AdrSource = (await import('../../../../../../ai/services/knowledge-base/source/AdrSource.mjs')).default;
+        AdrSource     = (await import('../../../../../../ai/services/knowledge-base/source/AdrSource.mjs')).default;
+        SQLiteStorage = (await import('../../../../../../ai/graph/storage/SQLite.mjs')).default;
         ({GRAPH_NODE_WRITER_INVENTORY} = await import('../../../../../../ai/services/memory-core/GraphService.mjs'));
         ({
             MIGRATION_PHASES,
@@ -448,11 +452,11 @@ test.describe('migrateLegacyAdrIdentities (#1014 / #1237)', () => {
 
         expect(manifestStats.loc).toBeLessThanOrEqual(270);
         expect(scriptStats.loc).toBeLessThanOrEqual(1950);
-        expect(specStats.loc).toBeLessThanOrEqual(1200);
+        expect(specStats.loc).toBeLessThanOrEqual(1300);
         expect(scriptStats.over160Cnt).toBe(0);
         expect(specStats.over160Cnt).toBe(0);
-        expect(5054 - (manifestStats.loc + scriptStats.loc + specStats.loc)).toBeGreaterThanOrEqual(1700);
-        expect(212550 - (manifestStats.bytes + scriptStats.bytes + specStats.bytes)).toBeGreaterThanOrEqual(47000);
+        expect(5054 - (manifestStats.loc + scriptStats.loc + specStats.loc)).toBeGreaterThanOrEqual(1580);
+        expect(212550 - (manifestStats.bytes + scriptStats.bytes + specStats.bytes)).toBeGreaterThanOrEqual(39000);
 
         const byNamespace = {
             'neomjs/neo-agent-brain'      : 0,
@@ -1153,5 +1157,125 @@ test.describe('migrateLegacyAdrIdentities (#1014 / #1237)', () => {
             sourceProbe    : liveProbe,
             readerContext  : missingStageReaderContext
         })).toThrow(expect.objectContaining({code: 'ADR_MIGRATION_READER_PRECONDITION_FAILED'}));
+    });
+
+    test(
+        'AC9 (#3170): preserves edges under real SQLite.mjs PRAGMA foreign_keys = ON + ON DELETE CASCADE ' +
+        'for pure legacy and post-ingest canonical coexistence',
+        async () => {
+        const
+            adr0006Key    = REVIEWED_41_ADR_MIGRATION_MANIFEST.find(e => e.adrNumber === '0006').canonicalKey,
+            adr0018Key    = REVIEWED_41_ADR_MIGRATION_MANIFEST.find(e => e.adrNumber === '0018').canonicalKey,
+            sourceProbe   = createCompliantSourceProbe(),
+            readerContext = createCompliantReaderContext(),
+            tmpDir        = await fs.mkdtemp(path.join(os.tmpdir(), 'adr-fk-3170-')),
+            openRealDb    = async () => {
+                const storage = Neo.create(SQLiteStorage, {dbPath: ':memory:'});
+                await storage.initAsync();
+                return storage.db;
+            },
+            putEdge = (db, id, source, target, type, extra = {}) => {
+                db.prepare('INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)').run(
+                    id, source, target, type, JSON.stringify({id, source, target, type, weight: 1, properties: {}, ...extra})
+                );
+            },
+            listTuples = db => db.prepare('SELECT source, target, type FROM Edges ORDER BY source, target, type')
+                .all().map(r => `${r.source}|${r.target}|${r.type}`);
+
+        const dbA = await openRealDb();
+        const dbB = await openRealDb();
+
+        try {
+            // Scenario A: pure legacy ADR nodes + incoming, outgoing, legacy-to-legacy, self-ref, and unrelated edges
+            expect(dbA.pragma('foreign_keys', {simple: true})).toBe(1);
+            expect(dbA.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'Edges'").get().sql)
+                .toContain('ON DELETE CASCADE');
+
+            const storesA = createSeededDisposableStores({db: dbA, seedDefaultEdges: false});
+            putEdge(dbA, 'e-out-0006', 'adr-0006', 'ISSUE:neomjs/neo#11377', 'GOVERNS', {properties: {origin: '#11377'}});
+            putEdge(dbA, 'e-in-0006', 'session:neo_recovery', 'adr-0006', 'MENTIONS');
+            putEdge(dbA, 'e-leg-leg', 'adr-0018', 'adr-0006', 'CITES_AUTHORITY', {properties: {origin: 'adr-0018'}});
+            putEdge(dbA, 'e-self-0006', 'adr-0006', 'adr-0006', 'SELF_REF');
+            putEdge(dbA, 'e-unrel-a', 'session:neo_recovery', 'vessel-workspace', 'MENTIONS');
+
+            const resA = await migrateLegacyAdrIdentities({
+                db: dbA, vectorStore: storesA.vectorStore, kbStore: storesA.kbStore,
+                apply: true, sourceProbe, readerContext
+            });
+            expect(resA).toMatchObject({applied: true, phase: 'completed', migratedNodesCount: 41, rewrittenEdgesCount: 4});
+            expect(dbA.prepare("SELECT id FROM Nodes WHERE id LIKE 'adr-%'").all()).toHaveLength(0);
+            expect(dbA.prepare("SELECT id FROM Nodes WHERE id LIKE 'adr:%'").all()).toHaveLength(41);
+            expect(listTuples(dbA)).toEqual([
+                `${adr0006Key}|ISSUE:neomjs/neo#11377|GOVERNS`,
+                `${adr0006Key}|${adr0006Key}|SELF_REF`,
+                `${adr0018Key}|${adr0006Key}|CITES_AUTHORITY`,
+                `session:neo_recovery|${adr0006Key}|MENTIONS`,
+                'session:neo_recovery|vessel-workspace|MENTIONS'
+            ].sort());
+            expect(dbA.pragma('foreign_key_check')).toEqual([]);
+
+            // Scenario B: post-ingest canonical coexistence + colliding/non-colliding edges + FK-safe backup restore
+            const
+                storesB    = createSeededDisposableStores({db: dbB, seedDefaultEdges: false}),
+                backupPath = path.join(tmpDir, 'fk-coexist-backup.json');
+
+            dbB.prepare('INSERT INTO Nodes (id, user_id, data) VALUES (?, ?, ?)').run(
+                adr0006Key, 'ingest-owner', JSON.stringify({id: adr0006Key, label: 'ADR', properties: {adrNumber: '0006'}})
+            );
+            dbB.prepare('INSERT INTO Nodes (id, data) VALUES (?, ?)').run(
+                adr0018Key, JSON.stringify({id: adr0018Key, label: 'ADR', properties: {adrNumber: '0018'}})
+            );
+            putEdge(dbB, 'e-leg-0006', 'adr-0006', 'ISSUE:neomjs/neo#11377', 'GOVERNS', {
+                weight: 1, properties: {origin: '#11377', provenance: [{step: 'legacy-1'}]}
+            });
+            putEdge(dbB, 'e-can-0006', adr0006Key, 'ISSUE:neomjs/neo#11377', 'GOVERNS', {
+                weight: 2, properties: {origin: 'ISSUE:neomjs/neo#11377', provenance: [{step: 'canon-1'}]}
+            });
+            putEdge(dbB, 'e-can-out', adr0006Key, 'vessel-workspace', 'APPLIES_TO');
+            putEdge(dbB, 'e-can-in', 'ISSUE:neomjs/neo#11377', adr0018Key, 'REFERENCES');
+            putEdge(dbB, 'e-mix-lc', 'adr-0018', adr0006Key, 'CITES_AUTHORITY');
+            putEdge(dbB, 'e-mix-cl', adr0018Key, 'adr-0006', 'SUPERSEDES');
+            putEdge(dbB, 'e-in-leg', 'session:neo_recovery', 'adr-0006', 'MENTIONS');
+            putEdge(dbB, 'e-unrel-b', 'session:neo_recovery', 'vessel-workspace', 'MENTIONS');
+
+            const resB = await migrateLegacyAdrIdentities({
+                db: dbB, vectorStore: storesB.vectorStore, kbStore: storesB.kbStore,
+                apply: true, backupPath, sourceProbe, readerContext
+            });
+            expect(resB).toMatchObject({applied: true, phase: 'completed', migratedNodesCount: 41, rewrittenEdgesCount: 4, mergedEdgesCount: 1});
+            expect(dbB.prepare("SELECT id FROM Nodes WHERE id LIKE 'adr-%'").all()).toHaveLength(0);
+            expect(dbB.prepare("SELECT id FROM Nodes WHERE id LIKE 'adr:%'").all()).toHaveLength(41);
+            expect(dbB.prepare('SELECT user_id FROM Nodes WHERE id = ?').get(adr0006Key).user_id).toBe('ingest-owner');
+            expect(listTuples(dbB)).toEqual([
+                `ISSUE:neomjs/neo#11377|${adr0018Key}|REFERENCES`,
+                `${adr0006Key}|ISSUE:neomjs/neo#11377|GOVERNS`,
+                `${adr0006Key}|vessel-workspace|APPLIES_TO`,
+                `${adr0018Key}|${adr0006Key}|CITES_AUTHORITY`,
+                `${adr0018Key}|${adr0006Key}|SUPERSEDES`,
+                `session:neo_recovery|${adr0006Key}|MENTIONS`,
+                'session:neo_recovery|vessel-workspace|MENTIONS'
+            ].sort());
+
+            const mergedGov = JSON.parse(dbB.prepare(
+                'SELECT data FROM Edges WHERE source = ? AND target = ? AND type = ?'
+            ).get(adr0006Key, 'ISSUE:neomjs/neo#11377', 'GOVERNS').data);
+            expect(mergedGov.weight).toBe(2);
+            expect(mergedGov.properties.provenance).toEqual([{step: 'canon-1'}, {step: 'legacy-1'}]);
+            expect(mergedGov.properties.migratedFromEdgeIds).toEqual(expect.arrayContaining(['e-can-0006', 'e-leg-0006']));
+            expect(dbB.pragma('foreign_key_check')).toEqual([]);
+
+            const restored = restoreAdrMigrationBackup({
+                db: dbB, vectorStore: storesB.vectorStore, kbStore: storesB.kbStore, backupPath
+            });
+            expect(restored.restored).toBe(true);
+            expect(dbB.prepare('SELECT id FROM Edges ORDER BY id').all().map(r => r.id)).toEqual([
+                'e-can-0006', 'e-can-in', 'e-can-out', 'e-in-leg', 'e-leg-0006', 'e-mix-cl', 'e-mix-lc', 'e-unrel-b'
+            ]);
+            expect(dbB.pragma('foreign_key_check')).toEqual([]);
+        } finally {
+            dbA.close();
+            dbB.close();
+            await fs.remove(tmpDir);
+        }
     });
 });
