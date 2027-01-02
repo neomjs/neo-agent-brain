@@ -67,7 +67,7 @@ test.describe('IssueService.createIssue in a repository that owes a look back', 
         });
         expect(posts).toEqual([]);
         expect(answer.message).toMatch(/^No new ticket in neomjs\/neo-agent-brain: its look back was due on 2027-01-03, and @neo-gpt-emmy owes it \(row look-back-neo-2027-01-03\)\./);
-        expect(answer.message).toMatch(/ node tools\/look-back\/facts\.mjs 2027-01-02T00:05:00Z 2027-01-04T00:05:00Z neo-agent-brain --loose$/);
+        expect(answer.message).toMatch(/ node tools\/look-back\/facts\.mjs 2027-01-01T20:00:00Z 2027-01-03T20:00:00Z neo-agent-brain neo --loose$/);
         expect(queries).toEqual([{query: GET_FILE_TEXT, variables: {owner: 'neomjs', repo: 'business', expression: 'HEAD:strategy/dated-items.json'}}])
     });
 
@@ -82,7 +82,21 @@ test.describe('IssueService.createIssue in a repository that owes a look back', 
         const answer = await create(register(lookBack({state: 'receipted'})), {}, '2027-01-06T08:00:00.000Z');
 
         expect(answer.code).toBe('LOOK_BACK_OVERDUE');
-        expect(answer.message).toContain('was due on 2027-01-05, and nobody has opened it since the last one (row look-back-neo-2027-01-03).')
+        expect(answer.message).toContain('was due on 2027-01-05, and nobody has opened it since the last one (row look-back-neo-2027-01-03). Open its row along with the page.');
+        expect(answer.message).toContain(' 2027-01-03T20:00:00Z 2027-01-05T20:00:00Z ')
+    });
+
+    test('however late it is written, a round keeps its own window and every repository of its page', async () => {
+        const first = (await create(register(lookBack()))).message, late = (await create(register(lookBack()), {repo: 'neomjs/neo'}, '2027-01-09T15:00:00.000Z')).message;
+
+        expect(late.split(' The first step')[1]).toBe(first.split(' The first step')[1])
+    });
+
+    test('a date that was moved says from when it counts', async () => {
+        const answer = await create(register(lookBack({due: '2027-01-20'})), {}, '2027-01-05T08:00:00.000Z');
+
+        expect(answer).toMatchObject({code: 'LOOK_BACK_OVERDUE', lookBack: {due: '2027-01-04'}});
+        expect(answer.message).toContain('was due on 2027-01-04, two days after it was opened, whatever its row says now, and @neo-gpt-emmy owes it')
     });
 
     test('a register that can\'t be read stops nobody, and the answer says no more than that', async () => {

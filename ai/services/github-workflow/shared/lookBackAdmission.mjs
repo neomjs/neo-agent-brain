@@ -1,5 +1,5 @@
-import {findOverdueLookBack, parseDatedItems} from '../../graph/datedItemsSection.mjs';
-import {validateAdmissionException}           from './issueStockAdmission.mjs';
+import {LOOK_BACK_DAYS, findOverdueLookBack, parseDatedItems} from '../../graph/datedItemsSection.mjs';
+import {validateAdmissionException}                           from './issueStockAdmission.mjs';
 
 /**
  * A repository gets no new ticket while it owes a look back: was the work of the last days worth it, and what stops
@@ -19,10 +19,13 @@ export const LOOK_BACK_REGISTERS = Object.freeze({
 });
 
 /**
- * How far a look back looks back.
- * @type {Number}
+ * @summary The moment at which a round is cut on its day. Every round has its own window, however late it is written, so
+ * that none of them leaves a gap to the next.
+ * @param {String} due `YYYY-MM-DD`
+ * @param {Number} [days=0] How many days later.
+ * @returns {String}
  */
-const WINDOW_MS = 48 * 60 * 60 * 1000;
+const cut = (due, days = 0) => `${new Date(Date.parse(due) + days * 86_400_000).toISOString().slice(0, 10)}T20:00:00Z`;
 
 /**
  * @summary Returns the register of an owner, or `null` for one without look backs.
@@ -67,8 +70,9 @@ export async function checkLookBackAdmission({admissionException, now = new Date
     if (!valid) return {admitted: false, error: 'Invalid Admission Exception', code, message, lookBack};
     if (present) return {admitted: true, lookBack: {...lookBack, status: 'admitted-exception', exception: normalized}};
 
-    const until  = new Date(now),
-          moment = at => `${new Date(at).toISOString().slice(0, 19)}Z`;
+    const debt = opened
+        ? `${due === row.due ? '' : `two days after it was opened, whatever its row says now, `}and @${row.owner} owes it (row ${row.id}).`
+        : `and nobody has opened it since the last one (row ${row.id}). Open its row along with the page.`;
 
     return {
         admitted: false,
@@ -76,11 +80,10 @@ export async function checkLookBackAdmission({admissionException, now = new Date
         code    : 'LOOK_BACK_OVERDUE',
         lookBack,
         message : [
-            `No new ticket in ${owner}/${repo}: its look back was due on ${due}, and ` +
-                (opened ? `@${row.owner} owes it (row ${row.id}).` : `nobody has opened it since the last one (row ${row.id}).`),
+            `No new ticket in ${owner}/${repo}: its look back was due on ${due}, ${debt}`,
             'Any seat that built nothing there can write it.',
             'An urgent ticket passes with an admissionException ({category, reason, owner}).',
-            `The first step, in ${owner}/${register.repo}: node ${register.facts} ${moment(until - WINDOW_MS)} ${moment(until)} ${repo} --loose`
+            `The first step, in ${owner}/${register.repo}: node ${register.facts} ${cut(due, -LOOK_BACK_DAYS)} ${cut(due)} ${row.repositories.join(' ')} --loose`
         ].join(' ')
     }
 }
