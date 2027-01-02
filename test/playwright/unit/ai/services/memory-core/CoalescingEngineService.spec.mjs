@@ -1721,11 +1721,12 @@ test.describe('CoalescingEngineService', () => {
         });
 
         test('a seat that an open P0 binds is woken by a peer and not by its own work elsewhere, and its digest carries the P0', async () => {
-            const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 0}}),
-                  ask = async (resolveOpenP0, logId) => {
+            // both wakes ride one flush
+            const sub = buildSubscription({harnessTargetMetadata: {coalesceWindow: 30}}),
+                  ask = async (resolveOpenP0, logId, resolveOpenWork = () => null) => {
                       deliverCalls.length = 0;
                       CoalescingEngineService.clearAll();
-                      CoalescingEngineService.configure(dispatchDefaults, {nowFn: () => NOW_MS, resolveOpenWork: () => null, resolveOpenP0});
+                      CoalescingEngineService.configure(dispatchDefaults, {nowFn: () => NOW_MS, resolveOpenWork, resolveOpenP0});
                       CoalescingEngineService.enqueue(sub, buildEnvelope('wake/sent_to_me', {
                           messageId: 'MESSAGE:closeout',
                           from     : '@system',
@@ -1748,7 +1749,15 @@ test.describe('CoalescingEngineService', () => {
             expect(bound.sourceEventIds).toEqual(['MESSAGE:peer']);
             // the host prints the row and needs no more of a private register
             expect(bound.p0).toEqual({id: 'p0-fire', item: 'the fire'});
-            expect(new Set(asked)).toEqual(new Set([sub.agentIdentity]));
+            // one answer for the filter and the text: a P0 that closes in between can't split them
+            expect(asked).toEqual([sub.agentIdentity]);
+
+            // without the seat's copy, what is its own by kind is held all the same
+            for (const resolveOpenWork of [null, () => { throw new Error('no copy') }]) {
+                const payloads = await ask(() => ({id: 'p0-fire', item: 'the fire'}), 915, resolveOpenWork);
+
+                expect(payloads.map(({sourceEventIds, p0}) => [sourceEventIds, p0.id])).toEqual([[['MESSAGE:peer'], 'p0-fire']])
+            }
 
             // no P0, and a reader that fails: both wakes, and the digest of today
             for (const resolveOpenP0 of [() => null, () => { throw new Error('the fire') }, null]) {

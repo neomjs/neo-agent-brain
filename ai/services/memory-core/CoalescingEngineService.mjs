@@ -796,7 +796,10 @@ class CoalescingEngineService extends Base {
             return;
         }
 
-        const surviving = this._reconcileSupersededOpenWorkWakes(subscription, readSurviving, now);
+        // Read once: the same answer decides which wakes the P0 holds back and how the digest ends.
+        const
+            p0        = this.openP0Of(subscription.agentIdentity),
+            surviving = this._reconcileSupersededOpenWorkWakes(subscription, readSurviving, now, p0);
 
         if (surviving.length === 0) {
             this.coalesceState.delete(subscriptionId);
@@ -873,6 +876,7 @@ class CoalescingEngineService extends Base {
             digest          = this._buildDigestEnvelope(subscription, surviving, effectiveFirstQueuedAt, {
                 unopenableEvents,
                 now,
+                p0,
                 urgent: hasSurvivingUrgent
             }),
             dispatchPromise = this._dispatch(subscription, digest)
@@ -1085,28 +1089,28 @@ class CoalescingEngineService extends Base {
 
     /**
      * @summary Drops queued open-work wakes provably superseded by a strictly newer, complete
-     * `openWorkCopyStore` snapshot, and those an open P0 holds back ({@link #openP0Of}). Fail-safe on missing reader,
-     * partial/stale snapshot, or throw.
+     * `openWorkCopyStore` snapshot, and those an open P0 holds back. Fail-safe on missing reader, partial/stale
+     * snapshot, or throw: without a snapshot nothing is superseded, and the P0 still holds what is the seat's own by kind.
      * @protected
-     * @param {Object}   subscription Owning cached subscription.
-     * @param {Object[]} events       Surviving wake envelopes after age and read-state passes.
-     * @param {Number}   [now=this.nowFn()] Current epoch ms.
+     * @param {Object}      subscription Owning cached subscription.
+     * @param {Object[]}    events       Surviving wake envelopes after age and read-state passes.
+     * @param {Number}      [now=this.nowFn()] Current epoch ms.
+     * @param {Object|null} [p0=null]    This flush's {@link #openP0Of}.
      * @returns {Object[]} Surviving envelopes in arrival order.
      */
-    _reconcileSupersededOpenWorkWakes(subscription, events, now = this.nowFn()) {
-        if (!this.resolveOpenWork || !subscription.agentIdentity) return events;
+    _reconcileSupersededOpenWorkWakes(subscription, events, now = this.nowFn(), p0 = null) {
+        if (!this.resolveOpenWork && !p0 || !subscription.agentIdentity) return events;
         if (!events.some(event => event?.eventType === 'wake/sent_to_me' && event.payload?.openWork)) return events;
 
         let openWork = null;
 
         try {
-            openWork = this.resolveOpenWork(subscription.agentIdentity, {now})
+            openWork = this.resolveOpenWork?.(subscription.agentIdentity, {now}) ?? null
         } catch (error) {
-            logger.warn?.(`[CoalescingEngine] open-work lookup failed for ${subscription.agentIdentity}; keeping queued wakes: ${error.message}`);
-            return events
+            logger.warn?.(`[CoalescingEngine] open-work lookup failed for ${subscription.agentIdentity}; no queued wake counts as superseded: ${error.message}`)
         }
 
-        const {eligible, suppressed} = partitionSupersededOpenWorkWakes(events, openWork, this.openP0Of(subscription.agentIdentity));
+        const {eligible, suppressed} = partitionSupersededOpenWorkWakes(events, openWork, p0);
 
         if (suppressed.length === 0) return events;
 
@@ -1139,10 +1143,11 @@ class CoalescingEngineService extends Base {
      * @param {Set<Object>} [options.unopenableEvents] Positively-missing MESSAGE events which count
      * but cannot become the `latest` pointer.
      * @param {Number} [options.now] Epoch ms when the digest is emitted.
+     * @param {Object|null} [options.p0] The open P0 that binds the seat ({@link #openP0Of}).
      * @param {Boolean} [options.urgent] Explicit surviving urgency verdict.
      * @returns {Object} Digest envelope
      */
-    _buildDigestEnvelope(subscription, events, firstQueuedAt, {unopenableEvents = new Set(), now = this.nowFn(), urgent} = {}) {
+    _buildDigestEnvelope(subscription, events, firstQueuedAt, {unopenableEvents = new Set(), now = this.nowFn(), p0 = null, urgent} = {}) {
         const breakdown = {
             sent_to_me        : {count: 0, latest: null, latestTs: null, highestPriority: 'normal'},
             task_state_changed: {count: 0, latest: null, latestTs: null},
@@ -1240,7 +1245,6 @@ class CoalescingEngineService extends Base {
 
         const
             emittedAt      = new Date(now),
-            p0             = this.openP0Of(subscription.agentIdentity),
             isUrgent       = urgent ?? events.some(evt => !unopenableEvents.has(evt) && isUrgentWakeEvent(evt, now)),
             eventId        = `wake-digest:${crypto
                 .createHash('sha256')
