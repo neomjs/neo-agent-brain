@@ -973,7 +973,8 @@ class Transcript extends Base {
                     me.flushAll({interrupted: false});
                     me.activePromptMessageId = eventId;
                     me.flushedPrompt         = null;
-                    me.turn++
+                    me.turn++;
+                    if (!replay) me.turnOpen = true
                 } else {
                     if (me.turn === 0) me.turn = 1;
 
@@ -1134,7 +1135,8 @@ class Transcript extends Base {
                 me.flushAll({interrupted: false});
                 me.activePromptMessageId = null;
                 me.flushedPrompt         = null;
-                me.turn++
+                me.turn++;
+                if (!replay) me.turnOpen = true
             } else {
                 if (me.turn === 0) me.turn = 1;
 
