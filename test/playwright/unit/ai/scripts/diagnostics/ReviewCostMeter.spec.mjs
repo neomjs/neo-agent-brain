@@ -366,6 +366,46 @@ test.describe('review-cost-meter (#15257)', () => {
         expect(enforcement.stratum).toBe('enforcement-security-adjacent');
     });
 
+    test('ignores Previous Required Actions Audit and fenced headings when extracting findings', () => {
+        const followupWithAction = analyzeReviewCost({
+            reviews: [review({
+                body: [
+                    '### ✅ Previous Required Actions Audit',
+                    '- [ ] RA-1: Contract boundary already audited',
+                    '```markdown',
+                    '### 📋 Required Actions',
+                    '- [ ] RA-99: Fenced metadata example',
+                    '```',
+                    '### 📋 Required Actions',
+                    '- [ ] RA-2: Keep input order stable before mutation',
+                    '### 📨 Hand-Off',
+                    '- [ ] Post-section checkbox must not count'
+                ].join('\n'),
+                commit     : 'aaa1111',
+                submittedAt: '2026-07-16T10:00:00Z'
+            })]
+        });
+
+        expect(followupWithAction.cycles[0].findingClusters).toEqual([
+            'Keep input order stable before mutation'
+        ]);
+
+        const followupWithoutAction = analyzeReviewCost({
+            reviews: [review({
+                body: [
+                    '### ✅ Previous Required Actions Audit',
+                    '- [ ] RA-1: Contract boundary already audited',
+                    '### 📋 Required Actions',
+                    'No required actions.'
+                ].join('\n'),
+                commit     : 'bbb2222',
+                submittedAt: '2026-07-16T10:10:00Z'
+            })]
+        });
+
+        expect(followupWithoutAction.cycles[0].findingClusters).toEqual([]);
+    });
+
     test('--help is available without invoking gh', () => {
         const output = execFileSync(process.execPath, [scriptPath, '--help'], {encoding: 'utf8'});
 

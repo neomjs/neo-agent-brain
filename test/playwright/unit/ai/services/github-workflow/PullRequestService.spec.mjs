@@ -2367,7 +2367,9 @@ function judgeAgentReview({
  */
 test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrReview (#11273)', () => {
     let PullRequestService;
+    let extractRequiredActions;
     let getRound2DispositionRelationFailure;
+    let REQUIRED_ACTIONS_HEADING;
     let GraphqlService;
     let originalQuery;
     let submittingLogin;
@@ -2705,7 +2707,9 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
         const prServiceModule = await import('../../../../../../ai/services/github-workflow/PullRequestService.mjs');
 
         PullRequestService                  = prServiceModule.default;
+        extractRequiredActions              = prServiceModule.extractRequiredActions;
         getRound2DispositionRelationFailure = prServiceModule.getRound2DispositionRelationFailure;
+        REQUIRED_ACTIONS_HEADING            = prServiceModule.REQUIRED_ACTIONS_HEADING;
         originalQuery                       = GraphqlService.query.bind(GraphqlService);
     });
 
@@ -3410,6 +3414,206 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             skill   : '.agents/skills/pr-review/SKILL.md',
             template: '.agents/skills/pr-review/assets/pr-review-round-2-template.md'
         });
+    });
+
+    test('extractRequiredActions reads Required Actions past Previous Required Actions Audit on follow-up reviews', async () => {
+        const followupAction = 'Keep the input order stable before either loop can mutate it.';
+        const followupBody   = [
+            '# PR Review Follow-Up — exceptional verdicts only',
+            '',
+            '**Status:** Request Changes (repair-minted re-entry)',
+            '',
+            '### ✅ Previous Required Actions Audit',
+            '',
+            '| Prior Item | State | Evidence |',
+            '|---|---|---|',
+            '| Fix ordering | Addressed | Verified on live array |',
+            '',
+            '- **Addressed:** Original action verified.',
+            '',
+            '### 🔬 Delta Depth Floor',
+            '',
+            '**Findings:** Live array transfer drops elements.',
+            '',
+            '### 📋 Required Actions',
+            '',
+            `- [ ] ${followupAction}`,
+            '',
+            '### 📨 Hand-Off',
+            '',
+            'Replay on next push.'
+        ].join('\n');
+
+        const priorFollowup = priorRequestChanges({body: followupBody});
+        const round2Body    = VALID_ROUND_2_REVIEW_BODY.replace(
+            '| RA-1 | prior template miss | ADDRESSED | current body keeps canonical headings |',
+            `| RA-1 | ${followupAction} | ADDRESSED | copied input array before mutation |`
+        );
+
+        expect(getRound2DispositionRelationFailure({
+            body   : round2Body,
+            reviews: [priorFollowup],
+            state  : 'APPROVED'
+        }), 'follow-up action after audit heading is extracted cleanly').toBeNull();
+
+        GraphqlService.query = async queryString => {
+            if (queryString.includes('GetPullRequestId')) {
+                return pullRequestLookup({
+                    reviewDecision: 'CHANGES_REQUESTED',
+                    reviews       : {nodes: [priorFollowup], pageInfo: {hasPreviousPage: false}}
+                });
+            }
+
+            throw new Error('validatePrReviewBody must never issue a mutation');
+        };
+
+        const validated = await PullRequestService.validatePrReviewBody({
+            body     : round2Body,
+            pr_number: 11273
+        });
+
+        expect(validated.valid, 'dry-run with pr_number accepts disposition over follow-up review').toBe(true);
+
+        const rewordedFailure = getRound2DispositionRelationFailure({
+            body   : round2Body.replace(followupAction, 'Keep input order stable'),
+            reviews: [priorFollowup],
+            state  : 'APPROVED'
+        });
+
+        expect(rewordedFailure?.code, 'non-verbatim disposition against follow-up action is still refused')
+            .toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+    });
+
+    test('extractRequiredActions refuses empty Required Actions on follow-up reviews even when audit or Findings precede it', () => {
+        const emptyFollowupBody = [
+            '# PR Review Follow-Up — exceptional verdicts only',
+            '',
+            '### ✅ Previous Required Actions Audit',
+            '',
+            '- [ ] Audited historical checkbox must never be extracted',
+            '',
+            '### 🔬 Delta Depth Floor',
+            '',
+            '**Findings:**',
+            '- [ ] Inline audit finding must not rescue empty Required Actions',
+            '',
+            '### 📋 Required Actions',
+            '',
+            'No required actions — eligible for human merge.',
+            '',
+            '### 📨 Hand-Off',
+            '',
+            'Done.'
+        ].join('\n');
+
+        const failure = getRound2DispositionRelationFailure({
+            body   : VALID_ROUND_2_REVIEW_BODY,
+            reviews: [priorRequestChanges({body: emptyFollowupBody})],
+            state  : 'APPROVED'
+        });
+
+        expect(failure?.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(failure?.message).toContain('lists no Required Actions');
+    });
+
+    test('extractRequiredActions ignores fenced Required Actions blocks and preserves canonical and micro extraction', () => {
+        const fencedOnlyBody = [
+            '# PR Review Summary',
+            '',
+            '```markdown',
+            '### 📋 Required Actions',
+            '- [ ] fake fenced action',
+            '```',
+            '',
+            '~~~markdown',
+            '### Required Actions',
+            '- [ ] fake tilde fenced action',
+            '~~~'
+        ].join('\n');
+
+        const fencedOnlyFailure = getRound2DispositionRelationFailure({
+            body   : VALID_ROUND_2_REVIEW_BODY.replace('prior template miss', 'fake fenced action'),
+            reviews: [priorRequestChanges({body: fencedOnlyBody})],
+            state  : 'APPROVED'
+        });
+
+        expect(fencedOnlyFailure?.code).toBe('PR_REVIEW_TEMPLATE_VALIDATION_FAILED');
+        expect(fencedOnlyFailure?.message).toContain('lists no Required Actions');
+
+        const fencedBeforeRealBody = [
+            '# PR Review Summary',
+            '',
+            '```markdown',
+            '### 📋 Required Actions',
+            '- [ ] fake fenced action',
+            '```',
+            '',
+            '## Required Actions (Blocking)',
+            '',
+            '- [ ] real action outside fence'
+        ].join('\n');
+
+        expect(getRound2DispositionRelationFailure({
+            body   : VALID_ROUND_2_REVIEW_BODY.replace('prior template miss', 'real action outside fence'),
+            reviews: [priorRequestChanges({body: fencedBeforeRealBody})],
+            state  : 'APPROVED'
+        }), 'real heading after fenced block is extracted').toBeNull();
+
+        const plainCanonicalBody = ['# PR Review Summary', '', '### Required Actions', '', '- [ ] prior template miss'].join('\n');
+
+        expect(getRound2DispositionRelationFailure({
+            body   : VALID_ROUND_2_REVIEW_BODY,
+            reviews: [priorRequestChanges({body: plainCanonicalBody})],
+            state  : 'APPROVED'
+        }), 'plain Required Actions heading works').toBeNull();
+
+        const microBody = [
+            '# PR Micro-Review',
+            '',
+            '**Findings:**',
+            '- [ ] prior template miss',
+            '',
+            `- **Origin Session ID:** ${REVIEW_ORIGIN_SESSION_ID}`
+        ].join('\n');
+
+        expect(getRound2DispositionRelationFailure({
+            body   : VALID_ROUND_2_REVIEW_BODY,
+            reviews: [priorRequestChanges({body: microBody})],
+            state  : 'APPROVED'
+        }), 'micro-review Findings fallback remains intact').toBeNull();
+    });
+
+    test('REQUIRED_ACTIONS_HEADING matches real Required Actions headings and rejects audit or disposition headings', () => {
+        for (const heading of [
+            '### 📋 Required Actions',
+            '### Required Actions',
+            '## Required Actions',
+            '# Required Action',
+            '### Required Actions (Blocking)',
+            '### 📋 Required Actions (2)',
+            '### **Required Actions**',
+            '### Required Actions:',
+            '### Required Actions ###'
+        ]) {
+            expect(REQUIRED_ACTIONS_HEADING.test(heading), `accepts "${heading}"`).toBe(true);
+        }
+
+        for (const heading of [
+            '### ✅ Previous Required Actions Audit',
+            '### Previous Required Actions',
+            '### Required Actions Disposition',
+            '### Required Actions Audit',
+            '### Required Actions — Audit',
+            '### Required Actions (Blocking) Audit',
+            '### Required Actionss',
+            '####### Required Actions',
+            'Required Actions'
+        ]) {
+            expect(REQUIRED_ACTIONS_HEADING.test(heading), `rejects "${heading}"`).toBe(false);
+        }
+
+        expect(extractRequiredActions('### 📋 Required Actions\n\n* [ ] First item\n- [x] Second item\n### Next\n- [ ] Out of scope'))
+            .toEqual(['First item', 'Second item']);
     });
 
     test('#1492: validatePrReviewBody without pr_number, or on a non-Round-2 body with pr_number, stays synchronous and performs zero GraphQL calls', () => {
