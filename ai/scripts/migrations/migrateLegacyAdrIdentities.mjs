@@ -56,6 +56,9 @@ export const MIGRATION_PHASES = Object.freeze([
 ]);
 
 const LEGACY_ID_REGEX    = /^adr-(\d{4})$/;
+const UPSERT_NODE_SQL    = 'INSERT INTO Nodes (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data';
+const UPSERT_EDGE_SQL    = 'INSERT INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?) ' +
+    'ON CONFLICT(id) DO UPDATE SET source = excluded.source, target = excluded.target, type = excluded.type, data = excluded.data';
 const __filename         = fileURLToPath(import.meta.url);
 const __dirname          = path.dirname(__filename);
 const BRAIN_ROOT_DIR     = path.resolve(__dirname, '../../..');
@@ -1049,29 +1052,20 @@ export function restoreAdrMigrationBackup({
 
     db.transaction(() => {
         ensureMigrationTables(db);
-        const deleteEdgeStmt = db.prepare('DELETE FROM Edges WHERE id = ?');
-        for (const edge of db.prepare('SELECT id, source, target FROM Edges').all()) {
-            if (
-                legacyIds.has(edge.source) ||
-                legacyIds.has(edge.target) ||
-                canonicalKeys.has(edge.source) ||
-                canonicalKeys.has(edge.target)
-            ) {
-                deleteEdgeStmt.run(edge.id);
+        const
+            deleteEdgeStmt = db.prepare('DELETE FROM Edges WHERE id = ?'),
+            deleteNodeStmt = db.prepare('DELETE FROM Nodes WHERE id = ?'),
+            upsertNodeStmt = db.prepare(UPSERT_NODE_SQL),
+            upsertEdgeStmt = db.prepare(UPSERT_EDGE_SQL);
+
+        for (const e of db.prepare('SELECT id, source, target FROM Edges').all()) {
+            if (legacyIds.has(e.source) || legacyIds.has(e.target) || canonicalKeys.has(e.source) || canonicalKeys.has(e.target)) {
+                deleteEdgeStmt.run(e.id);
             }
         }
-        const deleteNodeStmt = db.prepare('DELETE FROM Nodes WHERE id = ?');
-        for (const id of [...legacyIds, ...canonicalKeys]) {
-            deleteNodeStmt.run(id);
-        }
-        const upsertNodeStmt = db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)');
-        for (const row of resolvedBackup.nodes) {
-            upsertNodeStmt.run(row.id, row.data);
-        }
-        const upsertEdgeStmt = db.prepare('INSERT OR REPLACE INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)');
-        for (const edge of resolvedBackup.edges) {
-            upsertEdgeStmt.run(edge.id, edge.source, edge.target, edge.type, edge.data);
-        }
+        for (const id of [...legacyIds, ...canonicalKeys]) deleteNodeStmt.run(id);
+        for (const row of resolvedBackup.nodes) upsertNodeStmt.run(row.id, row.data);
+        for (const e of resolvedBackup.edges) upsertEdgeStmt.run(e.id, e.source, e.target, e.type, e.data);
         db.prepare('DELETE FROM AdrIdentityMigrationJournal').run();
     }).immediate();
 
@@ -1182,6 +1176,7 @@ export async function migrateLegacyAdrIdentities({
     if (!db && typeof sqlitePath === 'string' && sqlitePath.trim()) {
         const Database = createRequire(import.meta.url)('better-sqlite3');
         ownedDb = new Database(sqlitePath);
+        ownedDb.pragma('foreign_keys = ON');
         db      = ownedDb;
     }
 
@@ -1331,9 +1326,10 @@ export async function migrateLegacyAdrIdentities({
 
             db.transaction(() => {
                 const
-                    getNodeStmt    = db.prepare('SELECT id, data FROM Nodes WHERE id = ?'),
-                    upsertNodeStmt = db.prepare('INSERT OR REPLACE INTO Nodes (id, data) VALUES (?, ?)'),
-                    deleteNodeStmt = db.prepare('DELETE FROM Nodes WHERE id = ?');
+                    getNodeStmt       = db.prepare('SELECT id, data FROM Nodes WHERE id = ?'),
+                    upsertNodeStmt    = db.prepare(UPSERT_NODE_SQL),
+                    deleteNodeStmt    = db.prepare('DELETE FROM Nodes WHERE id = ?'),
+                    legacyIdsToDelete = [];
 
                 for (let idx = 0; idx < manifest.length; idx++) {
                     const
@@ -1405,14 +1401,14 @@ export async function migrateLegacyAdrIdentities({
                     };
 
                     upsertNodeStmt.run(entry.canonicalKey, JSON.stringify(newNodePayload));
-                    if (legacyRow) deleteNodeStmt.run(entry.legacyId);
+                    if (legacyRow && entry.legacyId !== entry.canonicalKey) legacyIdsToDelete.push(entry.legacyId);
                     migratedNodesCount++;
                 }
 
                 const
                     allEdges       = db.prepare('SELECT id, source, target, type, data FROM Edges ORDER BY id ASC').all(),
                     deleteEdgeStmt = db.prepare('DELETE FROM Edges WHERE id = ?'),
-                    upsertEdgeStmt = db.prepare('INSERT OR REPLACE INTO Edges (id, source, target, type, data) VALUES (?, ?, ?, ?, ?)'),
+                    upsertEdgeStmt = db.prepare(UPSERT_EDGE_SQL),
                     edgeByTuple    = new Map();
 
                 for (const row of allEdges) {
@@ -1502,6 +1498,8 @@ export async function migrateLegacyAdrIdentities({
                         upsertEdgeStmt.run(newEdgeId, newSource, newTarget, row.type, JSON.stringify(newEdgeData));
                     }
                 }
+
+                for (const legacyId of legacyIdsToDelete) deleteNodeStmt.run(legacyId);
             }).immediate();
 
             for (const repo of Object.values(cutRepositories)) registerSharedForgeRepository(repo);
@@ -1865,6 +1863,8 @@ export async function runCli(argv = process.argv.slice(2), deps = {}) {
         const
             Database = createRequire(import.meta.url)('better-sqlite3'),
             db       = deps.db || new Database(opts.sqlitePath);
+
+        if (!deps.db) db.pragma('foreign_keys = ON');
 
         try {
             const res = await restoreAdrMigrationBackup({
