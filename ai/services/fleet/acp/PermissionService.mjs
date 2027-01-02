@@ -36,6 +36,26 @@ function hasForgedProvenanceKey(params) {
 }
 
 /**
+ * @summary Returns a frozen resolved-history record with `asked.details` omitted so persisted
+ * history never retains large tool-call payloads after settlement.
+ * @param {Object} record
+ * @returns {Object}
+ * @private
+ */
+function omitResolvedDetails(record) {
+    if (!record?.asked || typeof record.asked !== 'object' || !Object.hasOwn(record.asked, 'details')) {
+        return Object.freeze({...record})
+    }
+
+    const {details: _omitted, ...askedWithoutDetails} = record.asked;
+
+    return Object.freeze({
+        ...record,
+        asked: Object.freeze(askedWithoutDetails)
+    })
+}
+
+/**
  * @summary Observable Fleet permission queue across all ACP seats.
  *
  * Holds pending `session/request_permission` questions across seats, persists the waiting queue
@@ -477,8 +497,9 @@ class PermissionService extends SeatService {
     }
 
     /**
-     * @summary Stores a settled decision in the bounded resolved-history map, evicting the oldest
-     * entry when `maxResolvedHistory` is exceeded.
+     * @summary Stores a settled decision in the bounded resolved-history map (omitting `asked.details`
+     * so resolved persistence stays small), evicting the oldest entry when `maxResolvedHistory` is
+     * exceeded.
      * @param {Object} record
      * @protected
      */
@@ -486,7 +507,7 @@ class PermissionService extends SeatService {
         let me = this;
 
         me.resolved.delete(record.requestId);
-        me.resolved.set(record.requestId, Object.freeze({...record}));
+        me.resolved.set(record.requestId, omitResolvedDetails(record));
 
         const max = Math.max(1, me.maxResolvedHistory ?? 256);
 
@@ -530,7 +551,6 @@ class PermissionService extends SeatService {
         me.ensureLoaded();
 
         const
-            scrubbedToolCall = redactValue(toolCall),
             scrubbedOptions  = Array.isArray(options)
                 ? options.map(item => (
                     item && typeof item === 'object'
@@ -538,16 +558,14 @@ class PermissionService extends SeatService {
                         : item
                 ))
                 : [],
-            asked             = formatPermissionPrompt(scrubbedToolCall),
+            asked             = formatPermissionPrompt(toolCall),
             normalizedOptions = normalizePermissionOptions(scrubbedOptions),
             requestId         = `perm-${crypto.randomUUID()}`,
             since             = new Date().toISOString(),
             effectiveTimeout  = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : null,
             request           = Object.freeze({
-                agentTitle         : asked.agentTitle,
                 asked,
                 command            : asked.command,
-                details            : asked.details,
                 hasHiddenCharacters: asked.hasHiddenCharacters,
                 hiddenCodePoints   : asked.hiddenCodePoints,
                 kind               : asked.kind,

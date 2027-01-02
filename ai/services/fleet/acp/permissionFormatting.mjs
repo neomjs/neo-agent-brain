@@ -3,8 +3,10 @@
  * @summary Pure display formatter and invisible/direction-changing character revealer for ACP
  * permission and option-confirmation requests. Composes `summary`, `command`, `paths`, and
  * remaining-input `details` strictly from structured fields (never the agent-authored `title`,
- * which is exposed separately in `agentTitle`) so the cockpit, confirmation dialogs, and durable
- * transcripts present identical, tamper-resistant descriptions of the requested act.
+ * which is exposed separately in `agentTitle`), listing only plain identifier keys in `summary`'s
+ * `(also: ...)` suffix while keeping every remaining key/value JSON-quoted in `details`, so the
+ * cockpit, confirmation dialogs, and durable transcripts present identical, tamper-resistant
+ * descriptions of the requested act.
  */
 
 import {redactValue} from './transcriptParts.mjs';
@@ -31,8 +33,9 @@ const
         0xFFA0, // HALFWIDTH HANGUL FILLER
         0x1D159 // MUSICAL SYMBOL NULL NOTEHEAD
     ]),
-    UNICODE_HIDDEN_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
-    COMMAND_KEYS      = Object.freeze(['command', 'cmd', 'script']),
+    UNICODE_HIDDEN_RE    = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u,
+    PLAIN_SUMMARY_KEY_RE = /^[A-Za-z0-9_.-]{1,40}$/,
+    COMMAND_KEYS         = Object.freeze(['command', 'cmd', 'script']),
     PATH_SCALAR_KEYS  = Object.freeze([
         'path', 'filePath', 'file_path', 'filepath',
         'target', 'targetPath', 'source', 'sourcePath',
@@ -394,12 +397,44 @@ function sanitizeInputForJson(value, hidden, seen=new WeakSet()) {
 }
 
 /**
+ * @summary Formats omitted top-level remaining keys for `summary`'s `(also: ...)` suffix.
+ * Only plain identifier keys (`[A-Za-z0-9_.-]{1,40}`) are named directly; any other keys
+ * (sentences, whitespace, brackets, punctuation, or long names) are counted as `N more` while
+ * `details` still displays every key inside JSON quotes.
+ * @param {String[]} keys
+ * @returns {String}
+ * @private
+ */
+function formatOmittedSummaryKeys(keys) {
+    if (!keys.length) return 'rawInput';
+
+    const plain = [];
+    let   other = 0;
+
+    for (const key of keys) {
+        if (PLAIN_SUMMARY_KEY_RE.test(key)) {
+            plain.push(key)
+        } else {
+            other++
+        }
+    }
+
+    if (other > 0) {
+        plain.push(`${other} more`)
+    }
+
+    return plain.join(', ')
+}
+
+/**
  * @summary Composes the single canonical human-visible description of an ACP permission request
- * strictly from structured `kind`, `command`, `paths`, and remaining unconsumed input (`details`).
+ * from structured `kind`, `command`, `paths`, and remaining unconsumed input (`details`).
  * Any arguments not already shown in `command` or `paths` are serialized as JSON into `details`
- * (`null` when nothing remains), and `summary` names every omitted top-level key via
- * `(also: k1, k2, ...)` so nothing decisive is hidden. The agent-authored `title` is never included
- * in `summary` or `details`; it is scrubbed and revealed separately in `agentTitle` (`null` when
+ * (`null` when nothing remains); `summary` lists plain omitted top-level identifier keys
+ * (`[A-Za-z0-9_.-]{1,40}`) via `(also: k1, k2, ...)` and counts non-plain keys as `N more` so
+ * agent-chosen key names cannot smuggle prose or closing punctuation into `summary` while
+ * `details` shows every key in JSON quotes. The agent-authored `title` is never included in
+ * `summary` or `details`; it is scrubbed and revealed separately in `agentTitle` (`null` when
  * absent). Secrets are redacted across keys and values, own `__proto__` keys are preserved, and
  * every invisible, control, format, and bidi-override code point is rendered explicitly as `[U+XXXX]`.
  * @param {Object|null} toolCall Raw ACP `toolCall` object from `session/request_permission`.
@@ -478,9 +513,7 @@ export function formatPermissionPrompt(toolCall) {
         }
 
         if (details !== null) {
-            const omitted = remainingKeys.length > 0 ? remainingKeys.join(', ') : 'rawInput';
-
-            summary = `${summary} (also: ${omitted})`
+            summary = `${summary} (also: ${formatOmittedSummaryKeys(remainingKeys)})`
         }
     } else if (details !== null) {
         summary = `${kindClean.text}: ${details}`

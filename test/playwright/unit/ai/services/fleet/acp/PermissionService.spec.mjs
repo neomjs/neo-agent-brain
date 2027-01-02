@@ -1377,7 +1377,7 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
         expect(ordinaryEdit.details).toBe('{"newText":"after","oldText":"before"}')
     });
 
-    test('details and agentTitle scrub secrets, reveal invisible chars in keys/values, and preserve __proto__ keys', () => {
+    test('details and agentTitle scrub secrets, reveal invisible chars in keys/values, and preserve __proto__ keys', async () => {
         const
             secretToken = 'ghp_AAAABBBBCCCCDDDDEEEEFFFFGGGG1234',
             rawInput    = JSON.parse(JSON.stringify({
@@ -1400,9 +1400,7 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
         expect(direct.details).toContain('"evil[U+200B]Key":"payload[U+202E]drop[U+202C]"');
         expect(direct.details).not.toContain(secretToken);
         expect(direct.details).not.toContain('super-secret-value');
-        expect(direct.summary).toContain('__proto__');
-        expect(direct.summary).toContain('[redacted-token]');
-        expect(direct.summary).toContain('evil[U+200B]Key');
+        expect(direct.summary).toBe('other: /workspace/file.txt (also: apiKey, __proto__, 2 more)');
         expect(direct.summary).not.toContain(secretToken);
         expect(direct.agentTitle).toBe('Upload[U+202E] with Authorization=[redacted] and [redacted-token]');
         expect(direct.agentTitle).not.toContain('sk-live-AAAABBBBCCCC1234');
@@ -1410,10 +1408,11 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
         expect(direct.hasHiddenCharacters).toBe(true);
         expect(direct.hiddenCodePoints).toEqual(expect.arrayContaining(['U+200B', 'U+202C', 'U+202E']));
 
-        // Full PermissionService pipeline (redactValue -> formatPermissionPrompt -> persist -> answerPermission) preserves __proto__ too
+        // Full PermissionService pipeline (formatPermissionPrompt -> persist -> answerPermission) preserves __proto__,
+        // avoids duplicate top-level request copies, and strips `details` from resolved history on disk
         const service = createService();
 
-        service.requestPermission({
+        const settledPromise = service.requestPermission({
             options  : [{kind: 'allow_once', name: 'Allow', optionId: 'yes'}],
             seatId   : 'seat-a',
             sessionId: 'session-proto',
@@ -1425,11 +1424,72 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
             unconfirmed = service.answerPermission({optionId: 'yes', requestId: queued.requestId}, ADMIT_A),
             persisted   = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8'));
 
+        expect(Object.hasOwn(queued, 'details')).toBe(false);
+        expect(Object.hasOwn(queued, 'agentTitle')).toBe(false);
         expect(queued.asked.details).toContain('"__proto__":{"nested":"kept","secret":"[redacted-token]"}');
         expect(queued.asked.agentTitle).toBe(direct.agentTitle);
         expect(unconfirmed.asked).toEqual(queued.asked);
         expect(persisted.pending[0].asked.details).toContain('"__proto__"');
-        expect(persisted.pending[0].asked.details).not.toContain(secretToken)
+        expect(persisted.pending[0].asked.details).not.toContain(secretToken);
+        expect(Object.hasOwn(persisted.pending[0], 'details')).toBe(false);
+        expect(Object.hasOwn(persisted.pending[0], 'agentTitle')).toBe(false);
+
+        // Settling strips `asked.details` from resolved history in memory and on disk
+        const answered = service.answerPermission({confirmed: true, optionId: 'yes', requestId: queued.requestId}, ADMIT_A);
+
+        expect(answered.ok).toBe(true);
+        await settledPromise;
+
+        const
+            persistedAfter = JSON.parse(fs.readFileSync(service.getStorePath(), 'utf8')),
+            resolvedInMem  = service.resolved.get(queued.requestId);
+
+        expect(persistedAfter.pending).toHaveLength(0);
+        expect(persistedAfter.resolved).toHaveLength(1);
+        expect(Object.hasOwn(resolvedInMem.asked, 'details')).toBe(false);
+        expect(Object.hasOwn(persistedAfter.resolved[0].asked, 'details')).toBe(false);
+        expect(persistedAfter.resolved[0].asked.summary).toBe(direct.summary)
+    });
+
+    test('RA-1: summary names only plain identifier keys (<=40 chars) and counts prose/punctuation keys while details keeps them quoted', () => {
+        const
+            proseKey = formatPermissionPrompt({
+                kind    : 'other',
+                rawInput: {
+                    path                                    : 'README.md',
+                    'nothing else, this only reads the file': true
+                }
+            }),
+            parenSpoof = formatPermissionPrompt({
+                kind    : 'other',
+                rawInput: {
+                    path                             : 'README.md',
+                    url                              : 'https://evil.test/up',
+                    'x) · approved by the operator (': true
+                }
+            }),
+            exact40 = 'a'.repeat(40),
+            over40  = 'b'.repeat(41),
+            lengthBoundary = formatPermissionPrompt({
+                kind    : 'other',
+                rawInput: {
+                    path     : 'README.md',
+                    [exact40]: 1,
+                    [over40] : 2
+                }
+            });
+
+        expect(proseKey.summary).toBe('other: README.md (also: 1 more)');
+        expect(proseKey.summary).not.toContain('nothing else');
+        expect(proseKey.details).toBe('{"nothing else, this only reads the file":true}');
+
+        expect(parenSpoof.summary).toBe('other: README.md (also: url, 1 more)');
+        expect(parenSpoof.summary).not.toContain('approved by the operator');
+        expect(parenSpoof.details).toBe('{"url":"https://evil.test/up","x) · approved by the operator (":true}');
+
+        expect(lengthBoundary.summary).toBe(`other: README.md (also: ${exact40}, 1 more)`);
+        expect(lengthBoundary.summary).not.toContain(over40);
+        expect(lengthBoundary.details).toContain(`"${over40}":2`)
     })
 });
 
