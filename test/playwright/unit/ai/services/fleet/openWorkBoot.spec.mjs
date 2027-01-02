@@ -591,7 +591,6 @@ test.describe('Fleet open-work boot custody (#761)', () => {
         // 2. topicsForFleetMethod + createBridgeTopicDispatch: read-observe stays silent; roster & mailbox writes emit + invalidate.
         expect(topicsForFleetMethod('fleetOpenWork')).toEqual([]);
         expect(topicsForFleetMethod('fleetRoster')).toEqual([]);
-        expect(topicsForFleetMethod('listHostDisplays')).toEqual([]);
         expect(topicsForFleetMethod('getSeatWindowState')).toEqual([]);
         expect(topicsForFleetMethod('startAgent')).toEqual(['roster']);
         expect(topicsForFleetMethod('setSeatSleep')).toEqual(['roster']);

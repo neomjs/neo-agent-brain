@@ -513,7 +513,9 @@ test('a dry run reports the exact sessions, links, retiredSeatHome (-N sibling),
 test('re-keys a target-only seat window record without losing explicit target metadata', async () => {
     const
         instanceHome = deriveAgentInstanceHome({instanceRoot: agents, agentId: 'neo-window-old', harnessType: 'antigravity'}),
-        target       = {displayId: '69734406', rect: RECT};
+        displayUuid  = 'CD0777E9-12A6-4060-A69A-A0721A04AD24',
+        relativeRect = {x: 0, y: 0, width: 960, height: 1067},
+        target       = {displayUuid, rect: relativeRect};
 
     FleetRegistryService.defineAgent({githubUsername: 'neo-window-old', id: 'neo-window-old', harnessType: 'antigravity', credential: PAT});
     SeatOperatorRegistryService.claim({principal: OPERATOR, seatId: 'neo-window-old'});
@@ -538,6 +540,6 @@ test('re-keys a target-only seat window record without losing explicit target me
         harnessType: 'antigravity',
         rect       : null,
         capturedAt : null,
-        target     : {displayId: '69734406', rect: RECT, setAt: '2026-12-26T09:00:00.000Z'}
+        target     : {displayUuid, rect: relativeRect, setAt: '2026-12-26T09:00:00.000Z'}
     })
 });

@@ -9,7 +9,7 @@
 
     "ai/scripts/migrations/migrateLegacyAdrIdentities.mjs": 1750,
 
-    "ai/services/fleet/FleetLifecycleService.mjs": 1313,
+    "ai/services/fleet/FleetLifecycleService.mjs": 1312,
 
     "ai/services/fleet/prepareManagedAgentWorkspace.mjs": 1358,
 

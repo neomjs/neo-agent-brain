@@ -1999,12 +1999,6 @@ class FleetLifecycleService extends Base {
     captureSeatWindow(record) { return seatWindowTarget.captureSeatWindowForRecord(this, record) }
 
     /**
-     * @summary Enumerates live host displays and usable work areas without triggering macOS TCC.
-     * @returns {Promise<Object>}
-     */
-    listHostDisplays() { return seatWindowTarget.listHostDisplaysForFleet(this) }
-
-    /**
      * @summary Reads a GUI seat's display catalog, persisted target, last captured rect, and placement.
      * @param {Object} params `{agentId}`.
      * @returns {Promise<Object>}

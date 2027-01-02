@@ -1280,12 +1280,6 @@ class FleetManager extends Base {
     withSeatWindowHome(params, fn) { const id = typeof params?.agentId === 'string' ? params.agentId.trim() : ''; return id ? this.withSeatHome(id, fn) : fn() }
 
     /**
-     * @summary Enumerates live host displays and usable work areas via the lifecycle window seam.
-     * @returns {Promise<Object>}
-     */
-    listHostDisplays() { return this.getLifecycleService().listHostDisplays() }
-
-    /**
      * @summary Reads a GUI seat's display catalog, explicit target, last captured rect, and placement.
      * @param {Object} params `{agentId}`.
      * @returns {Promise<Object>}

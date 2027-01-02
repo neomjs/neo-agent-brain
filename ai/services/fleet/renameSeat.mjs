@@ -438,7 +438,7 @@ function rekeyWindowRecord({instanceHome, to, dryRun = false}) {
         instanceHome,
         agentId    : to,
         harnessType: record.harnessType,
-        target     : {displayId: record.target.displayId, rect: record.target.rect},
+        target     : {displayUuid: record.target.displayUuid, rect: record.target.rect},
         setAt      : record.target.setAt ?? undefined
     }).error ?? 'renamed'
 }

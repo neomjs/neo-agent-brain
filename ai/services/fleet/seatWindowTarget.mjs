@@ -1,196 +1,124 @@
 import {listHarnessTypes}        from '../../../src/fleet/contract/harnessTypes.mjs';
 import {deriveAgentInstanceHome} from './deriveAgentInstanceHome.mjs';
+import {redactReadFailure}       from './redactReadFailure.mjs';
 import {
     assistiveAccessRefusal,
     captureSeatWindow,
+    desktopRectToDisplayRelative,
+    formatHostWindowError,
     isWindowRect,
     isWindowRefusal,
     listHostDisplays,
     matchDisplayForRect,
-    normalizeDisplayId,
-    placeSeatWindow,
+    normalizeDisplayUuid,
+    normalizeWindowTarget,
     projectWindowPlacement,
     readSeatWindowRecord,
     readSeatWindowRect,
-    restoreSeatWindow,
-    sameWindowRect,
+    readUsableHostDisplays,
+    settleSeatWindowPlacement,
     warnWindowRefusal,
     writeSeatWindowTarget
 } from './seatWindowRect.mjs';
 
 /**
  * @module ai/services/fleet/seatWindowTarget
- * @summary Orchestration for GUI seat window capture, Start restore, explicit target persistence,
- * live adopt-current-rectangle, display-validated apply, and cockpit/wire sanitization. Kept free
- * of `AiConfig` imports (all instance roots and window/display adapters flow through the owning
- * `FleetLifecycleService` seams) so lifecycle, manager, and bridge callers stay lean and every host
- * effect remains hermetic in specs.
+ * @summary Orchestration for GUI seat window capture, Start restore, explicit monitor-anchored
+ * target persistence, live adopt-current-rectangle, display-validated apply, and cockpit/wire
+ * sanitization. Kept free of `AiConfig` imports so lifecycle, manager, and bridge callers stay
+ * lean and every host effect remains hermetic in specs.
  */
 
-const
-    GUI_HARNESS_TYPES = new Set(listHarnessTypes().filter(entry => entry.runsAs === 'app').map(entry => entry.type)),
-    UNIX_PATH_RE      = /(?:^|[\s(:='"])(?:\/[\w.@+-]+){2,}/g,
-    WIN_PATH_RE       = /[A-Za-z]:\\[^\s)'"]+/g;
+const GUI_HARNESS_TYPES = new Set(listHarnessTypes().filter(entry => entry.runsAs === 'app').map(entry => entry.type));
 
-/**
- * @summary Strips absolute filesystem paths from an arbitrary error or reason string and bounds it.
- * @param {*} value
- * @returns {String|null}
- */
+/** @summary Strips credentials and absolute filesystem paths (including paths with spaces) via {@link redactReadFailure}. */
 export function sanitizeWindowReason(value) {
-    if (typeof value !== 'string') return null;
-
-    const cleaned = value
-        .replace(UNIX_PATH_RE, match => `${match[0] === '/' ? '' : match[0]}[path]`)
-        .replace(WIN_PATH_RE, '[path]')
-        .trim()
-        .slice(0, 200);
-
-    return cleaned || null
+    return typeof value === 'string' ? redactReadFailure(value, {stripPaths: true, maxLength: 200}) : null
 }
 
 /**
- * @summary Sanitizes a window placement record for wire and cockpit projection: allows only
- * `{state, reason, source, rect, at, displayId}`, guaranteeing zero raw `pid` and zero private paths.
+ * @summary Sanitizes a window placement record for wire and cockpit projection (`{state, reason, source, rect, at, displayUuid}`).
  * @param {Object|null} placement
  * @returns {Object|null}
  */
 export function sanitizeWindowPlacement(placement) {
-    if (!placement || typeof placement !== 'object' || Array.isArray(placement) || typeof placement.state !== 'string' || !placement.state.trim()) {
-        return null
-    }
-
+    if (!placement || typeof placement !== 'object' || Array.isArray(placement) || typeof placement.state !== 'string' || !placement.state.trim()) return null;
     const
-        rectCandidate = placement.rect ?? placement.observed,
-        rect          = isWindowRect(rectCandidate)
-            ? {
-                x     : Math.round(rectCandidate.x),
-                y     : Math.round(rectCandidate.y),
-                width : Math.round(rectCandidate.width),
-                height: Math.round(rectCandidate.height)
-            }
-            : null,
-        idCheck       = normalizeDisplayId(placement.displayId),
-        source        = ['target', 'last-captured'].includes(placement.source) ? placement.source : null,
-        at            = typeof placement.at === 'string' && !Number.isNaN(Date.parse(placement.at)) ? placement.at : null;
+        rawRect   = placement.rect ?? placement.observed,
+        rect      = isWindowRect(rawRect) ? {x: Math.round(rawRect.x), y: Math.round(rawRect.y), width: Math.round(rawRect.width), height: Math.round(rawRect.height)} : null,
+        uuidCheck = normalizeDisplayUuid(placement.displayUuid);
 
     return {
-        state    : placement.state.trim(),
-        reason   : sanitizeWindowReason(placement.reason),
-        source,
+        state      : placement.state.trim(),
+        reason     : sanitizeWindowReason(placement.reason),
+        source     : ['target', 'last-captured'].includes(placement.source) ? placement.source : null,
         rect,
-        at,
-        displayId: idCheck.valid ? idCheck.displayId : null
+        at         : typeof placement.at === 'string' && !Number.isNaN(Date.parse(placement.at)) ? placement.at : null,
+        displayUuid: uuidCheck.valid ? uuidCheck.displayUuid : null
     }
 }
 
 /**
- * @summary Sanitizes a persisted window target for wire and cockpit projection: `{displayId, rect, setAt}` or `null`.
+ * @summary Sanitizes a persisted monitor-anchored window target for wire and cockpit projection (`{displayUuid, rect, setAt}` or `null`).
  * @param {Object|null} target
  * @returns {Object|null}
  */
 export function sanitizeWindowTarget(target) {
-    if (!target || typeof target !== 'object' || Array.isArray(target) || !isWindowRect(target.rect)) return null;
+    if (!target || typeof target !== 'object' || Array.isArray(target)) return null;
+    const check = normalizeWindowTarget({displayUuid: target.displayUuid, rect: target.rect, setAt: target.setAt}, {setAt: null, preserveSetAt: true});
+    return check.valid ? check.target : null
+}
 
-    const idCheck = normalizeDisplayId(target.displayId);
+/** @private */
+const readFnOf = lifecycle => lifecycle.windowRectReadFn || (lifecycle.windowPlatform === 'darwin' ? readSeatWindowRect : null);
 
-    return {
-        displayId: idCheck.valid ? idCheck.displayId : null,
-        rect     : {
-            x     : Math.round(target.rect.x),
-            y     : Math.round(target.rect.y),
-            width : Math.round(target.rect.width),
-            height: Math.round(target.rect.height)
-        },
-        setAt: typeof target.setAt === 'string' && !Number.isNaN(Date.parse(target.setAt)) ? target.setAt : null
+/** @private */
+async function readHostDisplays(lifecycle) {
+    if (typeof lifecycle.hostDisplaysReadFn !== 'function') return listHostDisplays({platform: lifecycle.windowPlatform});
+    try {
+        const host = await lifecycle.hostDisplaysReadFn();
+        return host && typeof host === 'object' ? host : {supported: true, degraded: true, reason: 'Host display list could not be read.', displays: []}
+    } catch (error) {
+        return {supported: true, degraded: true, reason: formatHostWindowError(error, 'Host display list is unavailable.'), displays: []}
     }
 }
 
-/**
- * @summary Resolves the lifecycle's injectable window-rect reader or its darwin default.
- * @param {Object} lifecycle
- * @returns {Function|null}
- * @private
- */
-function readFnOf(lifecycle) {
-    return lifecycle.windowRectReadFn || (lifecycle.windowPlatform === 'darwin' ? readSeatWindowRect : null)
-}
-
-/**
- * @summary Resolves the lifecycle's injectable window-rect placer or its darwin default.
- * @param {Object} lifecycle
- * @returns {Function|null}
- * @private
- */
-function placeFnOf(lifecycle) {
-    return lifecycle.windowRectPlaceFn || (lifecycle.windowPlatform === 'darwin' ? placeSeatWindow : null)
-}
-
-/**
- * @summary Resolves the registered seat definition and its derived GUI instance home when it is a
- * curated GUI harness seat.
- * @param {Object} lifecycle `FleetLifecycleService` instance.
- * @param {*} agentId
- * @returns {{ok: Boolean, agent?: Object, instanceHome?: String, supported?: Boolean, reason?: String, code?: String}}
- * @private
- */
-function resolveGuiSeat(lifecycle, agentId) {
-    if (typeof agentId !== 'string' || !agentId.trim()) {
-        return {ok: false, code: 'invalid-agent-id', reason: 'agentId must be a non-empty string'}
-    }
-
+/** @private */
+function resolveGuiSeat(lifecycle, agentId, record = null) {
+    if (typeof agentId !== 'string' || !agentId.trim()) return {ok: false, reason: 'agentId must be a non-empty string.'};
     const
         id       = agentId.trim(),
         registry = lifecycle.getRegistry?.(),
         agent    = registry?.getDefinition?.(id) ?? registry?.getAgent?.(id) ?? null;
 
-    if (!agent) {
-        return {ok: false, code: 'unknown-agent', reason: `Unknown agent '${id}'.`}
-    }
-
+    if (!agent) return {ok: false, reason: `Unknown agent '${id}'.`};
     if (!GUI_HARNESS_TYPES.has(agent.harnessType) || agent.metadata?.launch != null) {
-        return {ok: true, agent, instanceHome: null, supported: false, reason: 'unsupported-harness'}
+        return {ok: true, agent, instanceHome: null, supported: false, reason: 'This seat does not have a managed desktop window.'}
     }
 
-    const record = lifecycle.processes?.get(id);
-
+    const tracked = record ?? lifecycle.processes?.get(id);
     try {
-        const instanceHome = record?.instanceHome && lifecycle.keepsWindowRect(record)
-            ? record.instanceHome
+        const instanceHome = tracked?.instanceHome && lifecycle.keepsWindowRect?.(tracked)
+            ? tracked.instanceHome
             : deriveAgentInstanceHome({instanceRoot: lifecycle.getInstanceRoot(), agentId: agent.id, harnessType: agent.harnessType});
-
         return {ok: true, agent, instanceHome, supported: true}
     } catch {
-        return {ok: true, agent, instanceHome: null, supported: false, reason: 'unavailable-instance-home'}
+        return {ok: true, agent, instanceHome: null, supported: false, reason: 'The seat instance home is unavailable.'}
     }
 }
 
-/**
- * @summary Reads the live running lifecycle record for `agentId`, verifying adopted PID ownership so
- * neither adopt nor apply can ever inspect or move a recycled or sibling PID.
- * @param {Object} lifecycle
- * @param {String} agentId
- * @returns {Object|null} Verified running record, or `null`.
- * @private
- */
+/** @private */
 function liveRunningSeatRecord(lifecycle, agentId) {
     lifecycle.adoptLeasedSeats?.();
-
     const record = lifecycle.processes?.get(agentId) ?? null;
-
     if (!record) return null;
-
     lifecycle.refreshAdoptedSeat?.(record);
-
     if (record.state !== 'running' || !Number.isInteger(record.pid) || record.pid <= 0) return null;
-    if (record.adopted && lifecycle.probeSeat?.(record) !== 'live') return null;
-
-    return record
+    return record.adopted && lifecycle.probeSeat?.(record) !== 'live' ? null : record
 }
 
 /**
- * @summary Reads the persisted explicit window target (`{displayId, rect, setAt}` or `null`) for a
- * seat, even when the seat is currently stopped. Never throws.
+ * @summary Reads the persisted explicit window target (`{displayUuid, rect, setAt}` or `null`) for a seat, even while stopped.
  * @param {Object} lifecycle
  * @param {String} agentId
  * @param {Object|null} [record=null]
@@ -198,151 +126,59 @@ function liveRunningSeatRecord(lifecycle, agentId) {
  */
 export function readSeatWindowTargetForAgent(lifecycle, agentId, record = null) {
     try {
-        let instanceHome = record?.instanceHome && lifecycle.keepsWindowRect?.(record) ? record.instanceHome : null;
-
-        if (!instanceHome) {
-            const
-                registry = lifecycle.getRegistry?.(),
-                agent    = registry?.getDefinition?.(agentId) ?? registry?.getAgent?.(agentId) ?? null;
-
-            if (!agent || !GUI_HARNESS_TYPES.has(agent.harnessType) || agent.metadata?.launch != null) return null;
-
-            instanceHome = deriveAgentInstanceHome({instanceRoot: lifecycle.getInstanceRoot(), agentId: agent.id, harnessType: agent.harnessType})
-        }
-
-        return sanitizeWindowTarget(readSeatWindowRecord(instanceHome)?.target ?? null)
-    } catch {
-        return null
-    }
+        const instanceHome = record?.instanceHome && lifecycle.keepsWindowRect?.(record)
+            ? record.instanceHome
+            : resolveGuiSeat(lifecycle, agentId, record).instanceHome;
+        return instanceHome ? sanitizeWindowTarget(readSeatWindowRecord(instanceHome)?.target ?? null) : null
+    } catch { return null }
 }
 
-/**
- * @summary Projects `windowPlacement` and `windowTarget` for `FleetLifecycleService#status(id)`.
- * @param {Object} lifecycle
- * @param {String} agentId
- * @param {Object|null} [record=null]
- * @returns {{windowPlacement: Object|null, windowTarget: Object|null}}
- */
+/** @summary Projects `windowPlacement` and `windowTarget` for `FleetLifecycleService#status(id)`. */
 export function projectSeatWindowFields(lifecycle, agentId, record = null) {
-    return {
-        windowPlacement: projectWindowPlacement(record),
-        windowTarget   : readSeatWindowTargetForAgent(lifecycle, agentId, record)
-    }
+    return {windowPlacement: projectWindowPlacement(record), windowTarget: readSeatWindowTargetForAgent(lifecycle, agentId, record)}
 }
 
-/**
- * @summary Enumerates live host displays via the lifecycle's injectable `hostDisplaysReadFn` seam
- * (defaulting to zero-TCC AppKit `NSScreen` enumeration on macOS).
- * @param {Object} lifecycle
- * @returns {Promise<{supported: Boolean, degraded?: Boolean, reason?: String, displays: Object[]}>}
- */
-export async function listHostDisplaysForFleet(lifecycle) {
-    if (typeof lifecycle.hostDisplaysReadFn === 'function') {
-        return lifecycle.hostDisplaysReadFn()
-    }
-
-    return listHostDisplays({platform: lifecycle.windowPlatform})
-}
-
-/**
- * @summary Validates that `target.displayId` (when set) exists among the live host displays.
- * Never mutates the persisted target.
- * @param {Object} lifecycle
- * @param {Object} target
- * @returns {Promise<{ok: Boolean, state?: 'refused'|'unavailable', reason?: String}>}
- * @private
- */
-async function validateTargetDisplayPresence(lifecycle, target) {
-    if (!target?.displayId) return {ok: true};
-
-    let host;
-
-    try {
-        host = await listHostDisplaysForFleet(lifecycle)
-    } catch (error) {
-        return {ok: false, state: 'unavailable', reason: sanitizeWindowReason(error?.message) ?? 'display-enumeration-failed'}
-    }
-
-    if (!host?.supported) {
-        return {ok: false, state: 'unavailable', reason: host?.reason || 'unsupported-platform'}
-    }
-
-    if (host.degraded) {
-        return {ok: false, state: 'unavailable', reason: host.reason || 'display-enumeration-failed'}
-    }
-
-    const present = Array.isArray(host.displays) && host.displays.some(display => display?.displayId === target.displayId);
-
-    return present ? {ok: true} : {ok: false, state: 'refused', reason: 'display-missing'}
-}
-
-/**
- * @summary Delegates pre-stop window rectangle capture for a lifecycle record while preserving any
- * explicit `target` already persisted in `.neo-fleet-window.json`.
- * @param {Object} lifecycle
- * @param {Object} record
- * @returns {Promise<Object|null>}
- */
+/** @summary Delegates pre-stop window rectangle capture while preserving any explicit `target`. */
 export function captureSeatWindowForRecord(lifecycle, record) {
-    return captureSeatWindow({
-        record,
-        keepsWindow: lifecycle.keepsWindowRect(record),
-        readFn     : lifecycle.windowRectReadFn,
-        platform   : lifecycle.windowPlatform
-    })
+    return captureSeatWindow({record, keepsWindow: lifecycle.keepsWindowRect(record), readFn: lifecycle.windowRectReadFn, platform: lifecycle.windowPlatform})
 }
 
-/**
- * @summary Delegates post-start window restore for a lifecycle record, preferring an explicit
- * display-validated `target` and falling back to last-captured `rect` when `target` is absent.
- * @param {Object} lifecycle
- * @param {Object} record
- * @returns {Promise<Object>}
- */
+/** @summary Delegates post-start window placement through the shared {@link settleSeatWindowPlacement} path. */
 export function restoreSeatWindowForRecord(lifecycle, record) {
-    return restoreSeatWindow({
+    return settleSeatWindowPlacement({
+        instanceHome     : record?.instanceHome,
         record,
-        keepsWindow   : lifecycle.keepsWindowRect(record),
-        readFn        : lifecycle.windowRectReadFn,
-        placeFn       : lifecycle.windowRectPlaceFn,
-        displaysReadFn: () => listHostDisplaysForFleet(lifecycle),
-        platform      : lifecycle.windowPlatform,
-        timeoutMs     : lifecycle.windowRestoreTimeoutMs,
-        pollMs        : lifecycle.windowRestorePollMs,
-        isRunning     : () => lifecycle.isTrackedRunningRecord(record)
+        keepsWindow      : lifecycle.keepsWindowRect(record),
+        readFn           : lifecycle.windowRectReadFn,
+        placeFn          : lifecycle.windowRectPlaceFn,
+        displaysReadFn   : () => readHostDisplays(lifecycle),
+        platform         : lifecycle.windowPlatform,
+        waitForWindow    : true,
+        allowLastCaptured: true,
+        timeoutMs        : lifecycle.windowRestoreTimeoutMs,
+        pollMs           : lifecycle.windowRestorePollMs,
+        isRunning        : () => lifecycle.isTrackedRunningRecord(record),
+        action           : 'restore'
     })
 }
 
 /**
- * @summary Builds the sanitized per-seat window state snapshot (`{agentId, supported, displays,
- * target, lastCaptured, windowPlacement}`).
+ * @summary Builds the sanitized per-seat window state snapshot (`{agentId, supported, displays, target, lastCaptured, windowPlacement}`).
  * @param {Object} lifecycle
- * @param {Object} [params={}] `{agentId}`.
+ * @param {Object} [params={}]
  * @returns {Promise<Object>}
  */
 export async function getSeatWindowStateForFleet(lifecycle, params = {}) {
     const seat = resolveGuiSeat(lifecycle, params?.agentId);
-
-    if (!seat.ok) {
-        return {status: 'rejected', reason: seat.reason}
-    }
+    if (!seat.ok) return {status: 'rejected', reason: seat.reason};
 
     const agentId = seat.agent.id;
-
     if (!seat.supported) {
-        return {
-            agentId,
-            supported      : false,
-            reason         : seat.reason,
-            displays       : [],
-            target         : null,
-            lastCaptured   : null,
-            windowPlacement: null
-        }
+        return {agentId, supported: false, reason: seat.reason, displays: [], target: null, lastCaptured: null, windowPlacement: null}
     }
 
     const
-        host   = await listHostDisplaysForFleet(lifecycle),
+        host   = await readHostDisplays(lifecycle),
         saved  = readSeatWindowRecord(seat.instanceHome),
         status = lifecycle.status(agentId);
 
@@ -350,7 +186,7 @@ export async function getSeatWindowStateForFleet(lifecycle, params = {}) {
         agentId,
         supported      : Boolean(host?.supported),
         ...(host?.degraded ? {degraded: true} : {}),
-        ...(host?.reason   ? {reason: host.reason} : {}),
+        ...(host?.reason   ? {reason: sanitizeWindowReason(host.reason) ?? host.reason} : {}),
         displays       : Array.isArray(host?.displays) ? host.displays : [],
         target         : sanitizeWindowTarget(saved?.target ?? null),
         lastCaptured   : saved?.rect ? {rect: {...saved.rect}, capturedAt: saved.capturedAt ?? null} : null,
@@ -359,275 +195,109 @@ export async function getSeatWindowStateForFleet(lifecycle, params = {}) {
 }
 
 /**
- * @summary Sets (`{displayId?, rect}`) or clears (`target: null`) a GUI seat's explicit window
- * target, preserving any previously captured `rect` / `capturedAt`, and returns the updated window state.
+ * @summary Sets (`{displayUuid, rect}`) or clears (`target: null`) a GUI seat's explicit window target and returns updated state.
  * @param {Object} lifecycle
- * @param {Object} [params={}] `{agentId, target}`.
+ * @param {Object} [params={}]
  * @returns {Promise<Object>}
  */
 export async function setSeatWindowTargetForFleet(lifecycle, params = {}) {
     if (!params || typeof params !== 'object' || Array.isArray(params) || !Object.hasOwn(params, 'target')) {
-        return {status: 'rejected', reason: 'setSeatWindowTarget requires {agentId, target}'}
+        return {status: 'rejected', reason: 'setSeatWindowTarget requires {agentId, target}.'}
     }
 
     const seat = resolveGuiSeat(lifecycle, params.agentId);
+    if (!seat.ok || !seat.supported) return {status: 'rejected', reason: seat.reason};
 
-    if (!seat.ok) {
-        return {status: 'rejected', reason: seat.reason}
-    }
+    const written = writeSeatWindowTarget({instanceHome: seat.instanceHome, agentId: seat.agent.id, harnessType: seat.agent.harnessType, target: params.target});
+    if (written.error) return {status: 'rejected', reason: sanitizeWindowReason(written.error) ?? 'Could not save the window target.'};
 
-    if (!seat.supported) {
-        return {status: 'rejected', reason: `Seat '${seat.agent.id}' does not manage a GUI window (${seat.reason}).`}
-    }
-
-    const written = writeSeatWindowTarget({
-        instanceHome: seat.instanceHome,
-        agentId     : seat.agent.id,
-        harnessType : seat.agent.harnessType,
-        target      : params.target
-    });
-
-    if (written.error) {
-        return {status: 'rejected', reason: sanitizeWindowReason(written.error) ?? 'failed to save window target'}
-    }
-
-    const state = await getSeatWindowStateForFleet(lifecycle, {agentId: seat.agent.id});
-
-    return {status: 'accepted', ...state}
+    return {status: 'accepted', ...(await getSeatWindowStateForFleet(lifecycle, {agentId: seat.agent.id}))}
 }
 
 /**
- * @summary Reads the running seat's exact-PID native window bounds via `readSeatWindowRect`, matches
- * the containing/best-overlap host display from `listHostDisplays`, persists it as the seat's
- * explicit `target`, and returns the updated window state. On any failure (seat not running, window
- * unreadable, TCC denial, unsupported platform), returns an honest refusal without modifying any
- * previously saved `target`.
+ * @summary Adopts the running seat's current native window bounds into monitor-relative coordinates on its matched display UUID.
+ * Refuses cleanly without modifying any existing saved target if the window or host displays cannot be read or matched.
  * @param {Object} lifecycle
- * @param {Object} [params={}] `{agentId}`.
+ * @param {Object} [params={}]
  * @returns {Promise<Object>}
  */
 export async function adoptSeatWindowTargetForFleet(lifecycle, params = {}) {
     const seat = resolveGuiSeat(lifecycle, params?.agentId);
-
-    if (!seat.ok) {
-        return {status: 'rejected', reason: seat.reason}
-    }
+    if (!seat.ok) return {status: 'rejected', reason: seat.reason};
 
     const agentId = seat.agent.id;
-
-    if (!seat.supported) {
-        return {status: 'unavailable', reason: seat.reason, agentId, target: null}
-    }
+    if (!seat.supported) return {status: 'unavailable', reason: seat.reason, agentId, target: null};
 
     const
         existingTarget = sanitizeWindowTarget(readSeatWindowRecord(seat.instanceHome)?.target ?? null),
         read           = readFnOf(lifecycle);
-
-    if (!read) {
-        return {status: 'unavailable', reason: 'unsupported-platform', agentId, target: existingTarget}
-    }
+    if (!read) return {status: 'unavailable', reason: `Window placement is not supported on ${lifecycle.windowPlatform}.`, agentId, target: existingTarget};
 
     const record = liveRunningSeatRecord(lifecycle, agentId);
-
-    if (!record) {
-        return {status: 'refused', reason: 'seat-not-running', agentId, target: existingTarget}
-    }
+    if (!record) return {status: 'refused', reason: 'The seat is not running.', agentId, target: existingTarget};
 
     let observed = null;
+    try { observed = await read(record.pid) } catch (error) { observed = assistiveAccessRefusal(error) ?? {error} }
 
-    try {
-        observed = await read(record.pid)
-    } catch (error) {
-        observed = assistiveAccessRefusal(error)
-    }
+    if (observed?.error) return {status: 'refused', reason: formatHostWindowError(observed.error, 'Could not read the seat window.'), agentId, target: existingTarget};
+    if (isWindowRefusal(observed)) { warnWindowRefusal({seatId: agentId, action: 'adopt', refusal: observed}); return {status: 'refused', reason: observed.reason, agentId, target: existingTarget} }
+    if (!isWindowRect(observed)) return {status: 'refused', reason: 'No visible window was found for this seat.', agentId, target: existingTarget};
 
-    if (isWindowRefusal(observed)) {
-        warnWindowRefusal({seatId: agentId, action: 'adopt', refusal: observed});
-        return {status: 'refused', reason: observed.reason, agentId, target: existingTarget}
-    }
-
-    if (!isWindowRect(observed)) {
-        return {status: 'refused', reason: 'window-not-found', agentId, target: existingTarget}
-    }
+    const host = await readUsableHostDisplays({displaysReadFn: () => readHostDisplays(lifecycle), platform: lifecycle.windowPlatform});
+    if (!host.ok) return {status: host.state, reason: host.reason, agentId, target: existingTarget};
 
     const
-        host    = await listHostDisplaysForFleet(lifecycle),
-        matched = host?.supported && !host.degraded ? matchDisplayForRect(observed, host.displays) : null,
-        written = writeSeatWindowTarget({
-            instanceHome: seat.instanceHome,
-            agentId,
-            harnessType : seat.agent.harnessType,
-            target      : {displayId: matched?.displayId ?? null, rect: observed}
-        });
-
-    if (written.error) {
-        return {status: 'rejected', reason: sanitizeWindowReason(written.error) ?? 'failed to save window target', agentId, target: existingTarget}
+        matched      = matchDisplayForRect(observed, host.displays),
+        uuidCheck    = normalizeDisplayUuid(matched?.displayUuid),
+        relativeRect = matched ? desktopRectToDisplayRelative(observed, matched) : null;
+    if (!matched || !uuidCheck.valid || !relativeRect) {
+        return {status: 'refused', reason: 'Could not match the window to a connected display.', agentId, target: existingTarget}
     }
 
-    const state = await getSeatWindowStateForFleet(lifecycle, {agentId});
+    const written = writeSeatWindowTarget({instanceHome: seat.instanceHome, agentId, harnessType: seat.agent.harnessType, target: {displayUuid: uuidCheck.displayUuid, rect: relativeRect}});
+    if (written.error) return {status: 'rejected', reason: sanitizeWindowReason(written.error) ?? 'Could not save the window target.', agentId, target: existingTarget};
 
-    return {status: 'adopted', ...state}
+    return {status: 'adopted', ...(await getSeatWindowStateForFleet(lifecycle, {agentId}))}
 }
 
 /**
- * @summary Applies the seat's persisted `target` to the addressed running seat's exact PID/window
- * with live display-presence validation and observed bounds readback. Never modifies `target` on
- * failure and never touches any sibling seat.
+ * @summary Applies the seat's persisted monitor-anchored `target` immediately via {@link settleSeatWindowPlacement}.
  * @param {Object} lifecycle
- * @param {Object} [params={}] `{agentId}`.
+ * @param {Object} [params={}]
  * @returns {Promise<Object>}
  */
 export async function applySeatWindowTargetForFleet(lifecycle, params = {}) {
     const
-        at   = () => new Date().toISOString(),
-        seat = resolveGuiSeat(lifecycle, params?.agentId);
-
-    if (!seat.ok) {
-        return {state: 'refused', reason: seat.code === 'unknown-agent' ? 'unknown-agent' : seat.reason, source: 'target', displayId: null, target: null, rect: null, at: at()}
-    }
-
-    const agentId = seat.agent.id;
-
-    if (!seat.supported) {
-        return {state: 'unavailable', reason: seat.reason, source: 'target', displayId: null, target: null, rect: null, at: at()}
-    }
+        nowIso = () => new Date().toISOString(),
+        seat   = resolveGuiSeat(lifecycle, params?.agentId);
+    if (!seat.ok)        return {state: 'refused',     reason: seat.reason, source: 'target', displayUuid: null, target: null, rect: null, at: nowIso()};
+    if (!seat.supported) return {state: 'unavailable', reason: seat.reason, source: 'target', displayUuid: null, target: null, rect: null, at: nowIso()};
 
     const
-        saved  = readSeatWindowRecord(seat.instanceHome),
-        target = sanitizeWindowTarget(saved?.target ?? null);
+        agentId = seat.agent.id,
+        target  = sanitizeWindowTarget(readSeatWindowRecord(seat.instanceHome)?.target ?? null),
+        record  = liveRunningSeatRecord(lifecycle, agentId),
+        outcome = await settleSeatWindowPlacement({
+            instanceHome     : seat.instanceHome,
+            record,
+            keepsWindow      : true,
+            readFn           : lifecycle.windowRectReadFn,
+            placeFn          : lifecycle.windowRectPlaceFn,
+            displaysReadFn   : () => readHostDisplays(lifecycle),
+            platform         : lifecycle.windowPlatform,
+            waitForWindow    : false,
+            allowLastCaptured: false,
+            isRunning        : () => Boolean(record) && lifecycle.isTrackedRunningRecord(record),
+            action           : 'apply'
+        });
 
-    if (!target) {
-        return {state: 'refused', reason: 'no-target', source: 'target', displayId: null, target: null, rect: null, at: at()}
-    }
-
-    const
-        read  = readFnOf(lifecycle),
-        place = placeFnOf(lifecycle);
-
-    if (!read || !place) {
-        return {state: 'unavailable', reason: 'unsupported-platform', source: 'target', displayId: target.displayId, target, rect: null, at: at()}
-    }
-
-    const record = liveRunningSeatRecord(lifecycle, agentId);
-
-    const recordOutcome = outcome => {
-        if (record && lifecycle.processes.get(agentId) === record) {
-            record.windowPlacement = {
-                state    : outcome.state,
-                source   : 'target',
-                displayId: target.displayId,
-                requested: {...target.rect},
-                observed : outcome.rect ? {...outcome.rect} : null,
-                rect     : outcome.rect ? {...outcome.rect} : null,
-                reason   : outcome.reason ?? null,
-                at       : outcome.at
-            }
-        }
-        return outcome
-    };
-
-    if (target.displayId) {
-        const displayCheck = await validateTargetDisplayPresence(lifecycle, target);
-
-        if (!displayCheck.ok) {
-            return recordOutcome({
-                state    : displayCheck.state,
-                source   : 'target',
-                reason   : displayCheck.reason,
-                displayId: target.displayId,
-                target,
-                rect     : null,
-                at       : at()
-            })
-        }
-    }
-
-    if (!record) {
-        return {state: 'refused', source: 'target', reason: 'seat-not-running', displayId: target.displayId, target, rect: null, at: at()}
-    }
-
-    let after = null;
-
-    try {
-        after = await place(record.pid, target.rect, {
-            instanceHome   : record.instanceHome,
-            harnessType    : record.harnessType,
-            expectedProcess: {pid: record.pid, startedAt: record.pidStartedAt}
-        })
-    } catch (error) {
-        after = assistiveAccessRefusal(error) ?? {error}
-    }
-
-    if (after?.error) {
-        return recordOutcome({
-            state    : 'refused',
-            source   : 'target',
-            reason   : sanitizeWindowReason(after.error?.message ?? String(after.error)) ?? 'window-apply-failed',
-            displayId: target.displayId,
-            target,
-            rect     : null,
-            at       : at()
-        })
-    }
-
-    if (isWindowRefusal(after)) {
-        warnWindowRefusal({seatId: agentId, action: 'apply', refusal: after});
-        return recordOutcome({
-            state    : 'refused',
-            source   : 'target',
-            reason   : after.reason,
-            displayId: target.displayId,
-            target,
-            rect     : null,
-            at       : at()
-        })
-    }
-
-    let observed = isWindowRect(after) ? {x: Math.round(after.x), y: Math.round(after.y), width: Math.round(after.width), height: Math.round(after.height)} : null;
-
-    if (!observed) {
-        let probe = null;
-        try { probe = await read(record.pid) } catch (error) { probe = assistiveAccessRefusal(error) }
-
-        if (isWindowRefusal(probe)) {
-            warnWindowRefusal({seatId: agentId, action: 'apply', refusal: probe});
-            return recordOutcome({
-                state    : 'refused',
-                source   : 'target',
-                reason   : probe.reason,
-                displayId: target.displayId,
-                target,
-                rect     : null,
-                at       : at()
-            })
-        }
-
-        if (isWindowRect(probe)) {
-            observed = {x: Math.round(probe.x), y: Math.round(probe.y), width: Math.round(probe.width), height: Math.round(probe.height)}
-        }
-    }
-
-    if (observed && sameWindowRect(observed, target.rect)) {
-        return recordOutcome({
-            state    : 'applied',
-            source   : 'target',
-            reason   : null,
-            displayId: target.displayId,
-            target,
-            rect     : observed,
-            at       : at()
-        })
-    }
-
-    return recordOutcome({
-        state    : 'refused',
-        source   : 'target',
-        reason   : observed
-            ? 'the window did not take the target frame (a display missing, or the frame clamped)'
-            : 'window-not-found',
-        displayId: target.displayId,
+    return {
+        state      : outcome.state,
+        source     : 'target',
+        reason     : outcome.reason ?? null,
+        displayUuid: target?.displayUuid ?? outcome.displayUuid ?? null,
         target,
-        rect     : observed,
-        at       : at()
-    })
+        rect       : outcome.rect ? {...outcome.rect} : null,
+        at         : outcome.at ?? nowIso()
+    }
 }

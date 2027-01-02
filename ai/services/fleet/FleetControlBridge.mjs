@@ -2442,12 +2442,6 @@ class FleetControlBridge extends Base {
     inspectAcpRegistryAgent(params = {}) { return (this.galleryService ?? GalleryService).inspectGalleryAgent(params) }
 
     /**
-     * @summary READ-OBSERVE: live host displays and usable work areas in top-left screen coordinates.
-     * @returns {Promise<Object>}
-     */
-    listHostDisplays() { return this.getManager().listHostDisplays() }
-
-    /**
      * @summary READ-OBSERVE: a GUI seat's host display catalog, persisted target, last captured rect, and placement.
      * @param {Object} params `{agentId}`.
      * @returns {Promise<Object>}
