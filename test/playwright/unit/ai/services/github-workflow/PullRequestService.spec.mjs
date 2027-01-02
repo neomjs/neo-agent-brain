@@ -1283,8 +1283,9 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — merge-read
         const approval = (login, oid = HEAD) => ({state: 'APPROVED', submittedAt: '2026-07-29T07:00:00.000Z', commit: {oid}, author: {login}, body: ''});
 
         expect(await ask()).toEqual({
-            allowed: true, head: HEAD, reasons: [], codes: [], restCall: 3, queryCall: 3, strict: 'merge-ready-observed',
-            review : {login: 'neo-gpt-emmy', family: 'gpt', submittedAt: '2026-07-29T07:00:00.000Z', commit: HEAD}
+            allowed         : true, head: HEAD, reasons: [], codes: [], restCall: 3, queryCall: 3, strict: 'merge-ready-observed',
+            review          : {login: 'neo-gpt-emmy', family: 'gpt', submittedAt: '2026-07-29T07:00:00.000Z', commit: HEAD},
+            qualifyingLogins: ['neo-gpt-emmy']
         });
         expect((await ask({reviews: [approval('neo-gpt-emmy', NEXT_HEAD)]})).codes).toEqual(['APPROVAL_NOT_ON_HEAD']);
         // Strict readiness holds here: some rival family approved, and somebody approved the head. Nobody did both.
@@ -7376,6 +7377,98 @@ test.describe('Neo.ai.services.github-workflow.PullRequestService — managePrRe
             expect(otherApprover.merged).toBe(false);
             expect(otherApprover.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
             expect(fxOtherApprover.getCounts().mergePuts).toHaveLength(0);
+
+            // Multi-approver handoff: merge-readiness projection surfaces qualifyingLogins and earlier standing cross-family approver executes commit-pinned merge.
+            const earlierStanding = {
+                      id         : 'PRR_earlier',
+                      state      : 'APPROVED',
+                      submittedAt: '2026-07-29T09:50:00Z',
+                      body       : 'Approved first.',
+                      author     : fixtureActor('neo-gpt-emmy'),
+                      commit     : {oid: HEAD}
+                  },
+                  laterStanding   = {
+                      id         : 'PRR_later',
+                      state      : 'APPROVED',
+                      submittedAt: '2026-07-29T10:00:00Z',
+                      body       : 'Approved second.',
+                      author     : fixtureActor('neo-gpt-euclid'),
+                      commit     : {oid: HEAD}
+                  },
+                  sameFamily      = {
+                      id         : 'PRR_same_family',
+                      state      : 'APPROVED',
+                      submittedAt: '2026-07-29T10:05:00Z',
+                      body       : 'Same family approval.',
+                      author     : fixtureActor('neo-opus-grace'),
+                      commit     : {oid: HEAD}
+                  };
+
+            const fxReadiness = makeFixture({initialReviews: [earlierStanding, laterStanding, sameFamily]});
+            const projection  = await PullRequestService.getConversation(
+                {
+                    pr_number        : PR_NUM,
+                    projection       : 'merge-readiness',
+                    identityAssertion: {
+                        ok        : true,
+                        code      : 'OK',
+                        reason    : null,
+                        principals: {
+                            agentIdentity     : '@neo-gpt-emmy',
+                            githubLogin       : 'neo-gpt-emmy',
+                            memoryCoreIdentity: '@neo-gpt-emmy'
+                        }
+                    }
+                },
+                fxReadiness.deps
+            );
+
+            expect(projection.approverMerge.allowed).toBe(true);
+            expect(projection.approverMerge.review.login).toBe('neo-gpt-euclid');
+            expect(projection.approverMerge.qualifyingLogins).toEqual(['neo-gpt-emmy', 'neo-gpt-euclid']);
+
+            // Earlier standing cross-family approver executes mergeApprovedPullRequest cleanly.
+            const fxEarlierMerge = makeFixture({initialReviews: [earlierStanding, laterStanding, sameFamily], deleteBranchOnMerge: true});
+            const earlierMerged  = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxEarlierMerge.deps);
+
+            expect(earlierMerged).toMatchObject({merged: true, attempted: true, sha: MERGE_SHA, head: HEAD, reasons: []});
+            expect(fxEarlierMerge.getCounts().mergePuts).toHaveLength(1);
+
+            // Same-family reviewer (neo-opus-grace on neo-opus-ada PR) is still refused with VIEWER_NOT_QUALIFYING_APPROVER.
+            submittingLogin = 'neo-opus-grace';
+            const fxSameFamily = makeFixture({initialReviews: [earlierStanding, laterStanding, sameFamily]});
+            const refusedSame  = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxSameFamily.deps);
+
+            expect(refusedSame.merged).toBe(false);
+            expect(refusedSame.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(refusedSame.reasons[0].message).toContain('neo-gpt-emmy');
+            expect(refusedSame.reasons[0].message).toContain('neo-gpt-euclid');
+            expect(fxSameFamily.getCounts().mergePuts).toHaveLength(0);
+
+            // Earlier approver whose review was later superseded by DISMISSED is excluded from qualifyingLogins and refused.
+            submittingLogin = 'neo-gpt-emmy';
+            const fxSuperseded = makeFixture({
+                initialReviews: [
+                    earlierStanding,
+                    {
+                        id         : 'PRR_dismissed',
+                        state      : 'DISMISSED',
+                        submittedAt: '2026-07-29T09:55:00Z',
+                        body       : 'Revoked.',
+                        author     : fixtureActor('neo-gpt-emmy'),
+                        commit     : {oid: HEAD}
+                    },
+                    laterStanding
+                ]
+            });
+            const refusedSuperseded = await PullRequestService.mergeApprovedPullRequest({pr_number: PR_NUM, head_sha: HEAD}, fxSuperseded.deps);
+
+            expect(refusedSuperseded.merged).toBe(false);
+            expect(refusedSuperseded.reasons.map(r => r.code)).toEqual(['VIEWER_NOT_QUALIFYING_APPROVER']);
+            expect(refusedSuperseded.reasons[0].message).toContain('neo-gpt-euclid');
+            expect(refusedSuperseded.reasons[0].message).not.toContain('neo-gpt-emmy,');
+            expect(fxSuperseded.getCounts().mergePuts).toHaveLength(0);
+            submittingLogin = SUBMITTING_LOGIN;
         }
 
         // 6. End-to-end Sophie two-holder stop sequence through real managePrReview + mergeApprovedPullRequest.

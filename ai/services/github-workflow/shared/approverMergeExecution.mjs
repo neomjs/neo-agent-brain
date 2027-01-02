@@ -419,7 +419,7 @@ function buildSummary({mode, prNumber, merged, alreadyMerged = false, mergedBy =
                   return 'PR head moved before merge (HTTP 409); a cross-family reviewer must re-review and approve the new head.';
               }
               if (codes.has('VIEWER_MISMATCH') || codes.has('VIEWER_NOT_QUALIFYING_APPROVER')) {
-                  return 'Authenticated seat does not match the qualifying cross-family approver for this head; the qualifying approver or operator can merge.';
+                  return 'Authenticated seat does not hold a qualifying cross-family approval for this head; a qualifying approver or operator can merge.';
               }
               if (codes.has('GOVERNED_PATH')) {
                   return 'Changed governed path(s) wait for the human operator (@tobiu) to review and merge.';
@@ -602,6 +602,42 @@ async function reconcileLivePullRequestMergeState({owner, repo, prNumber, rest})
 }
 
 /**
+ * @summary Extracts the admitted cross-family approver logins from `approverMerge`.
+ *
+ * Reads `approver.qualifyingLogins` when present as an array (failing closed on an explicit empty
+ * array), falling back to `[approver.review.login]` only when a legacy payload omits `qualifyingLogins`.
+ *
+ * @param {Object|null|undefined} approver `readiness.approverMerge` projection.
+ * @returns {String[]} Trimmed qualifying approver logins.
+ * @private
+ */
+function getQualifyingApproverLogins(approver) {
+    if (Array.isArray(approver?.qualifyingLogins)) {
+        return approver.qualifyingLogins
+            .filter(login => typeof login === 'string' && login.trim().length > 0)
+            .map(login => login.trim());
+    }
+
+    return typeof approver?.review?.login === 'string' && approver.review.login.trim().length > 0
+        ? [approver.review.login.trim()]
+        : [];
+}
+
+/**
+ * @summary Checks case-insensitively whether the authenticated viewer holds a qualifying approval on head.
+ * @param {Object|null|undefined} approver `readiness.approverMerge` projection.
+ * @param {String} viewerLoginLower Lowercased authenticated viewer login.
+ * @returns {Boolean}
+ * @private
+ */
+function isQualifyingApproverViewer(approver, viewerLoginLower) {
+    if (!viewerLoginLower) return false;
+
+    return getQualifyingApproverLogins(approver)
+        .some(login => login.toLowerCase() === viewerLoginLower);
+}
+
+/**
  * @summary Evaluates whether a live readiness observation passes the strict post-read gate.
  * @param {Object} options
  * @param {Object|null|undefined} options.readiness
@@ -624,8 +660,7 @@ function passesStrictPostReadGate({readiness, verifiedCommitOid, viewerLoginLowe
         readiness.head === verifiedCommitOid &&
         approver?.allowed === true &&
         approver.head === verifiedCommitOid &&
-        typeof approver.review?.login === 'string' &&
-        approver.review.login.toLowerCase() === viewerLoginLower &&
+        isQualifyingApproverViewer(approver, viewerLoginLower) &&
         approver.review?.commit === verifiedCommitOid;
 }
 
@@ -771,7 +806,7 @@ function classifyNonPassingReadiness({mode, readiness, verifiedCommitOid, viewer
         submittedReview?.submittedAt &&
         approver?.review?.submittedAt &&
         approver.review.submittedAt < submittedReview.submittedAt &&
-        approver.review?.login?.toLowerCase() !== viewerLoginLower
+        !isQualifyingApproverViewer(approver, viewerLoginLower)
     );
     const hasApprovalLag = approverCodes.has('APPROVAL_NOT_ON_HEAD') || viewerStillPending || olderReviewLag;
 
@@ -785,13 +820,16 @@ function classifyNonPassingReadiness({mode, readiness, verifiedCommitOid, viewer
 
     // 8. Qualifying approver mismatch or commit mismatch when readiness itself passed.
     if (approver?.allowed === true) {
-        if (typeof approver.review?.login !== 'string' || approver.review.login.toLowerCase() !== viewerLoginLower) {
+        if (!isQualifyingApproverViewer(approver, viewerLoginLower)) {
+            const qualifying = getQualifyingApproverLogins(approver),
+                  named      = qualifying.length > 0 ? qualifying.join(', ') : 'none';
+
             return {
                 retry  : false,
                 lagKind: null,
                 reasons: [{
                     code   : 'VIEWER_NOT_QUALIFYING_APPROVER',
-                    message: `Qualifying approval on ${verifiedCommitOid} belongs to '${approver.review?.login ?? 'none'}', not authenticated seat '${viewerLoginLower}'.`
+                    message: `Qualifying approval(s) on ${verifiedCommitOid} belong to [${named}], not authenticated seat '${viewerLoginLower}'.`
                 }]
             };
         }
