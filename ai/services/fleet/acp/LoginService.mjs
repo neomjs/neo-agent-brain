@@ -2,8 +2,7 @@ import {spawn}              from 'node:child_process';
 import fs                   from 'node:fs';
 import os                   from 'node:os';
 import path                 from 'node:path';
-import Base                 from 'neo.mjs/src/core/Base.mjs';
-import FleetRegistryService from '../FleetRegistryService.mjs';
+import SeatService          from './SeatService.mjs';
 import {
     buildDarwinTerminalEntryScript,
     buildDarwinTerminalRunnerSource,
@@ -84,10 +83,10 @@ function safeKillPid(pid, signal='SIGTERM') {
  * - `loginChange`: `{agentId, loginState, seatState}`
  * - `loginUrl`: `{agentId, autoOpen, methodId, requiresConfirmation, scheme, url, warning}`
  * @class Neo.ai.services.fleet.acp.LoginService
- * @extends Neo.core.Base
+ * @extends Neo.ai.services.fleet.acp.SeatService
  * @singleton
  */
-class LoginService extends Base {
+class LoginService extends SeatService {
     /**
      * @member {Boolean} observable=true
      * @static
@@ -111,11 +110,6 @@ class LoginService extends Base {
          * @member {Function|null} openBrowser=null
          */
         openBrowser: null,
-        /**
-         * Optional `FleetRegistryService` collaborator override for tests (`operatesSeat`).
-         * @member {Object|null} registry=null
-         */
-        registry: null,
         /**
          * Optional injectable `child_process.spawn` implementation for deterministic default-launcher tests.
          * @member {Function|null} spawnProcess=null
@@ -159,24 +153,6 @@ class LoginService extends Base {
     seats = new Map()
 
     /**
-     * @summary Authorizes an admitted principal to manage login for `seatId`.
-     * @param {String}      seatId
-     * @param {String}      principal
-     * @param {Object|null} [registryOverride=null]
-     * @returns {{ok: Boolean, reason?: String}}
-     * @protected
-     */
-    authorizeViewer(seatId, principal, registryOverride=null) {
-        const
-            registry = registryOverride ?? this.registry ?? FleetRegistryService,
-            check    = registry?.operatesSeat?.(principal, seatId);
-
-        if (check?.operates) return {ok: true};
-
-        return {ok: false, reason: check?.reason ?? 'unauthorized'}
-    }
-
-    /**
      * @summary Cancels any in-flight login for `agentId`, stops the seat, and sets a clear next step.
      * @param {Object}      [params={}]
      * @param {String}       params.agentId
@@ -197,14 +173,8 @@ class LoginService extends Base {
         }
 
         const
-            seatId    = agentId.trim(),
-            principal = admission?.ownerPrincipal;
-
-        if (!isNonEmptyString(principal)) {
-            return {agentId: seatId, ok: false, reason: 'no-principal', status: 'refused'}
-        }
-
-        const auth = this.authorizeViewer(seatId, principal, registry);
+            seatId = agentId.trim(),
+            auth   = this.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {agentId: seatId, ok: false, reason: auth.reason, status: 'refused'}
@@ -358,14 +328,8 @@ class LoginService extends Base {
         }
 
         const
-            seatId    = agentId.trim(),
-            principal = admission?.ownerPrincipal;
-
-        if (!isNonEmptyString(principal)) {
-            return {agentId: seatId, ok: false, reason: 'no-principal', status: 'refused'}
-        }
-
-        const auth = this.authorizeViewer(seatId, principal, registry);
+            seatId = agentId.trim(),
+            auth   = this.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {agentId: seatId, ok: false, reason: auth.reason, status: 'refused'}
@@ -737,14 +701,8 @@ class LoginService extends Base {
         }
 
         const
-            seatId    = agentId.trim(),
-            principal = admission?.ownerPrincipal;
-
-        if (!isNonEmptyString(principal)) {
-            return {agentId: seatId, ok: false, reason: 'no-principal', status: 'refused'}
-        }
-
-        const auth = this.authorizeViewer(seatId, principal, registry);
+            seatId = agentId.trim(),
+            auth   = this.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {agentId: seatId, ok: false, reason: auth.reason, status: 'refused'}
@@ -996,15 +954,9 @@ class LoginService extends Base {
         }
 
         const
-            seatId    = agentId.trim(),
-            chosenId  = methodId.trim(),
-            principal = admission?.ownerPrincipal;
-
-        if (!isNonEmptyString(principal)) {
-            return {agentId: seatId, ok: false, reason: 'no-principal', status: 'refused'}
-        }
-
-        const auth = this.authorizeViewer(seatId, principal, registry);
+            seatId   = agentId.trim(),
+            chosenId = methodId.trim(),
+            auth     = this.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {agentId: seatId, ok: false, reason: auth.reason, status: 'refused'}

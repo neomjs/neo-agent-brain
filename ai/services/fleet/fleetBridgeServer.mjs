@@ -86,6 +86,9 @@ import {isLocalBearerToken}         from '../../mcp/server/shared/helpers/localB
  *     and `fleetDataDir` onto `GET /fleet/probe` without altering the local `200 OK` launch receipt on absence or failure.
  * @param {Object|null} [opts.galleryService=null] Optional ACP {@link GalleryService} collaborator
  *     serving `GET /fleet/acp/registry/icons/:id.svg` behind the ingress guard; defaults to the singleton.
+ * @param {Function|null} [opts.runsHere=null] Optional `seatId => Boolean`: does this server hold the seat's agent
+ *     process? With it every request is dispatched with the custody admission `{local: true, viewer, runsHere}`, so
+ *     whoever holds this computer's bearer may answer for such a seat. Without it no admission is passed.
  * @returns {Promise<http.Server>} resolves once the server is listening.
  * @throws {TypeError} When the bearer, viewer binding, or context runner is missing/invalid — the
  *     fail-closed startup contract of the ingress trust boundary.
@@ -107,7 +110,8 @@ export function startFleetBridgeServer({
     seatStreamHub       = null,
     authorizeSeatStream = null,
     readPlaneAdmission  = null,
-    galleryService      = null
+    galleryService      = null,
+    runsHere            = null
 } = {}) {
     if (!isLocalBearerToken(bearerToken)) {
         throw new TypeError('[fleet] startup refused: a canonical 32-byte unpadded-base64url bearerToken is required (fail-closed ingress)')
@@ -133,6 +137,10 @@ export function startFleetBridgeServer({
         throw new TypeError('[fleet] startup refused: readPlaneAdmission must be null or a function')
     }
 
+    if (runsHere !== null && typeof runsHere !== 'function') {
+        throw new TypeError('[fleet] startup refused: runsHere must be null or a function')
+    }
+
     if (galleryService !== null && typeof galleryService?.getCleanedIcon !== 'function') {
         throw new TypeError('[fleet] startup refused: galleryService must be null or expose getCleanedIcon')
     }
@@ -154,6 +162,9 @@ export function startFleetBridgeServer({
     }
 
     const startedAt = new Date().toISOString();
+
+    // Custody, not a principal: the server's own word for a request that carried its bearer
+    const admission = runsHere && Object.freeze({local: true, runsHere, viewer: viewerContext.agentIdentityNodeId});
 
     // The bound port is only known after listen (ephemeral 0 in tests) — resolve Host values late.
     let boundPort = null;
@@ -542,7 +553,7 @@ export function startFleetBridgeServer({
             // anyway — and never leak a raw error / stack to the client.
             let envelope;
             const turnAway = () => draining(req, res, decision.corsOrigin);
-            const work     = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request)));
+            const work     = Promise.resolve().then(() => runInContext({...viewerContext, source: 'fleet-ingress'}, () => dispatch(request, undefined, admission)));
 
             // A request without a class may change something, so a quit waits for it. A key lookup alone would take
             // `['fleetRoster']` for the read of that name.

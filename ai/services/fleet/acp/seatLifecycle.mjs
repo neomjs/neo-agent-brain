@@ -13,6 +13,7 @@ import {BASE_PROCESS_RECORD, gitlabProjectOf}                                   
 import {ERROR_CODES}                                                            from './framing.mjs';
 import InstallService                                                           from './InstallService.mjs';
 import LoginService                                                             from './LoginService.mjs';
+import OptionService                                                            from './OptionService.mjs';
 import PermissionService                                                        from './PermissionService.mjs';
 import AcpRegistryService                                                       from './RegistryService.mjs';
 import Seat                                                                     from './Seat.mjs';
@@ -25,7 +26,7 @@ import {applyAcpAgentQuirks}                                                    
  * @summary Lifecycle controller for self-owning (`ownsProcess: true`) ACP seats managed by
  * `FleetLifecycleService`. Resolves installed agent binaries, constructs `Seat`, observes its
  * reactive `state` and `sessionId` via `observeConfig()`, persists every new `sessionId` to
- * `FleetRegistryService`, wires all five ACP host services with generation-scoped cleanup, and
+ * `FleetRegistryService`, wires the ACP host services with generation-scoped cleanup, and
  * supplies restart-safe version-pin retention for `InstallService`.
  */
 
@@ -278,7 +279,7 @@ export async function installAcpAgentForSeat({
 }
 
 /**
- * @summary Resolves the five ACP host service collaborators and optional test launch override.
+ * @summary Resolves the ACP host service collaborators and optional test launch override.
  * @param {Object} lifecycle `FleetLifecycleService` instance.
  * @returns {Object}
  */
@@ -288,6 +289,7 @@ export function resolveAcpHostServices(lifecycle) {
     return {
         installService   : overrides.installService    ?? InstallService,
         loginService     : overrides.loginService      ?? LoginService,
+        optionService    : overrides.optionService     ?? OptionService,
         permissionService: overrides.permissionService ?? PermissionService,
         registryService  : overrides.registryService   ?? AcpRegistryService,
         resolveLaunch    : overrides.resolveLaunch     ?? null,
@@ -540,7 +542,7 @@ function buildAcpServerPlan({agent, agentIdentity, bridgeToken, bridgeTokenEnvVa
 }
 
 /**
- * @summary Starts a self-owning (`ownsProcess: true`) ACP seat, wires all five ACP host services,
+ * @summary Starts a self-owning (`ownsProcess: true`) ACP seat, wires the ACP host services,
  * observes `state` and `sessionId` reactively, and returns the standard lifecycle status snapshot.
  * @param {Object} lifecycle `FleetLifecycleService` instance.
  * @param {Object} params
@@ -805,9 +807,10 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         pinnedVersion = launch.version || null,
         unobservers   = [];
 
-    let cleaned         = false,
-        detachStream    = null,
-        unregisterLogin = null;
+    let cleaned           = false,
+        detachStream      = null,
+        unregisterLogin   = null,
+        unregisterOptions = null;
 
     if (pinnedVersion) {
         services.installService.pinSeat(id, {id: agent.acpAgent, version: pinnedVersion});
@@ -824,7 +827,8 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
         })
     }
 
-    unregisterLogin = services.loginService.registerSeat(id, seat);
+    unregisterLogin   = services.loginService.registerSeat(id, seat);
+    unregisterOptions = services.optionService.registerSeat(id, seat);
 
     const onLog = ({text}) => {
         if (lifecycle.processes.get(id) === record) {
@@ -850,6 +854,7 @@ async function startSelfOwningSeatOnce(lifecycle, {id, agent, opts = {}}) {
             try { services.wakeService.unregisterSeat(id, seat, wakeTerminal ? {state: wakeTerminal} : undefined) } catch {}
             try { detachStream?.() } catch {}
             try { unregisterLogin?.() } catch {}
+            try { unregisterOptions?.() } catch {}
 
             if (pinnedVersion && activePinGeneration.get(id) === generation) {
                 activePinGeneration.delete(id);

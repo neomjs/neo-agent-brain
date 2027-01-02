@@ -155,9 +155,9 @@ In the cockpit, open **Add an agent**. When the Fleet bridge serves the ACP cata
 
 1. **Pick the agent** from the gallery list (grouped by already installed, free to start, and other; icons are sanitized to safe `data:image/svg+xml` URIs by the Fleet before reaching the UI). The detail panel shows the agent's version, maker, license, installation method, and probed download size.
 2. **Complete the seat record** — give the teammate its stable forge account, working repository, and identity (see [Provision Your Own Agent Team](../OwnAgentTeam.md) for handles, PATs, and git commit identity). Saving stores one uniform seat definition (`harnessType: 'acp'`, `acpAgent: '<id>'`, and optional `acpVersion` pin).
-3. **Start the seat and sign in.** Click **Start**. The Fleet resolves or installs the pinned version, allocates an isolated seat home with its own `XDG_*` directories, and launches the agent over ACP stdio. If the agent asks for authentication, the seat enters `login` state for the vendor's own flow (`startSeatLogin`, currently blocked by `no-principal` in the packaged cockpit — see below) — Neo never sees or stores your model subscription.
+3. **Start the seat and sign in.** Click **Start**. The Fleet resolves or installs the pinned version, allocates an isolated seat home with its own `XDG_*` directories, and launches the agent over ACP stdio. If the agent asks for authentication, the seat enters `login` state for the vendor's own flow (`startSeatLogin`; the cockpit has no view for it yet, see below) — Neo never sees or stores your model subscription.
 
-> **Honest cockpit boundary today:** You can choose an agent and start its seat from the gallery, and wake the seat with mail (`acp-session`). The agent's replies are emitted on the Fleet event stream and stored for a transcript reader (`readTranscript`). In the packaged app today, running vendor login (`startSeatLogin`) and answering queued permission prompts (`answerPermission`) from the cockpit refuse with `no-principal` — tracked in [neomjs/neo-agent-brain#3106](https://github.com/neomjs/neo-agent-brain/issues/3106). Showing the conversation and answering in it from the cockpit are separate work tracked in [neomjs/neo-agent-institution#1421](https://github.com/neomjs/neo-agent-institution/issues/1421) and [neomjs/neo-agent-institution#1422](https://github.com/neomjs/neo-agent-institution/issues/1422) (under [neomjs/neo-agent-institution#1379](https://github.com/neomjs/neo-agent-institution/issues/1379); explicitly outside the event-stream slices `neomjs/neo-agent-brain#2851` and `neomjs/neo-agent-institution#1385`).
+> **Honest cockpit boundary today:** You can choose an agent and start its seat from the gallery, and wake the seat with mail (`acp-session`). The agent's replies are emitted on the Fleet event stream and stored for a transcript reader (`readTranscript`). The Fleet server on your computer takes a vendor login (`startSeatLogin`) and a permission answer (`answerPermission`) from whoever holds its bearer, for a seat whose agent it runs. The cockpit has no view that asks you yet: showing the conversation and answering in it are separate work tracked in [neomjs/neo-agent-institution#1421](https://github.com/neomjs/neo-agent-institution/issues/1421) and [neomjs/neo-agent-institution#1422](https://github.com/neomjs/neo-agent-institution/issues/1422) (under [neomjs/neo-agent-institution#1379](https://github.com/neomjs/neo-agent-institution/issues/1379); explicitly outside the event-stream slices `neomjs/neo-agent-brain#2851` and `neomjs/neo-agent-institution#1385`).
 
 ### With an entry of your own (an agent outside the registry)
 
@@ -215,14 +215,20 @@ A coding agent is a foreign process running on your host machine. Neo treats tha
 
 ### Who is asked
 
-Every time an ACP agent sends `session/request_permission`, [`PermissionService`](../../../ai/services/fleet/acp/PermissionService.mjs) writes the pending question atomically to `acp-permissions.json` (mode `0o600`, redacted) and emits `requestOpen` for the cockpit. Only a viewer whom `FleetRegistryService#operatesSeat(principal, seatId)` recognizes — stamped by Fleet transport admission, never taken from caller-supplied identity fields — can list or answer that seat's questions. First answer wins synchronously; any second operator answering the same `requestId` learns what was decided and by whom (`already-answered`). An optional `ruleEvaluator` hook (empty by default) lets a deployment add deterministic policy rules ahead of the human queue later.
+Every time an ACP agent sends `session/request_permission`, [`PermissionService`](../../../ai/services/fleet/acp/PermissionService.mjs) writes the pending question atomically to `acp-permissions.json` (mode `0o600`, redacted) and emits `requestOpen` for the cockpit, which has no view for it yet (see section 2). Who can list and answer the question depends on the server it waits on:
+
+- **On the plane:** the seat's operator, as `FleetRegistryService#operatesSeat(principal, seatId)` recognizes them.
+- **On your own computer:** whoever holds the local Fleet server's bearer, while that server holds the agent process it started. The record then says `local:<viewer>`. That names the host's viewer and no verified person.
+
+Either way the server stamps who is asking. Identity fields in a request are refused. First answer wins synchronously; any second answer to the same `requestId` learns what was decided and by whom (`already-answered`). An optional `ruleEvaluator` hook (empty by default) lets a deployment add deterministic policy rules ahead of the human queue later.
 
 ### What a `no` means
 
-The default answer is **no**:
+Silence never allows anything, and it isn't a `no` either:
 
-- With no permission handler (or no operator decision), the seat refuses.
-- An unrecognized `optionId` is treated as a refusal.
+- **Without an answer the seat waits.** The Fleet installs a permission handler for every seat it starts. The question stays open and the turn waits with it, without a limit by default.
+- **A `no` is an answer.** The agent gets the reject option somebody chose and goes on without the tool.
+- **A seat without a permission handler refuses at once**, and so does one whose handler returns an `optionId` the agent never offered. That concerns a host that runs `Seat` by itself.
 - If a seat configures an optional `permissionTimeoutMs`, expiry automatically selects `reject_once` (falling back to `reject_always`, and **never** `allow_*`; if no rejection option was offered, the request cancels).
 - Open permissions live strictly for their running turn. If the turn cancels, the agent process exits, or the Fleet host restarts, any waiting question settles immediately as `cancelled` or `gone` (`reason: 'host-restarted'`) — a stale click from an older screen can never approve a new turn.
 

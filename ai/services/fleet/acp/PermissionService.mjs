@@ -2,9 +2,8 @@ import crypto                from 'node:crypto';
 import fs                    from 'node:fs';
 import path                  from 'node:path';
 import AiConfig              from '../../../config.mjs';
-import Base                  from 'neo.mjs/src/core/Base.mjs';
 import {writeFileAtomicSync} from '../../shared/atomicFileWrite.mjs';
-import FleetRegistryService  from '../FleetRegistryService.mjs';
+import SeatService           from './SeatService.mjs';
 import {
     formatPermissionPrompt,
     normalizePermissionOptions,
@@ -58,8 +57,8 @@ function hasForgedProvenanceKey(params) {
  *
  * Holds pending `session/request_permission` questions across seats, persists the waiting queue
  * atomically to `acp-permissions.json` in the Fleet data root, routes viewer answers strictly under
- * server-stamped seat operator authority (`FleetRegistryService#operatesSeat`), and enforces
- * first-answer-wins settlement so a second caller learns what was decided and by whom.
+ * a server-stamped admission ({@link #decidesForSeat}), and enforces first-answer-wins settlement
+ * so a second caller learns what was decided and by whom.
  *
  * An open permission lives only for its running turn: when a new host process loads
  * persisted waiting records whose agent pipes no longer exist, it reconciles them immediately as
@@ -72,10 +71,10 @@ function hasForgedProvenanceKey(params) {
  * - `requestOpen`: `{request, seatId, waitingCount}`
  * - `requestClosed`: `{asked, decidedAt, decidedBy, option, optionId, outcome, reason, request, requestId, seatId, status, waitingCount}`
  * @class Neo.ai.services.fleet.acp.PermissionService
- * @extends Neo.core.Base
+ * @extends Neo.ai.services.fleet.acp.SeatService
  * @singleton
  */
-class PermissionService extends Base {
+class PermissionService extends SeatService {
     /**
      * @member {Boolean} observable=true
      * @static
@@ -105,11 +104,6 @@ class PermissionService extends Base {
          * @member {Number} maxResolvedHistory=256
          */
         maxResolvedHistory: 256,
-        /**
-         * Optional `FleetRegistryService` collaborator override for tests (`operatesSeat`).
-         * @member {Object|null} registry=null
-         */
-        registry: null,
         /**
          * Optional rule hook evaluated before queuing a question for a person:
          * `(request) => ({optionId, decidedBy?, reason?}) | null | Promise<...>`. Empty by default.
@@ -144,14 +138,13 @@ class PermissionService extends Base {
     storeLoaded = false
 
     /**
-     * @summary Answers one waiting ACP permission request on behalf of an admitted seat operator.
-     * First answer wins synchronously; any later answer receives what was decided and by whom. A
-     * viewer without `operatesSeat` authority for the request's seat is refused without disclosing
-     * prior outcomes or mutating the queue.
+     * @summary Answers one waiting ACP permission request for whoever may decide for its seat.
+     * First answer wins synchronously; any later answer receives what was decided and by whom. Whom
+     * {@link #decidesForSeat} refuses learns no prior outcome and changes nothing in the queue.
      * @param {Object}      [params={}]
      * @param {String}       params.optionId  One of the offered option IDs on the waiting request.
      * @param {String}       params.requestId Identifier returned by {@link #listPermissionRequests}.
-     * @param {Object|null} [admission=null]  Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @param {Object|null} [admission=null]  Server-stamped, see {@link #actorOf}.
      * @returns {Object}
      */
     answerPermission(params={}, admission=null, {registry=null}={}) {
@@ -170,11 +163,10 @@ class PermissionService extends Base {
         }
 
         const
-            id        = requestId.trim(),
-            choiceId  = optionId.trim(),
-            principal = admission?.ownerPrincipal;
+            id       = requestId.trim(),
+            choiceId = optionId.trim();
 
-        if (!isNonEmptyString(principal)) {
+        if (!me.actorOf(admission)) {
             return {ok: false, reason: 'no-principal', requestId: id, status: 'refused'}
         }
 
@@ -188,7 +180,7 @@ class PermissionService extends Base {
 
         const
             seatId = pendingEntry ? pendingEntry.request.seatId : resolvedEntry.seatId,
-            auth   = me.authorizeViewer(seatId, principal, registry);
+            auth   = me.decidesForSeat(admission, seatId, registry);
 
         if (!auth.ok) {
             return {ok: false, reason: auth.reason, requestId: id, status: 'refused'}
@@ -215,7 +207,7 @@ class PermissionService extends Base {
         }
 
         const settled = me.settlePending(id, {
-            decidedBy             : principal,
+            decidedBy             : auth.actor,
             option,
             reason                : 'viewer-answered',
             rollbackOnPersistError: true,
@@ -233,32 +225,6 @@ class PermissionService extends Base {
             seatId   : settled.seatId,
             status   : 'answered'
         }
-    }
-
-    /**
-     * @summary Verifies that `principal` currently operates `seatId` via `FleetRegistryService#operatesSeat`.
-     * @param {String}      seatId
-     * @param {String}      principal
-     * @param {Object|null} [registryOverride=null]
-     * @returns {{ok: Boolean, reason: String|null}}
-     * @protected
-     */
-    authorizeViewer(seatId, principal, registryOverride=null) {
-        if (!isNonEmptyString(principal)) {
-            return {ok: false, reason: 'no-principal'}
-        }
-
-        const registry = registryOverride ?? this.getRegistry();
-
-        if (typeof registry?.operatesSeat !== 'function') {
-            return {ok: false, reason: 'unavailable'}
-        }
-
-        const relation = registry.operatesSeat(principal, seatId);
-
-        return relation?.operates === true
-            ? {ok: true, reason: null}
-            : {ok: false, reason: relation?.reason ?? 'refused'}
     }
 
     /**
@@ -401,15 +367,6 @@ class PermissionService extends Base {
     }
 
     /**
-     * @summary Returns the injected registry collaborator or the canonical `FleetRegistryService`.
-     * @returns {Object}
-     * @protected
-     */
-    getRegistry() {
-        return this.registry ?? FleetRegistryService
-    }
-
-    /**
      * @summary Resolves the on-disk path of the permission queue store (`acp-permissions.json`).
      * @returns {String|null}
      */
@@ -435,11 +392,11 @@ class PermissionService extends Base {
     }
 
     /**
-     * @summary Lists currently waiting permission requests across all seats that the admitted viewer
-     * operates, ordered oldest first.
+     * @summary Lists currently waiting permission requests across all seats the admitted viewer may
+     * decide for, ordered oldest first.
      * @param {Object}      [params={}]
-     * @param {String}      [params.seatId] Optional filter narrowing to one operated seat.
-     * @param {Object|null} [admission=null] Server-stamped `{ownerPrincipal}` from Fleet admission.
+     * @param {String}      [params.seatId] Optional filter narrowing to one of those seats.
+     * @param {Object|null} [admission=null] Server-stamped, see {@link #actorOf}.
      * @returns {{count: Number, ok: Boolean, reason?: String, requests: Object[], status?: String}}
      */
     listPermissionRequests(params={}, admission=null, {registry=null}={}) {
@@ -451,16 +408,14 @@ class PermissionService extends Base {
             return {count: 0, ok: false, reason: 'invalid-params', requests: [], status: 'rejected'}
         }
 
-        const principal = admission?.ownerPrincipal;
+        const seatFilter = isNonEmptyString(params.seatId) ? params.seatId.trim() : null;
 
-        if (!isNonEmptyString(principal)) {
+        if (!me.actorOf(admission)) {
             return {count: 0, ok: false, reason: 'no-principal', requests: [], status: 'refused'}
         }
 
-        const seatFilter = isNonEmptyString(params.seatId) ? params.seatId.trim() : null;
-
         if (seatFilter) {
-            const auth = me.authorizeViewer(seatFilter, principal, registry);
+            const auth = me.decidesForSeat(admission, seatFilter, registry);
 
             if (!auth.ok) {
                 return {count: 0, ok: false, reason: auth.reason, requests: [], status: 'refused'}
@@ -471,7 +426,7 @@ class PermissionService extends Base {
             .filter(entry => {
                 if (seatFilter && entry.request.seatId !== seatFilter) return false;
 
-                return me.authorizeViewer(entry.request.seatId, principal, registry).ok
+                return me.decidesForSeat(admission, entry.request.seatId, registry).ok
             })
             .sort((a, b) => a.request.since.localeCompare(b.request.since) || a.order - b.order)
             .map(entry => entry.request);

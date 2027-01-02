@@ -32,6 +32,12 @@ import {
     FLEET_S1_METHOD_POLICY
 }                             from '../../../../../../../ai/services/fleet/fleetServerPolicy.mjs';
 import {
+    startFleetBridgeServer
+}                             from '../../../../../../../ai/services/fleet/fleetBridgeServer.mjs';
+import {
+    generateLocalBearerToken
+}                             from '../../../../../../../ai/mcp/server/shared/helpers/localBearer.mjs';
+import {
     createFleetWireRequest,
     FLEET_WIRE_METHODS,
     FLEET_WIRE_RESPONSE_STATES
@@ -580,6 +586,77 @@ test.describe('Neo.ai.services.fleet.acp.PermissionService', () => {
 
         service.answerPermission({optionId: 'reject-once', requestId: reqB}, ADMIT_B);
         await Promise.all([turnA, turnB])
+    });
+
+    test('the local server lets whoever holds its bearer answer for a seat that runs here, and for no other', async () => {
+        const
+            bearerToken   = generateLocalBearerToken(),
+            transcriptDir = path.join(cwd, 'transcripts'),
+            service       = createService({registry: createRegistry()}), // nobody operates a seat here
+            seat          = createSeat(service, {seatId: 'seat-a', transcriptDir}),
+            previous      = {permissionService: FleetControlBridge.permissionService, registry: FleetControlBridge.registry},
+            opened        = [],
+            said          = [];
+
+        FleetControlBridge.permissionService = service;
+        FleetControlBridge.registry          = service.getRegistry();
+
+        const
+            server = await startFleetBridgeServer({
+                bearerToken,
+                port         : 0,
+                runInContext : (context, fn) => fn(),
+                runsHere     : seatId => seatId === seat.agentId && Boolean(seat.child),
+                viewerContext: {agentIdentityNodeId: '@clio-test', userId: 'clio-test'}
+            }),
+            send   = async (method, params) => (await (await fetch(`http://127.0.0.1:${server.address().port}/fleet`, {
+                body   : JSON.stringify(createFleetWireRequest(method, params)),
+                headers: {Authorization: `Bearer ${bearerToken}`, 'Content-Type': 'application/json'},
+                method : 'POST'
+            })).json()).result;
+
+        try {
+            expect(await send('listPermissionRequests', {})).toMatchObject({count: 0, ok: true});
+
+            service.on('requestOpen', ({request}) => opened.push(request));
+            await seat.start();
+
+            seat.on('update', ({update}) => update.sessionUpdate === 'agent_message_chunk' && said.push(update.content.text));
+
+            const turn = seat.prompt(`ask-json ${JSON.stringify({toolCall: {kind: 'write', rawInput: {path: '/a/file.txt'}}})}`);
+
+            // A second question waits for a seat whose agent this server does not run
+            service.requestPermission({options: [{kind: 'allow_once', name: 'Allow once', optionId: 'allow-once'}], seatId: 'seat-b'});
+            await until(() => opened.length === 2);
+
+            const
+                here      = opened.find(request => request.seatId === 'seat-a'),
+                elsewhere = opened.find(request => request.seatId === 'seat-b');
+
+            expect((await send('listPermissionRequests', {})).requests.map(request => request.seatId)).toEqual(['seat-a']);
+            expect(await send('listPermissionRequests', {local: true, runsHere: true, seatId: 'seat-b'}))
+                .toMatchObject({ok: false, reason: 'not-running-here'});
+            expect(await send('answerPermission', {local: true, optionId: 'allow-once', requestId: elsewhere.requestId, runsHere: true}))
+                .toMatchObject({ok: false, reason: 'not-running-here'});
+
+            expect(await send('answerPermission', {optionId: 'allow-once', requestId: here.requestId}))
+                .toMatchObject({decidedBy: 'local:@clio-test', ok: true, status: 'answered'});
+            expect(await turn).toEqual({stopReason: 'end_turn'});
+            expect(JSON.parse(said.join(''))).toEqual({outcome: {optionId: 'allow-once', outcome: 'selected'}});
+
+            await seat.stop();
+
+            // The process is gone, so this computer holds nothing to answer for any more
+            expect(await send('answerPermission', {optionId: 'allow-once', requestId: here.requestId}))
+                .toMatchObject({ok: false, reason: 'not-running-here'});
+
+            expect(readTranscript({agentId: 'seat-a', dir: transcriptDir, sessionId: 'session-1'}).entries
+                .filter(entry => entry.kind === 'permission').map(entry => entry.decidedBy)).toEqual(['local:@clio-test'])
+        } finally {
+            FleetControlBridge.permissionService = previous.permissionService;
+            FleetControlBridge.registry          = previous.registry;
+            await server.drainFleetRequests(5000)
+        }
     });
 
     test('seat timeout refuses with reject_once and tells the seat why; default waits; rule hook answers first', async () => {
