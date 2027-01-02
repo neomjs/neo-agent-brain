@@ -49,6 +49,7 @@ test.describe('Manual heavy-maintenance script lease adoption', () => {
         'maintenance/backup.mjs'                 : 'review-required',
         'maintenance/defragChromaDB.mjs'         : 'review-required',
         'maintenance/projectCoreCorpus.mjs'      : 'review-required',
+        'maintenance/retireLegacyAdrRows.mjs'    : 'review-required',
         'maintenance/retireLegacyCoreRows.mjs'   : 'review-required',
         'runners/runSandman.mjs'                 : 'review-required'
     };
